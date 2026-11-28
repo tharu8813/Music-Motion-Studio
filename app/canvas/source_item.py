@@ -205,6 +205,7 @@ class SourceItem(QGraphicsObject):
         self._lyric_wrap_cache: dict[tuple, tuple[tuple[str, int], ...]] = {}
         self._lyric_height_cache: tuple[tuple, float] | None = None
         self._lyric_ghost_cache: dict[tuple[object, ...], tuple[QPixmap, float]] = {}
+        self._lyric_ghost_total_bytes = 0
         self._lyric_coverage_cache: dict[tuple, tuple[np.ndarray, int, int]] = {}
         self._lyric_reveal_cache: dict[tuple[object, ...], tuple[tuple[float, ...], QPainterPath]] = {}
         self._lyric_resource_key: tuple[object, ...] | None = None
@@ -1251,7 +1252,7 @@ class SourceItem(QGraphicsObject):
             "regular": self.text_font(base_size, self.source.font_weight),
             "current": self.text_font(current_size, self.source.font_weight),
         }
-        self._lyric_ghost_cache.clear()
+        self._clear_lyric_ghost_cache()
         self._lyric_coverage_cache.clear()
         self._lyric_font_cache.clear()
         self._lyric_advance_cache.clear()
@@ -1401,6 +1402,10 @@ class SourceItem(QGraphicsObject):
         # pixmap width/height are device pixels, including high-DPI scaling.
         return pixmap.width() * pixmap.height() * max(4, (pixmap.depth() + 7) // 8)
 
+    def _clear_lyric_ghost_cache(self) -> None:
+        self._lyric_ghost_cache.clear()
+        self._lyric_ghost_total_bytes = 0
+
     def _get_lyric_ghost(self, key: tuple) -> tuple[QPixmap, float] | None:
         cached = self._lyric_ghost_cache.pop(key, None)
         if cached is not None:
@@ -1417,13 +1422,18 @@ class SourceItem(QGraphicsObject):
         if not 0 < size <= self._LYRIC_GHOST_MAX_BYTES or self._LYRIC_GHOST_MAX_ENTRIES <= 0:
             return
         cache = self._lyric_ghost_cache
-        cache.pop(key, None)
-        total = sum(self._lyric_ghost_bytes(value) for value in cache.values())
+        # Cached pixmaps are immutable; only insertion, eviction and clearing
+        # alter the retained byte estimate. A recency hit does not change it.
+        total = self._lyric_ghost_total_bytes
+        previous = cache.pop(key, None)
+        if previous is not None:
+            total -= self._lyric_ghost_bytes(previous)
         while cache and (len(cache) >= self._LYRIC_GHOST_MAX_ENTRIES
                          or total + size > self._LYRIC_GHOST_MAX_BYTES):
             oldest = cache.pop(next(iter(cache)))
             total -= self._lyric_ghost_bytes(oldest)
         cache[key] = entry
+        self._lyric_ghost_total_bytes = total + size
 
     def _lyric_blur_pixmap(self, line: str, color: QColor, radius: float,
                            content_width: float, line_height: float,
