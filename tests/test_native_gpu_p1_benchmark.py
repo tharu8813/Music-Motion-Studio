@@ -293,6 +293,64 @@ class NativeGpuP1BenchmarkTests(unittest.TestCase):
                 benchmark.verify_output_geometry(Path("mismatched.json"), 1.5, 1920, 1080)
 
 
+    def test_trial_retains_measured_transport_and_raster_diagnostics(self) -> None:
+        import json
+        native = {
+            "status": "measured", "production_export_scope": "production_complete_playlist",
+            "native_optimization_profile": "automatic", "frames_encoded": 1800,
+            "frame_shared_packet_enabled": False, "frame_shared_packet_frames": 0,
+            "frame_pipe_syswrite_calls": 1801, "frame_pipe_syswrite_seconds": 1.25,
+            "frame_lz4_wall_seconds": 2.5, "frame_lz4_cpu_seconds": 3.5,
+            "frame_lz4_auto_choice": "raw", "frame_lz4_probe_samples": {"true": 8, "false": 8},
+            "raster_cache": {
+                "frame_layer_source_types": {"base": ["TEXT"], "layer:0": ["LYRICS"]},
+                "qt_canvas_band_timing": {"base": {"seconds": 1.0}},
+                "qt_canvas_text_stage_costs": {"LYRICS": {"layout": {"calls": 2, "seconds": 0.5}}},
+                "qt_canvas_state_restore_seconds": 0.125,
+                "qt_canvas_inline_bgra_seconds": 0.25,
+                "peak_retained_bytes": 4096,
+            },
+        }
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "a1.json").write_text(json.dumps({
+                "status": "completed", "scope": "short_clip_gpu_smoke",
+                "source_sha256": "fixture", "complete_cli_wall_seconds": 40,
+                "native_report": native,
+            }), encoding="utf-8")
+            (root / "a1.mp4").write_bytes(b"fixture")
+            with patch.object(benchmark, "_probe_media", return_value=case("a1")["media"]), \
+                    patch.object(benchmark, "_hash_stream", return_value="same"):
+                trial = benchmark._read_trial(root, "a1", expected_source_sha256="fixture",
+                    ffprobe="ffprobe", ffmpeg="ffmpeg", width=1920, height=1080, fps=60, seconds=30)
+        transport = trial["transport_diagnostics"]
+        raster = trial["raster_diagnostics"]
+        self.assertIs(transport["frame_shared_packet_enabled"], False)
+        self.assertEqual(transport["frame_shared_packet_frames"], 0)
+        self.assertEqual(transport["frame_pipe_syswrite_calls"], 1801)
+        self.assertEqual(transport["frame_lz4_probe_samples"], {"true": 8, "false": 8})
+        self.assertNotIn("frame_shared_packet_bytes", transport)
+        self.assertEqual(raster["frame_layer_source_types"], native["raster_cache"]["frame_layer_source_types"])
+        self.assertEqual(raster["qt_canvas_text_stage_costs"], native["raster_cache"]["qt_canvas_text_stage_costs"])
+        self.assertEqual(raster["peak_retained_bytes"], 4096)
+        self.assertNotIn("qt_canvas_state_detail_costs", raster)
+        self.assertEqual(trial["stage_timings"]["frame_pipe_syswrite_seconds"], 1.25)
+        self.assertEqual(trial["stage_timings"]["frame_lz4_wall_seconds"], 2.5)
+        self.assertEqual(trial["stage_timings"]["frame_lz4_cpu_seconds"], 3.5)
+        self.assertEqual(trial["stage_timings"]["qt_canvas_state_restore_seconds"], 0.125)
+        self.assertEqual(trial["stage_timings"]["qt_canvas_inline_bgra_seconds"], 0.25)
+        rows = [dict(trial, label=label) for label in benchmark.ORDER]
+        summary = benchmark._summarize(rows)
+        self.assertEqual(summary["verdict"], "pass")
+        self.assertEqual(summary["trials"][0]["transport_diagnostics"], transport)
+        self.assertEqual(summary["trials"][0]["raster_diagnostics"], raster)
+
+    def test_older_native_reports_leave_missing_diagnostics_absent(self) -> None:
+        self.assertEqual(benchmark._trial_diagnostics({}), {
+            "transport_diagnostics": {}, "raster_diagnostics": {},
+        })
+        self.assertEqual(benchmark._native_stages({}), {})
+
     def test_native_stages_are_separate_and_not_summed(self) -> None:
         stages = benchmark._native_stages({
             "frame_production_seconds": 20,
