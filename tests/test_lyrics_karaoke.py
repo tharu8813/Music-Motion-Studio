@@ -26,6 +26,16 @@ from app.renderer.ffmpeg_renderer import RenderFrame
 from app.services.lyrics_service import LyricsError, LyricsService
 
 
+def _full_scan_glow_targets(text, graphemes, start, end, fill, duration, age):
+    return [
+        (max(start, first), min(end, last),
+         duration * (min(end, last) - max(start, first)) / (end - start),
+         age - duration * (max(start, first) - start) / (end - start))
+        for first, last in zip(graphemes, graphemes[1:])
+        if last > start and first < end and fill > max(start, first) and text[first:last].strip()
+    ]
+
+
 class KaraokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -33,6 +43,59 @@ class KaraokeTests(unittest.TestCase):
         if os.name == "nt" and not QFontDatabase.families():
             for font in ("segoeui.ttf", "malgun.ttf"):
                 QFontDatabase.addApplicationFont(str(Path(os.environ["WINDIR"]) / "Fonts" / font))
+
+    def test_glow_target_window_matches_full_scan(self):
+        for text in ("", "one two three", "한글 🎵 e\u0301 테스트", "مرحبا Hello", "a👩‍💻b"):
+            boundaries = lyrics_renderer._grapheme_boundaries(text)
+            for start in range(-2, len(text) + 1):
+                for end in range(start + 1, len(text) + 3):
+                    for fraction in (0.0, 0.01, 0.25, 0.5, 0.999, 1.0, 1.2):
+                        duration = 2.75
+                        fill = start + (end - start) * min(1.0, fraction)
+                        args = (text, boundaries, start, end, fill, duration, duration * fraction)
+                        self.assertEqual(lyrics_renderer._character_glow_targets(*args),
+                                         _full_scan_glow_targets(*args), args)
+
+    def test_glow_target_window_does_not_scan_unrelated_graphemes(self):
+        class IndexedBoundaries(tuple):
+            def __iter__(self):
+                raise AssertionError("Full grapheme iteration is forbidden")
+            def __getitem__(self, index):
+                if isinstance(index, slice):
+                    raise AssertionError("Full grapheme slicing is forbidden")
+                reads.append(index)
+                return super().__getitem__(index)
+
+        reads = []
+        text = "a" * 10000
+        boundaries = IndexedBoundaries(range(len(text) + 1))
+        actual = lyrics_renderer._character_glow_targets(text, boundaries, 4998, 5003, 5000.5, 2, 1)
+        expected = _full_scan_glow_targets(text, tuple(range(len(text) + 1)), 4998, 5003, 5000.5, 2, 1)
+        self.assertEqual(actual, expected)
+        self.assertLess(len(reads), 50)
+
+    def test_glow_window_preserves_rendered_pixels_with_wrapping_and_reverse_seek(self):
+        scene, item, track = self.scene(
+            "한글 🎵 e\u0301 테스트", subtitle_auto_wrap=True, subtitle_wrap_to_source=False,
+            subtitle_wrap_width=110, subtitle_karaoke_glow_enabled=True, subtitle_karaoke_lift=3,
+        )
+        track.lyrics[0]["words"] = [
+            {"start": 1, "end": 4, "text": "한글 🎵", "offset": 0},
+            {"start": 2, "end": 5, "text": "e\u0301 테스트", "offset": 5},
+        ]
+        for mode in ("filling", "continuous", "long"):
+            item.source.subtitle_karaoke_blur_mode = mode
+            item.source.subtitle_karaoke_blur_unit = "character"
+            for timestamp in (1.2, 2.5, 4.5, 5.1, 2.5):
+                with self.subTest(mode=mode, timestamp=timestamp):
+                    actual = CanvasSnapshot.capture_track(scene, track, 1, 1, 0, elapsed_seconds=timestamp)
+                    with patch.object(lyrics_renderer, "_character_glow_targets",
+                                      side_effect=_full_scan_glow_targets) as reference:
+                        expected = CanvasSnapshot.capture_track(scene, track, 1, 1, 0, elapsed_seconds=timestamp)
+                    self.assertEqual(actual, expected)
+                    self.assertFalse(actual.isNull())
+                    if timestamp == 2.5:
+                        self.assertTrue(reference.called)
 
     def test_untimed_words_show_whole_lines_without_estimation(self):
         cue = {"start": 2, "end": 10, "text": "하나 둘\n셋 넷"}

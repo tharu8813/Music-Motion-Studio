@@ -706,6 +706,28 @@ def _grapheme_boundaries(text: str) -> tuple[int, ...]:
     return tuple(boundaries)
 
 
+def _character_glow_targets(text, graphemes, start, end, fill, duration, age):
+    """Visit only graphemes overlapping the word's reached prefix.
+
+    Keep original full-grapheme whitespace filtering and timing arithmetic,
+    including words clipped by wrapping and partial grapheme boundaries.
+    """
+    if fill <= start or end <= start:
+        return []
+    first_index = max(0, bisect_right(graphemes, start) - 1)
+    stop_index = min(len(graphemes) - 1, bisect_left(graphemes, min(end, fill)))
+    targets = []
+    for index in range(first_index, stop_index):
+        first, last = graphemes[index], graphemes[index + 1]
+        if last > start and first < end and fill > max(start, first) and text[first:last].strip():
+            targets.append((
+                max(start, first), min(end, last),
+                duration * (min(end, last) - max(start, first)) / (end - start),
+                age - duration * (max(start, first) - start) / (end - start),
+            ))
+    return targets
+
+
 def _paint_karaoke_effects(
     item, painter, row, flags, text, offset, timed_words, opacity, paint_row, *,
     lift_active, timed_glow_opacity, cue_release,
@@ -762,13 +784,9 @@ def _paint_karaoke_effects(
         if cue_release is not None and timed_glow_opacity > _VISIBLE and (
             glow_strength > 0 or (timed_glow and source.subtitle_karaoke_blur_unit == "character")
         ):
-            character_targets = [
-                (max(start, first), min(end, last),
-                 duration * (min(end, last) - max(start, first)) / (end - start),
-                 age - duration * (max(start, first) - start) / (end - start))
-                for first, last in zip(graphemes, graphemes[1:])
-                if last > start and first < end and fill > max(start, first) and text[first:last].strip()
-            ]
+            character_targets = _character_glow_targets(
+                text, graphemes, start, end, fill, duration, age,
+            )
             if glow_strength > 0:
                 for first, last, seconds, unit_age in character_targets:
                     strength = _karaoke_glow_envelope(
