@@ -234,7 +234,6 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
     if len(layout) != len(lines):
         layout = tuple((index, 0, 1) for index in range(len(lines)))
     anchor_slot = layout[anchor][0] if anchored else (layout[current][0] if has_current else 0)
-    centers = {slot: index - inner + total / 2 for index, (slot, inner, total) in enumerate(layout)}
     last_slot = layout[-1][0] if layout else 0
     horizontal = source.subtitle_flow_direction in {"left", "right"}
     strip_window = item._subtitle_strip_window
@@ -246,8 +245,6 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
     step = rect.width() / slots if horizontal else height
     width = max(16.0, step - source.subtitle_cue_spacing) if horizontal else max(16.0, rect.width() - 24)
     # Expand display rows without changing the cue data or its original indices.
-    origins = list(range(len(lines)))
-    offsets = [0] * len(lines)
     original_layout = layout
     original_style_indices = item._subtitle_line_style_indices
     compact_layout = (source.subtitle_auto_wrap or any(index < 0 for index in original_style_indices)
@@ -274,7 +271,10 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
         boundary = current if has_current else (anchor if anchored else -1)
         lines, layout = expanded, tuple(wrapped_layout)
     else:
-        boundaries = list(range(len(lines) + 1))
+        centers = {slot: index - inner + total / 2 for index, (slot, inner, total) in enumerate(layout)}
+        origins = range(len(lines))
+        offsets = (0,) * len(lines)
+        boundaries = range(len(lines) + 1)
     # The active group holds all simultaneous phrases, but the newest one
     # should occupy the normal current cue position, not the group's midpoint.
     prior_rows = max(0, item._subtitle_overlap_prior_rows) if anchored and has_current else 0
@@ -323,8 +323,11 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
     untimed = not item._subtitle_cue_layout and not has_current and intro is None
     intro_y = rect.center().y() if horizontal else rect.top() + anchor_position
     held_slot = intro.held_slot if intro is not None else anchor_slot
-    held_rows = [index for index, (slot, _inner, _total) in enumerate(layout) if slot == held_slot]
-    held_end = centers[held_slot] + layout[held_rows[0]][2] / 2 if held_rows else 0
+    # Only the temporary intro cue consumes held geometry. Find the first
+    # matching row, preserving its extent even for fractional wrapped rows.
+    held_extent = (next((total for slot, _inner, total in layout if slot == held_slot), None)
+                   if intro is not None else None)
+    held_end = centers[held_slot] + held_extent / 2 if held_extent is not None else 0
     if strip_window is not None and intro is None:
         old_first, old_last, new_first, new_last = strip_window
         extents = {slot: total for slot, _inner, total in layout}
@@ -366,7 +369,7 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
         next_distance = (current_extent + 1) / 2 if not horizontal and has_current and anchor_slot > held_slot else 1.0
         departure = -distance * next_distance * intro.progress if intro.exiting else (
             0.0 if intro.before_first else distance * (1 - intro.progress)
-            * (1 if horizontal else ((layout[held_rows[0]][2] if held_rows else 0) + 1) / 2)
+            * (1 if horizontal else ((held_extent if held_extent is not None else 0) + 1) / 2)
         )
         painter.translate(sign * (departure + travel) if horizontal else 0,
                           sign * (departure + travel) if not horizontal else 0)
