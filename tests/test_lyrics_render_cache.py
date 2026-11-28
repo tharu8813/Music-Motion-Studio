@@ -134,6 +134,48 @@ class LyricsRenderCacheTests(unittest.TestCase):
         item.apply_source()
         self.assertEqual(item._lyric_ghost_cache, {})
 
+    def test_ghost_byte_accounting_handles_replacement_eviction_hit_and_clear(self):
+        item = SourceItem(Source(SourceType.LYRICS, "Lyrics"))
+        item._LYRIC_GHOST_MAX_BYTES = 4096
+        item._LYRIC_GHOST_MAX_ENTRIES = 3
+
+        def raster(width, height):
+            pixmap = QPixmap(width, height)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            return pixmap, 0.0
+
+        def check_total():
+            self.assertEqual(item._lyric_ghost_total_bytes,
+                             sum(item._lyric_ghost_bytes(v) for v in item._lyric_ghost_cache.values()))
+            self.assertLessEqual(item._lyric_ghost_total_bytes, item._LYRIC_GHOST_MAX_BYTES)
+            self.assertLessEqual(len(item._lyric_ghost_cache), item._LYRIC_GHOST_MAX_ENTRIES)
+
+        for i in range(3):
+            item._remember_lyric_ghost((i,), raster(16, 16))
+            check_total()
+        with patch.object(item, "_lyric_ghost_bytes", wraps=item._lyric_ghost_bytes) as size:
+            self.assertIsNotNone(item._get_lyric_ghost((0,)))
+            size.assert_not_called()
+            item._remember_lyric_ghost((3,), raster(16, 16))
+            self.assertEqual(size.call_count, 2)  # New entry and one eviction.
+        self.assertNotIn((1,), item._lyric_ghost_cache)
+        check_total()
+        item._remember_lyric_ghost((0,), raster(24, 24))
+        self.assertNotIn((2,), item._lyric_ghost_cache)
+        check_total()
+        keys = list(item._lyric_ghost_cache)
+        item._remember_lyric_ghost((0,), raster(64, 64))
+        self.assertEqual(list(item._lyric_ghost_cache), keys)
+        check_total()
+        item._clear_lyric_ghost_cache()
+        check_total()
+        item._remember_lyric_ghost((4,), raster(16, 16))
+        check_total()
+        item.source.font_size += 1
+        item.apply_source()
+        check_total()
+        self.assertEqual(item._lyric_ghost_total_bytes, 0)
+
     def test_fractional_blur_geometry_does_not_reuse_wrong_raster(self):
         item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=22))
         flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextSingleLine)
@@ -152,7 +194,7 @@ class LyricsRenderCacheTests(unittest.TestCase):
         flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextSingleLine)
         color = QColor("#ffffff")
         first, margin = item._lyric_blur_pixmap("Text", color, 3, 100, 40, 1.0, flags)
-        item._lyric_ghost_cache.clear()
+        item._clear_lyric_ghost_cache()
         item._LYRIC_GHOST_MAX_BYTES = 1
         second, second_margin = item._lyric_blur_pixmap("Text", color, 3, 100, 40, 1.0, flags)
         self.assertEqual(margin, second_margin)
