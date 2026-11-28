@@ -173,6 +173,50 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(wire_size, 0)
         self.assertEqual(optimized_state.reused_planes, regular_state.reused_planes)
 
+    def test_per_layer_hash_cost_reconciles_with_global_metrics_and_wire(self):
+        base = bytes(range(16))
+        top = bytes(range(16, 32))
+        changed = top[:-1] + bytes((top[-1] ^ 1,))
+        def make_frame(a, b):
+            return NS(width=2, height=2, schema=1, layers=(
+                NS(stream_key="base", width=2, height=2, opacity=1.0, pixels=a),
+                NS(stream_key="layer:0", width=2, height=2, opacity=.5, pixels=b),
+            ))
+        frames = [make_frame(base, top), make_frame(base, changed),
+                  make_frame(bytes(bytearray(base)), changed)]
+        reference, measured = FrameReuseState(), FrameReuseState()
+        stats = {}
+        for index, sample in enumerate(frames):
+            expected = b"".join(frame_chunks(sample, index, reuse_state=reference, v3_wire=True))
+            actual = b"".join(frame_chunks(
+                sample, index, reuse_state=measured, v3_wire=True,
+                reuse_equal_pixels=True, timings=stats,
+            ))
+            self.assertEqual(actual, expected)
+        costs = stats["sha256_layer_cost"]
+        self.assertEqual(set(costs), {"base", "layer:0"})
+        for entry in costs.values():
+            self.assertEqual(entry["planes"], 3)
+            self.assertEqual(entry["source_bytes"], 48)
+            self.assertEqual(entry["source_bytes"],
+                             entry["hashed_bytes"] + entry["identity_reused_bytes"]
+                             + entry["equality_reused_bytes"])
+        self.assertEqual(costs["base"]["hashed_bytes"], 16)
+        self.assertEqual(costs["base"]["identity_reused_bytes"], 16)
+        self.assertEqual(costs["base"]["equality_reused_bytes"], 16)
+        self.assertEqual(costs["layer:0"]["hashed_bytes"], 32)
+        self.assertEqual(costs["layer:0"]["identity_reused_bytes"], 16)
+        self.assertEqual(costs["layer:0"]["equality_reused_bytes"], 0)
+        for field, total in (("hashed_bytes", "sha256_bytes"),
+                             ("equality_reused_bytes", "sha256_equality_reused_bytes"),
+                             ("equality_checks", "sha256_equality_checks"),
+                             ("equality_checked_bytes", "sha256_equality_checked_bytes"),
+                             ("hash_task_elapsed_seconds", "sha256_seconds"),
+                             ("equality_seconds", "sha256_equality_seconds")):
+            self.assertAlmostEqual(sum(entry[field] for entry in costs.values()), stats[total])
+        self.assertEqual(sum(entry["identity_reused_bytes"] + entry["equality_reused_bytes"]
+                             for entry in costs.values()), stats["sha256_reused_bytes"])
+
     def test_exact_equality_requires_reuse_state_and_does_not_change_defaults(self):
         with self.assertRaisesRegex(ValueError, "previous-frame state"):
             list(frame_chunks(frame(), 0, reuse_equal_pixels=True))
