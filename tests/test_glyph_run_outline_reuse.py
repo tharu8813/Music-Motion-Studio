@@ -74,8 +74,8 @@ class GlyphRunReuseTests(unittest.TestCase):
             raw.pathForGlyph.side_effect = shape
             run = Mock()
             run.rawFont.return_value = raw
-            run.glyphIndexes.return_value = [7, 7, 7]
-            run.positions.return_value = [QPointF(0, 0), QPointF(10, 0), QPointF(20, 0)]
+            run.glyphIndexes.return_value = [7] * 18
+            run.positions.return_value = [QPointF(10 * i, 0) for i in range(18)]
             return run, raw
         first, raw_a = fake_run(2)
         second, raw_b = fake_run(5)
@@ -84,17 +84,30 @@ class GlyphRunReuseTests(unittest.TestCase):
         _append_glyph_run_path(result, second, 0, 10)
         raw_a.pathForGlyph.assert_called_once_with(7)
         raw_b.pathForGlyph.assert_called_once_with(7)
-        self.assertEqual(result.boundingRect(), QRectF(0, 0, 25, 14))
+        self.assertEqual(result.boundingRect(), QRectF(0, 0, 175, 14))
         self.assertFalse(result.contains(QPointF(4, 2)))
         self.assertTrue(result.contains(QPointF(4, 12)))
         self.assertTrue(result.contains(QPointF(21, 2)))
+
+    def test_short_or_low_repetition_run_uses_direct_path(self):
+        for indexes in ([7] * 15, list(range(62)), list(range(20)) + [0] * 3):
+            with self.subTest(indexes=indexes):
+                raw = Mock()
+                raw.pathForGlyph.side_effect = lambda _: QPainterPath()
+                run = Mock()
+                run.rawFont.return_value = raw
+                run.glyphIndexes.return_value = indexes
+                run.positions.return_value = [QPointF()] * len(indexes)
+                _append_glyph_run_path(QPainterPath(), run, 0, 0)
+                self.assertEqual(raw.pathForGlyph.call_count, len(indexes))
 
     def test_unique_outline_cache_is_bounded(self):
         raw = Mock()
         raw.pathForGlyph.side_effect = lambda _: QPainterPath()
         run = Mock()
         run.rawFont.return_value = raw
-        run.glyphIndexes.return_value = list(range(130)) + [0, 127, 128, 129]
-        run.positions.return_value = [QPointF()] * 134
+        indexes = list(range(130)) + [0, 127, 128, 129] + [0] * 130
+        run.glyphIndexes.return_value = indexes
+        run.positions.return_value = [QPointF()] * len(indexes)
         _append_glyph_run_path(QPainterPath(), run, 0, 0)
         self.assertEqual(raw.pathForGlyph.call_count, 132)
