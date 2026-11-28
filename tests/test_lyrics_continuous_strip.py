@@ -70,6 +70,31 @@ class LyricsContinuousStripTests(unittest.TestCase):
         self.assertIsNone(item._subtitle_strip_window)
         return rows, frame, windows[-1]
 
+    def test_held_cue_extent_uses_first_matching_row_and_stops(self):
+        def rows():
+            yield (0, 0, 1.0)
+            yield (1, 0.25, 2.75)
+            raise AssertionError("Rows after first match must not be consumed")
+        self.assertEqual(lyrics_renderer._held_cue_extent(rows(), 1), 2.75)
+        self.assertIsNone(lyrics_renderer._held_cue_extent(((0, 0, 1),), 1))
+        self.assertEqual(lyrics_renderer._held_cue_extent(
+            ((1, 0, 0.0), (1, 1, 2.0)), 1), 0.0)
+
+    def test_ordinary_frames_do_not_scan_for_intro_held_rows(self):
+        for wrap in (False, True):
+            scene, item, track = self.scene(
+                subtitle_auto_wrap=wrap, subtitle_intro_enabled=False,
+                subtitle_cue_spacing=28,
+            )
+            for timestamp in (2.1, 6.25, 8.5, 12.1):
+                with self.subTest(wrap=wrap, timestamp=timestamp):
+                    expected = self.observe(scene, item, track, timestamp)[1]
+                    with patch.object(lyrics_renderer, "_held_cue_extent",
+                                      side_effect=AssertionError("Unneeded intro scan")):
+                        actual = self.observe(scene, item, track, timestamp)[1]
+                    self.assertEqual(actual, expected)
+                    self.assertFalse(actual.isNull())
+
     def test_wrapped_neighbours_keep_positions_across_every_cue_boundary(self):
         for direction in ("up", "down"):
             for anchor in (.05, .5, .95):
