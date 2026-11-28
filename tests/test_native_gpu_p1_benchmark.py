@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from fractions import Fraction
 import hashlib
 import os
 from pathlib import Path
@@ -172,35 +173,53 @@ class NativeGpuP1BenchmarkTests(unittest.TestCase):
             self.assertEqual(benchmark._hash_stream("ffmpeg", Path("out.mp4"), "audio"), digest)
         self.assertIn("pcm_s16le", run.call_args.args[0])
 
-    def test_which_pts_are_hashed_is_complete_and_order_sensitive(self) -> None:
+    def test_pts_hash_normalizes_time_base_and_checks_complete_cfr_grid(self) -> None:
         import json
-        # H.264 first frames may carry SEI side data. ffprobe CSV yields
-        # "0," but its JSON frame PTS remains a valid integer.
         frames = {"frames": [
             {"best_effort_timestamp": 0, "side_data_list": [{}]},
             {"best_effort_timestamp": 512},
             {"best_effort_timestamp": 1024},
         ]}
         with patch.object(benchmark, "_execute", return_value=json.dumps(frames)):
-            n, hash_value = benchmark._video_pts("ffprobe", Path("a.mp4"))
+            n, hash_value = benchmark._video_pts(
+                "ffprobe", Path("a.mp4"), time_base=Fraction(1, 30720), fps=60,
+            )
         self.assertEqual(n, 3)
-        self.assertEqual(hash_value, hashlib.sha256(b"0\n512\n1024\n").hexdigest())
-        frames["frames"][1]["best_effort_timestamp"] = 1024
-        frames["frames"][2]["best_effort_timestamp"] = 512
+        self.assertEqual(hash_value, hashlib.sha256(b"0\n1/60\n1/30\n").hexdigest())
+        equivalent = {"frames": [{"best_effort_timestamp": tick} for tick in (0, 1, 2)]}
+        with patch.object(benchmark, "_execute", return_value=json.dumps(equivalent)):
+            _, other = benchmark._video_pts(
+                "ffprobe", Path("b.mp4"), time_base=Fraction(1, 60), fps=60,
+            )
+        self.assertEqual(hash_value, other)
+
+    def test_pts_rejects_invalid_cfr_even_if_all_trials_would_match(self) -> None:
+        import json
+        for values in ((0, 1024, 512), (0, 512, 512), (0, 512, 1025),
+                       (512, 1024, 1536), (0, None, 1024)):
+            with self.subTest(values=values):
+                frames = {"frames": [{"best_effort_timestamp": tick} for tick in values]}
+                with patch.object(benchmark, "_execute", return_value=json.dumps(frames)):
+                    with self.assertRaisesRegex(ValueError, "presentation timestamp"):
+                        benchmark._video_pts(
+                            "ffprobe", Path("broken.mp4"), time_base=Fraction(1, 30720), fps=60,
+                        )
+
+    def test_pts_allows_half_tick_cfr_quantization(self) -> None:
+        import json
+        frames = {"frames": [{"best_effort_timestamp": tick} for tick in (0, 17, 33, 50)]}
         with patch.object(benchmark, "_execute", return_value=json.dumps(frames)):
-            _, changed = benchmark._video_pts("ffprobe", Path("b.mp4"))
-        self.assertNotEqual(hash_value, changed)
-        frames["frames"][1].pop("best_effort_timestamp")
-        with patch.object(benchmark, "_execute", return_value=json.dumps(frames)):
-            with self.assertRaisesRegex(ValueError, "presentation timestamp"):
-                benchmark._video_pts("ffprobe", Path("broken.mp4"))
+            n, _ = benchmark._video_pts(
+                "ffprobe", Path("rounded.mp4"), time_base=Fraction(1, 1000), fps=60,
+            )
+        self.assertEqual(n, 4)
 
     def test_media_validation_requires_complete_cfr_video_and_audio(self) -> None:
         import json
         fixture = {
             "streams": [
                 {"codec_type": "video", "width": 1920, "height": 1080,
-                 "avg_frame_rate": "60/1", "nb_read_frames": "1800"},
+                 "avg_frame_rate": "60/1", "nb_read_frames": "1800", "time_base": "1/15360"},
                 {"codec_type": "audio"},
             ], "format": {"duration": "30.00"},
         }
@@ -209,6 +228,14 @@ class NativeGpuP1BenchmarkTests(unittest.TestCase):
             found = benchmark._probe_media("ffprobe", Path("a.mp4"), width=1920,
                                            height=1080, fps=60, seconds=30)
         self.assertEqual(found["frames"], 1800)
+        self.assertEqual(found["pts_time_base"], "1/15360")
+        for invalid in ("0/1", "1/0", "1/30", None):
+            fixture["streams"][0]["time_base"] = invalid
+            with patch.object(benchmark, "_execute", return_value=json.dumps(fixture)):
+                with self.assertRaisesRegex(ValueError, "time base"):
+                    benchmark._probe_media("ffprobe", Path("broken.mp4"), width=1920,
+                                           height=1080, fps=60, seconds=30)
+        fixture["streams"][0]["time_base"] = "1/15360"
         fixture["streams"][0]["nb_read_frames"] = "1799"
         with patch.object(benchmark, "_execute", return_value=json.dumps(fixture)):
             with self.assertRaisesRegex(ValueError, "Frame count"):
