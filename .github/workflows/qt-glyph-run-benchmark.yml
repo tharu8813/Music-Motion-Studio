@@ -15,7 +15,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     env:
-      QT_QPA_PLATFORM: offscreen
+      # Native Windows font backend; offscreen can yield only fallback glyphs.
+      QT_QPA_PLATFORM: windows
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
