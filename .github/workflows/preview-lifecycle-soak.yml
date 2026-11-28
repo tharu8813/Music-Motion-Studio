@@ -6,6 +6,10 @@ on:
       - .github/workflows/preview-lifecycle-soak.yml
       - tests/test_gpu_texture_surface.py
       - tests/test_real_video_preview_performance.py
+      - tests/keyframe_runtime_fixture.py
+      - app/preview/gpu_texture_surface.py
+      - app/dialogs/export_preview_dialog.py
+      - app/preview/presentation.py
   workflow_dispatch:
 
 permissions:
@@ -20,8 +24,8 @@ jobs:
       QT_FFMPEG_DECODING_HW_DEVICE_TYPES: ","
       PLAYLIST_CANVAS_RUN_PREVIEW_SOAK: "1"
       PLAYLIST_CANVAS_PREVIEW_SOAK_BACKEND: cpu
-      PLAYLIST_CANVAS_PREVIEW_SOAK_SECONDS: "20"
-      PLAYLIST_CANVAS_PREVIEW_REPEAT_COUNT: "5"
+      PLAYLIST_CANVAS_PREVIEW_SOAK_SECONDS: "60"
+      PLAYLIST_CANVAS_PREVIEW_REPEAT_COUNT: "10"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -53,7 +57,9 @@ jobs:
         run: python -m scripts.setup_ci_ffmpeg
       - name: Repeated texture lifecycle (mock GL)
         run: python -m unittest -v tests.test_gpu_texture_surface.GpuTextureSurfaceTests.test_texture_lifecycle_stress_switch_resize_reuse_and_release
-      - name: Real MP4 CPU playback soak
+      - name: Real MP4 CPU playback soak with animated sources
+        env:
+          PLAYLIST_CANVAS_PREVIEW_SOAK_KEYFRAMES: "1"
         run: |
           $env:PLAYLIST_CANVAS_TEST_FFMPEG = (Get-Command ffmpeg -ErrorAction Stop).Source
           python -m unittest -v tests.test_real_video_preview_performance.RealVideoPreviewPerformanceTests.test_long_real_mp4_preview_remains_bounded_and_responsive
