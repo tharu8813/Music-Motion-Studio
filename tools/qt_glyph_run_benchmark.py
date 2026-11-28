@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QFont, QImage, QPainter, QPainterPath, QTextLayout, QTextOption
+from PySide6.QtGui import QFont, QFontDatabase, QImage, QPainter, QPainterPath, QRawFont, QTextLayout, QTextOption
 from PySide6.QtWidgets import QApplication
 from app.canvas.source_item import _append_glyph_run_path
 
@@ -26,6 +26,40 @@ def reference_append(path, run, x, y):
         outline = raw_font.pathForGlyph(glyph)
         outline.translate(x + position.x(), y + position.y())
         path.addPath(outline)
+
+
+UNIQUE_LATIN = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def benchmark_font():
+    """Require a real font, not repeated .notdef glyphs from headless fallback."""
+    registered = []
+    if os.name == "nt":
+        root = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        for name in ("arial.ttf", "segoeui.ttf", "malgun.ttf", "tahoma.ttf"):
+            file = root / name
+            if file.is_file():
+                font_id = QFontDatabase.addApplicationFont(str(file))
+                if font_id >= 0:
+                    registered.extend(QFontDatabase.applicationFontFamilies(font_id))
+    families = list(dict.fromkeys(["Arial", "Segoe UI", *registered,
+                                  *QFontDatabase.families()]))
+    for family in families:
+        font = QFont(family, 24)
+        raw = QRawFont.fromFont(font)
+        if not raw.isValid():
+            continue
+        glyphs = list(raw.glyphIndexesForString(UNIQUE_LATIN))
+        if (len(glyphs) == len(UNIQUE_LATIN) and all(glyphs)
+                and len(set(glyphs)) == len(glyphs)
+                and not raw.pathForGlyph(glyphs[0]).isEmpty()):
+            print(json.dumps({"font_preflight": {
+                "requested_family": family, "raw_family": raw.familyName(),
+                "registered_families": registered, "platform": QApplication.platformName(),
+                "distinct_latin_glyphs": len(set(glyphs)),
+            }}), flush=True)
+            return font
+    raise RuntimeError("No usable font with distinct Latin glyphs; benchmark cannot measure glyph reuse")
 
 
 def shaped_runs(text, font, width=1200):
@@ -81,19 +115,27 @@ def pixels(path):
 
 def run(rounds):
     app = QApplication.instance() or QApplication([])
+    font = benchmark_font()
     cases = {}
     fixtures = {
         "repeated_latin": "Never never never let it go " * 3,
         "mixed_script": "한글 가사 한글 가사 Hello Hello مرحبا مرحبا 123",
-        "varied": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+        "varied": UNIQUE_LATIN,
         "short": "Now playing",
     }
     methods = {"baseline": reference_append, "candidate": _append_glyph_run_path}
     for label, text in fixtures.items():
-        runs = shaped_runs(text, QFont("Arial", 24))
+        runs = shaped_runs(text, font)
         indexes = [list(run.glyphIndexes()) for run in runs]
         glyphs = sum(map(len, indexes))
         expected_calls = sum(len(set(row)) for row in indexes)
+        font_runs = [{"family": run.rawFont().familyName(),
+                      "glyphs": len(row), "distinct": len(set(row)),
+                      "missing": row.count(0)}
+                     for run, row in zip(runs, indexes, strict=True)]
+        print(json.dumps({"fixture_preflight": label, "font_runs": font_runs}), flush=True)
+        if any(0 in row for row in indexes):
+            raise RuntimeError(f"Missing glyphs in {label}; cannot measure valid text")
         if not glyphs or any(len(set(row)) > 128 for row in indexes):
             raise AssertionError("Unexpected empty or oversized benchmark run")
         if label == "varied" and expected_calls != glyphs:
@@ -101,6 +143,8 @@ def run(rounds):
         if label == "repeated_latin" and expected_calls >= glyphs:
             raise AssertionError("Repeated fixture has no outline reuse")
         expected = assemble(runs, reference_append)
+        if expected.isEmpty():
+            raise AssertionError(f"Empty glyph outline: {label}")
         expected_pixels = pixels(expected)
         for method in methods.values():
             candidate = assemble(runs, method)
@@ -128,6 +172,7 @@ def run(rounds):
         result["expected_baseline_outline_calls"] = glyphs
         result["expected_candidate_outline_calls"] = expected_calls
         result["outline_calls_saved"] = glyphs - expected_calls
+        result["font_runs"] = font_runs
         cases[label] = result
         print(json.dumps({label: result}), flush=True)
     return {"scope": "Qt already-shaped glyph path assembly only; no shaping, full Canvas, GPU or export timing.",
