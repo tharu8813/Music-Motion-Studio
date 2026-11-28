@@ -284,6 +284,28 @@ class PreviewPresentationTests(unittest.TestCase):
                     self.assertTrue(controller.is_fullscreen)
                     controller.exit_fullscreen()
 
+    def test_stopping_preview_before_deferred_gpu_retirement_closes_once(self):
+        preview, _controller = self.make_preview()
+        surface = QWidget()
+        preview.preview_stack.addWidget(surface)
+        preview.gpu_surface = surface
+        preview.gpu_preview_enabled = True
+        with (
+            patch.object(surface, "close", wraps=surface.close) as close,
+            patch.object(preview, "refresh_preview"),
+            patch.object(preview, "_show_preview_error") as warning,
+        ):
+            preview._gpu_backend_failed("simulated failure")
+            close.assert_not_called()
+            preview._stop_preview()
+            self.assertTrue(preview._closing)
+            self.assertIsNone(preview.gpu_surface)
+            self.app.processEvents()
+            preview._gpu_backend_failed("late failure during shutdown")
+            preview._gpu_frame_presented()
+            close.assert_called_once_with()
+            warning.assert_called_once()
+
     def test_initial_activation_preserves_controls_hidden_before_events_settle(self):
         preview, controller = self.make_preview()
         controller.enter_fullscreen()
