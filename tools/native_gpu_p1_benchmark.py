@@ -70,7 +70,7 @@ def _hash_stream(ffmpeg: str, path: Path, stream: str) -> str:
     return match.group(1).lower()
 
 
-def _video_pts(ffprobe: str, path: Path) -> tuple[int, str]:
+def _video_pts(ffprobe: str, path: Path, *, time_base: Fraction, fps: int) -> tuple[int, str]:
     # ffprobe's CSV can emit e.g. "0," for H.264 SEI side-data even
     # when selecting only PTS. Read structured frames to avoid false failures.
     payload = json.loads(_execute(
@@ -87,8 +87,24 @@ def _video_pts(ffprobe: str, path: Path) -> tuple[int, str]:
     if (len(values) != len(frames)
             or any(not value.lstrip("-").isdigit() for value in values)):
         raise ValueError("Cannot verify every presentation timestamp")
-    # Preserve the entire ordered sequence, not only the first/last PTS.
-    digest = sha256(("\n".join(values) + "\n").encode("ascii")).hexdigest()
+    if time_base <= 0 or fps <= 0 or time_base > Fraction(1, fps):
+        raise ValueError("Invalid video time base for CFR presentation timestamps")
+    # A matching hash alone can bless the same broken timeline in all four
+    # trials. Check every absolute presentation time against the CFR grid,
+    # allowing only half a container tick of timestamp quantization.
+    previous = None
+    normalized = []
+    for index, value in enumerate(values):
+        pts = int(value) * time_base
+        expected = Fraction(index, fps)
+        if ((previous is not None and pts <= previous)
+                or abs(pts - expected) > time_base / 2):
+            raise ValueError(f"Invalid CFR presentation timestamp at frame {index}")
+        previous = pts
+        normalized.append(str(pts))
+    # Compare rational seconds rather than raw container ticks, which can
+    # differ for identical physical timestamps in different stream time bases.
+    digest = sha256(("\n".join(normalized) + "\n").encode("ascii")).hexdigest()
     return len(values), digest
 
 
@@ -97,7 +113,7 @@ def _probe_media(ffprobe: str, path: Path, *, width: int, height: int,
     payload = json.loads(_execute([
         ffprobe, "-v", "error", "-count_frames",
         "-show_entries",
-        "stream=codec_type,width,height,avg_frame_rate,nb_read_frames:"
+        "stream=codec_type,width,height,avg_frame_rate,nb_read_frames,time_base:"
         "format=duration",
         "-of", "json", str(path),
     ]))
@@ -117,13 +133,19 @@ def _probe_media(ffprobe: str, path: Path, *, width: int, height: int,
     duration = float(payload.get("format", {}).get("duration", "nan"))
     if not math.isfinite(duration) or abs(duration - seconds) > 0.25:
         raise ValueError("Output duration differs from the expected smoke clip")
-    pts_count, pts_hash = _video_pts(ffprobe, path)
+    try:
+        time_base = Fraction(str(video.get("time_base")))
+    except (ValueError, ZeroDivisionError) as error:
+        raise ValueError("Missing or invalid video time base") from error
+    if time_base <= 0 or time_base > Fraction(1, fps):
+        raise ValueError("Invalid video time base for CFR presentation timestamps")
+    pts_count, pts_hash = _video_pts(ffprobe, path, time_base=time_base, fps=fps)
     if pts_count != expected:
         raise ValueError("Decoded video PTS count differs from the expected timeline")
     return {
         "width": width, "height": height, "fps": fps,
         "frames": expected, "duration_seconds": duration,
-        "pts_sha256": pts_hash,
+        "pts_sha256": pts_hash, "pts_time_base": str(time_base),
     }
 
 
@@ -240,7 +262,7 @@ def _summarize(trials: list[dict]) -> dict:
         "trials": trials,
         "timing_notice": (
             "Qt, transport and encoder stage wall times overlap; never add stage times. "
-            "Decoded SHA-256 parity compares the complete 1800-frame video and "
+            "Decoded SHA-256 parity compares the complete requested clip video and "
             "48kHz stereo PCM soundtrack, not the compressed MP4 bytes."
         ),
     }
@@ -393,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     progress: list[str] = []
     try:
         for label in ORDER:
-            print(f"[P1 GPU A-B-B-A] {label.upper()}: generating 30s video", flush=True)
+            print(f"[P1 GPU A-B-B-A] {label.upper()}: generating {args.seconds}s video", flush=True)
             _execute(build_command(args, label), timeout=3600)
             progress.append(label)
         source_sha = _sha_file(args.project)
