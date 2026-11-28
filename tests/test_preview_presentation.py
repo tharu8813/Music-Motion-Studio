@@ -217,6 +217,7 @@ class PreviewPresentationTests(unittest.TestCase):
         controller.controls_animation.setCurrentTime(controller.controls_animation.duration())
         self.assertTrue(preview.performance_monitor.isVisible())
         self.assertFalse(preview.performance_monitor.enabled["fps_graph"])
+        preview.gpu_preview_enabled = True
         preview._gpu_backend_failed("simulated context loss")
         self.app.processEvents()
         self.assertTrue(preview.error_banner.isVisible())
@@ -230,6 +231,58 @@ class PreviewPresentationTests(unittest.TestCase):
         controller.exit_fullscreen()
         self.assertTrue(preview.performance_action.isChecked())
         self.assertTrue(preview.error_banner.isVisible())
+
+    def test_gpu_failure_retires_surface_once_and_ignores_late_signals(self):
+        for fullscreen in (False, True):
+            with self.subTest(fullscreen=fullscreen):
+                preview, controller = self.make_preview()
+                surface = QWidget()
+                preview.preview_stack.addWidget(surface)
+                preview.gpu_surface = surface
+                preview.gpu_preview_enabled = True
+                preview.preview_stack.setCurrentWidget(surface)
+                if fullscreen:
+                    controller.enter_fullscreen()
+                preview.timeline.setValue(725)
+                preview._playing = True
+                preview._gpu_refresh_deferred = True
+                preview._gpu_health.frame_queued(1.0)
+                preview._gpu_watchdog.start()
+                with (
+                    patch.object(surface, "close", wraps=surface.close) as close,
+                    patch.object(preview, "refresh_preview") as refresh,
+                    patch.object(preview, "_record_presented_frame") as presented,
+                    patch.object(preview, "_show_preview_error") as warning,
+                    patch.object(preview.media_player, "stop") as stop,
+                    patch.object(preview, "_schedule_refresh") as schedule,
+                ):
+                    preview._gpu_backend_failed("simulated GPU upload error")
+                    self.assertFalse(preview.gpu_preview_enabled)
+                    self.assertEqual(preview.preview_stack.currentIndex(), 0)
+                    self.assertIs(preview.gpu_surface, surface)
+                    close.assert_not_called()
+                    self.assertFalse(preview._gpu_watchdog.isActive())
+                    self.assertFalse(preview._gpu_health.stats.awaiting_frame)
+                    self.assertFalse(preview._gpu_refresh_deferred)
+                    self.assertTrue(preview._playing)
+                    self.assertEqual(preview.timeline.value(), 725)
+                    preview._gpu_backend_failed("duplicate error")
+                    preview._gpu_frame_presented()
+                    refresh.assert_called_once()
+                    warning.assert_called_once()
+                    presented.assert_not_called()
+                    schedule.assert_not_called()
+                    stop.assert_not_called()
+                    self.app.processEvents()
+                    close.assert_called_once_with()
+                    self.assertIsNone(preview.gpu_surface)
+                    self.assertEqual(preview.preview_stack.count(), 1)
+                    preview._retire_failed_gpu_surface(surface)
+                    close.assert_called_once_with()
+                preview._playing = False
+                if fullscreen:
+                    self.assertTrue(controller.is_fullscreen)
+                    controller.exit_fullscreen()
 
     def test_initial_activation_preserves_controls_hidden_before_events_settle(self):
         preview, controller = self.make_preview()
