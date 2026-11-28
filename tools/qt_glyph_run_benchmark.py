@@ -122,26 +122,34 @@ def run(rounds):
         "mixed_script": "한글 가사 한글 가사 Hello Hello مرحبا مرحبا 123",
         "varied": UNIQUE_LATIN,
         "short": "Now playing",
+        "short_repeat": "ha ha ha",
+        "boundary_repeat": "ABCDABCDABCDABCD",
+        "low_repeat": "ABCDEFGHIJKLMNOPABCDE",
     }
     methods = {"baseline": reference_append, "candidate": _append_glyph_run_path}
     for label, text in fixtures.items():
         runs = shaped_runs(text, font)
         indexes = [list(run.glyphIndexes()) for run in runs]
         glyphs = sum(map(len, indexes))
-        expected_calls = sum(len(set(row)) for row in indexes)
+        def cache_selected(row):
+            return len(row) >= 16 and len(set(row)) * 2 <= len(row)
+        expected_calls = sum(len(set(row)) if cache_selected(row) else len(row)
+                             for row in indexes)
         font_runs = [{"family": run.rawFont().familyName(),
                       "glyphs": len(row), "distinct": len(set(row)),
-                      "missing": row.count(0)}
+                      "missing": row.count(0), "cache_selected": cache_selected(row)}
                      for run, row in zip(runs, indexes, strict=True)]
         print(json.dumps({"fixture_preflight": label, "font_runs": font_runs}), flush=True)
         if any(0 in row for row in indexes):
             raise RuntimeError(f"Missing glyphs in {label}; cannot measure valid text")
         if not glyphs or any(len(set(row)) > 128 for row in indexes):
             raise AssertionError("Unexpected empty or oversized benchmark run")
-        if label == "varied" and expected_calls != glyphs:
+        if label == "varied" and sum(len(set(row)) for row in indexes) != glyphs:
             raise AssertionError("Unique-glyph control contains repeats")
-        if label == "repeated_latin" and expected_calls >= glyphs:
+        if label in ("repeated_latin", "boundary_repeat") and expected_calls >= glyphs:
             raise AssertionError("Repeated fixture has no outline reuse")
+        if label in ("short", "short_repeat", "low_repeat", "varied") and expected_calls != glyphs:
+            raise AssertionError("Direct-path control unexpectedly selected caching")
         expected = assemble(runs, reference_append)
         if expected.isEmpty():
             raise AssertionError(f"Empty glyph outline: {label}")
