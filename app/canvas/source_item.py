@@ -76,12 +76,24 @@ def gaussian_filter(*args, **kwargs):
 
 
 def _append_glyph_run_path(path, glyph_run, x: float, y: float) -> None:
-    """Reuse unpositioned outlines only within one shaped, single-font run."""
+    """Cache only sufficiently long runs with many repeated glyphs.
+
+    A Windows benchmark showed that always caching short/unique runs
+    regresses. Keep the original direct path for those runs.
+    """
     raw_font = glyph_run.rawFont()
+    indexes = glyph_run.glyphIndexes()
+    positions = glyph_run.positions()
+    # Developer candidate: require at least 16 glyphs and 50% repeats.
+    # This threshold is a conservative heuristic, not a hardware guarantee.
+    if len(indexes) < 16 or len(set(indexes)) * 2 > len(indexes):
+        for glyph_index, position in zip(indexes, positions, strict=False):
+            glyph_path = raw_font.pathForGlyph(glyph_index)
+            glyph_path.translate(x + position.x(), y + position.y())
+            path.addPath(glyph_path)
+        return
     outlines = {}
-    for glyph_index, position in zip(
-        glyph_run.glyphIndexes(), glyph_run.positions(), strict=False,
-    ):
+    for glyph_index, position in zip(indexes, positions, strict=False):
         outline = outlines.get(glyph_index)
         if outline is None:
             outline = raw_font.pathForGlyph(glyph_index)
