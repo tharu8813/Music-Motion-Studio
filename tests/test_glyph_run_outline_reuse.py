@@ -1,12 +1,13 @@
 """Exact glyph-run path reuse must preserve geometry and raw-font boundaries."""
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QPointF, QRectF
-from PySide6.QtGui import QFont, QPainterPath
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QFont, QImage, QPainter, QPainterPath
 from PySide6.QtWidgets import QApplication
 
-from app.canvas.source_item import _append_glyph_run_path
+from app.canvas.source_item import SourceItem, _append_glyph_run_path
+from app.models.source import Source, SourceType
 from tools.qt_glyph_run_benchmark import assemble, pixels, reference_append, shaped_runs
 
 
@@ -26,6 +27,42 @@ class GlyphRunReuseTests(unittest.TestCase):
                     actual = assemble(runs, _append_glyph_run_path)
                     self.assertEqual(actual, expected)
                     self.assertEqual(pixels(actual), pixels(expected))
+
+    def test_long_wrapped_fixture_includes_every_glyph(self):
+        runs = shaped_runs("A" * 200, QFont("Arial", 24), width=150)
+        self.assertGreater(len(runs), 1)
+        self.assertEqual(sum(len(run.glyphIndexes()) for run in runs), 200)
+        expected = assemble(runs, reference_append)
+        self.assertGreater(expected.boundingRect().height(), 160)
+        actual = assemble(runs, _append_glyph_run_path)
+        self.assertEqual(actual, expected)
+        self.assertEqual(pixels(actual), pixels(expected))
+
+    def test_complete_source_layout_with_alignment_and_spacing(self):
+        text = "한글 Hello Hello مرحبا\nRepeated text repeated text"
+        for kind in (SourceType.TEXT, SourceType.LYRICS):
+            for flags in (Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
+                          Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom | Qt.TextFlag.TextWordWrap,
+                          Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextSingleLine):
+                with self.subTest(kind=kind, flags=flags):
+                    outputs = []
+                    for append in (reference_append, _append_glyph_run_path):
+                        source = Source(kind, "Fixture")
+                        source.text_line_gap = 3.5
+                        item = SourceItem(source)
+                        image = QImage(640, 360, QImage.Format.Format_ARGB32_Premultiplied)
+                        painter = QPainter(image)
+                        try:
+                            painter.setFont(QFont("Arial", 24))
+                            with patch("app.canvas.source_item._append_glyph_run_path", append):
+                                path = item._text_layout_path(
+                                    painter, QRectF(7.25, 9.75, 240.5, 260.25), flags, text,
+                                )
+                            self.assertFalse(path.isEmpty())
+                            outputs.append((path, pixels(path)))
+                        finally:
+                            painter.end()
+                    self.assertEqual(outputs[0], outputs[1])
 
     def test_repeated_glyphs_are_positioned_independently_and_not_shared_between_runs(self):
         def fake_run(width):
