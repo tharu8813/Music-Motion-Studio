@@ -212,6 +212,11 @@ def paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
         painter.restore()
 
 
+def _held_cue_extent(layout, held_slot):
+    """First matching row's extent, including fractional wrapped geometry."""
+    return next((total for slot, _inner, total in layout if slot == held_slot), None)
+
+
 def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
     source = item.source
     painter.save()
@@ -325,8 +330,7 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
     held_slot = intro.held_slot if intro is not None else anchor_slot
     # Only the temporary intro cue consumes held geometry. Find the first
     # matching row, preserving its extent even for fractional wrapped rows.
-    held_extent = (next((total for slot, _inner, total in layout if slot == held_slot), None)
-                   if intro is not None else None)
+    held_extent = (_held_cue_extent(layout, held_slot) if intro is not None else None)
     held_end = centers[held_slot] + held_extent / 2 if held_extent is not None else 0
     if strip_window is not None and intro is None:
         old_first, old_last, new_first, new_last = strip_window
