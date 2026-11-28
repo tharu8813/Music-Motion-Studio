@@ -143,12 +143,25 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
     started_hash = monotonic() if timings is not None else 0.0
     refs = reuse_state.pixel_refs if reuse_state is not None else {}
     cached = []
+    hash_costs = timings.setdefault("sha256_layer_cost", {}) if timings is not None else None
     for layer in frame.layers:
         prior_pixel = refs.get(layer.stream_key)
         digest = None
+        bucket = None
+        if hash_costs is not None:
+            bucket = hash_costs.setdefault(layer.stream_key, {
+                "planes": 0, "source_bytes": 0, "hashed_bytes": 0,
+                "identity_reused_bytes": 0, "equality_reused_bytes": 0,
+                "equality_checks": 0, "equality_checked_bytes": 0,
+                "equality_seconds": 0.0, "hash_task_elapsed_seconds": 0.0,
+            })
+            bucket["planes"] += 1
+            bucket["source_bytes"] += len(layer.pixels)
         if prior_pixel is not None and isinstance(layer.pixels, bytes):
             if prior_pixel[0] is layer.pixels:
                 digest = prior_pixel[1]
+                if bucket is not None:
+                    bucket["identity_reused_bytes"] += len(layer.pixels)
             elif (reuse_equal_pixels
                   and type(prior_pixel[0]) is bytes and type(layer.pixels) is bytes
                   and len(prior_pixel[0]) == len(layer.pixels)):
@@ -161,10 +174,16 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
                 _metric(timings, "sha256_equality_checks", 1)
                 _metric(timings, "sha256_equality_checked_bytes", len(layer.pixels))
                 if timings is not None:
-                    _metric(timings, "sha256_equality_seconds", monotonic() - started_equal)
+                    elapsed_equal = monotonic() - started_equal
+                    _metric(timings, "sha256_equality_seconds", elapsed_equal)
+                    bucket["equality_checks"] += 1
+                    bucket["equality_checked_bytes"] += len(layer.pixels)
+                    bucket["equality_seconds"] += elapsed_equal
                 if identical:
                     digest = prior_pixel[1]
                     _metric(timings, "sha256_equality_reused_bytes", len(layer.pixels))
+                    if bucket is not None:
+                        bucket["equality_reused_bytes"] += len(layer.pixels)
         cached.append(digest)
     pending = [layer.pixels for layer, digest in zip(frame.layers, cached) if digest is None]
     computed = iter(executor.map(_hash_pixels, pending) if parallel and len(pending) > 1
@@ -188,6 +207,12 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
     for i, (_digest, elapsed) in enumerate(digests):
         _metric(timings, "sha256_seconds", elapsed)
         _metric(timings, "sha256_bytes" if cached[i] is None else "sha256_reused_bytes", sizes[i])
+        if hash_costs is not None and cached[i] is None:
+            # Task elapsed times can overlap when layers hash in parallel.
+            # These eight stream-position buckets retain no pixel payloads.
+            bucket = hash_costs[frame.layers[i].stream_key]
+            bucket["hashed_bytes"] += sizes[i]
+            bucket["hash_task_elapsed_seconds"] += elapsed
 
     encoded = {}
     if compress_planes:
