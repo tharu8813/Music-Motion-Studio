@@ -173,6 +173,7 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 - [x] [#278](https://github.com/tharu8813/Music-Motion-Studio/pull/278) CI 10/10, main `0ecb739`: 3 session × 180 scene, 동일 RGB/NV12 장면 재사용과 변경 payload의 in-place 업로드·identity·크기 검증. 270개 생성/270회 갱신/270개 해제, 실제 MP4 CPU 20초·586 accepted frames·pressure drop 0 및 5회 반복 성공. [Windows 로그](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46176427505/job/141076075577). 모의 GL 결과이며 실제 할당 성능 비교 아님.
 - [x] [#279](https://github.com/tharu8813/Music-Motion-Studio/pull/279) CI 9/9, main `704e6ef`: GPU backend 실패 후 CPU 전환, callback 반환 후 surface 정리, 중복 오류·늦은 frame signal 무시. 일반/전체 화면 및 close 경합 모의 회귀 통과. [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46177632680). 실제 드라이버 장애/VRAM 및 장시간 재생 검수 별도.
 - [ ] GL 초기화 도중 실패한 shader/buffer/VAO의 소유권과 정리, 준비 완료 전 close 처리, 독립적인 자원 해제 오류에도 나머지 정리 및 context 반환, pending/active CPU payload 해제와 반복 정리 안전성 회귀 검증. 실제 드라이버/GL 자원 측정 별도.
+  - #280 첫 HEAD `c268d44`: Windows 빌드/패키징, CPU soak 및 plane packing benchmark 성공. [전체 화면 idle timer 회귀 실패](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46179680152/job/141086222397)로 deployment gate 실패. stationary cursor 조건 고정 및 최대 1초까지 실제 timer 결과 확인, GPU fallback 시험의 QWidget stub에 실제 사용 API를 추가하고 subtest별 close. 원인이 시간/환경 의존성이라는 가설은 재검증 필요. 제품 timer 간격은 변경하지 않음.
 
 경계: `app/dialogs/export_preview_dialog.py`, `app/controllers/preview_controller.py`, `app/preview/`, `app/video/`. 세부 단계와 기준은 [#159](https://github.com/tharu8813/Music-Motion-Studio/issues/159)를 따른다.
 
