@@ -75,6 +75,36 @@ def gaussian_filter(*args, **kwargs):
     return apply_filter(*args, **kwargs)
 
 
+def _append_glyph_run_path(path, glyph_run, x: float, y: float) -> None:
+    """Cache only sufficiently long runs with many repeated glyphs.
+
+    A Windows benchmark showed that always caching short/unique runs
+    regresses. Keep the original direct path for those runs.
+    """
+    raw_font = glyph_run.rawFont()
+    indexes = glyph_run.glyphIndexes()
+    positions = glyph_run.positions()
+    # Developer candidate: require at least 16 glyphs and 50% repeats.
+    # This threshold is a conservative heuristic, not a hardware guarantee.
+    if len(indexes) < 16 or len(set(indexes)) * 2 > len(indexes):
+        for glyph_index, position in zip(indexes, positions, strict=False):
+            glyph_path = raw_font.pathForGlyph(glyph_index)
+            glyph_path.translate(x + position.x(), y + position.y())
+            path.addPath(glyph_path)
+        return
+    outlines = {}
+    for glyph_index, position in zip(indexes, positions, strict=False):
+        outline = outlines.get(glyph_index)
+        if outline is None:
+            outline = raw_font.pathForGlyph(glyph_index)
+            # A local cap prevents retaining an entire large unique-glyph run.
+            if len(outlines) < 128:
+                outlines[glyph_index] = outline
+        glyph_path = QPainterPath(outline)
+        glyph_path.translate(x + position.x(), y + position.y())
+        path.addPath(glyph_path)
+
+
 class SourceItem(QGraphicsObject):
     """A selectable, movable and resizable canvas item backed by a Source."""
 
@@ -1901,16 +1931,7 @@ class SourceItem(QGraphicsObject):
 
         path = QPainterPath()
         for glyph_run in runs:
-            raw_font = glyph_run.rawFont()
-            for glyph_index, position in zip(
-                glyph_run.glyphIndexes(), glyph_run.positions(), strict=False,
-            ):
-                glyph_path = raw_font.pathForGlyph(glyph_index)
-                glyph_path.translate(
-                    rect.left() + position.x(),
-                    rect.top() + vertical_offset + position.y(),
-                )
-                path.addPath(glyph_path)
+            _append_glyph_run_path(path, glyph_run, rect.left(), rect.top() + vertical_offset)
         self._text_outline_path_key = cache_key
         self._text_outline_path = QPainterPath(path)
         self._text_stroke_cache = None
