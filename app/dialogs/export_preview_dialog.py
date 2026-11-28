@@ -3485,7 +3485,7 @@ class ExportPreviewDialog(QDialog):
             self.refresh_preview()
 
     def _gpu_backend_ready(self, info: object) -> None:
-        if not isinstance(info, GpuBackendInfo) or not self.gpu_preview_enabled:
+        if self._closing or not isinstance(info, GpuBackendInfo) or not self.gpu_preview_enabled:
             return
         korean = self.translator.is_korean
         self.preview_mode_label.setText(
@@ -3504,6 +3504,9 @@ class ExportPreviewDialog(QDialog):
 
     def _gpu_backend_failed(self, message: str) -> None:
         """Fail closed to CPU presentation without interrupting playback."""
+        if self._closing or not self.gpu_preview_enabled:
+            return
+        failed_surface = self.gpu_surface
         LOGGER.warning("GPU texture preview failed; using CPU fallback: %s", message)
         self.gpu_preview_enabled = False
         self._gpu_watchdog.stop()
@@ -3513,7 +3516,12 @@ class ExportPreviewDialog(QDialog):
         self._force_video_seek = True
         self._invalidate_preview_render_cache()
         self._gpu_refresh_deferred = False
+        self._profile_scene_submitted = None
         self.preview_stack.setCurrentIndex(0)
+        if failed_surface is not None:
+            # backend_failed may be emitted inside initializeGL/paintGL.
+            # Never destroy or reparent that widget on its rendering stack.
+            QTimer.singleShot(0, self, lambda: self._retire_failed_gpu_surface(failed_surface))
         self.presentation_controller.raise_overlays()
         self.refresh_preview()
         korean = self.translator.is_korean
@@ -3521,20 +3529,38 @@ class ExportPreviewDialog(QDialog):
             "CPU 폴백" if korean else "CPU fallback"
         )
         self.preview_mode_label.setToolTip(
-            ("GPU 텍스처 백엔드를 시작하지 못해 CPU 모드로 전환했습니다.\n"
+            ("GPU 텍스처 백엔드 오류로 CPU 모드로 전환했습니다.\n"
              if korean else
-             "The GPU texture backend could not start, so preview returned to CPU mode.\n")
+             "The GPU texture backend failed, so preview returned to CPU mode.\n")
             + message
         )
         self._show_preview_error(
-            "GPU 미리보기를 시작하지 못했습니다" if korean else "GPU preview could not start",
+            "GPU 미리보기 오류" if korean else "GPU preview failed",
             (("CPU 모드로 자동 전환했습니다.\n" if korean else
               "Preview automatically switched to CPU mode.\n") + message),
             warning=True,
         )
 
+    def _retire_failed_gpu_surface(self, surface) -> None:
+        """Dispose only the failed surface, outside its OpenGL callback."""
+        if self._closing or self.gpu_preview_enabled or self.gpu_surface is not surface:
+            return
+        self._dispose_gpu_surface()
+
+    def _dispose_gpu_surface(self) -> None:
+        surface = self.gpu_surface
+        self.gpu_surface = None
+        self.gpu_preview_enabled = False
+        if surface is not None:
+            self.preview_stack.removeWidget(surface)
+            surface.close()
+            surface.setParent(None)
+            surface.deleteLater()
+
     def _gpu_frame_presented(self) -> None:
         """Resume one coalesced render after the previous GL frame is visible."""
+        if self._closing or not self.gpu_preview_enabled or self.gpu_surface is None:
+            return
         self._gpu_watchdog.stop()
         self._gpu_health.frame_presented(monotonic())
         if getattr(self.gpu_surface, "last_swap_had_new_scene", True):
@@ -4127,14 +4153,7 @@ class ExportPreviewDialog(QDialog):
         self._gpu_refresh_deferred = False
         self._gpu_watchdog.stop()
         self._gpu_health.cancel_wait()
-        if self.gpu_surface is not None:
-            surface = self.gpu_surface
-            self.preview_stack.removeWidget(surface)
-            surface.close()
-            surface.setParent(None)
-            surface.deleteLater()
-            self.gpu_surface = None
-            self.gpu_preview_enabled = False
+        self._dispose_gpu_surface()
         self._playing = False
         self.play_timer.stop()
         self._pending_media_seek_ms = None
