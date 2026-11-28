@@ -173,9 +173,50 @@ def _native_stages(native: dict) -> dict[str, float]:
         "qt_canvas_state_setup_seconds": raster.get("qt_canvas_state_setup_seconds"),
         "frame_sha256_wall_seconds": native.get("frame_sha256_wall_seconds"),
         "frame_sha256_equality_seconds": native.get("frame_sha256_equality_seconds"),
+        "frame_pipe_syswrite_seconds": native.get("frame_pipe_syswrite_seconds"),
+        "frame_shared_packet_write_seconds": native.get("frame_shared_packet_write_seconds"),
+        "frame_lz4_wall_seconds": native.get("frame_lz4_wall_seconds"),
+        "frame_lz4_cpu_seconds": native.get("frame_lz4_cpu_seconds"),
+        "qt_canvas_state_restore_seconds": raster.get("qt_canvas_state_restore_seconds"),
+        "qt_canvas_inline_bgra_seconds": raster.get("qt_canvas_inline_bgra_seconds"),
+        "cpu_parallel_bgra_work_seconds": raster.get("cpu_parallel_bgra_work_seconds"),
     }
     return {key: float(value) for key, value in keys.items()
             if isinstance(value, (float, int)) and math.isfinite(value) and value >= 0}
+
+
+def _trial_diagnostics(native: dict) -> dict:
+    """Preserve measured fields without inventing zeros for older reports.
+
+    Values keep their original units, types and overlapping timing scope.
+    Stream buckets are not source IDs; keep the source inventory alongside them.
+    """
+    transport_keys = (
+        "frame_transport", "frame_transport_seconds", "frame_pipe_syswrite_calls",
+        "frame_shared_packet_enabled", "frame_shared_packet_bytes",
+        "frame_shared_packet_frames", "frame_shared_packet_fallback_frames",
+        "frame_raw_source_bytes", "frame_wire_payload_bytes", "frame_wire_saved_bytes",
+        "frame_lz4_planes", "frame_lz4_auto_choice", "frame_lz4_probe_samples",
+        "frame_sha256_equality_checks", "frame_pipeline_enabled",
+        "max_outstanding_frame_packets", "timing_scope",
+    )
+    raster_keys = (
+        "frame_layer_source_types", "qt_canvas_band_timing",
+        "qt_canvas_capture_stage_costs", "qt_canvas_source_type_paint",
+        "qt_canvas_text_stage_costs", "qt_canvas_glyph_shadow_cache_costs",
+        "qt_canvas_state_preloop_seconds", "qt_canvas_source_type_state_setup",
+        "qt_canvas_state_detail_costs", "rasterizations", "reuse_hits",
+        "sample_reuse_hits", "cpu_parallel_bgra_enabled", "cpu_parallel_bgra_submissions",
+        "cpu_parallel_bgra_peak_workers", "parallel_bgra_inline_small",
+        "parallel_bgra_inline_busy", "retained_bytes", "peak_retained_bytes",
+        "compact_band_captures", "compact_canvas_bytes_saved",
+        "partial_band_captures", "scene_render_source_pixels", "full_frame_source_pixels",
+    )
+    raster = native.get("raster_cache") or {}
+    return {
+        "transport_diagnostics": {key: native[key] for key in transport_keys if key in native},
+        "raster_diagnostics": {key: raster[key] for key in raster_keys if key in raster},
+    }
 
 
 def _read_trial(root: Path, label: str, *, expected_source_sha256: str,
@@ -203,6 +244,7 @@ def _read_trial(root: Path, label: str, *, expected_source_sha256: str,
         "decoded_video_sha256": _hash_stream(ffmpeg, video, "video"),
         "decoded_pcm_sha256": _hash_stream(ffmpeg, video, "audio"),
         "stage_timings": _native_stages(native),
+        **_trial_diagnostics(native),
         "frame_transport_bytes": native.get("frame_transport_bytes"),
         "frame_sha256_bytes": native.get("frame_sha256_bytes"),
         "frame_sha256_layer_cost": native.get("frame_sha256_layer_cost") or {},
