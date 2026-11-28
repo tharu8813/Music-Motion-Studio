@@ -10,6 +10,7 @@ from __future__ import annotations
 from array import array
 from dataclasses import dataclass, replace
 from functools import lru_cache
+import logging
 from math import cos, radians, sin
 from sys import byteorder
 from time import perf_counter
@@ -40,6 +41,8 @@ except ImportError:  # pragma: no cover - optional in some Qt deployments
     QOpenGLShaderProgram = None
     QOpenGLWidget = None
 
+
+LOGGER = logging.getLogger(__name__)
 
 GPU_TEXTURE_SURFACE_AVAILABLE = all(
     value is not None
@@ -348,6 +351,9 @@ if GPU_TEXTURE_SURFACE_AVAILABLE:
                 context = self.context()
                 if context is None or not context.isValid():
                     raise RuntimeError("Could not create a valid OpenGL context.")
+                # Register teardown before allocating anything: even a
+                # partially initialized pipeline belongs to this context.
+                context.aboutToBeDestroyed.connect(self._release_gl_resources)
                 self._bgra_upload_supported = byteorder == "little" and not context.isOpenGLES()
                 self._functions = context.functions()
                 self._functions.initializeOpenGLFunctions()
@@ -355,7 +361,6 @@ if GPU_TEXTURE_SURFACE_AVAILABLE:
                 if not self._blitter.create():
                     raise RuntimeError("Could not create the OpenGL texture blitter.")
                 self._create_filter_pipeline()
-                context.aboutToBeDestroyed.connect(self._release_gl_resources)
                 self.backend_info = self._context_info(context)
                 self._ready = True
                 self.backend_ready.emit(self.backend_info)
@@ -903,47 +908,62 @@ if GPU_TEXTURE_SURFACE_AVAILABLE:
                     entry.aux_texture.destroy()
 
         def _release_gl_resources(self) -> None:
-            self._pending_since = self._active_since = self._compose_since = None
-            try:
-                if self.context() is not None and self.context().isValid():
-                    self.makeCurrent()
-                for key in tuple(self._textures):
-                    self._destroy_texture(key)
-                self._active_layers = ()
-                self._pending_layers = ()
-                self._pending_submission = False
-                self._pending_image = QImage()
-                if self._blitter is not None:
-                    self._blitter.destroy()
-                    self._blitter = None
-                if self._filter_buffer is not None:
-                    self._filter_buffer.destroy()
-                    self._filter_buffer = None
-                if self._filter_vao is not None:
-                    self._filter_vao.destroy()
-                    self._filter_vao = None
-                if self._filter_program is not None:
-                    self._filter_program.removeAllShaders()
-                    self._filter_program = None
-                if self._video_program is not None:
-                    self._video_program.removeAllShaders()
-                    self._video_program = None
-                if self.context() is not None and self.context().isValid():
-                    self.doneCurrent()
-            except RuntimeError:
-                pass
+            # Drop CPU/decoder payloads even if the context is already lost.
             self._ready = False
+            self._pending_since = self._active_since = self._compose_since = None
+            self._active_layers = ()
+            self._pending_layers = ()
+            self._active_canvas_size = QSize()
+            self._pending_canvas_size = QSize()
+            self._pending_submission = False
+            self._pending_image = QImage()
+            self._functions = None
+            self.backend_info = None
+
+            def attempt(action) -> None:
+                try:
+                    action()
+                except RuntimeError:
+                    # A lost Qt context or deleted native object must not
+                    # prevent remaining independent resources from releasing.
+                    LOGGER.debug("Preview GL cleanup failed", exc_info=True)
+
+            current = False
+            try:
+                context = self.context()
+                if context is not None and context.isValid():
+                    self.makeCurrent()
+                    current = True
+            except RuntimeError:
+                LOGGER.debug("Preview GL context unavailable for cleanup", exc_info=True)
+            try:
+                for key in tuple(self._textures):
+                    attempt(lambda key=key: self._destroy_texture(key))
+                for name, method, qobject in (
+                    ("_blitter", "destroy", False),
+                    ("_filter_buffer", "destroy", False),
+                    ("_filter_vao", "destroy", True),
+                    ("_filter_program", "removeAllShaders", True),
+                    ("_video_program", "removeAllShaders", True),
+                ):
+                    resource = getattr(self, name)
+                    setattr(self, name, None)
+                    if resource is not None:
+                        attempt(lambda: getattr(resource, method)())
+                        if qobject:
+                            attempt(resource.deleteLater)
+            finally:
+                if current:
+                    attempt(self.doneCurrent)
 
         def closeEvent(self, event) -> None:  # type: ignore[override]
-            # Release textures while the widget can still make its context
-            # current.  Waiting for QObject destruction is too late on some
-            # Windows OpenGL drivers and leaks the native texture objects.
-            if self._ready or self._textures:
-                self._release_gl_resources()
+            # A shader/buffer may exist even if initialization never marked
+            # the surface ready and no textures were created.
+            self._release_gl_resources()
             super().closeEvent(event)
 
         def _create_filter_pipeline(self) -> None:
-            program = QOpenGLShaderProgram(self)
+            program = self._filter_program = QOpenGLShaderProgram(self)
             vertex_shader = """
                 #version 330 core
                 layout(location = 0) in vec2 position;
@@ -984,17 +1004,15 @@ if GPU_TEXTURE_SURFACE_AVAILABLE:
                 raise RuntimeError(program.log() or "Could not compile GPU filter fragment shader.")
             if not program.link():
                 raise RuntimeError(program.log() or "Could not link GPU filter shader.")
-            buffer = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
+            buffer = self._filter_buffer = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
             if not buffer.create():
                 raise RuntimeError("Could not create GPU filter vertex buffer.")
-            self._filter_program = program
-            self._filter_buffer = buffer
             # The blitter owns its own vertex array. Custom draws must never
             # overwrite that VAO's attribute pointers between consecutive frames.
             self._filter_vao = QOpenGLVertexArrayObject(self)
             if not self._filter_vao.create():
                 raise RuntimeError("Could not create the GPU layer vertex array.")
-            video_program = QOpenGLShaderProgram(self)
+            video_program = self._video_program = QOpenGLShaderProgram(self)
             video_fragment_shader = """
                 #version 330 core
                 in vec2 uv;
@@ -1063,7 +1081,6 @@ if GPU_TEXTURE_SURFACE_AVAILABLE:
                 raise RuntimeError(
                     video_program.log() or "Could not link GPU video shader."
                 )
-            self._video_program = video_program
 
         def _draw_video_layer(
             self, entry: _TextureEntry, layer: GpuPreviewLayer,
