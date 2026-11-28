@@ -153,10 +153,18 @@ class PreviewPresentationTests(unittest.TestCase):
         preview, controller = self.make_preview()
         controller.enter_fullscreen()
         self.app.processEvents()
-        controller.idle_timer.start(20)
-        QTest.qWait(70)
-        self.assertFalse(controller._controls_shown)
-        self.assertEqual(QApplication.overrideCursor().shape(), Qt.CursorShape.BlankCursor)
+        # Make the stationary-pointer premise independent of the Windows
+        # runner's real cursor position and allow time for loaded CI runners.
+        position = QCursor.pos()
+        with patch.object(QCursor, "pos", return_value=position):
+            controller._last_pointer_position = position
+            controller.idle_timer.start(20)
+            for _ in range(50):
+                if not controller._controls_shown:
+                    break
+                QTest.qWait(20)
+            self.assertFalse(controller._controls_shown)
+            self.assertEqual(QApplication.overrideCursor().shape(), Qt.CursorShape.BlankCursor)
 
     def test_dragging_and_open_context_menu_keep_controls_available(self):
         preview, controller = self.make_preview()
@@ -233,17 +241,26 @@ class PreviewPresentationTests(unittest.TestCase):
         self.assertTrue(preview.error_banner.isVisible())
 
     def test_gpu_failure_retires_surface_once_and_ignores_late_signals(self):
+        class Surface(QWidget):
+            frame_pending = False
+
+            def set_layers(self, _size, _layers):
+                pass
+
+            def set_image(self, _image):
+                pass
+
         for fullscreen in (False, True):
             with self.subTest(fullscreen=fullscreen):
                 preview, controller = self.make_preview()
-                surface = QWidget()
+                preview.timeline.setValue(725)
+                surface = Surface()
                 preview.preview_stack.addWidget(surface)
                 preview.gpu_surface = surface
                 preview.gpu_preview_enabled = True
                 preview.preview_stack.setCurrentWidget(surface)
                 if fullscreen:
                     controller.enter_fullscreen()
-                preview.timeline.setValue(725)
                 preview._playing = True
                 preview._gpu_refresh_deferred = True
                 preview._gpu_health.frame_queued(1.0)
@@ -283,6 +300,8 @@ class PreviewPresentationTests(unittest.TestCase):
                 if fullscreen:
                     self.assertTrue(controller.is_fullscreen)
                     controller.exit_fullscreen()
+                preview.close()
+                self.app.processEvents()
 
     def test_stopping_preview_before_deferred_gpu_retirement_closes_once(self):
         preview, _controller = self.make_preview()

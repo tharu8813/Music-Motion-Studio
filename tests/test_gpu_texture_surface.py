@@ -640,6 +640,112 @@ class GpuTextureSurfaceTests(unittest.TestCase):
         self.assertEqual(surface.upload_stats.allocated_bytes, 0)
         self.assertNotIn("video", surface._textures)
 
+    @unittest.skipUnless(GPU_TEXTURE_SURFACE_AVAILABLE, "Qt OpenGL unavailable")
+    def test_partial_pipeline_is_owned_and_released_after_initialization_failure(self):
+        from PySide6.QtOpenGL import QOpenGLBuffer
+
+        for stage in ("filter_shader", "buffer", "vao", "video_shader", "video_link"):
+            with self.subTest(stage=stage):
+                surface = GpuTexturePreviewSurface()
+                self.addCleanup(surface.deleteLater)
+                filter_program, video_program, buffer, vao = (MagicMock() for _ in range(4))
+                filter_program.addShaderFromSourceCode.return_value = stage != "filter_shader"
+                video_program.addShaderFromSourceCode.return_value = stage != "video_shader"
+                video_program.link.return_value = stage != "video_link"
+                filter_program.link.return_value = True
+                filter_program.log.return_value = "filter compile failed"
+                video_program.log.return_value = "video compile/link failed"
+                buffer.create.return_value = stage != "buffer"
+                vao.create.return_value = stage != "vao"
+                with (
+                    patch("app.preview.gpu_texture_surface.QOpenGLShaderProgram",
+                          side_effect=[filter_program, video_program]),
+                    patch("app.preview.gpu_texture_surface.QOpenGLBuffer") as make_buffer,
+                    patch("app.preview.gpu_texture_surface.QOpenGLVertexArrayObject", return_value=vao),
+                ):
+                    make_buffer.Type = QOpenGLBuffer.Type
+                    make_buffer.return_value = buffer
+                    with self.assertRaises(RuntimeError):
+                        surface._create_filter_pipeline()
+                self.assertFalse(surface.ready)
+                self.assertIs(surface._filter_program, filter_program)
+                surface._release_gl_resources()
+                filter_program.removeAllShaders.assert_called_once()
+                filter_program.deleteLater.assert_called_once()
+                self.assertEqual(buffer.destroy.call_count, int(stage != "filter_shader"))
+                self.assertEqual(vao.destroy.call_count, int(stage not in ("filter_shader", "buffer")))
+                self.assertEqual(video_program.removeAllShaders.call_count,
+                                 int(stage in ("video_shader", "video_link")))
+                self.assertEqual(video_program.deleteLater.call_count,
+                                 int(stage in ("video_shader", "video_link")))
+                for attr in ("_filter_program", "_filter_buffer", "_filter_vao", "_video_program"):
+                    self.assertIsNone(getattr(surface, attr))
+                surface._release_gl_resources()
+                filter_program.removeAllShaders.assert_called_once()
+
+    @unittest.skipUnless(GPU_TEXTURE_SURFACE_AVAILABLE, "Qt OpenGL unavailable")
+    def test_release_continues_after_independent_gl_cleanup_errors(self):
+        surface = GpuTexturePreviewSurface()
+        self.addCleanup(surface.deleteLater)
+        first, second, aux = MagicMock(), MagicMock(), MagicMock()
+        first.isCreated.return_value = second.isCreated.return_value = aux.isCreated.return_value = True
+        first.destroy.side_effect = RuntimeError("context lost during texture cleanup")
+        surface._textures["first"] = _TextureEntry(first, 1, 2, 2, 6, 0, aux, "Format_NV12")
+        surface._textures["second"] = _TextureEntry(second, 1, 2, 2, 16, 0)
+        surface._allocated_bytes = 22
+        blitter, buffer, vao, filter_program, video_program = (MagicMock() for _ in range(5))
+        surface._blitter, surface._filter_buffer, surface._filter_vao = blitter, buffer, vao
+        surface._filter_program, surface._video_program = filter_program, video_program
+        blitter.destroy.side_effect = RuntimeError("blitter cleanup failed")
+        filter_program.removeAllShaders.side_effect = RuntimeError("shader cleanup failed")
+        surface._ready = True
+        image = QImage(2, 2, QImage.Format.Format_RGBA8888)
+        surface.set_image(image)
+        context = MagicMock()
+        context.isValid.return_value = True
+        with (
+            patch.object(surface, "context", return_value=context),
+            patch.object(surface, "makeCurrent") as make_current,
+            patch.object(surface, "doneCurrent") as done_current,
+        ):
+            surface._release_gl_resources()
+            make_current.assert_called_once()
+            done_current.assert_called_once()
+        for texture in (first, second, aux):
+            texture.destroy.assert_called_once()
+        for resource in (blitter, buffer, vao):
+            resource.destroy.assert_called_once()
+        for program in (filter_program, video_program):
+            program.removeAllShaders.assert_called_once()
+            program.deleteLater.assert_called_once()
+        self.assertEqual(surface.upload_stats.allocated_bytes, 0)
+        self.assertEqual(surface._textures, {})
+        self.assertFalse(surface.ready)
+        self.assertFalse(surface.frame_pending)
+        self.assertTrue(surface._pending_image.isNull())
+        self.assertEqual(surface._pending_layers, ())
+        self.assertEqual(surface._active_layers, ())
+        self.assertTrue(surface._pending_canvas_size.isEmpty())
+        self.assertTrue(surface._active_canvas_size.isEmpty())
+        surface._release_gl_resources()
+        first.destroy.assert_called_once()
+        second.destroy.assert_called_once()
+
+    @unittest.skipUnless(GPU_TEXTURE_SURFACE_AVAILABLE, "Qt OpenGL unavailable")
+    def test_close_releases_partial_pipeline_without_ready_or_textures(self):
+        surface = GpuTexturePreviewSurface()
+        self.addCleanup(surface.deleteLater)
+        program = MagicMock()
+        surface._filter_program = program
+        surface.set_image(QImage(2, 2, QImage.Format.Format_RGBA8888))
+        self.assertFalse(surface.ready)
+        self.assertEqual(surface._textures, {})
+        surface.close()
+        program.removeAllShaders.assert_called_once()
+        program.deleteLater.assert_called_once()
+        self.assertIsNone(surface._filter_program)
+        self.assertFalse(surface.frame_pending)
+
     @unittest.skipUnless(
         GPU_TEXTURE_SURFACE_AVAILABLE, "Qt OpenGL widgets are unavailable",
     )
