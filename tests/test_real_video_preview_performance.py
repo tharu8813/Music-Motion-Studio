@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import asdict
 import json
+from math import ceil
 import os
 from pathlib import Path
 import subprocess
@@ -40,6 +41,13 @@ from app.utils.subprocess_utils import hidden_process_kwargs
 
 
 MIB = 1024 * 1024
+
+
+def _p95(samples: list[float]) -> float | None:
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    return ordered[ceil(len(ordered) * 0.95) - 1]
 
 
 def _configured_ffmpeg() -> Path:
@@ -380,11 +388,28 @@ class RealVideoPreviewPerformanceTests(unittest.TestCase):
             )
             heartbeat_count = 0
             heartbeat_times: list[float] = []
+            frame_times: list[float] = []
+            clock_errors_ms: list[float] = []
+            measuring = False
+            surface = None
+
+            def frame_presented() -> None:
+                if not measuring or not preview._playing or preview._scrubbing:
+                    return
+                if backend == "gpu_layers" and not getattr(surface, "last_swap_had_new_scene", False):
+                    return
+                frame_times.append(monotonic())
 
             def heartbeat() -> None:
                 nonlocal heartbeat_count
                 heartbeat_count += 1
                 heartbeat_times.append(monotonic())
+                # This fixture contains one raw audio track. The muted player's
+                # published clock is not a measurement of speaker output latency.
+                if measuring and preview._active_track_index == 0 and preview._playing:
+                    position = preview.media_player.position()
+                    if position > 0:
+                        clock_errors_ms.append(abs(preview.timeline.value() * 10 - position))
 
             heartbeat_timer = QTimer()
             heartbeat_timer.setInterval(100)
@@ -418,6 +443,10 @@ class RealVideoPreviewPerformanceTests(unittest.TestCase):
                 last_frames = start_stats.accepted_frames
                 loop_wraps = 0
                 last_video_position = item._video_player.position()
+                presentation_signal = (surface.frame_presented if surface is not None
+                                       else preview.preview_label.frame_presented)
+                presentation_signal.connect(frame_presented)
+                measuring = True
                 deadline = monotonic() + soak_seconds
                 while monotonic() < deadline:
                     QTest.qWait(25)
@@ -457,18 +486,31 @@ class RealVideoPreviewPerformanceTests(unittest.TestCase):
                 self.assertGreaterEqual(loop_wraps, int(soak_seconds / 6) - 2)
                 if backend == "gpu_layers":
                     self.assertTrue(preview.gpu_preview_enabled, "GPU preview fell back during the soak.")
+                measuring = False
+                presentation_signal.disconnect(frame_presented)
                 measured_pulses = heartbeat_times[heartbeat_start:]
-                gaps = [b - a for a, b in zip(measured_pulses, measured_pulses[1:])]
+                gaps = [(b - a) * 1000 for a, b in zip(measured_pulses, measured_pulses[1:])]
+                frame_gaps = [(b - a) * 1000 for a, b in zip(frame_times, frame_times[1:])]
                 print("PREVIEW_SOAK " + json.dumps({
                     "backend": backend, "seconds": soak_seconds, "loop_wraps": loop_wraps,
                     "accepted_frames": accepted, "pressure_drops": pressure_drops,
                     "seek_count": seeks, "heartbeats": heartbeats,
-                    "heartbeat_max_ms": max(gaps, default=0) * 1000,
+                    "heartbeat_max_ms": max(gaps, default=0),
+                    "heartbeat_p95_ms": _p95(gaps),
+                    "presented_frames": len(frame_times),
+                    "presentation_interval_p95_ms": _p95(frame_gaps),
+                    "presentation_interval_max_ms": max(frame_gaps, default=None),
+                    "player_clock_samples": len(clock_errors_ms),
+                    "player_clock_abs_error_p95_ms": _p95(clock_errors_ms),
                     "rss_baseline_bytes": baseline_rss, "rss_peak_bytes": peak_rss,
                     "rss_end_bytes": _resident_set_bytes(),
                     "gpu_start": gpu_start,
                     "gpu_end": asdict(surface.upload_stats) if surface else None,
                 }), flush=True)
+                self.assertGreater(len(frame_times), 1, "No actual surface presentation cadence observed.")
+                if sys.platform == "win32":
+                    self.assertIsNotNone(baseline_rss, "Windows RSS measurement unavailable.")
+                    self.assertIsNotNone(peak_rss, "Windows RSS measurement unavailable.")
                 if baseline_rss is not None and peak_rss is not None:
                     self.assertLessEqual(
                         peak_rss - baseline_rss,
@@ -478,6 +520,7 @@ class RealVideoPreviewPerformanceTests(unittest.TestCase):
                         f"{maximum_growth / MIB:.1f} MiB",
                     )
             finally:
+                measuring = False
                 heartbeat_timer.stop()
                 print("PREVIEW_STATE " + json.dumps({
                     "backend": backend, "timeline_seconds": preview.timeline.value() / 100,
