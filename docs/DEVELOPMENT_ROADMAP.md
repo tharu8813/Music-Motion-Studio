@@ -174,7 +174,7 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 - [x] [#279](https://github.com/tharu8813/Music-Motion-Studio/pull/279) CI 9/9, main `704e6ef`: GPU backend 실패 후 CPU 전환, callback 반환 후 surface 정리, 중복 오류·늦은 frame signal 무시. 일반/전체 화면 및 close 경합 모의 회귀 통과. [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46177632680). 실제 드라이버 장애/VRAM 및 장시간 재생 검수 별도.
 - [x] [#280](https://github.com/tharu8813/Music-Motion-Studio/pull/280) CI 11/11, main `b897574`: GL 초기화 도중 실패한 shader/buffer/VAO 소유권 및 정리, 준비 전 close, 독립 해제 오류에도 나머지 정리 및 context 반환 시도, CPU payload 해제와 반복 정리 회귀 통과. [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46181402911), [CPU soak](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46181402919), [plane benchmark](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46181402920). 실제 드라이버/GL 자원 측정 별도.
   - #280 첫 HEAD `c268d44`: Windows 빌드/패키징, CPU soak 및 plane packing benchmark 성공. [전체 화면 idle timer 회귀 실패](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46179680152/job/141086222397)로 deployment gate 실패. stationary cursor 조건 고정 및 최대 1초까지 실제 timer 결과 확인, GPU fallback 시험의 QWidget stub에 실제 사용 API를 추가하고 subtest별 close. 원인이 시간/환경 의존성이라는 가설은 재검증 필요. 제품 timer 간격은 변경하지 않음.
-- [ ] Windows 자동 CPU soak를 keyframe fixture 포함 60초(별도 warmup) 및 embedded 개폐 10회로 확대. CPU paint/GPU new-scene swap 간격 P95·max, heartbeat P95, 단일 raw audio track의 공개 player clock 절대 오차 P95 및 sample 수, Windows RSS 유효성 기록. 실제 소리 출력 지연/프레임 픽셀 검수/RTX VRAM 또는 A-B-B-A 개선율과 구분. 제품 동작 변경 없음.
+- [x] [#281](https://github.com/tharu8813/Music-Motion-Studio/pull/281) CI 10/10, main `c6190ee`: 실제 MP4 CPU 60초, keyframe fixture 4 sources, 1,755 accepted frames/2 pressure drops/1,781 paint events, presentation interval P95 42.93ms/max 75.84ms, heartbeat P95 117.86ms, player clock 절대 오차 P95 151ms (549 samples). RSS peak 증가 8,798,208 bytes, embedded 반복 10회 peak 증가 15,994,880 bytes. [Windows 로그](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46183188449/job/141097173154). 누수 부재, 실제 스피커 지연, GPU/VRAM, 또는 A-B-B-A 성능 개선을 입증하지 않는다.
 
 경계: `app/dialogs/export_preview_dialog.py`, `app/controllers/preview_controller.py`, `app/preview/`, `app/video/`. 세부 단계와 기준은 [#159](https://github.com/tharu8813/Music-Motion-Studio/issues/159)를 따른다.
 
@@ -185,6 +185,7 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 기존 RTX 5060 기록(2026-11-14, 1080p60/30초/1,800프레임): CLI 44.557초, native 42.09fps, Qt capture 29.002초(상태 준비 8.700초/paint 19.291초), SHA-256 CPU 19.524초, Rust 패킷 디코딩 14.255초, NVENC 3.833초. 중첩 타이머이므로 합산 금지. 최신 main 측정값이 아니다.
 
 - [ ] 대표 프로젝트 2종 이상에서 동일 조건으로 기준/후보 A-B-B-A를 측정한다.
+- [ ] A-B-B-A GPU 벤치마크에서 모든 video PTS를 time_base 기반 유리수 초 단위로 검증하고, 0부터 시작하는 CFR grid(컨테이너 반 tick 허용) 위의 엄격 증가 여부를 확인한다. 동일 잘못된 PTS를 4회 출력해도 통과하지 않도록 하고 물리적으로 동일한 다른 time_base의 PTS를 정규화 해시로 비교. 기존 raw tick SHA-256과 새 SHA-256은 직접 비교하지 않는다. 실제 GPU 속도 변경 없음.
 - [ ] Qt 가사·텍스트 raster/state 비용, 안전한 glyph/레이어 캐시, 해시·전송 비용, static layer 재사용을 우선 계측한다. 캐시 정확성·메모리 한도를 보존한다.
 - [ ] 장기 GPU 텍스트 렌더링은 CPU 병목 및 지원 기능의 근거가 있을 때 별도 후보로 개발한다. 검증되지 않은 GPU 효과로 기존 구현을 대체하지 않는다.
 - [ ] FFmpeg/Rust GPU의 실제 전체 프로젝트 출력, 준비/인코딩 중 취소, 실패·재시도, 출력 파일 충돌·임시 파일·프로세스 정리를 검증한다.
