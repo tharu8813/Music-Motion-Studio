@@ -185,7 +185,8 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 기존 RTX 5060 기록(2026-11-14, 1080p60/30초/1,800프레임): CLI 44.557초, native 42.09fps, Qt capture 29.002초(상태 준비 8.700초/paint 19.291초), SHA-256 CPU 19.524초, Rust 패킷 디코딩 14.255초, NVENC 3.833초. 중첩 타이머이므로 합산 금지. 최신 main 측정값이 아니다.
 
 - [ ] 대표 프로젝트 2종 이상에서 동일 조건으로 기준/후보 A-B-B-A를 측정한다.
-- [ ] A-B-B-A GPU 벤치마크에서 모든 video PTS를 time_base 기반 유리수 초 단위로 검증하고, 0부터 시작하는 CFR grid(컨테이너 반 tick 허용) 위의 엄격 증가 여부를 확인한다. 동일 잘못된 PTS를 4회 출력해도 통과하지 않도록 하고 물리적으로 동일한 다른 time_base의 PTS를 정규화 해시로 비교. 기존 raw tick SHA-256과 새 SHA-256은 직접 비교하지 않는다. 실제 GPU 속도 변경 없음.
+- [x] [#282](https://github.com/tharu8813/Music-Motion-Studio/pull/282) CI 10/10, main `49df447`: A-B-B-A GPU 벤치마크의 모든 video PTS를 time_base 기반 유리수 초로 검증, 0부터 CFR grid (반 tick 허용), 엄격 증가, 정규화 해시. [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46184910492), [native packet smoke](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46184910457). 기존 raw tick SHA-256과 새 SHA-256은 직접 비교하지 않는다. 실제 GPU 속도 변경 없음.
+- [ ] Native sender SHA-256 비용을 최대 8개 stream-position bucket으로 기록 (`frame_sha256_layer_cost`): 실제 hashed bytes, 동일 객체/동일 픽셀 재사용 bytes, equality 시도·논리 바이트·경과시간, hash task 경과시간. ABBA trial에 hash/LZ4/transport layer 진단 보존. 전체 counter와 일치 및 MMSB wire 동일성 회귀 검증. bucket은 source ID가 아니며 task 시간이 중첩되고 계측 오버헤드가 존재한다. 실제 RTX 병목 및 속도 개선은 별도.
 - [ ] Qt 가사·텍스트 raster/state 비용, 안전한 glyph/레이어 캐시, 해시·전송 비용, static layer 재사용을 우선 계측한다. 캐시 정확성·메모리 한도를 보존한다.
 - [ ] 장기 GPU 텍스트 렌더링은 CPU 병목 및 지원 기능의 근거가 있을 때 별도 후보로 개발한다. 검증되지 않은 GPU 효과로 기존 구현을 대체하지 않는다.
 - [ ] FFmpeg/Rust GPU의 실제 전체 프로젝트 출력, 준비/인코딩 중 취소, 실패·재시도, 출력 파일 충돌·임시 파일·프로세스 정리를 검증한다.

@@ -223,6 +223,13 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
                 persisted = json.loads((root / "report.json").read_text())
                 self.assertEqual(persisted["frame_transport_bytes"], result["frame_transport_bytes"])
                 self.assertEqual(persisted["frame_layer_transport"], result["frame_layer_transport"])
+                self.assertEqual(persisted["frame_sha256_layer_cost"], result["frame_sha256_layer_cost"])
+                costs = result["frame_sha256_layer_cost"]
+                self.assertTrue(costs)
+                self.assertEqual(sum(entry["hashed_bytes"] for entry in costs.values()),
+                                 result["frame_sha256_bytes"])
+                self.assertEqual(sum(entry["identity_reused_bytes"] + entry["equality_reused_bytes"]
+                                     for entry in costs.values()), result["frame_sha256_reused_bytes"])
                 self.assertEqual(
                     sum(entry["wire_bytes"] for entry in result["frame_layer_transport"].values()),
                     result["frame_wire_payload_bytes"],

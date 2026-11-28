@@ -523,6 +523,7 @@ def stream_native_canvas_h264(
                 frame_pipe_write_seconds=frame_pipe_write_seconds,
                 frame_sha256_seconds=frame_write_timings.get("sha256_seconds", 0.0),
                 frame_sha256_wall_seconds=frame_write_timings.get("sha256_wall_seconds", 0.0),
+                frame_sha256_layer_cost=frame_write_timings.get("sha256_layer_cost", {}),
                 frame_sha256_bytes=frame_write_timings.get("sha256_bytes", 0),
                 frame_sha256_reused_bytes=frame_write_timings.get("sha256_reused_bytes", 0),
                 frame_sha256_equality_checks=frame_write_timings.get("sha256_equality_checks", 0),
