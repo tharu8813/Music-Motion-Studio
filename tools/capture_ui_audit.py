@@ -6,6 +6,7 @@ build/ui-refresh/audit/. No downloads, audio analysis or export jobs are started
 
 from __future__ import annotations
 
+import argparse
 import ast
 import importlib
 import json
@@ -25,8 +26,150 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QTabWidget
 
 
+PHASE7_SCREENS = (
+    "inspector-search", "export-dimension-warning", "lyrics-timing-warning",
+    "recovery-selection", "performance-monitor", "performance-settings",
+)
+
+
+def audit_report(results, expected, captured):
+    """An error in any state is a failed audit, even if its dialog opened."""
+    return {"captures": results, "dialogs": len(captured),
+            "missing": sorted(set(expected) - set(captured)),
+            "errors": [entry for entry in results if "error" in entry]}
+
+
+def audit_failed(report):
+    return bool(report["missing"] or report["errors"])
+
+
+def capture_phase7(window, tracks, data, save, results, app):
+    """Capture explicit warning/search/recovery states with synthetic data."""
+    from datetime import UTC, datetime
+    from app.dialogs.export_preview_dialog import ExportPreviewDialog
+    from app.dialogs.export_settings_dialog import ExportSettingsDialog
+    from app.dialogs.lrc_generator_dialog import LrcGeneratorDialog
+    from app.dialogs.recovery_selection_dialog import RecoverySelectionDialog
+    from app.models.project import ProjectDocument, ProjectSettings
+    from app.models.source import Source, SourceType
+    from app.services.autosave_service import RecoverySnapshot
+    from app.utils.i18n import Language
+
+    translator = window.translator
+    expected = {f"{locale}-{screen}" for locale in ("ko", "en") for screen in PHASE7_SCREENS}
+    captured = set()
+
+    def capture(widget, name):
+        save(widget, name)
+        captured.add(name)
+
+    def run(name, action):
+        try:
+            action()
+        except Exception as error:
+            results.append({"screen": name, "error": f"{type(error).__name__}: {error}"})
+        finally:
+            app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            app.processEvents()
+
+    original_language = translator.language
+    try:
+        for language in (Language.KOREAN, Language.ENGLISH):
+            translator.set_language(language)
+            prefix = language.value + "-"
+
+            def inspector_case():
+                source = Source(SourceType.TEXT, "Audit title")
+                window.store.add(source)
+                try:
+                    window.store.select(source.id)
+                    inspector = window.inspector
+                    inspector.property_search.setText("font size")
+                    index = inspector.property_search_results.findData("font_size")
+                    if index < 1:
+                        raise RuntimeError("Font-size search result missing")
+                    inspector._open_property_search_result(index)
+                    capture(inspector, prefix + "inspector-search")
+                finally:
+                    window.inspector.property_search.clear()
+                    window.store.remove(source.id)
+
+            def export_case():
+                dialog = ExportSettingsDialog(window.settings_service.current, 3, 6.0,
+                    translator, data / "portrait.mp4", canvas_size=(1080, 1920))
+                try:
+                    dialog.engine_combo.setCurrentIndex(dialog.engine_combo.findData("native_gpu"))
+                    index = next(i for i in range(dialog.resolution_combo.count())
+                                 if dialog.resolution_combo.itemData(i)[1] == 3840)
+                    dialog.resolution_combo.setCurrentIndex(index)
+                    if dialog.native_dimensions_warning.isHidden():
+                        raise RuntimeError("Expected native dimension warning")
+                    capture(dialog, prefix + "export-dimension-warning")
+                finally:
+                    dialog.reject()
+                    dialog.deleteLater()
+
+            def lyrics_case():
+                dialog = LrcGeneratorDialog([], translator)
+                try:
+                    dialog.lines = ["First line", "Second line", "Third line", "Fourth line"]
+                    dialog.timestamps = [1.0, 3.0, 2.0, 3.0]
+                    dialog.pages.setCurrentIndex(2)
+                    dialog._refresh_table()
+                    if dialog.timing_warning_label.isHidden():
+                        raise RuntimeError("Expected LRC timing warning")
+                    capture(dialog, prefix + "lyrics-timing-warning")
+                finally:
+                    # Synthetic draft only; never prompt to discard a user's work.
+                    dialog.done(QDialog.DialogCode.Rejected)
+                    dialog.deleteLater()
+
+            def recovery_case():
+                snapshot = RecoverySnapshot(
+                    data / "example.recovery.json",
+                    ProjectDocument(settings=ProjectSettings(title="Recovered workspace")),
+                    data / "missing.pvsproj", datetime.now(UTC),
+                )
+                dialog = RecoverySelectionDialog([snapshot], translator.is_korean)
+                try:
+                    dialog.entries.setCurrentRow(0)
+                    capture(dialog, prefix + "recovery-selection")
+                finally:
+                    dialog.reject()
+                    dialog.deleteLater()
+
+            def performance_case():
+                dialog = ExportPreviewDialog(window.canvas.scene_model, tracks, translator,
+                                             preferred_backend="cpu")
+                try:
+                    dialog.show()
+                    monitor = dialog.performance_monitor
+                    monitor.show()
+                    capture(monitor, prefix + "performance-monitor")
+                    monitor.configure()
+                    capture(monitor.options, prefix + "performance-settings")
+                finally:
+                    dialog.close()
+                    dialog.deleteLater()
+
+            for name, action in (
+                ("inspector-search", inspector_case), ("export-dimension-warning", export_case),
+                ("lyrics-timing-warning", lyrics_case), ("recovery-selection", recovery_case),
+                ("performance-monitor", performance_case),
+            ):
+                run(prefix + name, action)
+    finally:
+        translator.set_language(original_language)
+    return audit_report(results, expected, captured)
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--phase7-only", action="store_true", help="Capture targeted Phase 7 states in Korean and English.")
+    args = parser.parse_args()
     output = ROOT / "build/ui-refresh/audit"
+    if args.phase7_only:
+        output = output / "phase7"
     output.mkdir(parents=True, exist_ok=True)
     results = []
     with tempfile.TemporaryDirectory(prefix="ui-audit-", dir=output) as raw:
@@ -119,6 +262,19 @@ def main() -> int:
                 raise RuntimeError(f"Could not save {name}")
             results.append({"screen": name, "size": [widget.width(), widget.height()]})
 
+        if args.phase7_only:
+            try:
+                report = capture_phase7(window, tracks, data, save, results, app)
+            finally:
+                window.project_session.dirty = False
+                window.close()
+                window.deleteLater()
+                app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                app.processEvents()
+            (output / "manifest.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(json.dumps({"captures": len(results), "missing": report["missing"], "errors": report["errors"]}))
+            return int(audit_failed(report))
+
         save(window, "editor-empty")
         from app.ui.launch_splash import LaunchSplash
         splash = LaunchSplash("Music Motion Studio", "UI audit", app.windowIcon())
@@ -197,11 +353,11 @@ def main() -> int:
                     ast.unparse(base) in {"QDialog", "AdaptiveDialog"} for base in node.bases
                 ):
                     expected.add(node.name)
-        report = {"captures": results, "dialogs": len(captured),
-                  "missing": sorted(expected - captured)}
+        report = audit_report(results, expected, captured)
         (output / "manifest.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(json.dumps({"images": len(results), "dialogs": len(captured), "missing": report["missing"]}))
-    return 1 if report["missing"] else 0
+        print(json.dumps({"images": len(results) - len(report["errors"]), "dialogs": len(captured),
+                          "missing": report["missing"], "errors": report["errors"]}))
+    return int(audit_failed(report))
 
 
 if __name__ == "__main__":

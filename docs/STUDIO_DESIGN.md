@@ -47,6 +47,13 @@ Qt offscreen 캡처는 `python tools/capture_ui_audit.py`로 생성한다.
 결과는 `build/ui-refresh/audit/`에 저장하며 실제 GPU·Windows DPI 배율별
 실행 결과를 대신하지 않는다.
 
+Phase 7 변경 상태만 재현하려면 `python tools/capture_ui_audit.py --phase7-only`를 사용한다.
+`build/ui-refresh/audit/phase7/manifest.json`과 한국어/영어별 PNG 12개(속성 검색,
+세로형 4K GPU 제한, LRC 중복/순서 경고, 복구 선택, 성능 모니터 및 설정)를 확인한다.
+누락 또는 캡처 오류는 종료 코드 1로 보고한다. 테스트/캡처 도구 작성은 실행 완료를 뜻하지 않는다.
+실제 Windows에서 100%/125%/150% 배율, 좁은 창, 키보드 입력, GPU/CPU 전환,
+프로젝트 저장/재열기, 복구·설치/업데이트는 별도 검수하고 결과와 SHA를 기록한다.
+
 화면별 점검 범위:
 
 - 시작: 제품 표시와 새 작업은 왼쪽 레일, 최근 프로젝트는 오른쪽 목록. 빈 목록에는 안내만 표시하고 삭제·열기 버튼을 감춘다. Enter는 빈 목록에서 새 프로젝트를 만든다. 목록이 있으면 선택한 프로젝트를 연다. 긴 이름·경로는 말줄임표와 툴팁으로 표시한다.
