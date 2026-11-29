@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import logging
 import shutil
@@ -72,6 +73,84 @@ def find_stale_native_temp_dirs(max_age_days: float = 2.0, root: Path | None = N
     return tuple(sorted(candidates))
 
 
+@dataclass(frozen=True)
+class NativeStagingObservation:
+    directory: Path
+    stale: bool
+    owner: str
+    worker: str | None
+    children: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
+class NativeStagingJob:
+    job_id: str | None
+    members: tuple[NativeStagingObservation, ...]
+
+    @property
+    def status(self) -> str:
+        """Observed evidence only: no status authorizes deletion."""
+        states = []
+        for member in self.members:
+            states.append(member.owner)
+            if member.worker is not None:
+                states.append(member.worker)
+            states.extend(state for state, count in member.children if count)
+        if "running" in states:
+            return "running_observed"
+        if any(not member.stale for member in self.members):
+            return "recent_or_uninspected"
+        if self.job_id is None or any(
+            state not in ("exited", "pid_reused", "not_observed") for state in states
+        ):
+            return "incomplete"
+        return "no_running_recorded_process_observed"
+
+
+def inspect_stale_native_jobs(max_age_days: float = 2.0, root: Path | None = None) -> tuple[NativeStagingJob, ...]:
+    """Group stale candidates with observed same-job siblings, including fresh ones.
+
+    This is a read-only, non-atomic system-temp inventory. Missing records,
+    inaccessible siblings, other filesystems and untracked processes may exist.
+    Unassociated directories are never grouped together. No deletion decision
+    may be made from these observations alone.
+    """
+    root = root if root is not None else Path(gettempdir())
+    stale = set(find_stale_native_temp_dirs(max_age_days, root))
+    if not stale:
+        return ()
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return ()
+    groups: dict[str | Path, list[NativeStagingObservation]] = {}
+    job_ids: dict[str | Path, str | None] = {}
+    for entry in entries:
+        if not entry.name.startswith(NATIVE_TEMP_PREFIXES):
+            continue
+        try:
+            if not _regular_directory(entry.lstat()):
+                continue
+        except OSError:
+            continue
+        job_id = native_staging_job_id(entry)
+        # A missing UUID does not imply a shared owner or a shared job.
+        key = job_id if job_id is not None else entry
+        observation = NativeStagingObservation(
+            directory=entry, stale=entry in stale,
+            owner=observe_native_staging_process(entry),
+            worker=(observe_native_staging_process(entry, worker=True)
+                    if entry.name.startswith("mms-native-stream-") else None),
+            children=tuple(sorted(observe_native_staging_children(entry).items())),
+        )
+        groups.setdefault(key, []).append(observation)
+        job_ids[key] = job_id
+    return tuple(
+        NativeStagingJob(job_ids[key], tuple(members))
+        for key, members in groups.items() if any(member.stale for member in members)
+    )
+
+
 def sweep_stale_temp_dirs(max_age_days: float = 2.0, root: Path | None = None) -> int:
     """Delete app temp folders untouched for ``max_age_days``; return how many went.
 
@@ -94,10 +173,14 @@ def sweep_stale_temp_dirs(max_age_days: float = 2.0, root: Path | None = None) -
                 removed += 1
         except OSError:
             continue  # still locked or already gone; retry next launch
-    for candidate in find_stale_native_temp_dirs(max_age_days=max_age_days, root=root):
-        LOGGER.info("Possible stale native export staging (preserved): %s job=%s owner=%s worker=%s children=%s",
-                    candidate, native_staging_job_id(candidate) or "unknown",
-                    observe_native_staging_process(candidate),
-                    observe_native_staging_process(candidate, worker=True),
-                    observe_native_staging_children(candidate))
+    for job in inspect_stale_native_jobs(max_age_days=max_age_days, root=root):
+        for member in job.members:
+            if member.stale:
+                LOGGER.info(
+                    "Possible stale native export staging (preserved): %s job=%s "
+                    "owner=%s worker=%s children=%s job_status=%s observed_members=%d",
+                    member.directory, job.job_id or "unknown", member.owner,
+                    member.worker or "not_expected", dict(member.children),
+                    job.status, len(job.members),
+                )
     return removed
