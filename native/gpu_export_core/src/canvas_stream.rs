@@ -47,7 +47,7 @@ pub fn read_frame(reader: &mut impl Read, index: u64) -> Result<Option<CanvasPac
 pub fn read_frame_reuse(
     reader: &mut impl Read, index: u64, previous: Option<&mut CanvasPacketFrame>,
 ) -> Result<Option<CanvasPacketFrame>, String> {
-    read_frame_with_refs(reader, index, previous, 2, false)
+    read_frame_with_refs::<true>(reader, index, previous, 2, false)
 }
 
 /// Binary-v3: unchanged SHA-256 and metadata rules, optional LZ4 block
@@ -56,16 +56,16 @@ pub fn read_frame_reuse(
 pub fn read_frame_adaptive(
     reader: &mut impl Read, index: u64, previous: Option<&mut CanvasPacketFrame>,
 ) -> Result<Option<CanvasPacketFrame>, String> {
-    read_frame_with_refs(reader, index, previous, 3, false)
+    read_frame_with_refs::<true>(reader, index, previous, 3, false)
 }
 
 pub fn read_frame_parallel(
     reader: &mut impl Read, index: u64, previous: Option<&mut CanvasPacketFrame>, adaptive: bool,
 ) -> Result<Option<CanvasPacketFrame>, String> {
-    read_frame_with_refs(reader, index, previous, if adaptive { 3 } else { 2 }, true)
+    read_frame_with_refs::<true>(reader, index, previous, if adaptive { 3 } else { 2 }, true)
 }
 
-fn read_frame_with_refs(
+fn read_frame_with_refs<const RECYCLE_CHANGED: bool>(
     reader: &mut impl Read, index: u64, previous: Option<&mut CanvasPacketFrame>,
     expected_version: u32,
     parallel: bool,
@@ -161,11 +161,16 @@ fn read_frame_with_refs(
             // read_exact and successful full-length LZ4 decode replace every
             // byte; a short decode is rejected even if old bytes remain.
             // No spare pool, resize, unsafe writes or inherited digest.
-            let mut pixels = previous.as_deref_mut()
-                .and_then(|p| p.layers.get_mut(i))
-                .filter(|old| old.pixels.len() == size)
-                .map(|old| std::mem::take(&mut old.pixels))
-                .unwrap_or_else(|| vec![0; size]);
+            let mut pixels = if RECYCLE_CHANGED {
+                previous.as_deref_mut()
+                    .and_then(|p| p.layers.get_mut(i))
+                    .filter(|old| old.pixels.len() == size)
+                    .map(|old| std::mem::take(&mut old.pixels))
+                    .unwrap_or_else(|| vec![0; size])
+            } else {
+                // Test-only baseline: production entry points always select true.
+                vec![0; size]
+            };
             if algorithm == "lz4" {
                 let mut encoded = vec![0; encoded_size];
                 reader.read_exact(&mut encoded)
@@ -335,7 +340,7 @@ mod tests {
             };
             for parallel in [false, true] {
                 let decode = |wire: &[u8], index, previous: Option<&mut CanvasPacketFrame>| {
-                    read_frame_with_refs(&mut &wire[..], index, previous, version, parallel)
+                    read_frame_with_refs::<true>(&mut &wire[..], index, previous, version, parallel)
                         .map(|frame| frame.unwrap())
                 };
                 let mut first = decode(&make(0, false, &original, &original), 0, None).unwrap();
@@ -370,7 +375,7 @@ mod tests {
         let final_pixels = [7, 42, 11, 255].repeat(4);
         for parallel in [false, true] {
             let decode = |wire: &[u8], index, previous: Option<&mut CanvasPacketFrame>| {
-                read_frame_with_refs(&mut &wire[..], index, previous, 3, parallel)
+                read_frame_with_refs::<true>(&mut &wire[..], index, previous, 3, parallel)
                     .map(|frame| frame.unwrap())
             };
             let mut prior = decode(&packet_v3(0, false, false, &original, &original), 0, None).unwrap();
@@ -471,3 +476,7 @@ mod tests {
         assert!(read_frame(&mut &h[..], 0).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "canvas_stream_receiver_benchmark.rs"]
+mod receiver_benchmark;
