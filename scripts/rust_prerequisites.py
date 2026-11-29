@@ -19,6 +19,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_MODULE = "music_motion_native"
 NATIVE_DISTRIBUTION = "music-motion-native"
 NATIVE_MANIFEST = PROJECT_ROOT / "native" / "export_analysis" / "Cargo.toml"
+GPU_EXPORT_MANIFEST = PROJECT_ROOT / "native" / "gpu_export_core" / "Cargo.toml"
+GPU_EXPORT_TARGET = GPU_EXPORT_MANIFEST.parent / "target"
+GPU_EXPORT_BIN = "d3d11_qt_canvas_stream_export"
+GPU_EXPORT_EXECUTABLE = GPU_EXPORT_TARGET / "release" / f"{GPU_EXPORT_BIN}.exe"
 REQUIRED_NATIVE_FUNCTIONS = ("reduce_spectra", "pcm_rms", "pcm_waveform", "pack_bgr24")
 if sys.platform == "win32":
     REQUIRED_NATIVE_FUNCTIONS += ("decode_windows_audio",)
@@ -101,6 +105,44 @@ def require_native_extension() -> None:
         raise RustPrerequisiteError(
             f"Rust extension is missing APIs {', '.join(missing)}. Run: {command}"
         )
+
+
+def ensure_gpu_export_worker() -> None:
+    """Build the missing Windows GPU worker before starting a source GUI.
+
+    Cargo is only invoked when the expected executable is absent. Explicit
+    target-dir keeps the result in the location used by the runtime resolver,
+    even when the developer has a custom CARGO_TARGET_DIR.
+    """
+    if sys.platform != "win32":
+        return
+    if GPU_EXPORT_EXECUTABLE.is_file() and not GPU_EXPORT_EXECUTABLE.is_symlink():
+        return
+    command = [
+        "cargo", "build", "--release", "--locked",
+        "--manifest-path", str(GPU_EXPORT_MANIFEST),
+        "--target-dir", str(GPU_EXPORT_TARGET), "--bin", GPU_EXPORT_BIN,
+    ]
+    if GPU_EXPORT_EXECUTABLE.is_symlink():
+        raise RustPrerequisiteError(
+            f"GPU export worker must not be a symbolic link: {GPU_EXPORT_EXECUTABLE}. "
+            "Remove the link and restart debugging."
+        )
+    print("[Rust GPU export] Worker missing; building release executable...", flush=True)
+    try:
+        subprocess.run(command, cwd=PROJECT_ROOT, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RustPrerequisiteError(
+            f"GPU export worker build failed: {error}. "
+            "Check the Cargo output and Visual Studio C++ Build Tools, then retry. "
+            f"Command: {' '.join(command)}"
+        ) from error
+    if not GPU_EXPORT_EXECUTABLE.is_file() or GPU_EXPORT_EXECUTABLE.is_symlink():
+        raise RustPrerequisiteError(
+            f"Cargo finished but the GPU export executable is missing or invalid: "
+            f"{GPU_EXPORT_EXECUTABLE}. Check the Cargo target configuration."
+        )
+    print("[Rust GPU export] Worker ready.", flush=True)
 
 
 def require_developer_environment(*, require_native: bool = True) -> None:
