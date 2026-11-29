@@ -335,7 +335,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 
 기준 파일 크기(십진 KB): main_window 270.3, export_preview_dialog 216.0, source_inspector 140.4, ffmpeg_renderer 118.0, export_controller 111.0, source_item 104.2, canvas_snapshot 100.8. 크기는 우선 조사 지표이지 버그/성능 자체의 증거가 아니다.
 
-- [ ] Canvas fit controller extraction: main_window의 pending 상태·single-shot timer·window state 전환 판정·project dirty 보호 refit 책임을 QObject controller로 이동. 기존 MainWindow 진입점과 100/230/50ms 호출 지연, manual zoom, minimized/preview guard 유지. 기존 Qt 회귀의 controller 참조 업데이트, coalescing/defer/ownership 및 manual zoom/dirty 회귀 2개 추가. 실제 화면 동작·Windows CI 필요.
+- [x] [#338](https://github.com/tharu8813/Music-Motion-Studio/pull/338) CI 9/9, main `4fa691e`: Canvas fit controller extraction: main_window의 pending 상태·single-shot timer·window state 전환 판정·project dirty 보호 refit 책임을 QObject controller로 이동. 기존 MainWindow 진입점과 100/230/50ms 호출 지연, manual zoom, minimized/preview guard 유지. 기존 Qt 회귀의 controller 참조 업데이트, coalescing/defer/ownership 및 manual zoom/dirty 회귀 2개 추가. 실제 화면 동작·Windows CI 필요.
+  - 최종 HEAD `df3bb1f` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46272624752) 9/9. Copilot quota 부족.
+- [ ] Background AutoMix UI coordinator: MainWindow의 500ms playlist debounce, 600ms delayed activity, analysis start policy, 진행률 표시 및 preview pause/resume/shutdown을 window-owned QObject controller로 이동. 기존 analysis worker/cache, manual track analysis, FFmpeg fallback/provider/structure 정책 유지. 기존 preview/status 회귀 참조 변경 및 timer ownership/preview/shutdown 회귀 1개 추가. 실제 playback 및 Windows CI 필요.
 - [ ] 기존 controller/service 경계를 활용해 미리보기 오디오 준비·작업자 관리·프로젝트/UI adapter·내보내기 세션을 작은 단위로 분리한다.
 - [ ] 시간축·가사 상태·animation 계산 등 순수 도메인 책임을 UI와 분리한다. 저장 스키마·공개 계약·동작을 유지한다.
 - [ ] Qt 객체/스레드 소유권, signal 연결·해제, 작업 취소 및 오류 처리의 중복을 줄인다.

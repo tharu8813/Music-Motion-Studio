@@ -52,6 +52,7 @@ from app.automix.settings import automix_settings_for
 from app.automix.structure.models import TrackStructureAnalysis
 from app.controllers.automix_analysis_controller import AutoMixAnalysisController
 from app.controllers.autosave_controller import AutosaveController
+from app.controllers.background_automix_controller import BackgroundAutoMixController
 from app.controllers.canvas_fit_controller import CanvasFitController
 from app.controllers.export_controller import ExportOrchestrator
 from app.controllers.history_controller import HistoryController
@@ -296,10 +297,6 @@ class MainWindow(QMainWindow):
         self.automix_analysis_controller.structures_updated.connect(
             self._automix_structures_received
         )
-        self.automix_analysis_controller.progress_changed.connect(
-            lambda _stages: self._update_automix_analysis_activity()
-        )
-        self.automix_analysis_controller.running_changed.connect(self._automix_analysis_running_changed)
         # "Analyze this track" in Track information: its own pass, whatever the
         # transition mode, so it never cancels (or waits for) the background one.
         self.track_analysis_controller = AutoMixAnalysisController(self)
@@ -309,19 +306,7 @@ class MainWindow(QMainWindow):
         self.track_analysis_controller.analyses_failed.connect(self._track_analysis_failed)
         self.track_analysis_controller.running_changed.connect(self._track_analysis_running_changed)
         self._analyzing_track_id = ""
-        # A pass over cached files ends within a moment of every playlist edit;
-        # only a pass still running after this delay is worth a progress bar.
-        self._automix_activity_timer = QTimer(self)
-        self._automix_activity_timer.setSingleShot(True)
-        self._automix_activity_timer.setInterval(600)
-        self._automix_activity_timer.timeout.connect(lambda: self._update_automix_analysis_activity(show=True))
-        self._automix_analysis_timer = QTimer(self)
-        self._automix_analysis_timer.setSingleShot(True)
-        self._automix_analysis_timer.setInterval(500)
-        self._automix_analysis_timer.timeout.connect(self._maybe_start_automix_analysis)
-        self.playlist_service.playlist_changed.connect(
-            self._automix_analysis_timer.start
-        )
+        self.background_automix = BackgroundAutoMixController(self, self.automix_analysis_controller)
         recovery_directory = QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.AppLocalDataLocation
         )
@@ -433,7 +418,7 @@ class MainWindow(QMainWindow):
                 self.translator.is_korean
             )
         )
-        self.translator.language_changed.connect(lambda: self._update_automix_analysis_activity())
+        self.translator.language_changed.connect(lambda: self.background_automix.update_activity())
         self.translator.language_changed.connect(self._sync_language_actions)
         self.translator.packs_changed.connect(self._rebuild_language_menu)
         self.theme_service.theme_changed.connect(self._on_theme_changed)
@@ -2262,81 +2247,7 @@ class MainWindow(QMainWindow):
         self._add_source(source_type, position)
 
     def _maybe_start_automix_analysis(self) -> None:
-        """Kick off background AutoMix analysis when it can produce something useful.
-
-        FFmpeg is available as a fallback for sources the local decoder cannot read.
-        """
-        if self.safe_mode:
-            # Avoid automatic heavy decoders after an interrupted prior session.
-            # Manual track analysis remains explicitly available to the user.
-            return
-        if self.project_settings.transition_mode != "automix":
-            return
-        tracks = [track for track in self.playlist_service.tracks if track.enabled]
-        if not tracks:
-            return
-        try:
-            ffmpeg_executable = FFmpegRenderer(
-                self.settings_service.current.ffmpeg_path or None
-            ).executable
-        except FFmpegNotFoundError:
-            ffmpeg_executable = None
-        # "auto": the light default analyzer (see analysis/registry.py) -- the
-        # same policy FFmpegRenderer._render_automix_audio_segments uses for
-        # Preview/Export, so this playlist-badge analysis and the render path
-        # can never disagree on which analyzer produced a given result.
-        # enable_structure_analysis=True: Sonara (optional, ~2 MB, no
-        # heavyweight ML runtime unlike Beat This!) runs after rhythm
-        # analysis in the same background worker when installed; when it
-        # is not, this is a no-op (see _AutoMixAnalysisWorker._run_structure_analysis) --
-        # this Commit B phase only collects structure data (intro/outro/
-        # sections/energy curve) for a future planner, it does not yet
-        # change AutoMix's actual transition choices.
-        self.automix_analysis_controller.start(
-            tracks, ffmpeg_executable, provider_id="auto", enable_structure_analysis=True,
-        )
-
-    AUTOMIX_ANALYSIS_ACTIVITY = "automix_analysis"
-
-    def _automix_analysis_running_changed(self, running: bool) -> None:
-        if running:
-            self._automix_activity_timer.start()
-        else:
-            self._automix_activity_timer.stop()
-            self.activity_progress.finish(self.AUTOMIX_ANALYSIS_ACTIVITY)
-
-    def _update_automix_analysis_activity(self, show: bool = False) -> None:
-        """Mirror the background AutoMix analysis pass in the status-bar progress.
-
-        ``show`` adds it (after the pass outlived _automix_activity_timer);
-        otherwise only an already shown entry is refreshed.
-        """
-        key = self.AUTOMIX_ANALYSIS_ACTIVITY
-        controller = self.automix_analysis_controller
-        if not controller.is_running or not (show or key in self.activity_progress.active_keys):
-            return
-        from app.controllers.automix_analysis_controller import RHYTHM_STAGE, STRUCTURE_STAGE
-
-        korean = self.translator.is_korean
-        stages = controller.stages
-        names = {
-            RHYTHM_STAGE: "박자·보컬 분석" if korean else "Beats & vocals",
-            STRUCTURE_STAGE: "곡 구조 분석" if korean else "Song structure",
-        }
-        steps = [
-            (names[stage], completed / total if total else 1.0,
-             f"{completed} / {total}{'곡' if korean else ''}")
-            for stage, (completed, total) in stages.items()
-        ]
-        done = sum(completed for completed, _total in stages.values())
-        total = sum(count for _completed, count in stages.values())
-        self.activity_progress.update(
-            key, done / total if total else None,
-            detail=("편집은 계속할 수 있습니다. 결과는 저장되어 미리보기와 내보내기에서 다시 쓰입니다."
-                    if korean else "You can keep editing; results are cached for Preview and Export."),
-            label="AutoMix 곡 분석" if korean else "AutoMix track analysis",
-            steps=steps,
-        )
+        self.background_automix.start_if_useful()
 
     def _automix_analyses_received(self, analyses: dict[str, TrackAnalysis]) -> None:
         """Merge a completed background analysis pass into the session cache."""
@@ -5465,8 +5376,7 @@ class MainWindow(QMainWindow):
                 # the unsaved workspace open. Only explicit Discard may exit.
                 event.ignore()
                 return
-        self._automix_analysis_timer.stop()
-        self.automix_analysis_controller.shutdown()
+        self.background_automix.shutdown()
         self.track_analysis_controller.shutdown()
         if self._workspace_settings_timer.isActive():
             self._workspace_settings_timer.stop()
