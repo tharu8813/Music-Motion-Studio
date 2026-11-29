@@ -364,7 +364,7 @@ class LyricsTranslationService:
                 existing_references.setdefault(source, []).append((raw_index, target_text.strip()))
         history.sort(key=lambda record: record[0])
 
-        def references_for(subset):
+        def references_for(subset, provisional=None):
             # Previously accepted/edited non-selected translations are
             # read-only references, including a chorus later in the song.
             # Prefer already completed rows from this request; otherwise use
@@ -374,7 +374,9 @@ class LyricsTranslationService:
             for index, source in subset:
                 if source in matches:
                     continue
-                if source in completed:
+                if provisional is not None and source in provisional:
+                    matches[source] = provisional[source]
+                elif source in completed:
                     matches[source] = completed[source]
                 elif source in existing_references:
                     matches[source] = min(existing_references[source],
@@ -397,28 +399,47 @@ class LyricsTranslationService:
                 activity({"stage": "working", "rows": [index for index, _text in batch]})
             try:
                 if config.provider in LLM_PROVIDERS:
-                    # Stage 1 already read the full song. Avoid sending the same
-                    # source lyrics again with every Stage 2 request.
-                    if plan is not None:
-                        song_context = {"coverage": "in_plan", "total_cues": len(cues),
-                                        "omitted_cues": 0, "cues": []}
-                    else:
-                        song_context = whole_song_context(cues, {index for index, _text in batch},
+                    # Keep successful split leaves as provisional, read-only
+                    # context. Do not publish completion events, mutate the
+                    # committed batch history or advance progress until flush.
+                    split_history = []
+                    split_completed = {}
+                    split_canonical = dict(canonical_refrains)
+
+                    def context_for(subset):
+                        # Stage 1 already read the full song. Without a plan,
+                        # exclude only the current targets, not the parent
+                        # batch (whose other cues may supply needed context).
+                        if plan is not None:
+                            return {"coverage": "in_plan", "total_cues": len(cues),
+                                    "omitted_cues": 0, "cues": []}
+                        return whole_song_context(cues, {index for index, _text in subset},
                             max_chars=(LOCAL_SONG_CONTEXT_MAX_CHARS
                                        if config.provider in LOCAL_LLM_PROVIDERS
                                        else SONG_CONTEXT_MAX_CHARS))
+
+                    def remember_split(subset, values):
+                        for (index, original), value in zip(subset, values):
+                            final = translation_text(original, value) if value is not None else ""
+                            if not final:
+                                continue
+                            key = normalized_source(original)
+                            if key in stable_refrains:
+                                final = split_canonical.setdefault(key, final)
+                            split_history.append((index, original, final))
+                            split_completed[original] = (index, final)
                     def translate_subset(subset, *, output_tokens=None):
                         # Earlier translated cues must accompany ALL later
                         # batches, not just identical refrain source strings.
                         memory = rolling_translation_memory(sorted(
-                            (record for record in history if record[0] < subset[0][0]),
+                            (record for record in history + split_history if record[0] < subset[0][0]),
                             key=lambda record: record[0]), max_chars=900 if
                             config.provider in LOCAL_LLM_PROVIDERS else 1600,
                             max_recent=6 if config.provider in LOCAL_LLM_PROVIDERS else 8)
                         common = dict(
                             neighbors=neighboring_context(cues, subset[0][0], subset[-1][0]),
-                            references=references_for(subset),
-                            previous_translations=memory, song_context=song_context,
+                            references=references_for(subset, split_completed),
+                            previous_translations=memory, song_context=context_for(subset),
                             plan=plan, activity=activity, output_tokens=output_tokens)
                         translated = self._translate_batch(subset, config, cancel, **common)
                         # A structurally valid JSON can still echo English,
@@ -439,7 +460,8 @@ class LyricsTranslationService:
                             correction = self._translate_batch(subset_bad, config, cancel,
                                 **{**common,
                                    "neighbors": neighboring_context(cues, subset_bad[0][0], subset_bad[-1][0]),
-                                   "references": references_for(subset_bad),
+                                   "references": references_for(subset_bad, split_completed),
+                                   "song_context": context_for(subset_bad),
                                    "quality_feedback": issues})
                         except TranslationError as error:
                             partial = dict(initial_good)
@@ -465,8 +487,11 @@ class LyricsTranslationService:
                     def retry_limited(subset, *, larger_output=False):
                         check_cancel(cancel)
                         try:
-                            return translate_subset(subset, output_tokens=6144 if larger_output else None)
-                        except LLMGenerationLimitError as limit_error:
+                            values = translate_subset(subset, output_tokens=6144 if larger_output else None)
+                            check_cancel(cancel)
+                            remember_split(subset, values)
+                            return values
+                        except LLMGenerationLimitError:
                             check_cancel(cancel)
                             if activity:
                                 activity({"stage": "retry", "rows": [index for index, _ in subset],

@@ -142,6 +142,62 @@ class LyricsQualityIntegrationTests(unittest.TestCase):
         self.assertEqual(output[7], output[0])
         self.assertEqual(output[13], output[0])
 
+    def test_generation_limit_split_leaves_share_verified_context_without_duplicate_completion(self):
+        refrain = "Because our beat and melody sound as one"
+        cues = [{"text": refrain if i in (0, 2, 4) else f"We are together {i}"}
+                for i in range(6)]
+        prompts, events, progress = [], [], []
+        def transport(url, body=None, headers=None, **kwargs):
+            payload = json.loads(body["messages"][1]["content"])
+            if payload.get("stage") == "song_analysis":
+                return self.response({"plan": PLAN})
+            prompts.append(payload)
+            ids = [row["id"] for row in payload["lyrics"]]
+            if len(ids) > 2:
+                return {"done": True, "done_reason": "length", "message": {"content": ""}}
+            return self.response({"translations": [
+                {"id": index, "text": "비트와 선율이 하나가 돼" if index == 0 else f"함께해 {index}"}
+                for index in ids]})
+        output = LyricsTranslationService(transport).translate(
+            cues, self.config(), activity=events.append,
+            progress=lambda value, total: progress.append((value, total)))
+        leaves = [p for p in prompts if len(p["lyrics"]) <= 2]
+        self.assertEqual([row["id"] for p in leaves for row in p["lyrics"]], list(range(6)))
+        self.assertEqual(leaves[0]["context_only"]["previous_translations"], [])
+        for leaf in leaves[1:]:
+            first = leaf["lyrics"][0]["id"]
+            memory = leaf["context_only"]["previous_translations"]
+            self.assertEqual([row["id"] for row in memory], list(range(first)))
+            self.assertLessEqual(sum(len(row["source_text"]) + len(row["text"]) for row in memory), 900)
+        for leaf in leaves:
+            if any(row["id"] in (2, 4) for row in leaf["lyrics"]):
+                self.assertEqual(leaf["context_only"]["reference_translations"][0]["text"], output[0])
+        self.assertEqual(output[0], output[2])
+        self.assertEqual(output[0], output[4])
+        self.assertEqual([event["row"] for event in events if event["stage"] == "complete"], list(range(6)))
+        self.assertEqual(progress, [(0, 6), (6, 6)])
+
+    def test_split_fallback_context_excludes_only_current_target_rows(self):
+        cues = [{"text": f"We are here at night {i}"} for i in range(6)]
+        prompts = []
+        def transport(url, body=None, headers=None, **kwargs):
+            payload = json.loads(body["messages"][1]["content"])
+            if payload.get("stage") == "song_analysis":
+                return self.response({"plan": {}})
+            prompts.append(payload)
+            ids = [row["id"] for row in payload["lyrics"]]
+            if len(ids) > 3:
+                return {"done": True, "done_reason": "length", "message": {"content": ""}}
+            return self.response({"translations": [
+                {"id": index, "text": f"밤에 함께 있어 {index}"} for index in ids]})
+        output = LyricsTranslationService(transport).translate(cues, self.config())
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(prompts[0]["song_context"]["cues"], [])
+        self.assertEqual([row["id"] for row in prompts[1]["song_context"]["cues"]], [3, 4, 5])
+        self.assertEqual([row["id"] for row in prompts[2]["song_context"]["cues"]], [0, 1, 2])
+        self.assertEqual([row["id"] for row in prompts[2]["context_only"]["previous_translations"]], [0, 1, 2])
+        self.assertEqual(output[-1], "밤에 함께 있어 5")
+
     def test_untranslated_english_is_retried_instead_of_marked_unneeded(self):
         prompts, events = [], []
         def transport(url, body=None, headers=None, **kwargs):
