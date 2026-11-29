@@ -494,6 +494,8 @@ class SettingsDialog(QDialog):
         # program), so they close Settings and leave the action for the owner.
         self.maintenance_action = ""
         self.integrity_button = QPushButton()
+        self.native_staging_button = QPushButton()
+        self.native_staging_label, self.native_staging_hint = QLabel(), QLabel()
         self.program_reinstall_button = QPushButton()
         self.crash_test_button = QPushButton()
         self.reset_button = QPushButton()
@@ -519,6 +521,7 @@ class SettingsDialog(QDialog):
         maintenance_form = QFormLayout(maintenance_group)
         for label, hint, button in (
             (self.integrity_label, self.integrity_hint, self.integrity_button),
+            (self.native_staging_label, self.native_staging_hint, self.native_staging_button),
             (self.program_reinstall_label, self.program_reinstall_hint, self.program_reinstall_button),
             (self.crash_test_label, self.crash_test_hint, self.crash_test_button),
             (self.reset_label, self.reset_hint, self.reset_button),
@@ -534,6 +537,7 @@ class SettingsDialog(QDialog):
             row.addWidget(button, 0, Qt.AlignmentFlag.AlignTop)
             maintenance_form.addRow(label, row_widget)
         self.integrity_button.clicked.connect(self._check_integrity)
+        self.native_staging_button.clicked.connect(self._show_native_staging)
         self.program_reinstall_button.clicked.connect(self._confirm_program_reinstall)
         self.reset_button.clicked.connect(self._confirm_reset)
 
@@ -1190,6 +1194,14 @@ class SettingsDialog(QDialog):
             "missing or damaged files."
         )
         self.integrity_button.setText("검사 시작" if korean else "Check now")
+        self.native_staging_label.setText("내보내기 임시 파일" if korean else "Export temporary files")
+        self.native_staging_hint.setText(
+            "비정상 종료 후 남은 임시 폴더 후보의 상태와 용량을 확인합니다. 파일은 삭제하지 않습니다."
+            if korean else
+            "Inspect the status and size of temporary folder candidates left after an abnormal exit. "
+            "No files are deleted."
+        )
+        self.native_staging_button.setText("목록 확인…" if korean else "View inventory…")
         self.program_reinstall_label.setText("강제 재설치" if korean else "Force reinstall")
         self.program_reinstall_hint.setText(
             "GitHub에서 최신 공식 Setup을 내려받아 버전과 관계없이 다시 설치합니다. "
@@ -1559,6 +1571,15 @@ class SettingsDialog(QDialog):
     def _request_maintenance(self, action: str) -> None:
         self.maintenance_action = action
         self.reject()
+
+    def _show_native_staging(self) -> None:
+        from app.dialogs.native_staging_dialog import NativeStagingDialog
+
+        dialog = NativeStagingDialog(self, korean=self.translator.is_korean)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _check_integrity(self) -> None:
         from app.services.maintenance_service import installation_root, verify_installation
