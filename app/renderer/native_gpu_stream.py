@@ -486,14 +486,24 @@ def stream_native_canvas_h264(
                     progress_callback(index + 1, expected_frames)
             if overlap_enabled:
                 finish_pending()
+            # The final progress callback runs on the caller thread and may
+            # request cancellation. Do not advance to encoder finalization.
+            if cancel.is_set():
+                raise RenderCancelledError("Native GPU export was cancelled.")
             if encoder_flush_callback is not None:
                 encoder_flush_callback()
+            if cancel.is_set():
+                raise RenderCancelledError("Native GPU export was cancelled.")
             try:
                 next(source)
             except StopIteration:
                 pass
             else:
                 raise RenderError("Canvas producer generated more frames than expected.")
+            # Advancing the producer for its exhaustion check may run its
+            # finalizer, which can also request cancellation.
+            if cancel.is_set():
+                raise RenderCancelledError("Native GPU export was cancelled.")
             worker.stdin.close()
             finalize_started = monotonic()
             until = monotonic() + 180.0
@@ -503,6 +513,10 @@ def stream_native_canvas_h264(
                 if monotonic() >= until:
                     raise RenderError("Native GPU worker did not complete after end of frames.")
                 cancel.wait(0.1)
+            # Cancellation can arrive while poll() observes the exit. Prefer
+            # cancellation over an encoder error at that boundary.
+            if cancel.is_set():
+                raise RenderCancelledError("Native GPU export was cancelled.")
             if worker.returncode:
                 error_reader.join(timeout=2)
                 raise RenderError(
@@ -590,7 +604,11 @@ def stream_native_canvas_h264(
                 frame_pipeline_enabled=overlap_enabled,
                 max_outstanding_frame_packets=2 if overlap_enabled else 1,
             )
+            if cancel.is_set():
+                raise RenderCancelledError("Native GPU export was cancelled.")
             _publish_enriched_report(report, result)
+            if cancel.is_set():
+                raise RenderCancelledError("Native GPU export was cancelled.")
             logging.getLogger(__name__).info("Native frame transport: %d bytes in %.3fs (including ACK)",
                                              transport_bytes, transport_seconds)
             return result

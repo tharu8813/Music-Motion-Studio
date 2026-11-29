@@ -234,7 +234,8 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
                           if thread.name.startswith("mms-native-gpu-")], [])
 
     def _run_mock(self, *, count=135, provided=None, cancel=None, worker_source=MOCK_NATIVE_SOURCE,
-                  timeout=90, optimizations=None, width=64, height=64):
+                  timeout=90, optimizations=None, width=64, height=64,
+                  progress_callback=None, encoder_flush_callback=None):
         if os.name != "nt":
             self.skipTest("The native export transport is Windows-only")
         with TemporaryDirectory() as tmp:
@@ -262,6 +263,8 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
                     expected_frames=count, cancel_event=cancel,
                     acknowledgement_timeout=timeout,
                     optimizations=optimizations,
+                    progress_callback=progress_callback,
+                    encoder_flush_callback=encoder_flush_callback,
                 )
                 persisted = json.loads((root / "report.json").read_text())
                 self.assertEqual(persisted["frame_transport_bytes"], result["frame_transport_bytes"])
@@ -645,6 +648,68 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
             self._run_mock(count=6, provided=frames(), timeout=0.2,
                            worker_source='import time; time.sleep(30)')
         self.assertEqual(closed, [True])
+
+    def test_final_progress_cancel_does_not_begin_encoder_flush(self):
+        for pipelined in (False, True):
+            with self.subTest(pipelined=pipelined):
+                flag = Event()
+                flush = MagicMock()
+                accepted = []
+
+                def progress(done, total):
+                    accepted.append(done)
+                    if done == total:
+                        flag.set()
+
+                with patch("app.renderer.native_gpu_stream._publish_enriched_report") as publish:
+                    with self.assertRaises(RenderCancelledError):
+                        self._run_mock(count=3, cancel=flag,
+                                       optimizations=NativeGpuOptimizations(pipelined=pipelined),
+                                       progress_callback=progress, encoder_flush_callback=flush)
+                self.assertEqual(accepted, [1, 2, 3])
+                flush.assert_not_called()
+                publish.assert_not_called()
+
+    def test_encoder_flush_callback_cancel_does_not_advance_producer(self):
+        flag = Event()
+        exhausted = []
+
+        def frames():
+            yield from generated_frames(2)
+            exhausted.append(True)
+
+        with patch("app.renderer.native_gpu_stream._publish_enriched_report") as publish:
+            with self.assertRaises(RenderCancelledError):
+                self._run_mock(count=2, provided=frames(), cancel=flag,
+                               encoder_flush_callback=flag.set)
+        self.assertEqual(exhausted, [])
+        publish.assert_not_called()
+
+    def test_producer_exhaustion_cancel_does_not_publish_report(self):
+        flag = Event()
+
+        def frames():
+            yield from generated_frames(2)
+            flag.set()
+
+        with patch("app.renderer.native_gpu_stream._publish_enriched_report") as publish:
+            with self.assertRaises(RenderCancelledError):
+                self._run_mock(count=2, provided=frames(), cancel=flag)
+        self.assertTrue(flag.is_set())
+        publish.assert_not_called()
+
+    def test_cancel_during_enriched_report_write_is_not_success(self):
+        flag = Event()
+
+        def publish_then_cancel(*args):
+            _publish_enriched_report(*args)
+            flag.set()
+
+        with patch("app.renderer.native_gpu_stream._publish_enriched_report",
+                   side_effect=publish_then_cancel) as publish:
+            with self.assertRaises(RenderCancelledError):
+                self._run_mock(count=2, cancel=flag)
+        publish.assert_called_once()
 
     def test_cancel_while_waiting_for_ack(self):
         flag = Event()
