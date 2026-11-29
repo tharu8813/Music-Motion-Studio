@@ -199,6 +199,7 @@ def _trial_diagnostics(native: dict) -> dict:
         "frame_lz4_planes", "frame_lz4_auto_choice", "frame_lz4_probe_samples",
         "frame_sha256_equality_checks", "frame_pipeline_enabled",
         "max_outstanding_frame_packets", "timing_scope",
+        "native_stage_seconds", "nvenc_stage_diagnostics", "nvenc_encoding",
     )
     raster_keys = (
         "frame_layer_source_types", "qt_canvas_band_timing",
