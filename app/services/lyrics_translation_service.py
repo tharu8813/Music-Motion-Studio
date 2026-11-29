@@ -466,8 +466,10 @@ class LyricsTranslationService:
                         except TranslationError as error:
                             partial = dict(initial_good)
                             partial.update(error.partial)
-                            raise TranslationError(str(error), partial=partial,
-                                                   diagnosed=error.diagnosed) from None
+                            error_type = (LLMGenerationLimitError if isinstance(error, LLMGenerationLimitError)
+                                          else TranslationError)
+                            raise error_type(str(error), partial=partial,
+                                             diagnosed=error.diagnosed) from None
                         corrections = dict(zip((index for index, _ in subset_bad), correction))
                         still_bad = [index for index, source, _ in bad
                                      if quality_issue(source, corrections.get(index),
@@ -491,29 +493,32 @@ class LyricsTranslationService:
                             check_cancel(cancel)
                             remember_split(subset, values)
                             return values
-                        except LLMGenerationLimitError:
+                        except LLMGenerationLimitError as limit_error:
                             check_cancel(cancel)
+                            if len(subset) == 1 and larger_output:
+                                raise
                             if activity:
                                 activity({"stage": "retry", "rows": [index for index, _ in subset],
                                     "reason": "로컬 AI 출력 한도 초과: 작은 묶음으로 자동 재시도 중 / "
                                               "Generation limit reached: retrying a smaller batch"})
-                            if len(subset) == 1:
-                                if larger_output:
-                                    raise
-                                return retry_limited(subset, larger_output=True)
-                            middle = max(1, len(subset) // 2)
-                            first, second = subset[:middle], subset[middle:]
-                            left = retry_limited(first)
+                            # Valid rows recovered before the limit (e.g. from
+                            # a format or quality attempt) remain candidates if
+                            # a later bounded retry fails. The outer flush
+                            # applies its normal partial-result quality gate.
+                            partial = dict(limit_error.partial)
                             try:
+                                if len(subset) == 1:
+                                    return retry_limited(subset, larger_output=True)
+                                middle = max(1, len(subset) // 2)
+                                first, second = subset[:middle], subset[middle:]
+                                left = retry_limited(first)
+                                partial.update({index: value for (index, _), value in zip(first, left)})
                                 right = retry_limited(second)
+                                return left + right
                             except TranslationError as error:
-                                # An already translated left half must survive
-                                # if the right half remains invalid.
-                                partial = {index: value for (index, _), value in zip(first, left)}
                                 partial.update(error.partial)
                                 raise TranslationError(str(error), partial=partial,
                                                        diagnosed=error.diagnosed) from None
-                            return left + right
 
                     translated = retry_limited(batch) if config.provider in LOCAL_LLM_PROVIDERS else translate_subset(batch)
                 else:
@@ -885,8 +890,10 @@ class LyricsTranslationService:
                     # quality gate will still reject an empty/unchanged row.
                     partial = dict(error.partial)
                     partial.update(repeated.partial)
-                    raise TranslationError(str(repeated), partial=partial,
-                                           diagnosed=repeated.diagnosed) from None
+                    error_type = (LLMGenerationLimitError if isinstance(repeated, LLMGenerationLimitError)
+                                  else TranslationError)
+                    raise error_type(str(repeated), partial=partial,
+                                     diagnosed=repeated.diagnosed) from None
             except TranslationError as error:
                 diagnostic(str(error), "failed")
                 error.diagnosed = c.provider in LOCAL_LLM_PROVIDERS and activity is not None
