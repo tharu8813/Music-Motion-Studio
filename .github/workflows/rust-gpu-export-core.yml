@@ -49,6 +49,32 @@ jobs:
           if ($summary.Count -ne 1) { throw 'Receiver benchmark did not execute exactly once' }
           $report = ($summary[0] -replace '^receiver_abba_summary ', '') | ConvertFrom-Json
           if ($report.cases.Count -ne 8) { throw 'Receiver benchmark omitted cases' }
+      - name: Compare CPU receiver scratch and direct slice decode (1080p/4K ABBA)
+        shell: pwsh
+        run: |
+          cargo test --release --manifest-path native/gpu_export_core/Cargo.toml --lib canvas_stream::receiver_benchmark::receiver_direct_slice_abba -- --ignored --exact --nocapture | Tee-Object -Variable sliceOutput
+          if ($LASTEXITCODE -ne 0) { throw 'Native receiver direct slice comparison or parity failed' }
+          $summary = @($sliceOutput | Where-Object { $_ -match '^receiver_slice_abba_summary ' })
+          if ($summary.Count -ne 1) { throw 'Direct slice benchmark did not execute exactly once' }
+          $json = $summary[0] -replace '^receiver_slice_abba_summary ', ''
+          $report = $json | ConvertFrom-Json
+          if ($report.cases.Count -ne 8) { throw 'Direct slice benchmark omitted cases' }
+          foreach ($case in $report.cases) {
+            if ($case.baseline_ms.Count -ne 8 -or $case.candidate_ms.Count -ne 8 -or
+                -not $case.exact_pixels_digest_and_allocation_parity) { throw 'Invalid direct slice benchmark sample or parity' }
+            if ($case.case -in @('raw', 'previous')) {
+              if ($case.compressed_input_copy_bytes_avoided_per_sample -ne 0) { throw 'Unexpected compressed copy in control case' }
+            } elseif ($case.compressed_input_copy_bytes_avoided_per_sample -le 0) {
+              throw 'Missing compressed input in benchmark case'
+            }
+          }
+          $json | Set-Content -Encoding utf8 native-receiver-slice-abba.json
+      - name: Upload direct slice CPU receiver benchmark
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-receiver-slice-abba
+          path: native-receiver-slice-abba.json
+          if-no-files-found: error
       - name: Probe real hardware GPU and produce transparent diagnostics
         shell: pwsh
         run: |
