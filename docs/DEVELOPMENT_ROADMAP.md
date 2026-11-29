@@ -413,7 +413,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 
 - [x] [#359](https://github.com/tharu8813/Music-Motion-Studio/pull/359) CI 10/10, main `d2d39fc`: Installer payload/preservation acceptance: 기존 real Inno clean/reinstall 및 SHA-256 pinned 1.4.0.1 upgrade 검사 강화. user marker SHA-256으로 재설치/업그레이드/제거 후 내용 보존, `_internal` stale marker 제거, upgrade ProgID 및 제거 후 open command cleanup 검증. installer 본체/공개 버전 pin 변경 없음. 정적 계약 및 실제 installer CI 성공. 소비자 Windows 11 및 실제 사용자 프로젝트 검수 별도.
   - 최종 HEAD `991efc3` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46294730572) 9/9, [installer acceptance](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46294730658) 1/1. Copilot quota 부족.
-- [ ] Update download cancellation/preservation: 취소를 시작 전·read 전후·검증 후 publish 직전 확인, 다운로드별 UUID 임시 파일 및 finally 정리, 크기/SHA-256 실패·EOF 취소·progress 취소 시 기존 Setup과 다른 임시 파일 보존 회귀. 기존 release 검증/설치 handoff/복구 정책 유지. publish 이후 취소 및 실제 UAC/네트워크 검수 별도. Windows CI 필요.
+- [x] [#360](https://github.com/tharu8813/Music-Motion-Studio/pull/360) CI 9/9, main `1b8cc37`: Update download cancellation/preservation: 취소를 시작 전·read 전후·검증 후 publish 직전 확인, 다운로드별 UUID 임시 파일 및 finally 정리, 크기/SHA-256 실패·EOF 취소·progress 취소 시 기존 Setup과 다른 임시 파일 보존 회귀. 기존 release 검증/설치 handoff/복구 정책 유지. publish 이후 취소 및 실제 UAC/네트워크 검수 별도. Windows CI 성공.
+  - 최종 HEAD `acdf4e0` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46296044219) 9/9. Copilot quota 부족.
+- [ ] Update prelaunch integrity: download worker의 원본 release 크기/SHA-256을 timer handoff 및 busy retry에 전달, 최종 autosave 이후 Setup 실행 직전 디스크 파일 재검증(최대 750MiB, 1MiB chunk). 실패 시 실행/종료 없이 재다운로드 안내, 복구본 유지. 서비스 및 busy 변경 회귀 추가. 동기 검사 지연, 검사 직후 OS 실행 사이 race/동시 최종 파일 교체 및 실제 UAC 별도 검수. Windows CI 필요.
 
 - [ ] 필수 Windows 빌드/격리 Python/관련 native·Rust·실제 미디어 CI가 최신 HEAD에서 성공. 관련 리뷰와 충돌 검토 완료.
 - [ ] 실제 Windows 11 일반 사용자 환경에서 개발 도구 없이 새 설치/이전 공개 버전 업그레이드/제거, .pvsproj 파일 연결, 설정·프리셋·복구 보존을 확인한다.
