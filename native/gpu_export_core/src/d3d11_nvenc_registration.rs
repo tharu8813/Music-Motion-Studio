@@ -91,6 +91,21 @@ pub struct NativeNvencRegistrationSession {
     encode_timings: NvencEncodeTimings,
 }
 
+const MAX_BITSTREAM_BYTES: usize = 32 * 1024 * 1024;
+
+fn replace_bitstream_packet(packet: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    packet.clear();
+    if bytes.is_empty() || bytes.len() > MAX_BITSTREAM_BYTES {
+        return Err("NVENC returned empty, invalid or oversized H.264 packet".into());
+    }
+    // Reserve exactly when growth is necessary, rather than doubling retained
+    // capacity on a large IDR. Same-size and smaller packets reuse storage.
+    packet.try_reserve_exact(bytes.len())
+        .map_err(|e| format!("Cannot allocate NVENC output packet: {e}"))?;
+    packet.extend_from_slice(bytes);
+    Ok(())
+}
+
 fn check(status: NVENCSTATUS, stage: &str) -> Result<(), String> {
     if status == NVENCSTATUS::SUCCESS {
         Ok(())
@@ -482,6 +497,28 @@ impl NativeNvencRegistrationSession {
     pub fn encode_gpu_complete_frame(
         &mut self, frame: &ReservedGpuFrame,
     ) -> Result<(Vec<u8>, u64), String> {
+        let mut packet = Vec::new();
+        let pts = self.encode_gpu_complete_frame_into(frame, &mut packet)?;
+        Ok((packet, pts))
+    }
+
+    /// Copy the locked compressed output into caller-owned reusable storage.
+    /// The slice never escapes the driver lock. Failed encodes leave no packet
+    /// available to the caller, including unlock/unmap failures.
+    pub fn encode_gpu_complete_frame_into(
+        &mut self, frame: &ReservedGpuFrame, packet: &mut Vec<u8>,
+    ) -> Result<u64, String> {
+        packet.clear();
+        let result = self.encode_gpu_complete_frame_impl(frame, packet);
+        if result.is_err() {
+            packet.clear();
+        }
+        result
+    }
+
+    fn encode_gpu_complete_frame_impl(
+        &mut self, frame: &ReservedGpuFrame, packet: &mut Vec<u8>,
+    ) -> Result<u64, String> {
         if self.incomplete_encode {
             return Err("NVENC session has an unfinished encode; recreate session".into());
         }
@@ -549,27 +586,30 @@ impl NativeNvencRegistrationSession {
             self.encode_timings.lock_wait_seconds += start.elapsed().as_secs_f64();
             let valid = !locked.bitstreamBufferPtr.is_null()
                 && locked.bitstreamSizeInBytes > 0
-                && locked.bitstreamSizeInBytes <= 32 * 1024 * 1024;
-            let result = if valid {
+                && locked.bitstreamSizeInBytes as usize <= MAX_BITSTREAM_BYTES;
+            let result = if !valid {
+                Err("NVENC returned empty, invalid or oversized H.264 packet".into())
+            } else if locked.outputTimeStamp != frame.pts as u64 {
+                Err(format!(
+                    "NVENC output PTS mismatch: expected {}, got {}",
+                    frame.pts, locked.outputTimeStamp
+                ))
+            } else {
                 let copying = Instant::now();
                 let bytes = unsafe {
                     std::slice::from_raw_parts(
                         locked.bitstreamBufferPtr.cast::<u8>(),
                         locked.bitstreamSizeInBytes as usize,
-                    ).to_vec()
+                    )
                 };
+                // Do not return early on allocation failure: the driver
+                // output must be unlocked below on every successful lock.
+                let copied = replace_bitstream_packet(packet, bytes);
                 self.encode_timings.bitstream_copy_seconds += copying.elapsed().as_secs_f64();
-                self.encode_timings.copied_bitstream_bytes += bytes.len() as u64;
-                if locked.outputTimeStamp != frame.pts as u64 {
-                    Err(format!(
-                        "NVENC output PTS mismatch: expected {}, got {}",
-                        frame.pts, locked.outputTimeStamp
-                    ))
-                } else {
-                    Ok((bytes, locked.outputTimeStamp))
+                if copied.is_ok() {
+                    self.encode_timings.copied_bitstream_bytes += packet.len() as u64;
                 }
-            } else {
-                Err("NVENC returned empty, invalid or oversized H.264 packet".into())
+                copied.map(|_| locked.outputTimeStamp)
             };
             let unlocking = Instant::now();
             let unlocked = check(
@@ -642,6 +682,33 @@ mod nvenc_lock_diagnostics_tests {
         assert_eq!(NVENCSTATUS::ERR_OUT_OF_MEMORY.0, 10);
         assert_eq!(NVENCSTATUS::ERR_LOCK_BUSY.0, 13);
         assert_ne!(NVENCSTATUS::ERR_OUT_OF_MEMORY, NVENCSTATUS::ERR_LOCK_BUSY);
+    }
+
+    #[test]
+    fn compressed_packet_storage_reuses_capacity_and_exact_bytes() {
+        let mut packet = Vec::new();
+        let large = vec![0x41; 8192];
+        replace_bitstream_packet(&mut packet, &large).unwrap();
+        let allocation = packet.as_ptr();
+        let capacity = packet.capacity();
+        assert_eq!(packet, large);
+        for bytes in [vec![0x77; 17], vec![0x55; 8192], vec![0x99; 1]] {
+            replace_bitstream_packet(&mut packet, &bytes).unwrap();
+            assert_eq!(packet, bytes);
+            assert_eq!(packet.as_ptr(), allocation);
+            assert_eq!(packet.capacity(), capacity);
+        }
+        let grown = vec![0x12; capacity + 1];
+        replace_bitstream_packet(&mut packet, &grown).unwrap();
+        assert_eq!(packet, grown);
+        assert!(packet.capacity() >= grown.len());
+        assert!(replace_bitstream_packet(&mut packet, &[]).is_err());
+        assert!(packet.is_empty());
+        let oversized = vec![0; MAX_BITSTREAM_BYTES + 1];
+        assert!(replace_bitstream_packet(&mut packet, &oversized).is_err());
+        assert!(packet.is_empty());
+        replace_bitstream_packet(&mut packet, &[1, 2, 3]).unwrap();
+        assert_eq!(packet, [1, 2, 3]);
     }
 
     #[test]

@@ -434,6 +434,7 @@ mod windows_export {
         encoder: &mut NativeNvencRegistrationSession,
         pending: &mut VecDeque<(usize, i64)>,
         writer: &mut StagedVideo,
+        packet: &mut Vec<u8>,
         clock: &mut FrameClock,
         timings: &mut StageTimings,
     ) -> Result<(), String> {
@@ -447,13 +448,13 @@ mod windows_export {
             return Err("Native D3D11 completion order or slot mismatch".into());
         }
         let encoding = Instant::now();
-        let (packet, actual_pts) = encoder.encode_gpu_complete_frame(&ready)?;
+        let actual_pts = encoder.encode_gpu_complete_frame_into(&ready, packet)?;
         timings.nvenc += encoding.elapsed().as_secs_f64();
         if actual_pts != expected_pts as u64 {
             return Err("NVENC picture presentation timestamp mismatch".into());
         }
         let writing = Instant::now();
-        writer.write_packet(&packet)?;
+        writer.write_packet(packet)?;
         timings.h264_write += writing.elapsed().as_secs_f64();
         clock.confirm_encoded(actual_pts)?;
         drop(ready);
@@ -556,10 +557,12 @@ mod windows_export {
         let mut video_decode_seconds = 0.0;
         let adapter = pool.adapter_name().to_string();
         let mut pending: VecDeque<(usize, i64)> = VecDeque::with_capacity(slots);
+        // One compressed packet, written before the next synchronous encode.
+        let mut packet = Vec::new();
         let mut current = frame;
         loop {
             if pending.len() == slots {
-                consume(&mut pool, &mut encoder, &mut pending, &mut writer, &mut clock, &mut timings)?;
+                consume(&mut pool, &mut encoder, &mut pending, &mut writer, &mut packet, &mut clock, &mut timings)?;
             }
             if current.width != width || current.height != height {
                 return Err("Canvas packet dimensions changed mid-export".into());
@@ -669,7 +672,7 @@ mod windows_export {
             transfer_seconds += transfer_started.elapsed().as_secs_f64();
         }
         while !pending.is_empty() {
-            consume(&mut pool, &mut encoder, &mut pending, &mut writer, &mut clock, &mut timings)?;
+            consume(&mut pool, &mut encoder, &mut pending, &mut writer, &mut packet, &mut clock, &mut timings)?;
         }
         clock.finish()?;
         resident.clear();
@@ -760,6 +763,7 @@ mod windows_export {
             "unmap_seconds": nvenc.unmap_seconds,
             "lock_busy_retries": nvenc.lock_busy_retries,
             "copied_bitstream_bytes": nvenc.copied_bitstream_bytes,
+            "reusable_packet_capacity_bytes": packet.capacity(),
             "lock_mode": encoder.bitstream_lock_mode().as_str(),
             "timing_scope": "host_wall_substages_of_nvenc_encode_lock_includes_driver_wait"
         });
