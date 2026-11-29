@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
 
 from app.dialogs.color_editor_dialog import ColorEditorDialog  # noqa: E402
@@ -79,6 +80,27 @@ class SourcePropertyExposureTests(unittest.TestCase):
         self.inspector.gradient_check.click()
         self.assertTrue(text.gradient.enabled)
         self.assertTrue(self.inspector._field_visibility["text_gradient"])
+
+    def test_mixed_presentation_restores_single_selection_without_editing_sources(self) -> None:
+        first = Source(SourceType.TEXT, "First", text="Alpha", x=40, visible=True)
+        second = Source(SourceType.TEXT, "Second", text="Beta", x=180, visible=False)
+        self.store.replace([first, second])
+        before = [source.to_dict() for source in (first, second)]
+        self.store.select_many([first.id, second.id], second.id)
+        inspector = self.inspector
+        self.assertIs(inspector.mixed_presentation.inspector, inspector)
+        bindings = inspector._multi_value_bindings()
+        self.assertEqual(bindings["text_color"], ("outline_color", inspector.text_color_button, "color"))
+        self.assertEqual(inspector.text_edit.text(), "")
+        self.assertEqual(inspector.x_spin.lineEdit().text(), "")
+        self.assertEqual(inspector.visible_check.checkState(), Qt.CheckState.PartiallyChecked)
+        inspector.text_edit.editingFinished.emit()
+        self.store.select(first.id)
+        self.assertEqual(inspector.text_edit.text(), "Alpha")
+        self.assertEqual(inspector.x_spin.value(), 40)
+        self.assertFalse(inspector.visible_check.isTristate())
+        self.assertEqual(inspector.visible_check.checkState(), Qt.CheckState.Checked)
+        self.assertEqual([source.to_dict() for source in (first, second)], before)
 
     def test_nontext_shadow_artwork_color_is_editable(self) -> None:
         image = Source(SourceType.IMAGE, "Image", shadow=Shadow(enabled=True))
