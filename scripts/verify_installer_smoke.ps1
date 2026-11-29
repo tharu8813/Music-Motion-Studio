@@ -89,11 +89,32 @@ New-Item -ItemType Directory -Path $userData -Force | Out-Null
 $userMarker = Join-Path $userData "ci-preserve-$runName.txt"
 [System.IO.File]::WriteAllText($userMarker, 'User data must survive reinstall/uninstall.')
 
+# Verify byte-for-byte preservation, not just file existence.
+$markerHashes = @{}
+foreach ($marker in @($unowned, $userMarker)) {
+    $markerHashes[$marker] = (Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash
+}
+$stalePayload = Join-Path $installDir '_internal\ci-obsolete-runtime-marker.txt'
+[System.IO.File]::WriteAllText($stalePayload, 'Obsolete managed runtime payload.')
+
+function Confirm-PreservedMarkers {
+    param([string]$Phase)
+    foreach ($marker in $markerHashes.Keys) {
+        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            throw "$Phase removed a user-owned file: $marker"
+        }
+        if ((Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash -ne $markerHashes[$marker]) {
+            throw "$Phase modified a user-owned file: $marker"
+        }
+    }
+}
+
 Invoke-Setup -Phase 'in-place-reinstall'
 Confirm-Installed -Phase 'in-place-reinstall'
 
-if (-not (Test-Path -LiteralPath $unowned) -or -not (Test-Path -LiteralPath $userMarker)) {
-    throw 'In-place reinstall removed user-owned files.'
+Confirm-PreservedMarkers -Phase 'In-place reinstall'
+if (Test-Path -LiteralPath $stalePayload) {
+    throw 'In-place reinstall retained obsolete managed runtime payload.'
 }
 
 # File-association registration is a required installer contract.
@@ -121,9 +142,7 @@ Invoke-CheckedProcess -Executable $uninstaller.FullName -Arguments $arguments -D
 if (Test-Path -LiteralPath (Join-Path $installDir 'Music Motion Studio.exe')) {
     throw 'Uninstallation left the installed application executable behind.'
 }
-if (-not (Test-Path -LiteralPath $unowned) -or -not (Test-Path -LiteralPath $userMarker)) {
-    throw 'Uninstallation removed user-owned files.'
-}
+Confirm-PreservedMarkers -Phase 'Uninstallation'
 
 # An uninstaller must not leave an Explorer association pointing at its removed
 # launcher. Windows may legitimately keep the empty .pvsproj extension key.
@@ -133,4 +152,4 @@ if ($remainingCommandKey -and [string]::Equals(
         [System.StringComparison]::OrdinalIgnoreCase)) {
     throw 'Uninstallation left a file association pointing at the removed executable.'
 }
-Write-Output 'PASS: installer clean install, same-version reinstall, frozen smoke, exact file association, association cleanup and user-data-preserving uninstall.'
+Write-Output 'PASS: installer clean install, same-version reinstall, frozen smoke, exact file association, association cleanup, stale runtime removal and byte-for-byte user-data preservation.'
