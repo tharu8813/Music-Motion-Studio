@@ -92,6 +92,29 @@ def automatic_setup_arguments(installer: Path, recovery_path: Path, parent_pid: 
     ]
 
 
+def verify_setup_file(installer: Path, expected_size: int, expected_sha256: str) -> None:
+    """Recheck the on-disk file against the original release before launch."""
+    if not 1 <= expected_size <= _MAX_SETUP_SIZE or not re.fullmatch(
+        r"[0-9a-fA-F]{64}", expected_sha256
+    ):
+        raise UpdateError("The expected Setup integrity metadata is invalid.")
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with installer.open("rb") as source:
+            if os.fstat(source.fileno()).st_size != expected_size:
+                raise UpdateError("The Setup file size changed after download.")
+            while block := source.read(1024 * 1024):
+                size += len(block)
+                if size > expected_size:
+                    raise UpdateError("The Setup file size changed after download.")
+                digest.update(block)
+    except OSError as error:
+        raise UpdateError("The downloaded Setup file could not be read.") from error
+    if size != expected_size or digest.hexdigest() != expected_sha256.lower():
+        raise UpdateError("The downloaded Setup file failed integrity revalidation.")
+
+
 def launch_setup(installer: Path, arguments: list[str]) -> bool:
     """Let Setup elevate itself, preserving its original user's unelevated token."""
     try:

@@ -133,6 +133,8 @@ from app.widgets.source_template_button import SourceTemplateButton
 from app.services.update_service import (
     automatic_setup_arguments,
     launch_setup,
+    UpdateError,
+    verify_setup_file,
 )
 from app.presets.preset_service import PresetDefinition
 from app.presets.user_preset_service import UserPresetError, UserPresetService
@@ -3221,7 +3223,7 @@ class MainWindow(QMainWindow):
     def _check_for_updates(self, manual: bool, reinstall: bool = False) -> None:
         self.update_download._check_for_updates(manual, reinstall)
 
-    def _launch_update_setup(self, installer: Path) -> None:
+    def _launch_update_setup(self, installer: Path, expected_size: int, expected_sha256: str) -> None:
         """Back up the workspace, install unattended after shutdown, and resume it."""
         korean = self.translator.is_korean
         self._pending_update_installer = installer
@@ -3236,7 +3238,9 @@ class MainWindow(QMainWindow):
                 "현재 작업이 끝나면 자동으로 업데이트합니다."
                 if korean else "The update will install automatically after the current operation finishes."
             )
-            QTimer.singleShot(500, self, lambda: self._launch_update_setup(installer))
+            QTimer.singleShot(500, self, lambda: self._launch_update_setup(
+                installer, expected_size, expected_sha256,
+            ))
             return
         self._pending_update_installer = None
         if not installer.is_file():
@@ -3263,6 +3267,17 @@ class MainWindow(QMainWindow):
             installer, snapshot.path, os.getpid(), korean=korean,
         )
         ready_path = Path(next(value.split("=", 1)[1] for value in arguments if value.startswith("/UPDATEREADY=")))
+        try:
+            verify_setup_file(installer, expected_size, expected_sha256)
+        except UpdateError as error:
+            LOGGER.warning("Setup integrity revalidation failed: %s", error)
+            QMessageBox.critical(
+                self,
+                "업데이트 무결성 검사 실패" if korean else "Update integrity check failed",
+                "다운로드한 Setup 파일의 무결성을 확인할 수 없습니다. 다시 다운로드해 주세요."
+                if korean else "The downloaded Setup failed integrity verification. Download it again.",
+            )
+            return
         started = launch_setup(installer, arguments)
         if not started:
             QMessageBox.critical(

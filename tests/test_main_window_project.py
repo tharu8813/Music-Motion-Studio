@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -519,7 +520,7 @@ class MainWindowProjectTests(MainWindowTestCase):
                          patch.object(self.window, "close") as close, \
                          patch.object(QMessageBox, "question", side_effect=AssertionError("Extra confirmation")), \
                          patch.object(QMessageBox, "warning", side_effect=AssertionError("Extra save prompt")):
-                        self.window._launch_update_setup(installer)
+                        self.window._launch_update_setup(installer, len(b"verified by download worker"), sha256(b"verified by download worker").hexdigest())
                         arguments = launch.call_args.args[1]
                         recovery_path = Path(next(value.split("=", 1)[1] for value in arguments if value.startswith("/UPDATERECOVERY=")))
                         snapshot = self.window.autosave.load_snapshot(recovery_path)
@@ -546,14 +547,14 @@ class MainWindowProjectTests(MainWindowTestCase):
                  patch.object(self.window, "_show_project_error") as error, \
                  patch("app.ui.main_window.launch_setup") as launch, \
                  patch.object(self.window, "close") as close:
-                self.window._launch_update_setup(installer)
+                self.window._launch_update_setup(installer, len(b"verified"), sha256(b"verified").hexdigest())
                 error.assert_called_once()
                 launch.assert_not_called()
                 close.assert_not_called()
             self.window.autosave = AutosaveService(Path(directory))
             with patch("app.ui.main_window.launch_setup", return_value=False), \
                  patch.object(QMessageBox, "critical") as error, patch.object(self.window, "close") as close:
-                self.window._launch_update_setup(installer)
+                self.window._launch_update_setup(installer, len(b"verified"), sha256(b"verified").hexdigest())
                 error.assert_called_once()
                 close.assert_not_called()
                 self.assertFalse(self.window._update_install_authorized)
@@ -565,11 +566,37 @@ class MainWindowProjectTests(MainWindowTestCase):
         with patch.object(self.window, "_render_worker", render), \
              patch("app.ui.main_window.QTimer.singleShot") as retry, \
              patch("app.ui.main_window.launch_setup") as launch:
-            self.window._launch_update_setup(Path("setup.exe"))
+            self.window._launch_update_setup(Path("setup.exe"), 8, sha256(b"verified").hexdigest())
             self.assertEqual(retry.call_args.args[0], 500)
             render.cancel.assert_not_called()
             launch.assert_not_called()
         self.window._pending_update_installer = None
+
+    def test_update_rechecks_original_digest_after_busy_work_and_keeps_editor_open(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            installer = root / "setup.exe"
+            installer.write_bytes(b"verified")
+            self.window.autosave = AutosaveService(root)
+            self.window.project_session.dirty = True
+            render = MagicMock()
+            render.isRunning.return_value = True
+            with patch.object(self.window, "_render_worker", render), \
+                 patch("app.ui.main_window.QTimer.singleShot") as retry, \
+                 patch("app.ui.main_window.launch_setup") as launch, \
+                 patch.object(QMessageBox, "critical") as error, \
+                 patch.object(self.window, "close") as close:
+                self.window._launch_update_setup(installer, 8, sha256(b"verified").hexdigest())
+                launch.assert_not_called()
+                installer.write_bytes(b"modified")
+                render.isRunning.return_value = False
+                retry.call_args.args[-1]()
+                error.assert_called_once()
+                launch.assert_not_called()
+                close.assert_not_called()
+                self.assertIsNone(self.window._pending_update_installer)
+                self.assertFalse(self.window._update_install_authorized)
+                self.assertIsNotNone(self.window.autosave.latest_recovery())
 
     def test_update_shutdown_preserves_the_recovery_and_skips_save_prompt(self) -> None:
         self.window.project_session.dirty = True

@@ -19,6 +19,7 @@ from app.services.update_service import (
     normalized_version,
     automatic_setup_arguments,
     launch_setup,
+    verify_setup_file,
 )
 
 
@@ -197,6 +198,25 @@ class UpdateServiceTests(unittest.TestCase):
             self.assertEqual(other.read_bytes(), b"another process")
             self.assertEqual(set(root.glob("*.download")), {other})
             self.assertFalse((root / release.asset_name).exists())
+
+    def test_prelaunch_verification_checks_disk_bytes_and_metadata(self) -> None:
+        data = b"verified setup"
+        with TemporaryDirectory() as raw:
+            installer = Path(raw) / "setup.exe"
+            installer.write_bytes(data)
+            digest = sha256(data).hexdigest()
+            verify_setup_file(installer, len(data), digest.upper())
+            for changed in (data[:-1], data + b"x", b"x" * len(data)):
+                installer.write_bytes(changed)
+                with self.assertRaises(UpdateError):
+                    verify_setup_file(installer, len(data), digest)
+            installer.write_bytes(data)
+            for size, invalid_digest in ((0, digest), (len(data), "invalid")):
+                with self.assertRaises(UpdateError):
+                    verify_setup_file(installer, size, invalid_digest)
+            installer.unlink()
+            with self.assertRaises(UpdateError):
+                verify_setup_file(installer, len(data), digest)
 
     def test_automatic_install_shows_progress_without_wizard_or_restart_and_resumes_snapshot(self) -> None:
         installer = Path("한글 경로/Playlist Canvas-setup.exe").resolve()

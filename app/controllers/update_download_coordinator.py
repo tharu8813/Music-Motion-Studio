@@ -236,9 +236,14 @@ class UpdateDownloadCoordinator(QObject):
         self.window.activity_progress.finish("update_download")
         path = self._downloaded_update_path
         self._downloaded_update_path = None
-        if self._update_download_worker:
-            self._update_download_worker.deleteLater()
+        worker = self._update_download_worker
+        release = worker.release if worker is not None else None
+        if worker is not None:
+            worker.deleteLater()
         self._update_download_worker = None
-        if path is not None:
-            QTimer.singleShot(0, lambda installer=path: self.window._launch_update_setup(installer))
+        if path is not None and release is not None:
+            self.window._pending_update_installer = path
+            QTimer.singleShot(0, self.window, lambda: self.window._launch_update_setup(
+                path, release.asset_size, release.asset_sha256,
+            ))
 
