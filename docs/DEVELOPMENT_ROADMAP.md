@@ -353,11 +353,32 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `f8adc26` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46283037333) 9/9, [Native GPU smoke](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46283037294) 1/1. Copilot quota 부족.
 - [x] [#347](https://github.com/tharu8813/Music-Motion-Studio/pull/347) CI 9/9, main `20b3a5c`: Inspector mixed-property presentation: 다중 선택 공통 속성 가시성·widget binding·mixed 표시/복원 책임을 별도 helper로 이동. 기존 SourceInspector 진입점·SelectionPropertyBinding 및 모델 변경/잠금 계약 유지. mixed→single 전환 시 모델 무변경 회귀 추가. 실제 UI 검증 필요.
   - 최종 HEAD `c76a25e` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46283883270) 9/9. Copilot quota 부족.
-- [ ] Shared track-edge timing: 일반 곡 intro/outro 제한 및 preview phase 계산을 Qt 없는 공통 animation 모듈로 분리. 기존 preview cache·export sampling·mix handover 및 가사 상태 계약 유지. 단곡/짧은 곡/경계/disabled style 회귀 추가. Windows CI 및 실제 playback/export 검증 필요.
+- [x] [#348](https://github.com/tharu8813/Music-Motion-Studio/pull/348) CI 11/11, main `6d792c1`: Shared track-edge timing: 일반 곡 intro/outro 제한 및 preview phase 계산을 Qt 없는 공통 animation 모듈로 분리. 기존 preview cache·export sampling·mix handover 및 가사 상태 계약 유지. 단곡/짧은 곡/경계/disabled style 회귀 추가. 실제 playback/export 검증 필요.
+  - 최종 HEAD `df3f916` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46284726134) 9/9, [Native GPU smoke](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46284726137) 1/1, [Preview soak](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46284726162) 1/1(CPU/mock GL). Copilot quota 부족.
+- [ ] Phase 6 boundary audit: 기존 AST 아키텍처 회귀에 preview mix/export terminal/Inspector helper의 runtime owner 역방향 import 금지, track_edges의 Qt/app runtime import 금지, MainWindow의 분리된 update/FFmpeg/manual analysis 직접 state 재도입 방지 추가. Windows CI 필요.
 - [ ] 기존 controller/service 경계를 활용해 미리보기 오디오 준비·작업자 관리·프로젝트/UI adapter·내보내기 세션을 작은 단위로 분리한다.
 - [ ] 시간축·가사 상태·animation 계산 등 순수 도메인 책임을 UI와 분리한다. 저장 스키마·공개 계약·동작을 유지한다.
 - [ ] Qt 객체/스레드 소유권, signal 연결·해제, 작업 취소 및 오류 처리의 중복을 줄인다.
 - [ ] 기존 테스트와 의존성 검사를 활용하고 각 작은 PR에서 동작 등가성을 확인한다. 대형 일괄 리라이트/불필요한 추상화를 피한다.
+
+#### Phase 6 구조 점검 (main `6d792c1`, 2026-11-30 KST)
+
+기준값은 위 Phase 6 시작 시 기록된 반올림 값이며 현재값은 해당 SHA에서 읽은 UTF-8 소스 바이트(십진 KB, 소수 첫째 자리 반올림)이다. 모듈 이동 전후의 개별 파일 크기 비교이며 전체 프로젝트 LOC 감소나 실행 성능 개선을 뜻하지 않는다.
+
+| 파일 | 기준 KB | 현재 KB |
+| --- | ---: | ---: |
+| main_window | 270.3 | 236.8 |
+| export_preview_dialog | 216.0 | 216.8 |
+| source_inspector | 140.4 | 133.3 |
+| ffmpeg_renderer | 118.0 | 118.3 |
+| export_controller | 111.0 | 108.7 |
+| source_item | 104.2 | 107.7 |
+| canvas_snapshot | 100.8 | 100.8 |
+
+- 확인 범위: 위 7개 파일과 신규 분리 모듈 9개의 소스/직접 import를 검토했다. 새 모듈의 MainWindow/ExportOrchestrator/SourceInspector 타입 참조는 TYPE_CHECKING 아래에 있다. 동적 import 또는 전체 전이 그래프의 부재를 증명한 것은 아니다.
+- 유지할 책임: MainWindow의 설치 승인/복구 및 종료 정책, 렌더 준비/실행, 미리보기 UI, 모델 변경/저장 형식. 큰 파일이 남아 있다는 이유만으로 추가 추상화를 만들지 않는다.
+- 자동 검증: #338~#348의 개별 CI 및 회귀 근거는 위에 기록했다. 새 아키텍처 회귀는 이번 PR의 CI에서 확인한다.
+- 미완료: 실제 Windows F5/설치·재설치·업데이트/복구, RTX 실기기 playback 및 FFmpeg/Rust GPU 출력·취소, UI 다중 선택 직접 검수. 전체 동작 등가성이나 모든 UI/domain 결합 제거는 선언하지 않는다. Phase 5/8 실환경 게이트는 계속 열린 상태로 유지한다.
 
 ### Phase 7 / P2: UI/UX 완성도
 
