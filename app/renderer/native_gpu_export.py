@@ -265,6 +265,14 @@ def finalize_native_gpu_mp4(
             ], cancel_event=cancel_event, timeout=30)
             if cancel_event.is_set():
                 raise RenderCancelledError("Native GPU export was cancelled.")
+            # With -v error, stderr indicates a damaged or unreadable stream
+            # even if ffprobe still managed to return metadata and exit zero.
+            if probe.returncode != 0 or probe.stderr.strip():
+                raise RenderError(
+                    "FFprobe could not verify the native GPU MP4: "
+                    + (probe.stderr.decode("utf-8", "replace").strip()[-500:]
+                       or f"exit code {probe.returncode}")
+                )
             streams = json.loads(probe.stdout)["streams"]
             if not isinstance(streams, list) or any(not isinstance(s, dict) for s in streams):
                 raise ValueError("MP4 streams must be objects")
@@ -274,16 +282,16 @@ def finalize_native_gpu_mp4(
             audio_duration = float(a["duration"])
             video_start = float(v["start_time"])
             audio_start = float(a["start_time"])
-            if (probe.returncode or v.get("codec_name") != "h264"
+            if (v.get("codec_name") != "h264"
                     or v.get("width") != settings.output_width
                     or v.get("height") != settings.output_height
                     or int(v["nb_frames"]) != expected_frames
                     or Fraction(v["avg_frame_rate"]) != settings.fps
-                    or not math.isfinite(video_duration)
+                    or not math.isfinite(video_duration) or video_duration <= 0
                     or not math.isfinite(video_start) or abs(video_start) > 1e-6
                     or abs(video_duration - expected_frames / settings.fps) > 1 / settings.fps
                     or a.get("codec_name") != "aac"
-                    or not math.isfinite(audio_duration)
+                    or not math.isfinite(audio_duration) or audio_duration <= 0
                     # Permit AAC priming, but never publish equal-duration
                     # streams whose timestamps shift the soundtrack.
                     or not math.isfinite(audio_start) or abs(audio_start) > 0.05
@@ -310,6 +318,6 @@ def finalize_native_gpu_mp4(
             return replace(result, output_path=target)
         except CancelledError as exc:
             raise RenderCancelledError("Native GPU export was cancelled.") from exc
-        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError,
+        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError, OverflowError,
                 subprocess.TimeoutExpired) as exc:
             raise RenderError(f"Cannot finalize native GPU MP4: {exc}") from exc

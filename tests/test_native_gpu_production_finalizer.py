@@ -374,6 +374,52 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"KEEP-EXISTING")
             self.assertFalse(list(root.glob(".mms-native-mux-*")))
 
+    def test_mp4_probe_error_output_rejects_even_valid_metadata(self):
+        for code, stderr, expected in (
+            (0, b"invalid NAL unit", "invalid NAL unit"),
+            (1, b"", "exit code 1"),
+        ):
+            with self.subTest(code=code, stderr=stderr), TemporaryDirectory() as temp:
+                root = Path(temp)
+                probe = fake_mp4_probe()
+                probe.returncode = code
+                probe.stderr = stderr
+                with self.assertRaisesRegex(RenderError, expected):
+                    self._call(root, mux_probe=probe)
+                self.assertFalse((root / "final.mp4").exists())
+                self.assertFalse(list(root.glob(".mms-native-mux-*")))
+
+    def test_short_mp4_requires_positive_stream_durations(self):
+        # Both zero and tiny negative values can fall inside the usual
+        # duration tolerance for a sub-frame playlist.
+        for stream_index in (0, 1):
+            for invalid in ("0", "-0.001"):
+                with self.subTest(stream=stream_index, duration=invalid), TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    probe = fake_mp4_probe()
+                    payload = json.loads(probe.stdout)
+                    payload["streams"][0].update(nb_frames="1", duration="0.033333")
+                    payload["streams"][1]["duration"] = "0.015"
+                    payload["streams"][stream_index]["duration"] = invalid
+                    probe.stdout = json.dumps(payload).encode()
+                    with self.assertRaisesRegex(RenderError, "CFR video/audio timeline"):
+                        self._call(root, duration=0.015, probe=fake_ffprobe(frames=1), mux_probe=probe)
+                    self.assertFalse((root / "final.mp4").exists())
+                    self.assertFalse(list(root.glob(".mms-native-mux-*")))
+
+    def test_native_mux_requires_exactly_one_video_and_audio_stream(self):
+        for kinds in ((0,), (1,), (0, 1, 1), (0, 0, 1)):
+            with self.subTest(kinds=kinds), TemporaryDirectory() as temp:
+                root = Path(temp)
+                probe = fake_mp4_probe()
+                payload = json.loads(probe.stdout)
+                payload["streams"] = [payload["streams"][index] for index in kinds]
+                probe.stdout = json.dumps(payload).encode()
+                with self.assertRaises(RenderError):
+                    self._call(root, mux_probe=probe)
+                self.assertFalse((root / "final.mp4").exists())
+                self.assertFalse(list(root.glob(".mms-native-mux-*")))
+
     def test_shifted_or_unknown_av_starts_are_rejected_without_publication(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
