@@ -65,6 +65,7 @@ from app.dialogs.text_editor_dialog import TextEditorDialog
 from app.dialogs.video_source_dialog import VideoSourceDialog
 from app.services.source_store import SourceStore
 from app.inspector.selection_binding import SelectionPropertyBinding, read_property
+from app.inspector.mixed_property_presentation import MixedPropertyPresentation
 from app.inspector.navigation import CATEGORY_LABELS, CATEGORY_OWNER, consolidate_pages
 from app.utils.font_loader import load_application_font
 from app.utils.i18n import Translator
@@ -153,6 +154,7 @@ class SourceInspector(QScrollArea):
         super().__init__(parent)
         self.store = store
         self.property_binding = SelectionPropertyBinding(store)
+        self.mixed_presentation = MixedPropertyPresentation(self)
         self.translator = translator
         self._tracks_provider = tracks_provider
         self._updating = False
@@ -2136,44 +2138,10 @@ class SourceInspector(QScrollArea):
             self._fill(sources[0])
 
     def _update_common_visibility(self, sources: list[Source]) -> None:
-        """Keep only property rows visible for every selected source."""
-        if not sources:
-            self._update_source_specific_fields(None)
-            return
-        visible_sets: list[set[str]] = []
-        for source in sources:
-            self._update_source_specific_fields(source)
-            visible_sets.append({
-                key for key, widget in self._field_widgets.items()
-                if self._field_visibility.get(key, False)
-            })
-        common = set.intersection(*visible_sets)
-        for key in self._field_widgets:
-            self._set_field_visible(key, key in common)
-        self._refresh_property_tabs(sources)
+        self.mixed_presentation._update_common_visibility(sources)
 
     def _fill_multi(self, sources: list[Source]) -> None:
-        """Fill from the active source, then blank every non-uniform value."""
-        active = self.store.get(self._source_id) or sources[-1]
-        self._clear_mixed_visuals()
-        self._fill(active)
-        self._update_common_visibility(sources)
-        self._mixed_fields.clear()
-        self._dirty_line_fields.clear()
-        self.text_edit.setPlaceholderText("")
-        self._updating = True
-        try:
-            for field, (path, widget, kind) in self._multi_value_bindings().items():
-                values = [self._read_path(source, path) for source in sources]
-                if any(value != values[0] for value in values[1:]):
-                    self._mixed_fields.add(field)
-                    self._set_mixed_widget(widget, kind)
-                elif isinstance(widget, QCheckBox):
-                    widget.setTristate(False)
-        finally:
-            self._updating = False
-        self._update_animation_preview_button()
-        self._apply_lyrics_mode()
+        self.mixed_presentation._fill_multi(sources)
 
     def _apply_lyrics_mode(self) -> None:
         self.refresh_lyrics_status()
@@ -2206,128 +2174,17 @@ class SourceInspector(QScrollArea):
         self._install_property_tooltips()
 
     def _clear_mixed_visuals(self) -> None:
-        """Restore normal control presentation before filling concrete values."""
-        previous = self._updating
-        self._updating = True
-        try:
-            for _field, (_path, widget, kind) in self._multi_value_bindings().items():
-                if kind == "check" and isinstance(widget, QCheckBox):
-                    widget.setTristate(False)
-                slider = self._linked_sliders.get(widget)
-                if slider is not None:
-                    slider.setEnabled(widget.isEnabled())
-            self.text_edit.setPlaceholderText("%title% · %artist% · %album%")
-        finally:
-            self._updating = previous
+        self.mixed_presentation._clear_mixed_visuals()
 
     @staticmethod
     def _read_path(source: Source, path: str) -> object:
         return read_property(source, path)
 
     def _set_mixed_widget(self, widget: QWidget, kind: str) -> None:
-        if kind == "line" and isinstance(widget, QLineEdit):
-            widget.clear()
-        elif kind == "spin" and isinstance(widget, (QSpinBox, QDoubleSpinBox)):
-            widget.lineEdit().clear()
-            slider = self._linked_sliders.get(widget)
-            if slider is not None:
-                slider.setEnabled(False)
-        elif kind == "combo" and isinstance(widget, QComboBox):
-            widget.setCurrentIndex(-1)
-            if widget.isEditable() and widget.lineEdit() is not None:
-                widget.lineEdit().clear()
-        elif kind == "check" and isinstance(widget, QCheckBox):
-            widget.setTristate(True)
-            widget.setCheckState(Qt.CheckState.PartiallyChecked)
-        elif kind == "color" and isinstance(widget, QPushButton):
-            widget.setText("")
-            widget.setStyleSheet("border: 1px dashed #7B8794;")
+        self.mixed_presentation._set_mixed_widget(widget, kind)
 
     def _multi_value_bindings(self) -> dict[str, tuple[str, QWidget, str]]:
-        """Map editable model values to the controls that present them."""
-        bindings: dict[str, tuple[str, QWidget, str]] = {}
-
-        def add(kind: str, controls: dict[str, QWidget]) -> None:
-            bindings.update({
-                path: (path, widget, kind) for path, widget in controls.items()
-            })
-
-        add("line", {
-            "name": self.name_edit, "text": self.text_edit,
-            "content_path": self.file_path_edit,
-        })
-        add("combo", {
-            "shape_kind": self.shape_kind_combo,
-            "progress_style": self.progress_style_combo,
-            "text_alignment": self.text_alignment_combo,
-            "text_overflow": self.text_overflow_combo,
-            "time_format": self.time_format_combo,
-            "image_fit_mode": self.image_fit_combo,
-            "background_mode": self.background_mode_combo,
-            "progress_mode": self.progress_mode_combo,
-            "progress_knob": self.progress_knob_combo,
-            "album_frame_style": self.album_frame_combo,
-            "waveform_style": self.waveform_style_combo,
-            "font_family": self.font_family_combo,
-            "font_weight": self.font_weight_combo,
-            "animation_in": self.animation_in_combo,
-            "animation_out": self.animation_out_combo,
-        })
-        add("spin", {
-            "x": self.x_spin, "y": self.y_spin, "width": self.width_spin,
-            "height": self.height_spin, "rotation": self.rotation_spin,
-            "scale": self.scale_spin, "opacity": self.opacity_spin,
-            "border_radius": self.radius_spin, "outline_width": self.outline_spin,
-            "font_size": self.font_size_spin, "z_index": self.z_spin,
-            "progress_value": self.progress_value_spin,
-            "background_track_transition_seconds":
-                self.background_track_transition_seconds_spin,
-            "background_ambient_blur": self.background_ambient_blur_spin,
-            "background_ambient_motion": self.background_ambient_motion_spin,
-            "background_bass_strength": self.background_bass_strength_spin,
-            "blur": self.blur_spin, "brightness": self.brightness_spin,
-            "contrast": self.contrast_spin,
-            "text_stroke_width": self.text_stroke_width_spin,
-            "animation_in_duration": self.animation_in_duration_spin,
-            "animation_out_duration": self.animation_out_duration_spin,
-            "shadow.opacity": self.shadow_opacity_spin,
-            "shadow.blur_radius": self.shadow_blur_spin,
-            "shadow.offset_x": self.shadow_x_spin,
-            "shadow.offset_y": self.shadow_y_spin,
-            "gradient.angle": self.gradient_angle_spin,
-        })
-        add("check", {
-            "background_ambient": self.background_ambient_check,
-            "background_bass_reactive": self.background_bass_reactive_check,
-            "background_track_transition": self.background_track_transition_check,
-            "animation_fit_mix": self.animation_fit_mix_check,
-            "visible": self.visible_check, "locked": self.locked_check,
-            "gradient.enabled": self.gradient_check,
-            "shadow.enabled": self.shadow_check,
-        })
-        add("color", {
-            "progress_track_color": self.progress_track_color_button,
-            "fill_color": self.fill_color_button,
-            "outline_color": self.outline_color_button,
-            "text_stroke_color": self.text_stroke_color_button,
-            "gradient.start_color": self.gradient_start_button,
-            "gradient.end_color": self.gradient_end_button,
-            "shadow.color": self.shadow_color_button,
-        })
-        bindings.update(self.visualizer.bindings())
-        bindings.update(self.lyrics.bindings())
-        bindings.update(self.level_meter.bindings())
-        bindings.update(self.track_list.bindings())
-        bindings.update(self.now_playing.bindings())
-        bindings.update(self.particle.bindings())
-        bindings.update(self.typography.bindings())
-        bindings.update(self.motion.bindings())
-        # Text sources and drawable outlines share the legacy model field, but
-        # expose it in separate, correctly named UI categories.
-        bindings["text_color"] = (
-            "outline_color", self.text_color_button, "color",
-        )
-        return bindings
+        return self.mixed_presentation._multi_value_bindings()
 
     def _fill(self, source: Source) -> None:
         self._update_source_specific_fields(source)
