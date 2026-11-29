@@ -47,6 +47,7 @@ from app.services.export_validation_service import EXPORT_FPS_OPTIONS
 from app.utils.time_format import format_clock
 from app.services.export_formats import VIDEO_FORMATS, AUDIO_FORMATS, SUBTITLE_FORMATS
 from app.services.export_file_naming import available_export_path
+from app.services.native_gpu_limits import supports_native_gpu_dimensions
 
 
 class ExportSettingsDialog(AdaptiveDialog):
@@ -222,6 +223,11 @@ class ExportSettingsDialog(AdaptiveDialog):
         render_form.addRow(self.resolution_label, self.resolution_combo)
         render_form.addRow(self.fps_label, self.fps_combo)
         render_form.addRow(self.workload_label)
+        self.native_dimensions_warning = QLabel()
+        self.native_dimensions_warning.setObjectName("warningLabel")
+        self.native_dimensions_warning.setWordWrap(True)
+        self.native_dimensions_warning.hide()
+        render_form.addRow(self.native_dimensions_warning)
         advanced_group = QGroupBox()
         advanced_grid = QGridLayout(advanced_group)
         advanced_grid.addWidget(self.codec_label, 0, 0)
@@ -528,6 +534,7 @@ class ExportSettingsDialog(AdaptiveDialog):
             fps = int(self.fps_combo.currentText())
         except ValueError:
             fps = 30
+        self._update_native_dimensions_warning(width, height)
         work = width * height * fps
         korean = self.translator.is_korean
         if work > 3840 * 2160 * 35:
@@ -556,6 +563,23 @@ class ExportSettingsDialog(AdaptiveDialog):
             if korean else
             f"Estimated workload: {level} · {width} × {height}, {fps} FPS\n{detail}"
         )
+
+    def _update_native_dimensions_warning(self, width: int, height: int) -> None:
+        """Warn before rendering; do not probe hardware or change the selection."""
+        warning = self._uses_native_encoder and not supports_native_gpu_dimensions(width, height)
+        korean = self.translator.is_korean
+        self.native_dimensions_warning.setText(
+            (
+                f"Rust GPU는 선택한 {width} × {height} 해상도를 지원하지 않습니다. "
+                "가로 64~3840, 세로 64~2160의 짝수 해상도가 필요합니다. "
+                "지원되는 해상도를 선택하거나 FFmpeg 엔진으로 변경하세요."
+            ) if korean else (
+                f"Rust GPU does not support the selected {width} × {height} resolution. "
+                "Even dimensions (width 64–3840, height 64–2160) are required. "
+                "Choose a supported resolution or switch to FFmpeg."
+            )
+        )
+        self.native_dimensions_warning.setVisible(warning)
 
     @property
     def app_settings(self) -> AppSettings:
