@@ -1549,9 +1549,9 @@ class MainWindowPreviewTests(MainWindowTestCase):
         ):
             self.window.preview_controller.show_export_preview(tracks)
         cancel.assert_called_once()
-        self.assertFalse(self.window._automix_analysis_timer.isActive())  # no restart mid-preview
+        self.assertFalse(self.window.background_automix.analysis_timer.isActive())  # no restart mid-preview
         self.window._finish_inline_preview()
-        self.assertTrue(self.window._automix_analysis_timer.isActive())  # background resumes
+        self.assertTrue(self.window.background_automix.analysis_timer.isActive())  # background resumes
 
     def _loading_popups(self) -> list:
         return [widget for widget in QApplication.topLevelWidgets()

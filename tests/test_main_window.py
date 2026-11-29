@@ -112,9 +112,9 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
         controller._report(worker, "rhythm", 0, 4)
         controller._report(worker, "structure", 0, 4)
         self.assertNotIn("automix_analysis", progress.active_keys)  # a cached pass ends before this
-        self.assertTrue(self.window._automix_activity_timer.isActive())
+        self.assertTrue(self.window.background_automix.activity_timer.isActive())
 
-        self.window._automix_activity_timer.timeout.emit()
+        self.window.background_automix.activity_timer.timeout.emit()
         controller._report(worker, "rhythm", 2, 4)
         self.assertIn("automix_analysis", progress.active_keys)
         self.assertEqual(progress.progress_bar.value(), 250)  # 2 of 8 track-stages
@@ -124,6 +124,30 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
 
         controller.running_changed.emit(False)
         self.assertNotIn("automix_analysis", progress.active_keys)
+
+    def test_background_automix_owns_timers_and_coordinates_preview_shutdown(self) -> None:
+        background = self.window.background_automix
+        analysis = self.window.automix_analysis_controller
+        self.assertIs(background.parent(), self.window)
+        self.assertIs(background.analysis, analysis)
+        for timer, interval in ((background.analysis_timer, 500), (background.activity_timer, 600)):
+            self.assertIs(timer.parent(), background)
+            self.assertTrue(timer.isSingleShot())
+            self.assertEqual(timer.interval(), interval)
+        with patch.object(analysis, "cancel") as cancel, patch.object(analysis, "shutdown") as shutdown:
+            self.window.playlist_service.playlist_changed.emit()
+            self.assertTrue(background.analysis_timer.isActive())
+            background.pause_for_preview()
+            cancel.assert_called_once_with()
+            self.assertFalse(background.analysis_timer.isActive())
+            background.resume_after_preview()
+            self.assertTrue(background.analysis_timer.isActive())
+            background.running_changed(True)
+            self.assertTrue(background.activity_timer.isActive())
+            background.shutdown()
+            shutdown.assert_called_once_with()
+            self.assertFalse(background.analysis_timer.isActive())
+            self.assertFalse(background.activity_timer.isActive())
 
     def test_menu_bar_is_grouped_and_fully_localized(self) -> None:
         original_language = self.window.translator.language
