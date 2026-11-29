@@ -13,11 +13,12 @@ from typing import TYPE_CHECKING
 # compiled extension. End-user PyInstaller executables never need Rust.
 if __name__ == "__main__" and not getattr(sys, "frozen", False):
     from scripts.rust_prerequisites import (
-        RustPrerequisiteError, require_developer_environment,
+        RustPrerequisiteError, ensure_gpu_export_worker, require_developer_environment,
     )
 
     try:
         require_developer_environment()
+        ensure_gpu_export_worker()
     except RustPrerequisiteError as error:
         raise SystemExit(f"[Music Motion Studio development] {error}") from error
     # Developer runs use the already-verified Rust export path by default.
