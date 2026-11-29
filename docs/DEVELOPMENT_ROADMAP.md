@@ -349,7 +349,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 초기 CI에서 프로젝트 없는 자동 업데이트 진입점 회귀 실패, 기존 MainWindow 진입점 복원 및 회귀 추가. 최종 HEAD `c759c97` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46278467165) 9/9. Copilot quota 부족.
 - [x] [#345](https://github.com/tharu8813/Music-Motion-Studio/pull/345) CI 10/10, main `e81b232`: FFmpeg management coordinator: catalog·설치/업데이트/재설치/삭제 UI orchestration 및 worker 소유권 분리. checksum 검증·권장 버전/사용자 동의·설정 저장 계약 유지. 중복 worker 생성 및 중첩 이벤트 처리 방지, 기존 테스트 갱신 및 catalog lifecycle 회귀 추가. 실제 설치 검증 필요.
   - 최종 HEAD `85821c1` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46282142903) 9/9 및 [Native GPU smoke](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46282142803) 1/1. Copilot quota 부족.
-- [ ] Export terminal coordinator: 완료/실패/취소 표시·독립 cleanup·작업자 해제·완료 후 재실행/종료를 분리. 기존 orchestrator 진입점과 렌더 엔진/준비 계약 유지. 지연 release의 worker identity guard 및 회귀 추가. Windows CI 및 실제 export 검증 필요.
+- [x] [#346](https://github.com/tharu8813/Music-Motion-Studio/pull/346) CI 10/10, main `dc39cca`: Export terminal coordinator: 완료/실패/취소 표시·독립 cleanup·작업자 해제·완료 후 재실행/종료를 분리. 기존 orchestrator 진입점과 렌더 엔진/준비 계약 유지. 지연 release의 worker identity guard 및 회귀 추가. 실제 export 검증 필요.
+  - 최종 HEAD `f8adc26` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46283037333) 9/9, [Native GPU smoke](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46283037294) 1/1. Copilot quota 부족.
+- [ ] Inspector mixed-property presentation: 다중 선택 공통 속성 가시성·widget binding·mixed 표시/복원 책임을 별도 helper로 이동. 기존 SourceInspector 진입점·SelectionPropertyBinding 및 모델 변경/잠금 계약 유지. mixed→single 전환 시 모델 무변경 회귀 추가. Windows CI 및 실제 UI 검증 필요.
 - [ ] 기존 controller/service 경계를 활용해 미리보기 오디오 준비·작업자 관리·프로젝트/UI adapter·내보내기 세션을 작은 단위로 분리한다.
 - [ ] 시간축·가사 상태·animation 계산 등 순수 도메인 책임을 UI와 분리한다. 저장 스키마·공개 계약·동작을 유지한다.
 - [ ] Qt 객체/스레드 소유권, signal 연결·해제, 작업 취소 및 오류 처리의 중복을 줄인다.
