@@ -397,7 +397,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `f2edbd0` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46291094873) 9/9. Copilot quota 부족.
 - [x] [#356](https://github.com/tharu8813/Music-Motion-Studio/pull/356) CI 9/9, main `948b9c4`: Lyrics keyboard focus safety: LRC 편집기 단축키와 keyPress fallback에 동일 editor ancestry 판정 적용, 숫자/콤보/텍스트 입력 보호, slider focus 방향키 유지, preview 및 timing 단계 외 Undo fallback 차단. 기존 timeline 기록/재생 단축키 유지. 회귀 추가. 실제 키보드 조작 검증 필요.
   - 최종 HEAD `3573ab5` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46292010776) 9/9. Copilot quota 부족.
-- [ ] Performance monitor localization: preview runtime 한영 전환에 overlay/설정창의 제목·항목·탭·프리셋·설명 및 상태값 갱신. 설정창 재생성 없이 샘플/속도 baseline/선택/외형 보존. 한영 왕복 회귀 추가. 외부 언어팩 전수 검증 및 실제 화면은 별도. Windows CI 필요.
+- [x] [#357](https://github.com/tharu8813/Music-Motion-Studio/pull/357) CI 10/10, main `eb3337c`: Performance monitor localization: preview runtime 한영 전환에 overlay/설정창의 제목·항목·탭·프리셋·설명 및 상태값 갱신. 설정창 재생성 없이 샘플/속도 baseline/선택/외형 보존. 한영 왕복 회귀 추가. 외부 언어팩 전수 검증 및 실제 화면은 별도. 실제 화면 검증 필요.
+  - 최종 HEAD `2ab2565` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46292866615) 9/9, [Preview soak](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46292866638) 1/1(CPU/mock GL). Copilot quota 부족.
+- [ ] Phase 7 targeted UI audit: 기존 캡처 도구에 `--phase7-only` 추가, 합성 데이터로 한영 12개 변경 상태 캡처 및 오류/누락 실패 처리. [검수 절차](STUDIO_DESIGN.md) 갱신, manifest 회귀 추가. 실제 캡처 실행 및 이미지 검수 미완료. 전체 Phase 7 수용 검수는 실제 Windows 환경에서 계속 진행.
 
 - [ ] 기존 기능과 실제 화면을 먼저 확인하여 중복 구현을 피한다.
 - [ ] 속성 검색·최근 설정·기본값 복원·다중 소스 편집, 가사 타이밍 경고·중첩 표시·원본/번역 비교·구간 반복 재생의 필요성을 검토한다.
