@@ -493,7 +493,7 @@ class MainWindowExportTests(MainWindowTestCase):
         )
         self.window._settings_dialog = dialog
         dialog.download_requested.connect(
-            lambda: self.window._start_ffmpeg_install(dialog)
+            lambda: self.window.ffmpeg_management._start_ffmpeg_install(dialog)
         )
         dialog.set_ffmpeg_catalog([FFmpegReleaseOption(
             "9.0", "n9.0-test", "latest", "Latest", "2026-08-25",
@@ -507,31 +507,50 @@ class MainWindowExportTests(MainWindowTestCase):
                 # This catches incorrect identity (`is`) comparisons.
                 return_value=QMessageBox.StandardButton.Yes.value,
             ),
-            patch("app.ui.main_window.FFmpegInstallWorker.start") as start,
+            patch("app.controllers.ffmpeg_management_coordinator.FFmpegInstallWorker.start") as start,
         ):
             QTest.mouseClick(
                 dialog.ffmpeg_download_button, Qt.MouseButton.LeftButton
             )
         self.assertTrue(dialog._ffmpeg_installing)
         self.assertFalse(dialog.ffmpeg_download_button.isEnabled())
-        self.assertIsNotNone(self.window._ffmpeg_install_dialog)
+        self.assertIsNotNone(self.window.ffmpeg_management._ffmpeg_install_dialog)
         self.assertIsInstance(
-            self.window._ffmpeg_install_dialog, FFmpegInstallProgressDialog
+            self.window.ffmpeg_management._ffmpeg_install_dialog, FFmpegInstallProgressDialog
         )
-        self.assertIs(self.window._ffmpeg_install_dialog.parent(), dialog)
-        self.assertTrue(self.window._ffmpeg_install_dialog.isVisible())
-        self.assertTrue(self.window._ffmpeg_install_dialog.isModal())
+        self.assertIs(self.window.ffmpeg_management._ffmpeg_install_dialog.parent(), dialog)
+        self.assertTrue(self.window.ffmpeg_management._ffmpeg_install_dialog.isVisible())
+        self.assertTrue(self.window.ffmpeg_management._ffmpeg_install_dialog.isModal())
         self.assertEqual(
-            self.window._ffmpeg_install_dialog.windowModality(),
+            self.window.ffmpeg_management._ffmpeg_install_dialog.windowModality(),
             Qt.WindowModality.ApplicationModal,
         )
-        self.assertIn("GitHub", self.window._ffmpeg_install_dialog.detail_label.text())
+        self.assertIn("GitHub", self.window.ffmpeg_management._ffmpeg_install_dialog.detail_label.text())
         start.assert_called_once()
-        self.window._ffmpeg_install_dialog.complete(False)
-        self.window._ffmpeg_install_dialog = None
-        self.window._ffmpeg_install_worker = None
+        self.window.ffmpeg_management._ffmpeg_install_dialog.complete(False)
+        self.window.ffmpeg_management._ffmpeg_install_dialog = None
+        self.window.ffmpeg_management._ffmpeg_install_worker = None
         self.window._settings_dialog = None
         dialog.deleteLater()
+
+    def test_ffmpeg_catalog_does_not_replace_worker_before_finished(self) -> None:
+        coordinator = self.window.ffmpeg_management
+        dialog = MagicMock()
+        worker = MagicMock()
+        worker.isRunning.return_value = False
+        self.assertIs(coordinator.parent(), self.window)
+        with patch("app.controllers.ffmpeg_management_coordinator.FFmpegCatalogWorker", return_value=worker) as factory:
+            coordinator._load_ffmpeg_catalog(dialog)
+            try:
+                coordinator._load_ffmpeg_catalog(dialog, force=True)
+                factory.assert_called_once()
+                worker.setParent.assert_called_once_with(coordinator)
+                worker.start.assert_called_once_with()
+                self.assertIs(coordinator._ffmpeg_catalog_worker, worker)
+            finally:
+                coordinator._release_ffmpeg_catalog_worker()
+        self.assertIsNone(coordinator._ffmpeg_catalog_worker)
+        worker.deleteLater.assert_called_once_with()
 
     def test_export_work_mode_setting_and_layer_limits(self) -> None:
         dialog = SettingsDialog(
@@ -714,28 +733,28 @@ class MainWindowExportTests(MainWindowTestCase):
         try:
             dialog.set_ffmpeg_catalog([recommended, unsupported])
             with (
-                patch.object(self.window, "_confirm_ffmpeg_release") as confirm,
-                patch("app.ui.main_window.FFmpegInstallWorker.start") as start,
+                patch.object(self.window.ffmpeg_management, "_confirm_ffmpeg_release") as confirm,
+                patch("app.controllers.ffmpeg_management_coordinator.FFmpegInstallWorker.start") as start,
             ):
-                self.window._start_ffmpeg_install(dialog, recommended)
+                self.window.ffmpeg_management._start_ffmpeg_install(dialog, recommended)
                 confirm.assert_not_called()
                 start.assert_called_once()
-            if self.window._ffmpeg_install_dialog:
-                self.window._ffmpeg_install_dialog.complete(False)
-            self.window._ffmpeg_install_dialog = None
-            self.window._ffmpeg_install_worker = None
+            if self.window.ffmpeg_management._ffmpeg_install_dialog:
+                self.window.ffmpeg_management._ffmpeg_install_dialog.complete(False)
+            self.window.ffmpeg_management._ffmpeg_install_dialog = None
+            self.window.ffmpeg_management._ffmpeg_install_worker = None
             dialog.set_ffmpeg_installing(False)
 
             with patch.object(
-                self.window, "_confirm_ffmpeg_release", return_value=False,
+                self.window.ffmpeg_management, "_confirm_ffmpeg_release", return_value=False,
             ) as confirm:
-                self.window._start_ffmpeg_install(dialog, unsupported)
+                self.window.ffmpeg_management._start_ffmpeg_install(dialog, unsupported)
             confirm.assert_called_once_with(dialog, unsupported, "설치")
-            self.assertIsNone(self.window._ffmpeg_install_worker)
+            self.assertIsNone(self.window.ffmpeg_management._ffmpeg_install_worker)
         finally:
             self.window._settings_dialog = None
-            self.window._ffmpeg_install_dialog = None
-            self.window._ffmpeg_install_worker = None
+            self.window.ffmpeg_management._ffmpeg_install_dialog = None
+            self.window.ffmpeg_management._ffmpeg_install_worker = None
             dialog.close()
 
     def test_ffmpeg_install_success_is_applied_and_persisted_automatically(self) -> None:
@@ -754,7 +773,7 @@ class MainWindowExportTests(MainWindowTestCase):
                 executable.touch()
                 installation = ManagedFFmpegInstallation(executable, "latest-test")
                 with patch.object(QMessageBox, "information"):
-                    self.window._ffmpeg_install_succeeded(installation)
+                    self.window.ffmpeg_management._ffmpeg_install_succeeded(installation)
                 self.assertEqual(
                     self.window.settings_service.current.ffmpeg_path,
                     str(executable),

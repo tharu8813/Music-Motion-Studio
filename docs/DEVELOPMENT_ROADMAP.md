@@ -345,7 +345,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 - [x] [#342](https://github.com/tharu8813/Music-Motion-Studio/pull/342) CI 9/9, main `ba93bc9`: Preview mix coordinator: PreviewController의 non-blocking audio preparation·worker/temp directory handoff·status activity를 별도 coordinator로 이동. 기존 progressive/final mix, gapless, playhead hot-swap 및 fallback 정책 유지. 종료/재진입 시 이전 mix의 늦은 콜백을 무효화하고 회귀 1개 추가. 실제 playback 검증 필요.
   - 최종 HEAD `4da25cf` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46275927497) 9/9. Copilot quota 부족.
 - [x] [#343](https://github.com/tharu8813/Music-Motion-Studio/pull/343) Windows 9/9 및 Rust 1/1, main `3407855`: 소스 디버깅 시작 시 누락 GPU worker 자동 release build 및 결과 확인. 실제 F5 확인 필요.
-- [ ] Update download coordinator: 업데이트 확인·릴리즈 선택·검증 다운로드·진행률 및 worker 소유권을 QObject로 이동. 설치 승인·복구 및 종료 정책 유지. finished 전달 전 중복 요청 방지와 기존 회귀 갱신 및 worker lifecycle 회귀 1개 추가. Windows CI 필요.
+- [x] [#344](https://github.com/tharu8813/Music-Motion-Studio/pull/344) CI 9/9, main `5b529f0`: Update download coordinator: 업데이트 확인·릴리즈 선택·검증 다운로드·진행률 및 worker 소유권을 QObject로 이동. 설치 승인·복구 및 종료 정책 유지. finished 전달 전 중복 요청 방지와 기존 회귀 갱신 및 worker lifecycle 회귀 1개 추가. 실제 Windows 업데이트 검증 필요.
+  - 초기 CI에서 프로젝트 없는 자동 업데이트 진입점 회귀 실패, 기존 MainWindow 진입점 복원 및 회귀 추가. 최종 HEAD `c759c97` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46278467165) 9/9. Copilot quota 부족.
+- [ ] FFmpeg management coordinator: catalog·설치/업데이트/재설치/삭제 UI orchestration 및 worker 소유권 분리. checksum 검증·권장 버전/사용자 동의·설정 저장 계약 유지. 중복 worker 생성 및 중첩 이벤트 처리 방지, 기존 테스트 갱신 및 catalog lifecycle 회귀 추가. Windows CI 및 실제 설치 검증 필요.
 - [ ] 기존 controller/service 경계를 활용해 미리보기 오디오 준비·작업자 관리·프로젝트/UI adapter·내보내기 세션을 작은 단위로 분리한다.
 - [ ] 시간축·가사 상태·animation 계산 등 순수 도메인 책임을 UI와 분리한다. 저장 스키마·공개 계약·동작을 유지한다.
 - [ ] Qt 객체/스레드 소유권, signal 연결·해제, 작업 취소 및 오류 처리의 중복을 줄인다.

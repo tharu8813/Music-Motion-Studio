@@ -16,9 +16,9 @@ FFmpeg/encoder hardware out of a run by patching FFmpegRenderer,
 RenderWorker and ExportSettingsDialog here, at
 "app.controllers.export_controller.<Name>".
 
-FFmpeg install/catalog management (_load_ffmpeg_catalog and friends) is
-left in MainWindow: it is a distinct concern (installing/selecting an
-ffmpeg.exe) from exporting a project with one already configured.
+FFmpeg install/catalog management lives in FFmpegManagementCoordinator:
+it is a distinct concern (installing/selecting an ffmpeg.exe) from exporting
+a project with one already configured.
 """
 
 from __future__ import annotations
