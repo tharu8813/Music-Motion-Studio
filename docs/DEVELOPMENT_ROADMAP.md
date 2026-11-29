@@ -355,7 +355,8 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `c76a25e` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46283883270) 9/9. Copilot quota 부족.
 - [x] [#348](https://github.com/tharu8813/Music-Motion-Studio/pull/348) CI 11/11, main `6d792c1`: Shared track-edge timing: 일반 곡 intro/outro 제한 및 preview phase 계산을 Qt 없는 공통 animation 모듈로 분리. 기존 preview cache·export sampling·mix handover 및 가사 상태 계약 유지. 단곡/짧은 곡/경계/disabled style 회귀 추가. 실제 playback/export 검증 필요.
   - 최종 HEAD `df3f916` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46284726134) 9/9, [Native GPU smoke](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46284726137) 1/1, [Preview soak](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46284726162) 1/1(CPU/mock GL). Copilot quota 부족.
-- [ ] Phase 6 boundary audit: 기존 AST 아키텍처 회귀에 preview mix/export terminal/Inspector helper의 runtime owner 역방향 import 금지, track_edges의 Qt/app runtime import 금지, MainWindow의 분리된 update/FFmpeg/manual analysis 직접 state 재도입 방지 추가. Windows CI 필요.
+- [x] [#349](https://github.com/tharu8813/Music-Motion-Studio/pull/349) CI 9/9, main `933efa9`: Phase 6 boundary audit: 기존 AST 아키텍처 회귀에 preview mix/export terminal/Inspector helper의 runtime owner 역방향 import 금지, track_edges의 Qt/app runtime import 금지, MainWindow의 분리된 update/FFmpeg/manual analysis 직접 state 재도입 방지 추가. 실환경 검증 미완료.
+  - 최종 HEAD `f6aaf25` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46285615449) 9/9. Copilot quota 부족.
 - [ ] 기존 controller/service 경계를 활용해 미리보기 오디오 준비·작업자 관리·프로젝트/UI adapter·내보내기 세션을 작은 단위로 분리한다.
 - [ ] 시간축·가사 상태·animation 계산 등 순수 도메인 책임을 UI와 분리한다. 저장 스키마·공개 계약·동작을 유지한다.
 - [ ] Qt 객체/스레드 소유권, signal 연결·해제, 작업 취소 및 오류 처리의 중복을 줄인다.
@@ -381,6 +382,8 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 - 미완료: 실제 Windows F5/설치·재설치·업데이트/복구, RTX 실기기 playback 및 FFmpeg/Rust GPU 출력·취소, UI 다중 선택 직접 검수. 전체 동작 등가성이나 모든 UI/domain 결합 제거는 선언하지 않는다. Phase 5/8 실환경 게이트는 계속 열린 상태로 유지한다.
 
 ### Phase 7 / P2: UI/UX 완성도
+
+- [ ] GPU export recovery guidance: 기존 사전 검사/FFmpeg 전환을 유지하고 누락 native EXE 안내를 소스 실행(F5 자동 빌드/Cargo 오류)과 설치본(유지 관리 무결성 검사/강제 재설치)으로 구분한다. hardware preflight 안내에 드라이버/인코더 사용/출력 설정 점검 추가. 한영 4개 환경 조합 회귀 및 기존 hardware fallback 회귀 갱신. CI 및 실제 화면 검증 필요.
 
 - [ ] 기존 기능과 실제 화면을 먼저 확인하여 중복 구현을 피한다.
 - [ ] 속성 검색·최근 설정·기본값 복원·다중 소스 편집, 가사 타이밍 경고·중첩 표시·원본/번역 비교·구간 반복 재생의 필요성을 검토한다.
