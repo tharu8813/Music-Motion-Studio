@@ -364,6 +364,61 @@ mod tests {
     }
 
     #[test]
+    fn lz4_changed_planes_recycle_allocation_across_encoding_transitions() {
+        let original = [9, 8, 7, 255].repeat(4);
+        let changed = [31, 19, 12, 255].repeat(4);
+        let final_pixels = [7, 42, 11, 255].repeat(4);
+        for parallel in [false, true] {
+            let decode = |wire: &[u8], index, previous: Option<&mut CanvasPacketFrame>| {
+                read_frame_with_refs(&mut &wire[..], index, previous, 3, parallel)
+                    .map(|frame| frame.unwrap())
+            };
+            let mut prior = decode(&packet_v3(0, false, false, &original, &original), 0, None).unwrap();
+            let allocation = prior.layers[0].pixels.as_ptr();
+            for (index, compressed, raw) in [(1, true, &changed), (2, true, &original),
+                                              (3, false, &final_pixels)] {
+                let next = decode(&packet_v3(index, compressed, false, raw, raw),
+                                  index, Some(&mut prior)).unwrap();
+                assert!(prior.layers[0].pixels.is_empty());
+                assert_eq!(next.layers[0].pixels.as_ptr(), allocation);
+                assert_eq!(next.layers[0].pixels.as_slice(), raw.as_slice());
+                assert_eq!(next.layers[0].validated_sha256, <[u8; 32]>::from(Sha256::digest(raw)));
+                prior = next;
+            }
+            let next = decode(&packet_v3(4, false, true, &[], &final_pixels), 4, Some(&mut prior)).unwrap();
+            assert_eq!(next.layers[0].pixels.as_ptr(), allocation);
+            assert_eq!(next.layers[0].pixels, final_pixels);
+        }
+    }
+
+    #[test]
+    fn recycled_lz4_buffer_rejects_short_decode_and_forged_digest() {
+        let original = [9, 8, 7, 255].repeat(4);
+        let changed = [31, 19, 12, 255].repeat(4);
+        let mut truncated = packet_v3(1, true, false, &changed, &changed);
+        truncated.pop();
+        for invalid in [
+            packet_v3(1, true, false, &original[..4], &original),
+            packet_v3(1, true, false, &changed, &original),
+            packet_v3(1, true, false, &[31, 19, 12, 128].repeat(4), &changed),
+            truncated,
+        ] {
+            let mut prior = read_frame_adaptive(
+                &mut &packet_v3(0, false, false, &original, &original)[..], 0, None,
+            ).unwrap().unwrap();
+            assert!(read_frame_adaptive(&mut &invalid[..], 1, Some(&mut prior)).is_err());
+        }
+        // Even when a partial decode leaves old bytes that would match the
+        // manifest digest, success requires the complete declared output.
+        let mut prior = read_frame_adaptive(
+            &mut &packet_v3(0, false, false, &original, &original)[..], 0, None,
+        ).unwrap().unwrap();
+        let short = packet_v3(1, true, false, &original[..4], &original);
+        let error = read_frame_adaptive(&mut &short[..], 1, Some(&mut prior)).err().unwrap();
+        assert!(error.contains("decoded length mismatch"), "{error}");
+    }
+
+    #[test]
     fn v3_fails_closed_on_truncated_corrupt_and_forged_blocks() {
         let original = [9, 8, 7, 255].repeat(4);
         let different = [9, 8, 6, 255].repeat(4);
