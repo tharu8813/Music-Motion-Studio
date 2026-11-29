@@ -36,7 +36,7 @@ class _RecentProjectRow(QWidget):
     """Thumbnail and project metadata displayed in one recent-project row."""
 
     def __init__(self, path: Path, summary: ProjectSummary, modified: str,
-                 parent: QWidget | None = None) -> None:
+                 parent: QWidget | None = None, *, status: str = "") -> None:
         super().__init__(parent)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 7, 8, 7)
@@ -63,7 +63,7 @@ class _RecentProjectRow(QWidget):
         description = ElidedLabel(summary.description or str(path.parent))
         description.setObjectName("mutedLabel")
         description.setWordWrap(False)
-        meta_parts = [part for part in (summary.author, modified) if part]
+        meta_parts = [part for part in (summary.author, modified, status) if part]
         metadata = ElidedLabel("  ·  ".join(meta_parts))
         metadata.setObjectName("mutedLabel")
         text_layout.addWidget(title)
@@ -244,19 +244,26 @@ class StartupDialog(QDialog):
                     modified = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
                 except OSError:
                     modified = ""
+                status = ""
                 try:
                     summary = ProjectService.inspect(path)
                 except ProjectError:
                     summary = ProjectSummary(
                         path.stem.removesuffix(".project"), "", "", ""
                     )
+                    status = ("프로젝트 정보 읽기 실패" if korean else "Project details unavailable")
                 item = QListWidgetItem()
                 item.setData(Qt.ItemDataRole.UserRole, str(path))
-                item.setToolTip(str(path))
+                item.setToolTip(str(path) + (
+                    "\n" + status + "\n" + (
+                        "열기를 시도하여 복구 가능 여부를 확인할 수 있습니다."
+                        if korean else "Try opening to check available recovery options."
+                    ) if status else ""
+                ))
                 item.setSizeHint(QSize(0, 88))
                 self.recent_list.addItem(item)
                 self.recent_list.setItemWidget(
-                    item, _RecentProjectRow(path, summary, modified, self.recent_list)
+                    item, _RecentProjectRow(path, summary, modified, self.recent_list, status=status)
                 )
                 if selected_path == path:
                     self.recent_list.setCurrentItem(item)
