@@ -83,3 +83,18 @@ class ProjectlessWorkspaceTests(MainWindowTestCase):
             callback = schedule.call_args.args[-1]
             callback()
             check.assert_called_once_with(manual=False)
+
+    def test_scheduled_update_check_reaches_download_coordinator_without_project(self):
+        w = self.window
+        w.set_project_open(False)
+        with (
+            patch('app.controllers.update_download_coordinator.QTimer.singleShot') as schedule,
+            patch.object(w.update_download, '_check_for_updates') as check,
+        ):
+            w.schedule_automatic_update_check()
+            delay, owner, callback = schedule.call_args.args
+            self.assertEqual(delay, 1200)
+            self.assertIs(owner, w.update_download)
+            callback()
+            check.assert_called_once_with(False, False)
+
