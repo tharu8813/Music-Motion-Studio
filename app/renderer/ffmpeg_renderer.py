@@ -15,6 +15,7 @@ import logging
 import re
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
+from contextvars import copy_context
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -2230,8 +2231,11 @@ class FFmpegRenderer:
         with ThreadPoolExecutor(
             max_workers=worker_count, thread_name_prefix="audio-normalize",
         ) as executor:
+            # Each task needs its own context: one Context cannot be entered
+            # concurrently. Preserve native staging child diagnostics across
+            # the pool boundary without sharing state between exports.
             futures = [
-                executor.submit(normalize, index, track)
+                executor.submit(copy_context().run, normalize, index, track)
                 for index, track in enumerate(tracks)
             ]
             for future in as_completed(futures):
