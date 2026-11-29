@@ -12,7 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QMessageBox
 
-from app.dialogs.recovery_selection_dialog import RecoverySelectionDialog
+from app.dialogs.recovery_selection_dialog import RecoverySelectionDialog, recovery_snapshot_description
 
 from app.services.autosave_service import RecoveryProblem
 from app.services.autosave_worker import AutosaveWorker
@@ -168,8 +168,10 @@ class AutosaveController:
         answer = QMessageBox.question(
             window,
             "자동 저장 복구" if korean else "Autosave recovery",
-            "저장되지 않은 작업을 복구할까요? 아니요를 선택해도 복구 파일은 유지됩니다." if korean
-            else "Restore your autosaved work? Choosing No keeps the recovery file.",
+            recovery_snapshot_description(snapshot, korean) + "\n\n" + (
+                "자동 저장된 작업을 복구할까요? 아니요를 선택해도 복구 파일은 유지됩니다."
+                if korean else "Restore your autosaved work? Choosing No keeps the recovery file."
+            ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         ) if confirm else QMessageBox.StandardButton.Yes

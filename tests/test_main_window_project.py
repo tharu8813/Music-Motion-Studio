@@ -434,6 +434,25 @@ class MainWindowProjectTests(MainWindowTestCase):
             finally:
                 self.window.autosave = original
 
+    def test_recovery_description_identifies_missing_original_without_touching_snapshot(self) -> None:
+        from app.dialogs.recovery_selection_dialog import recovery_snapshot_description
+
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "missing.pvsproj"
+            snapshot = AutosaveService(root).save(
+                ProjectDocument(settings=ProjectSettings(title="Recover me")), target,
+            )
+            before = snapshot.path.read_bytes()
+            for korean, expected in ((True, "원본 파일 없음"), (False, "Original file missing")):
+                with self.subTest(korean=korean):
+                    description = recovery_snapshot_description(snapshot, korean)
+                    self.assertIn("Recover me", description)
+                    self.assertIn(str(target), description)
+                    self.assertIn(expected, description)
+            self.assertEqual(snapshot.path.read_bytes(), before)
+            self.assertFalse(target.exists())
+
     def test_unreadable_recovery_is_reported_without_blocking_valid_workspace(self) -> None:
         with TemporaryDirectory(prefix="pvs-recovery-diagnostics-") as raw:
             original = self.window.autosave
@@ -466,8 +485,11 @@ class MainWindowProjectTests(MainWindowTestCase):
             try:
                 saved = self.window.autosave.save(ProjectDocument(), None)
                 before = saved.path.read_bytes()
-                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as question:
                     self.assertFalse(self.window._offer_recovery())
+                message = question.call_args.args[2]
+                self.assertIn(saved.saved_at.astimezone().strftime("%Y-%m-%d"), message)
+                self.assertIn("복구 파일은 유지" if self.window.translator.is_korean else "keeps the recovery file", message)
                 self.assertEqual(saved.path.read_bytes(), before)
             finally:
                 self.window.autosave = original
