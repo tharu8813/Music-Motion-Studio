@@ -99,6 +99,20 @@ class LocalLLMServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(TranslationError, "모델 이름을 찾을 수 없습니다"):
             self.service.download("missing-model")
 
+    def test_pull_error_does_not_expose_server_detail_or_configured_token(self):
+        secret = "private-fixture-token-123456"
+        self.service.key = secret
+        stream = ("{\"status\":\"pulling " + secret + "\"}\n"
+                  "{\"error\":\"manifest not found: Authorization Bearer " + secret
+                  + " unexpected-private-detail\"}\n").encode()
+        self.respond(lambda request: stream if request.full_url.endswith("/api/pull") else {"models": []})
+        events = []
+        with self.assertRaisesRegex(TranslationError, "Model not found") as error:
+            self.service.download("missing-model", status=events.append)
+        self.assertNotIn(secret, str(error.exception))
+        self.assertNotIn("unexpected-private-detail", str(error.exception))
+        self.assertEqual(events[0]["status"], "pulling [REDACTED]")
+
     def test_ollama_capabilities_hide_embeddings_and_cloud_aliases(self):
         def response(request):
             if request.full_url.endswith("/api/tags"):
