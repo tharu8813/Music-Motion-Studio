@@ -2439,8 +2439,8 @@ class MainWindowPreviewTests(MainWindowTestCase):
     def test_closed_mix_callbacks_cannot_revive_or_finish_a_new_preview_activity(self) -> None:
         coordinator = self.window.preview_controller.mix
         activity = self.window.activity_progress
-        old = MagicMock(last_progress=None, progress_steps=None)
-        new = MagicMock(last_progress=None, progress_steps=None)
+        old = MagicMock(last_progress=None, progress_steps=None, fallback_message=None)
+        new = MagicMock(last_progress=None, progress_steps=None, fallback_message=None)
         try:
             coordinator.track_progress(SimpleNamespace(_blended_audio_controller=old))
             old_progress = old.progress.connect.call_args.args[0]
