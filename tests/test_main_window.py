@@ -1738,21 +1738,64 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
         maximized = Qt.WindowState.WindowMaximized
         minimized = Qt.WindowState.WindowMinimized
 
-        with patch.object(self.window, "_schedule_canvas_fit") as schedule_fit:
+        with patch.object(self.window.canvas_fit_controller, "schedule") as schedule_fit:
             self.window._handle_canvas_window_state_change(normal, maximized)
             schedule_fit.assert_called_once_with(100)
 
-        self.window._canvas_fit_pending = False
-        with patch.object(self.window, "_schedule_canvas_fit") as schedule_fit:
+        self.window.canvas_fit_controller.pending = False
+        with patch.object(self.window.canvas_fit_controller, "schedule") as schedule_fit:
             self.window._handle_canvas_window_state_change(normal, minimized)
             schedule_fit.assert_not_called()
-            self.assertTrue(self.window._canvas_fit_pending)
+            self.assertTrue(self.window.canvas_fit_controller.pending)
             self.window._handle_canvas_window_state_change(minimized, normal)
             schedule_fit.assert_called_once_with(100)
 
+    def test_canvas_fit_controller_coalesces_and_defers_until_canvas_is_usable(self) -> None:
+        controller = self.window.canvas_fit_controller
+        self.assertIs(controller.parent(), self.window)
+        self.assertIs(controller.timer.parent(), controller)
+        self.assertTrue(controller.timer.isSingleShot())
+        controller.timer.stop()
+        controller.pending = False
+        with patch.object(self.window, "isMinimized", return_value=True), \
+             patch.object(self.window.canvas, "refit_artboard") as refit:
+            controller.schedule(100)
+            self.assertTrue(controller.pending)
+            self.assertFalse(controller.timer.isActive())
+            controller.apply_pending()
+            refit.assert_not_called()
+        with patch.object(self.window, "isMinimized", return_value=False), \
+             patch.object(self.window.canvas, "refit_artboard") as refit:
+            controller.schedule(100)
+            controller.schedule(230)
+            self.assertEqual(controller.timer.interval(), 230)
+            self.assertTrue(controller.timer.isActive())
+            controller.timer.stop()
+            with patch.object(self.window, "_inline_preview", object()):
+                controller.apply_pending()
+                self.assertTrue(controller.pending)
+                refit.assert_not_called()
+            controller.apply_pending()
+            controller.apply_pending()
+            refit.assert_called_once_with()
+            self.assertFalse(controller.pending)
+
+    def test_canvas_fit_controller_refit_preserves_dirty_state_and_manual_zoom(self) -> None:
+        controller = self.window.canvas_fit_controller
+        controller.timer.stop()
+        self.window.canvas.set_zoom(1.7)
+        self.window.project_session.dirty = False
+        with patch.object(self.window, "isMinimized", return_value=False):
+            controller.schedule()
+            controller.timer.stop()
+            controller.apply_pending()
+        self.assertAlmostEqual(self.window.canvas.transform().m11(), 1.7)
+        self.assertFalse(self.window.project_session.dirty)
+        self.assertFalse(controller.pending)
+
     def test_ordinary_window_state_event_does_not_reset_canvas_zoom(self) -> None:
         normal = Qt.WindowState.WindowNoState
-        with patch.object(self.window, "_schedule_canvas_fit") as schedule_fit:
+        with patch.object(self.window.canvas_fit_controller, "schedule") as schedule_fit:
             self.window._handle_canvas_window_state_change(normal, normal)
         schedule_fit.assert_not_called()
 

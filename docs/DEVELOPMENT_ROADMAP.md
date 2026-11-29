@@ -315,14 +315,15 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `fdeb80b` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46268878861) 9/9. Copilot quota 부족.
 - [x] [#336](https://github.com/tharu8813/Music-Motion-Studio/pull/336) CI 9/9, main `45f41c4`: NMT missing model preference: 반복 refresh/언어 변경/설정 저장·재오픈에서 미설치 ID 선택 의도 유지; 실제 config는 일치하는 설치 모델만 사용, 명시적 모델 선택/설치 시 변경. 최초 선택 의도 없는 setup 기본값 유지. Qt 기존 회귀 2개 강화 및 신규 1개. 실제 모델 및 Windows CI 필요.
   - 최종 HEAD `37cc4bc` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46269796513) 9/9. Copilot quota 부족.
-- [ ] Local LLM parent preference persistence: 저장 시 실제 combo ID가 없더라도 현재 pending preference 유지, 관리자 삭제/닫기에서 saved model ID 제거하지 않음. 실행 config는 실제 선택만 사용. 미저장 선택→endpoint 무효화→provider 전환/재오픈 및 삭제→재오픈/명시적 교체 Qt 회귀 2개. 실제 서버/Windows CI 필요.
+- [x] [#337](https://github.com/tharu8813/Music-Motion-Studio/pull/337) CI 9/9, main `4d61037`: Local LLM parent preference persistence: 저장 시 실제 combo ID가 없더라도 현재 pending preference 유지, 관리자 삭제/닫기에서 saved model ID 제거하지 않음. 실행 config는 실제 선택만 사용. 미저장 선택→endpoint 무효화→provider 전환/재오픈 및 삭제→재오픈/명시적 교체 Qt 회귀 2개. 실제 서버/Windows CI 필요.
   - #337 초기 HEAD `9944a1c` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46270669510) 7/9: build 및 5개 Python 그룹 성공, main-window-2의 기존 preview restore test에서 fit_artboard 0회 (230ms 예약 / 250ms 고정 대기), gate 실패. 타이머 지연 가능성에 대응해 fit mode를 명시하고 최대 5초 동안 scheduled refit 호출·sidebar transition·pending flag 완료를 기다림. refit 1회 및 실제 fit 호출, 기존 splitter/편집 상태 assertion 유지. 제품/LLM 코드 변경 없음; 새 HEAD CI로 재검증 필요.
+  - 최종 HEAD `1a08908` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46271716512) 9/9. Copilot quota 부족.
 - [ ] 기존 Windows DPAPI 저장 경계, API 인증 정보 및 크래시/로그 비밀 정보 노출 여부를 검사한다.
 
 #### Phase 5 통합 검수 체크포인트 (2026-11-29)
-- #323~#336 구현 변경 및 Windows CI 각각 9/9 확인. 모의 응답·Qt 회귀와 실제 모델 품질/실행 검증을 구분한다.
+- #323~#337 구현 변경 및 최종 HEAD Windows CI 각각 9/9 확인. 모의 응답·Qt 회귀와 실제 모델 품질/실행 검증을 구분한다.
 - [x] NMT missing preference 보완 PR CI 확인 (#336).
-- [ ] Local LLM 부모 설정의 missing preference 저장/재오픈 및 관리자 삭제 후 동작 보완 PR CI 확인.
+- [x] Local LLM 부모 설정의 missing preference 저장/재오픈 및 관리자 삭제 후 동작 보완 PR CI 확인 (#337).
 - [ ] 실제 Windows Ollama/LM Studio 설치·서버 변경·삭제·재설치 및 NMT 모델 파일/실행/언어 방향 검증. 임의 모델 선택 없는지 확인.
 - [ ] 동일 모델/동일 11개 original fixture로 baseline/candidate `scripts/benchmark_lyrics_translation.py` 실행, 모델 버전/실행 조건 및 보고서 보존, 사람 검토로 의미·슬랭·말투·중의성 비교. 구조 flag는 의미 정확도 점수가 아님.
 - [ ] 긴 입력/출력 한도/취소/네트워크 장애/부분 결과 보존 실제 환경 점검. DPAPI 권한 실패와 앱 재시작, 원격 로그아웃 확인, 알려진 secret의 진단/저장 경계 및 crash dump 정책 검토.
@@ -334,6 +335,7 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 
 기준 파일 크기(십진 KB): main_window 270.3, export_preview_dialog 216.0, source_inspector 140.4, ffmpeg_renderer 118.0, export_controller 111.0, source_item 104.2, canvas_snapshot 100.8. 크기는 우선 조사 지표이지 버그/성능 자체의 증거가 아니다.
 
+- [ ] Canvas fit controller extraction: main_window의 pending 상태·single-shot timer·window state 전환 판정·project dirty 보호 refit 책임을 QObject controller로 이동. 기존 MainWindow 진입점과 100/230/50ms 호출 지연, manual zoom, minimized/preview guard 유지. 기존 Qt 회귀의 controller 참조 업데이트, coalescing/defer/ownership 및 manual zoom/dirty 회귀 2개 추가. 실제 화면 동작·Windows CI 필요.
 - [ ] 기존 controller/service 경계를 활용해 미리보기 오디오 준비·작업자 관리·프로젝트/UI adapter·내보내기 세션을 작은 단위로 분리한다.
 - [ ] 시간축·가사 상태·animation 계산 등 순수 도메인 책임을 UI와 분리한다. 저장 스키마·공개 계약·동작을 유지한다.
 - [ ] Qt 객체/스레드 소유권, signal 연결·해제, 작업 취소 및 오류 처리의 중복을 줄인다.
