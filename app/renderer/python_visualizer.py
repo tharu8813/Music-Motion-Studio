@@ -9,6 +9,7 @@ import os
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
@@ -28,6 +29,7 @@ from app.utils.particle_painter import paint_particles
 from app.utils.visualizer_paint import draw_visualizer_content
 from app.utils.waveform_paint import paint_waveform
 from app.utils.subprocess_utils import hidden_process_kwargs
+from app.utils.native_staging_owner import record_scoped_child
 from app.renderer.canvas_pipe import CanvasPipeError, PipedCanvasStream, piped_export_supported
 from app.renderer.native_export import analyze_pcm_windows, reduce_frequency_bands
 
@@ -153,7 +155,7 @@ class PythonVisualizerRenderer:
             max_workers=worker_count, thread_name_prefix="visualizer-layer",
         ) as executor:
             futures = [
-                executor.submit(encode_layer, index, overlay)
+                executor.submit(copy_context().run, encode_layer, index, overlay)
                 for index, overlay in enumerate(overlays)
             ]
             for future in as_completed(futures):
@@ -262,6 +264,7 @@ class PythonVisualizerRenderer:
             )
         except OSError as error:
             raise PythonVisualizerError(f"Could not start FFmpeg audio decoding: {error}") from error
+        record_scoped_child(process.pid, "ffmpeg")
         raw = bytearray()
         assert process.stdout is not None
         while True:
@@ -588,6 +591,7 @@ class PythonVisualizerRenderer:
             )
         except OSError as error:
             raise PythonVisualizerError(f"Could not start Python visualizer encoding: {error}") from error
+        record_scoped_child(process.pid, "ffmpeg")
         assert process.stdin is not None
         try:
             for image in self._layer_frames(
