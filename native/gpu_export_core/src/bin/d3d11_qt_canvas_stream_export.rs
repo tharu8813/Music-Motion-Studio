@@ -114,7 +114,7 @@ mod windows_export {
     use music_motion_gpu_core::d3d11_frame_pool::NativeNv12FramePool;
     use music_motion_gpu_core::d3d11_nvenc_registration::NativeNvencRegistrationSession;
     use music_motion_gpu_core::qt_canvas_packet::{load_qt_canvas_packet, CanvasPacketFrame, VideoRequest, CANVAS_PACKET_SCHEMAS};
-    use music_motion_gpu_core::canvas_stream::{read_frame, read_frame_reuse, read_frame_adaptive, read_frame_parallel};
+    use music_motion_gpu_core::canvas_stream::{read_frame, read_frame_reuse, read_frame_adaptive, read_frame_adaptive_slice, read_frame_parallel};
     use music_motion_gpu_core::resident_layer_cache::ResidentLayerCache;
     use music_motion_gpu_core::d3d11_affine::AffineLayerRenderer;
     use music_motion_gpu_core::d3d11_video_source::{GpuVideoSource, VideoDecodeRuntime};
@@ -574,7 +574,11 @@ mod windows_export {
             // this frame's ACK. The parser returns only owned planes before ACK.
             let mut packet = unsafe { std::slice::from_raw_parts(mapping.0.Value.cast::<u8>(), length) };
             let started = Instant::now();
-            let decoded = read_binary_frame(&mut packet, index, previous, options)?;
+            let decoded = if options.binary_v3 {
+                read_frame_adaptive_slice(&mut packet, index, previous, options.parallel_packet_validation)?
+            } else {
+                read_binary_frame(&mut packet, index, previous, options)?
+            };
             timings.shared_packet_decode += started.elapsed().as_secs_f64();
             if !packet.is_empty() || decoded.is_none() {
                 return Err("Shared Canvas packet length does not match the frame".into());
