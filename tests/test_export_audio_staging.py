@@ -154,8 +154,8 @@ class ParallelAudioChildScopeTests(unittest.TestCase):
                     run_ffmpeg([sys.executable, "-c", "print('normalized')"],
                                cancel_event=kwargs["cancel_event"])
 
-                with patch.object(renderer, "_audio_worker_count", return_value=2), \\
-                     patch.object(renderer, "_run", side_effect=run):
+                with (patch.object(renderer, "_audio_worker_count", return_value=2),
+                      patch.object(renderer, "_run", side_effect=run)):
                     if job_id is None:
                         return renderer._normalize_audio(tracks, directory, RenderSettings(),
                                                          None, threading.Event())
