@@ -123,6 +123,48 @@ class LocalModelTests(unittest.TestCase):
         with self.assertRaises(TranslationError):
             self.models.get(model.id)
 
+    def test_empty_required_files_are_not_discovered_as_installed_models(self):
+        for name in ("model/model.bin", "sentencepiece.model", "model/shared_vocabulary.txt"):
+            with self.subTest(name=name):
+                self.archive.write_bytes(package_bytes(top=name.replace("/", "_") + "/"))
+                model = self.models.install(self.archive)
+                (model.directory / name).write_bytes(b"")
+                self.assertNotIn(model.id, [entry.id for entry in self.models.installed()])
+                with self.assertRaises(TranslationError):
+                    self.models.get(model.id)
+
+    def test_reimport_recovers_incomplete_install_without_overwriting_original(self):
+        original = self.models.install(self.archive)
+        weights = original.directory / "model/model.bin"
+        weights.write_bytes(b"")
+        self.assertEqual(self.models.installed(), [])
+        recovered = self.models.install(self.archive)
+        self.assertNotEqual(recovered.id, original.id)
+        self.assertEqual(recovered.id, original.id + "-recovered")
+        self.assertEqual((recovered.source, recovered.target), ("en", "ko"))
+        self.assertEqual((recovered.directory / "model/model.bin").read_bytes(), b"test weights")
+        self.assertEqual(weights.read_bytes(), b"")
+        self.assertEqual(self.models.installed(), [recovered])
+        self.assertEqual(self.models.install(self.archive), recovered)
+        # A damaged recovery slot is never overwritten or multiplied.
+        (recovered.directory / "sentencepiece.model").unlink()
+        with self.assertRaisesRegex(TranslationError, "existing files preserved"):
+            self.models.install(self.archive)
+        self.assertEqual(weights.read_bytes(), b"")
+        self.assertFalse((recovered.directory / "sentencepiece.model").exists())
+        self.assertEqual(len([p for p in self.models.root.iterdir() if not p.name.startswith(".")]), 2)
+
+    def test_empty_archive_model_is_rejected_before_publication(self):
+        buffer = BytesIO()
+        with ZipFile(BytesIO(package_bytes())) as source, ZipFile(buffer, "w") as destination:
+            for entry in source.infolist():
+                destination.writestr(entry, b"" if entry.filename.endswith("/model.bin") else source.read(entry))
+        self.archive.write_bytes(buffer.getvalue())
+        with self.assertRaises(TranslationError):
+            self.models.install(self.archive)
+        self.assertEqual(self.models.installed(), [])
+        self.assertFalse([p for p in self.models.root.iterdir() if not p.name.startswith(".")])
+
     def test_cpu_engine_preserves_blank_lines_and_reuses_loaded_model(self):
         model = self.models.install(self.archive)
         result = Mock(hypotheses=[["translated"]])

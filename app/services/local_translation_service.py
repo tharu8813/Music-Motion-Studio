@@ -83,8 +83,20 @@ class LocalTranslationModels:
         self.root = Path(root) if root is not None else Path(os.environ.get("LOCALAPPDATA", Path.home())) / "PlaylistCanvas" / "translation-models"
 
     @staticmethod
+    def _regular_path(path, *, directory=False):
+        info = path.lstat()
+        if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
+            raise ValueError("Unexpected model file or directory type")
+        if not directory and info.st_size <= 0:
+            raise ValueError("Empty model file")
+        return info
+
+    @staticmethod
     def _read(directory):
-        if (directory / "metadata.json").stat().st_size > 64 * 1024:
+        LocalTranslationModels._regular_path(directory, directory=True)
+        LocalTranslationModels._regular_path(directory / "model", directory=True)
+        if LocalTranslationModels._regular_path(directory / "metadata.json").st_size > 64 * 1024:
             raise ValueError("Model metadata is too large")
         data = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -95,10 +107,15 @@ class LocalTranslationModels:
         if data.get("type", "translate") != "translate":
             raise ValueError("Not a translation package")
         for name in ("model/model.bin", "sentencepiece.model"):
-            if not (directory / name).is_file():
-                raise ValueError("Requires CTranslate2 and SentencePiece model files")
-        if not any((directory / "model" / name).is_file() for name in
-                ("shared_vocabulary.txt", "shared_vocabulary.json", "source_vocabulary.txt", "source_vocabulary.json")):
+            LocalTranslationModels._regular_path(directory / name)
+        vocabulary = False
+        for name in ("shared_vocabulary.txt", "shared_vocabulary.json", "source_vocabulary.txt", "source_vocabulary.json"):
+            try:
+                LocalTranslationModels._regular_path(directory / "model" / name)
+            except FileNotFoundError:
+                continue
+            vocabulary = True
+        if not vocabulary:
             raise ValueError("Missing model vocabulary")
         prefix = data.get("target_prefix", "")
         if not isinstance(prefix, str) or len(prefix) > 128:
@@ -206,18 +223,34 @@ class LocalTranslationModels:
                     target = self.root / f"{model.source}-{model.target}-{digest}"
                     check_cancel(cancel)
                     with _publication_lock(target, cancel):
-                        if not target.exists():
-                            ready = model.directory
-                            if ready == stage:
-                                ready = stage / ".ready"
-                                ready.mkdir()
-                                for child in tuple(stage.iterdir()):
-                                    if child != ready:
-                                        _retry_install_io(lambda source=child: source.rename(ready / source.name), cancel)
-                            if not ready.resolve().is_relative_to(self.root.resolve()) or not target.resolve().is_relative_to(self.root.resolve()):
-                                raise ValueError("Model path leaves managed directory")
-                            _retry_install_io(lambda: ready.rename(target), cancel)
-                    return self._read(target)
+                        # A structurally invalid existing installation cannot
+                        # make a validated reimport fail forever. Preserve it
+                        # unchanged and publish to one bounded recovery slot.
+                        # Both slots share the original package's lock.
+                        for candidate in (target, target.with_name(target.name + "-recovered")):
+                            check_cancel(cancel)
+                            if not os.path.lexists(candidate):
+                                target = candidate
+                                break
+                            try:
+                                existing = self._read(candidate)
+                            except (FileNotFoundError, NotADirectoryError, ValueError, TypeError):
+                                continue
+                            if (existing.source, existing.target, existing.prefix) == (model.source, model.target, model.prefix):
+                                return existing
+                        else:
+                            raise TranslationError("기존 모델과 복구본에 문제가 있습니다. 기존 파일을 보존했습니다. 모델 폴더를 확인하세요. / Installed model and recovery slot are invalid; existing files preserved. Check the model folder.")
+                        ready = model.directory
+                        if ready == stage:
+                            ready = stage / ".ready"
+                            ready.mkdir()
+                            for child in tuple(stage.iterdir()):
+                                if child != ready:
+                                    _retry_install_io(lambda source=child: source.rename(ready / source.name), cancel)
+                        if not ready.resolve().is_relative_to(self.root.resolve()) or not target.resolve().is_relative_to(self.root.resolve()):
+                            raise ValueError("Model path leaves managed directory")
+                        _retry_install_io(lambda: ready.rename(target), cancel)
+                        return self._read(target)
                 finally:
                     self._cleanup_stage(stage)
         except TranslationError:
