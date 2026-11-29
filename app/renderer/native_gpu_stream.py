@@ -141,6 +141,27 @@ def _frame_acknowledgement(
         return
 
 
+def _publish_enriched_report(report: Path, result: dict) -> None:
+    """Replace the worker report only after the complete enriched JSON is durable.
+
+    The production caller owns the report directory. This is atomic publication,
+    not a compare-and-swap against unrelated writers to the same destination.
+    """
+    try:
+        # A unique private staging directory on the same filesystem avoids
+        # collisions with the Rust worker's fixed .json.part name.
+        with tempfile.TemporaryDirectory(prefix=".mms-report-", dir=report.parent) as staging:
+            temporary = Path(staging) / "report.json"
+            with temporary.open("x", encoding="utf-8", newline="\n") as writer:
+                json.dump(result, writer, ensure_ascii=False, indent=2)
+                writer.write("\n")
+                writer.flush()
+                os.fsync(writer.fileno())
+            os.replace(temporary, report)
+    except (OSError, ValueError, TypeError) as exc:
+        raise RenderError("Cannot publish enriched native GPU report.") from exc
+
+
 def stream_native_canvas_h264(
     frames: Iterable[NativeCanvasFrame | DeferredNativeCanvasFrame], *,
     executable: Path, video_path: Path, report_path: Path,
@@ -567,7 +588,7 @@ def stream_native_canvas_h264(
                 frame_pipeline_enabled=overlap_enabled,
                 max_outstanding_frame_packets=2 if overlap_enabled else 1,
             )
-            report.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            _publish_enriched_report(report, result)
             logging.getLogger(__name__).info("Native frame transport: %d bytes in %.3fs (including ACK)",
                                              transport_bytes, transport_seconds)
             completed = True
