@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from importlib import metadata
 from types import SimpleNamespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import subprocess
 import sys
 import runpy
@@ -76,6 +78,70 @@ class RustPrerequisiteTests(unittest.TestCase):
         ), patch.object(sys, "frozen", False, create=True):
             with self.assertRaisesRegex(SystemExit, "rustc missing"):
                 runpy.run_path(str(req.PROJECT_ROOT / "main.py"), run_name="__main__")
+
+    def test_gpu_worker_is_not_required_on_non_windows(self):
+        with patch.object(req.sys, "platform", "linux"), patch.object(req.subprocess, "run") as run:
+            req.ensure_gpu_export_worker()
+            run.assert_not_called()
+
+    def test_existing_gpu_worker_skips_cargo(self):
+        with TemporaryDirectory() as directory:
+            executable = Path(directory) / "worker.exe"
+            executable.touch()
+            with (
+                patch.object(req.sys, "platform", "win32"),
+                patch.object(req, "GPU_EXPORT_EXECUTABLE", executable),
+                patch.object(req.subprocess, "run") as run,
+            ):
+                req.ensure_gpu_export_worker()
+                run.assert_not_called()
+
+    def test_missing_gpu_worker_is_built_in_expected_target_directory(self):
+        with TemporaryDirectory() as directory:
+            executable = Path(directory) / "worker.exe"
+            def build(*args, **kwargs):
+                executable.touch()
+            with (
+                patch.object(req.sys, "platform", "win32"),
+                patch.object(req, "GPU_EXPORT_EXECUTABLE", executable),
+                patch.object(req.subprocess, "run", side_effect=build) as run,
+            ):
+                req.ensure_gpu_export_worker()
+                run.assert_called_once_with([
+                    "cargo", "build", "--release", "--locked",
+                    "--manifest-path", str(req.GPU_EXPORT_MANIFEST),
+                    "--target-dir", str(req.GPU_EXPORT_TARGET), "--bin", req.GPU_EXPORT_BIN,
+                ], cwd=req.PROJECT_ROOT, check=True)
+
+    def test_gpu_worker_build_failure_or_missing_output_is_reported(self):
+        with TemporaryDirectory() as directory:
+            executable = Path(directory) / "worker.exe"
+            with (
+                patch.object(req.sys, "platform", "win32"),
+                patch.object(req, "GPU_EXPORT_EXECUTABLE", executable),
+                patch.object(req.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "cargo")),
+            ):
+                with self.assertRaisesRegex(req.RustPrerequisiteError, "build failed"):
+                    req.ensure_gpu_export_worker()
+            with (
+                patch.object(req.sys, "platform", "win32"),
+                patch.object(req, "GPU_EXPORT_EXECUTABLE", executable),
+                patch.object(req.subprocess, "run"),
+            ):
+                with self.assertRaisesRegex(req.RustPrerequisiteError, "missing or invalid"):
+                    req.ensure_gpu_export_worker()
+
+    def test_main_script_checks_gpu_worker_before_loading_qt(self):
+        with (
+            patch.object(req, "require_developer_environment") as prerequisites,
+            patch.object(req, "ensure_gpu_export_worker",
+                         side_effect=req.RustPrerequisiteError("GPU worker build failed")) as worker,
+            patch.object(sys, "frozen", False, create=True),
+        ):
+            with self.assertRaisesRegex(SystemExit, "GPU worker build failed"):
+                runpy.run_path(str(req.PROJECT_ROOT / "main.py"), run_name="__main__")
+            prerequisites.assert_called_once_with()
+            worker.assert_called_once_with()
 
     def test_test_runner_returns_error_when_rust_is_absent(self):
         from scripts import run_tests

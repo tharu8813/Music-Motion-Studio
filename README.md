@@ -79,6 +79,8 @@ Rust 모듈 초기 설치는 `scripts/setup_rust_native.py`를 **한 번 실행�
 
 다른 Python 버전으로 만든 `.venv`는 이름을 바꿔 보관한 뒤 다시 만드세요. VS Code에서는 **Python: Select Interpreter**로 `.venv\Scripts\python.exe`를 선택합니다. Python 3.15는 ONNX Runtime Windows 패키지 지원을 기다리는 중입니다. 빌드와 테스트 방법은 [패키징 가이드](PACKAGING.md)를 확인하세요.
 
+Windows에서 VS Code F5 또는 `python main.py`로 소스를 실행하면 GUI가 열리기 전에 Rust GPU 내보내기 실행 파일(`native/gpu_export_core/target/release/d3d11_qt_canvas_stream_export.exe`)도 확인합니다. 파일이 없으면 Cargo release 빌드를 자동 실행하며, 이미 있으면 빌드를 건너뜁니다. 빌드에 실패하면 디버그 터미널에서 원인을 확인할 수 있습니다. 기존 실행 파일이 오래되었을 때는 `cargo build --release --locked --manifest-path native/gpu_export_core/Cargo.toml --target-dir native/gpu_export_core/target --bin d3d11_qt_canvas_stream_export`로 갱신하세요. 설치 버전에는 이 개발용 검사가 적용되지 않습니다.
+
 ## 지원하는 파일
 
 | 용도 | 형식 |
