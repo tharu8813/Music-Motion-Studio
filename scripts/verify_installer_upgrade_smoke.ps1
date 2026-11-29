@@ -76,10 +76,14 @@ $markers = @(
     (Join-Path $env:LOCALAPPDATA 'PlaylistCanvas\ci-preserve-upgrade.txt'),
     (Join-Path $env:LOCALAPPDATA 'Music Motion Studio\ci-preserve-upgrade.txt')
 )
+$markerHashes = @{}
 foreach ($marker in $markers) {
     New-Item -ItemType Directory -Path (Split-Path $marker -Parent) -Force | Out-Null
     [System.IO.File]::WriteAllText($marker, "Retain on upgrade/removal: $runName")
+    $markerHashes[$marker] = (Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash
 }
+$stalePayload = Join-Path $installDir '_internal\ci-obsolete-runtime-marker.txt'
+[System.IO.File]::WriteAllText($stalePayload, 'Obsolete managed runtime payload.')
 
 Invoke-Install -Setup $currentSetup -Phase 'published-to-current-upgrade'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
@@ -97,6 +101,16 @@ foreach ($marker in $markers) {
     if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
         throw "Upgrade deleted a user-owned marker: $marker"
     }
+    if ((Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash -ne $markerHashes[$marker]) {
+        throw "Upgrade modified a user-owned marker: $marker"
+    }
+}
+if (Test-Path -LiteralPath $stalePayload) {
+    throw 'Upgrade retained obsolete managed runtime payload.'
+}
+$association = Get-Item -LiteralPath 'Registry::HKEY_CLASSES_ROOT\.pvsproj' -ErrorAction Stop
+if ($association.GetValue('') -ne 'PlaylistCanvas.Project') {
+    throw 'Upgrade did not retain the stable .pvsproj ProgID.'
 }
 $openCommand = (Get-Item -LiteralPath 'Registry::HKEY_CLASSES_ROOT\PlaylistCanvas.Project\shell\open\command' -ErrorAction Stop).GetValue('')
 $expectedOpenCommand = '"' + $exe + '" "%1"'
@@ -120,5 +134,14 @@ foreach ($marker in $markers) {
     if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
         throw "Uninstall deleted a user-owned marker: $marker"
     }
+    if ((Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash -ne $markerHashes[$marker]) {
+        throw "Uninstall modified a user-owned marker: $marker"
+    }
 }
-Write-Output "PASS: pinned $ExpectedPreviousVersion -> $ExpectedCurrentVersion real Inno Setup upgrade, custom directory, app integrity, smoke, association, user-file preservation and uninstall."
+$remainingCommandKey = Get-Item -LiteralPath 'Registry::HKEY_CLASSES_ROOT\PlaylistCanvas.Project\shell\open\command' -ErrorAction SilentlyContinue
+if ($remainingCommandKey -and [string]::Equals(
+        [string]$remainingCommandKey.GetValue(''), $expectedOpenCommand,
+        [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Upgraded uninstall left a file association pointing at the removed executable.'
+}
+Write-Output "PASS: pinned $ExpectedPreviousVersion -> $ExpectedCurrentVersion real Inno Setup upgrade, custom directory, app integrity, smoke, association cleanup, stale runtime removal, byte-for-byte user-file preservation and uninstall."

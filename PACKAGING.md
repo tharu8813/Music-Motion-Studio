@@ -99,6 +99,8 @@ output-setup\Music Motion Studio-1.4.1.1-setup.exe
 
 ## 4. 배포 전 확인
 
+`Windows installer acceptance` CI는 실제 Inno Setup의 새 설치·동일 버전 재설치 및 SHA-256 고정된 1.4.0.1에서의 업그레이드를 일회용 Windows 러너에서 검사합니다. 사용자 소유 테스트 파일은 SHA-256으로 내용 보존을 검사하고, `_internal`에 넣은 구형 런타임 표식 제거 및 `.pvsproj` 연결·제거 후 정리를 확인합니다. 이 스크립트는 일반 사용자 PC에서 실행하지 않습니다. CI 성공은 실제 Windows 11 사용자 환경의 설치·복구 검수를 대체하지 않습니다.
+
 새 Windows 사용자 계정 또는 가상 머신에서 다음을 확인합니다.
 
 1. `Music Motion Studio-1.4.1.1-setup.exe`로 설치와 제거가 정상 동작하는지 확인합니다.

@@ -399,7 +399,8 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `3573ab5` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46292010776) 9/9. Copilot quota 부족.
 - [x] [#357](https://github.com/tharu8813/Music-Motion-Studio/pull/357) CI 10/10, main `eb3337c`: Performance monitor localization: preview runtime 한영 전환에 overlay/설정창의 제목·항목·탭·프리셋·설명 및 상태값 갱신. 설정창 재생성 없이 샘플/속도 baseline/선택/외형 보존. 한영 왕복 회귀 추가. 외부 언어팩 전수 검증 및 실제 화면은 별도. 실제 화면 검증 필요.
   - 최종 HEAD `2ab2565` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46292866615) 9/9, [Preview soak](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46292866638) 1/1(CPU/mock GL). Copilot quota 부족.
-- [ ] Phase 7 targeted UI audit: 기존 캡처 도구에 `--phase7-only` 추가, 합성 데이터로 한영 12개 변경 상태 캡처 및 오류/누락 실패 처리. [검수 절차](STUDIO_DESIGN.md) 갱신, manifest 회귀 추가. 실제 캡처 실행 및 이미지 검수 미완료. 전체 Phase 7 수용 검수는 실제 Windows 환경에서 계속 진행.
+- [x] [#358](https://github.com/tharu8813/Music-Motion-Studio/pull/358) CI 9/9, main `08c14f2`: Phase 7 targeted UI audit: 기존 캡처 도구에 `--phase7-only` 추가, 합성 데이터로 한영 12개 변경 상태 캡처 및 오류/누락 실패 처리. [검수 절차](STUDIO_DESIGN.md) 갱신, manifest 회귀 추가. 실제 캡처 실행 및 이미지 검수 미완료. 전체 Phase 7 수용 검수는 실제 Windows 환경에서 계속 진행.
+  - 최종 HEAD `0c19fdf` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46293817538) 9/9. Copilot quota 부족.
 
 - [ ] 기존 기능과 실제 화면을 먼저 확인하여 중복 구현을 피한다.
 - [ ] 속성 검색·최근 설정·기본값 복원·다중 소스 편집, 가사 타이밍 경고·중첩 표시·원본/번역 비교·구간 반복 재생의 필요성을 검토한다.
@@ -409,6 +410,8 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 완료 조건: 사용 흐름별 실제 화면 검증과 기존 프로젝트/프리셋 호환성 유지. UI 구조 및 애니메이션 변경은 렌더링 시간축과 독립한다.
 
 ### Phase 8 / 배포 게이트 (P0, 모든 단계에 적용)
+
+- [ ] Installer payload/preservation acceptance: 기존 real Inno clean/reinstall 및 SHA-256 pinned 1.4.0.1 upgrade 검사 강화. user marker SHA-256으로 재설치/업그레이드/제거 후 내용 보존, `_internal` stale marker 제거, upgrade ProgID 및 제거 후 open command cleanup 검증. installer 본체/공개 버전 pin 변경 없음. 정적 계약과 실제 installer CI 필요. 소비자 Windows 11 및 실제 사용자 프로젝트 검수 별도.
 
 - [ ] 필수 Windows 빌드/격리 Python/관련 native·Rust·실제 미디어 CI가 최신 HEAD에서 성공. 관련 리뷰와 충돌 검토 완료.
 - [ ] 실제 Windows 11 일반 사용자 환경에서 개발 도구 없이 새 설치/이전 공개 버전 업그레이드/제거, .pvsproj 파일 연결, 설정·프리셋·복구 보존을 확인한다.
