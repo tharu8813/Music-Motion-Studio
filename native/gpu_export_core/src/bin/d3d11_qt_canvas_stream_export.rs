@@ -831,6 +831,84 @@ mod windows_export {
     }
 
     #[cfg(test)]
+    mod staged_video_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Folder(PathBuf);
+        impl Folder {
+            fn new() -> Self {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+                let path = std::env::temp_dir().join(format!(
+                    "mms-staging-{}-{nonce}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::create_dir(&path).unwrap();
+                Self(path)
+            }
+        }
+        impl Drop for Folder {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+
+        #[test]
+        fn publishes_exact_packets_and_does_not_delete_next_staging_file() {
+            let root = Folder::new();
+            let target = root.0.join("동영상.h264");
+            let mut writer = StagedVideo::open(&target).unwrap();
+            let partial = writer.partial.clone();
+            writer.write_packet(&[1, 2, 3]).unwrap();
+            writer.write_packet(&[4, 5]).unwrap();
+            assert_eq!(writer.bytes_written, 5);
+            assert!(!target.exists());
+            let digest = writer.publish().unwrap();
+            assert_eq!(digest, format!("{:x}", Sha256::digest([1, 2, 3, 4, 5])));
+            assert_eq!(fs::read(&target).unwrap(), vec![1, 2, 3, 4, 5]);
+            assert!(!partial.exists());
+            assert!(writer.publish().is_err());
+            assert!(writer.write_packet(&[6]).is_err());
+            assert_eq!(writer.bytes_written, 5);
+            fs::write(&partial, b"next owner").unwrap();
+            drop(writer);
+            assert_eq!(fs::read(&partial).unwrap(), b"next owner");
+        }
+
+        #[test]
+        fn target_collision_never_overwrites_and_owned_partial_is_cleaned() {
+            let root = Folder::new();
+            let target = root.0.join("out.h264");
+            let mut writer = StagedVideo::open(&target).unwrap();
+            let partial = writer.partial.clone();
+            writer.write_packet(b"new output").unwrap();
+            fs::write(&target, b"existing output").unwrap();
+            assert!(writer.publish().is_err());
+            drop(writer);
+            assert!(!partial.exists());
+            assert_eq!(fs::read(&target).unwrap(), b"existing output");
+        }
+
+        #[test]
+        fn abort_cleans_owned_partial_but_open_collision_preserves_other_file() {
+            let root = Folder::new();
+            let target = root.0.join("abort.h264");
+            let mut writer = StagedVideo::open(&target).unwrap();
+            let partial = writer.partial.clone();
+            assert!(writer.write_packet(&[]).is_err());
+            assert_eq!(writer.bytes_written, 0);
+            writer.write_packet(b"buffered").unwrap();
+            assert!(StagedVideo::open(&target).is_err());
+            assert!(partial.exists());
+            drop(writer);
+            assert!(!target.exists());
+            assert!(!partial.exists());
+            fs::write(&partial, b"other process").unwrap();
+            assert!(StagedVideo::open(&target).is_err());
+            assert_eq!(fs::read(&partial).unwrap(), b"other process");
+        }
+    }
+
+    #[cfg(test)]
     mod reference_lifetime_tests {
         use super::{needs_previous_packet, parse_options, read_shared_length, Command, SHARED_PACKET_CAPACITY};
 
