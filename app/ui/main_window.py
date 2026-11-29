@@ -52,6 +52,7 @@ from app.automix.settings import automix_settings_for
 from app.automix.structure.models import TrackStructureAnalysis
 from app.controllers.automix_analysis_controller import AutoMixAnalysisController
 from app.controllers.autosave_controller import AutosaveController
+from app.controllers.canvas_fit_controller import CanvasFitController
 from app.controllers.export_controller import ExportOrchestrator
 from app.controllers.history_controller import HistoryController
 from app.controllers.preview_controller import PreviewController
@@ -356,10 +357,7 @@ class MainWindow(QMainWindow):
         self._export_preparation_cancel: threading.Event | None = None
         self._close_after_export_cancel = False
         self._export_restore_pending = False
-        self._canvas_fit_pending = False
-        self._canvas_fit_timer = QTimer(self)
-        self._canvas_fit_timer.setSingleShot(True)
-        self._canvas_fit_timer.timeout.connect(self._apply_scheduled_canvas_fit)
+        self.canvas_fit_controller = CanvasFitController(self)
         self._notification_tray: QSystemTrayIcon | None = None
         self._export_notified_steps: set[str] = set()
         self._active_export_output_path: Path | None = None
@@ -3297,39 +3295,10 @@ class MainWindow(QMainWindow):
     def _handle_canvas_window_state_change(
         self, old_state: Qt.WindowState, new_state: Qt.WindowState,
     ) -> None:
-        """Fit after maximize/restore without resetting zoom on ordinary resizes."""
-        was_minimized = bool(old_state & Qt.WindowState.WindowMinimized)
-        is_minimized = bool(new_state & Qt.WindowState.WindowMinimized)
-        maximize_changed = bool(
-            old_state & Qt.WindowState.WindowMaximized
-        ) != bool(new_state & Qt.WindowState.WindowMaximized)
-        fullscreen_changed = bool(
-            old_state & Qt.WindowState.WindowFullScreen
-        ) != bool(new_state & Qt.WindowState.WindowFullScreen)
-        if is_minimized:
-            self._canvas_fit_pending = True
-            self._canvas_fit_timer.stop()
-            return
-        if was_minimized or maximize_changed or fullscreen_changed:
-            self._schedule_canvas_fit(100)
+        self.canvas_fit_controller.window_state_changed(old_state, new_state)
 
     def _schedule_canvas_fit(self, delay_ms: int = 0) -> None:
-        """Coalesce layout-driven fit requests until the Canvas is usable."""
-        self._canvas_fit_pending = True
-        if self.isMinimized():
-            self._canvas_fit_timer.stop()
-            return
-        self._canvas_fit_timer.start(max(0, int(delay_ms)))
-
-    def _apply_scheduled_canvas_fit(self) -> None:
-        """Apply one pending fit without making the project look edited."""
-        if not self._canvas_fit_pending:
-            return
-        if self.isMinimized() or self._inline_preview is not None:
-            return
-        self._canvas_fit_pending = False
-        with self.project_session.suspend_changes():
-            self.canvas.refit_artboard()
+        self.canvas_fit_controller.schedule(delay_ms)
 
     def _bottom_workspace_tab_changed(self, index: int) -> None:
         self.preview_controller.bottom_workspace_tab_changed(index)

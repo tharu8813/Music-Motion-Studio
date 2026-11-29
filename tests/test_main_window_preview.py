@@ -308,14 +308,14 @@ class MainWindowPreviewTests(MainWindowTestCase):
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
                     if (refit_artboard.called and not self.window._sidebar_transition
-                            and not self.window._canvas_fit_pending):
+                            and not self.window.canvas_fit_controller.pending):
                         break
                     QTest.qWait(25)
                 refit_artboard.assert_called_once_with()
                 fit_artboard.assert_called()
                 self.assertFalse(self.window._sidebar_transition)
-                self.assertFalse(self.window._canvas_fit_pending)
-                self.assertFalse(self.window._canvas_fit_timer.isActive())
+                self.assertFalse(self.window.canvas_fit_controller.pending)
+                self.assertFalse(self.window.canvas_fit_controller.timer.isActive())
 
         self.assertIsNone(self.window._inline_preview)
         self.assertEqual(self.window.bottom_tabs.currentIndex(), 1)
