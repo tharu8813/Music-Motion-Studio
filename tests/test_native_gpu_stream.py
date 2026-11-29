@@ -674,6 +674,95 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
                     'sys.stderr.write("x" * 200000)\nsys.stderr.flush()\nflags = dict')
         self.assertEqual(self._run_mock(count=6, worker_source=source)["frames_encoded"], 6)
 
+    def test_late_staging_collision_is_not_deleted_on_worker_failure(self):
+        if os.name != "nt":
+            self.skipTest("The native export transport is Windows-only")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video = root / "video.h264"
+            report = root / "report.json"
+            partial = video.with_suffix(".h264.part")
+            report_partial = report.with_suffix(".json.part")
+            original_popen = subprocess.Popen
+
+            def launch(arguments, **kwargs):
+                # The preflight has passed; a competing owner now claims
+                # both staging paths before the worker starts.
+                partial.write_bytes(b"other video owner")
+                report_partial.write_bytes(b"other report owner")
+                return original_popen(
+                    [sys.executable, "-u", "-c",
+                     "import sys; sys.stdin.buffer.read(1); print('MMS_FRAME_ACCEPTED 9', flush=True)"],
+                    **kwargs,
+                )
+
+            with patch("app.renderer.native_gpu_stream.subprocess.Popen", side_effect=launch):
+                with self.assertRaises(RenderError):
+                    stream_native_canvas_h264(
+                        generated_frames(1), executable=Path(sys.executable),
+                        video_path=video, report_path=report,
+                        width=64, height=64, fps=30, duration_seconds=1/30,
+                        expected_frames=1,
+                    )
+            self.assertEqual(partial.read_bytes(), b"other video owner")
+            self.assertEqual(report_partial.read_bytes(), b"other report owner")
+            self.assertFalse(video.exists())
+            self.assertFalse(report.exists())
+
+    def test_report_staging_collision_rejects_before_worker_launch(self):
+        if os.name != "nt":
+            self.skipTest("The native export transport is Windows-only")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            partial = root / "report.json.part"
+            partial.write_bytes(b"other owner")
+            with patch("app.renderer.native_gpu_stream.subprocess.Popen") as launch:
+                with self.assertRaisesRegex(RenderError, "refuses to replace"):
+                    stream_native_canvas_h264(
+                        generated_frames(1), executable=Path(sys.executable),
+                        video_path=root / "video.h264", report_path=root / "report.json",
+                        width=64, height=64, fps=30, duration_seconds=1/30,
+                        expected_frames=1,
+                    )
+            launch.assert_not_called()
+            self.assertEqual(partial.read_bytes(), b"other owner")
+
+    def test_product_owns_and_cleans_abandoned_staging_on_failure_or_cancel(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            track = PlaylistTrack(str(root / "song.wav"), "Sine", duration_seconds=1.0)
+            plan = compile_playlist([track])
+            renderer = MagicMock(spec=FFmpegRenderer)
+            renderer.executable = root / "ffmpeg.exe"
+            for error_type in (RenderError, RenderCancelledError):
+                with self.subTest(error_type=error_type):
+                    owned = []
+
+                    def fail(*args, **kwargs):
+                        video = kwargs["video_path"]
+                        report = kwargs["report_path"]
+                        owned.append(video.parent)
+                        video.with_suffix(".h264.part").write_bytes(b"abandoned video")
+                        report.with_suffix(".json.part").write_bytes(b"abandoned report")
+                        raise error_type("injected stream failure")
+
+                    with patch("app.renderer.native_gpu_stream.stream_native_canvas_h264",
+                               side_effect=fail), patch(
+                        "app.renderer.native_gpu_stream.finalize_native_gpu_mp4"
+                    ) as finalizer:
+                        with self.assertRaises(error_type):
+                            render_native_gpu_playlist(
+                                renderer, generated_frames(30), executable=root / "native.exe",
+                                tracks=[track], compiled_plan=plan,
+                                prepared_audio_path=root / "prepared.m4a",
+                                output_path=root / "result.mp4",
+                                settings=RenderSettings(fps=30, output_width=64, output_height=64),
+                            )
+                    self.assertEqual(len(owned), 1)
+                    self.assertFalse(owned[0].exists())
+                    self.assertFalse((root / "result.mp4").exists())
+                    finalizer.assert_not_called()
+
     def test_cancelled_request_fails_without_starting_native_process(self):
         flag = Event()
         flag.set()

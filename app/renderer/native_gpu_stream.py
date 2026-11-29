@@ -180,6 +180,8 @@ def stream_native_canvas_h264(
 
     A writer pump allows cancellation even when a worker stops reading stdin.
     The worker is terminated before pipe handles and source frames are released.
+    The caller owns the output directory and must clean up abandoned staging
+    after a forced termination. The production caller uses a private directory.
     """
     cancel = cancel_event or Event()
     exe = Path(executable)
@@ -203,7 +205,8 @@ def stream_native_canvas_h264(
     if video.suffix.lower() != ".h264" or report.suffix.lower() != ".json":
         raise RenderError("Native export requires .h264 and .json output paths.")
     if video == report or any(path.exists() or path.is_symlink()
-                              for path in (video, report, video.with_suffix(".h264.part"))):
+                              for path in (video, report, video.with_suffix(".h264.part"),
+                                           report.with_suffix(".json.part"))):
         raise RenderError("Native export refuses to replace existing output or report.")
     with tempfile.TemporaryDirectory(prefix="mms-native-stream-"), ExitStack() as resources:
         stream_started = monotonic()
@@ -332,7 +335,6 @@ def stream_native_canvas_h264(
                 "PLAYLIST_CANVAS_NATIVE_PIPELINED", "",
             ).strip().lower() in {"1", "true", "yes"}
         )
-        completed = False
         pending: tuple[int, Queue, Thread, float] | None = None
 
         def finish_pending() -> None:
@@ -591,7 +593,6 @@ def stream_native_canvas_h264(
             _publish_enriched_report(report, result)
             logging.getLogger(__name__).info("Native frame transport: %d bytes in %.3fs (including ACK)",
                                              transport_bytes, transport_seconds)
-            completed = True
             return result
         except RenderCancelledError:
             raise
@@ -629,8 +630,9 @@ def stream_native_canvas_h264(
                         close()
                     except Exception:
                         logging.getLogger(__name__).exception("Cannot close native frame producer")
-            if not completed:
-                video.with_suffix(".h264.part").unlink(missing_ok=True)
+            # A path appearing after preflight may belong to a competing
+            # worker. Only the native owner or the production caller owning
+            # the entire private directory may remove abandoned staging.
 
 
 def render_native_gpu_playlist(
