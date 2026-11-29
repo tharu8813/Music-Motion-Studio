@@ -31,7 +31,19 @@ def native_child_scope(directory: Path, job_id: str):
     Context is local to the calling thread/task. Executor threads do not
     inherit it automatically; uninstrumented launches are not covered.
     """
-    token = _CHILD_SCOPE.set((directory, job_id))
+    with use_native_child_scope((directory, job_id)):
+        yield
+
+
+def current_native_child_scope() -> tuple[Path, str] | None:
+    """Snapshot only the diagnostic association, not the caller's full context."""
+    return _CHILD_SCOPE.get()
+
+
+@contextmanager
+def use_native_child_scope(scope: tuple[Path, str] | None):
+    """Install the snapshot temporarily, including explicitly unscoped work."""
+    token = _CHILD_SCOPE.set(scope)
     try:
         yield
     finally:
