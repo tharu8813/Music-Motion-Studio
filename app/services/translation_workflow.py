@@ -53,7 +53,7 @@ class TranslationWorkflow(QObject):
             self.set_status(self.tr_text("재번역할 행을 먼저 선택하세요.", "Select rows to retranslate first."))
             return
         try:
-            self.service.prepare(self.draft.cues)
+            self.service.prepare(self.draft.cues, selected_rows=selected if rows is not None else None)
             if config.provider == "local_nmt" and not config.same_language and not config.model:
                 raise TranslationError(self.services.local_pair_note.text())
             if config.provider == "chatgpt" and not config.same_language and not self.auth.profile():

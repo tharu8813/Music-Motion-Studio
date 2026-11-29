@@ -3,7 +3,7 @@ import json
 import unittest
 
 from app.services.lyrics_translation_service import (
-    LyricsTranslationService, TranslationConfig, TranslationCancelled,
+    LyricsTranslationService, TranslationConfig, TranslationCancelled, TranslationError,
 )
 
 
@@ -118,6 +118,49 @@ class TwoStageTranslationTests(unittest.TestCase):
                          [{"id": 0, "source_text": refrain, "text": "밤새 리듬을 이어가"}])
         self.assertEqual(output[20], output[0])
         self.assertEqual(output[24], "")
+
+    def test_oversized_unselected_cue_does_not_block_selective_translation(self):
+        long_text = "x" * 4001
+        cues = [{"text": long_text}, {"text": "Hello", "start": 2.0}]
+        requests = []
+        def transport(url, body=None, headers=None, **kwargs):
+            data = json.loads(body["input"][0]["content"])
+            requests.append(data)
+            if data.get("stage") == "song_analysis":
+                return json.dumps({"plan": PLAN})
+            return json.dumps({"translations": [{"id": 1, "text": "안녕"}]})
+        service = LyricsTranslationService(transport)
+        config = TranslationConfig("chatgpt", model="model", key="test")
+        self.assertEqual(service.translate(cues, config, selected_rows=[1]), ["", "안녕"])
+        self.assertEqual(requests[0]["full_song"]["cues"][0]["text"], long_text)
+        self.assertEqual(requests[1]["lyrics"], [{"id": 1, "text": "Hello"}])
+        self.assertEqual(cues[1]["start"], 2.0)
+        requests.clear()
+        for selection in (None, [0], [0, 1]):
+            with self.subTest(selection=selection), self.assertRaisesRegex(TranslationError, "row 1 exceeds"):
+                service.translate(cues, config, selected_rows=selection)
+        self.assertEqual(requests, [])
+
+    def test_local_long_single_cue_is_isolated_without_truncating_or_changing_ids(self):
+        text = ("We keep walking through the night. " * 70).strip()
+        self.assertGreater(len(text), 1200)
+        self.assertLess(len(text), 4000)
+        cues = [{"text": "Hello"}, {"text": text}, {"text": "Goodbye"}]
+        requests = []
+        def transport(url, body=None, headers=None, **kwargs):
+            data = json.loads(body["messages"][1]["content"])
+            if data.get("stage") == "song_analysis":
+                result = {"plan": PLAN}
+            else:
+                requests.append(data["lyrics"])
+                result = {"translations": [{"id": row["id"], "text": "번역"} for row in data["lyrics"]]}
+            return {"done": True, "done_reason": "stop", "message": {"content": json.dumps(result)}}
+        config = TranslationConfig("ollama", source="en", target="ko", model="model",
+                                   endpoint="http://localhost:11434/v1")
+        self.assertEqual(LyricsTranslationService(transport).translate(cues, config), ["번역"] * 3)
+        self.assertEqual(requests, [[{"id": 0, "text": "Hello"}],
+                                    [{"id": 1, "text": text}],
+                                    [{"id": 2, "text": "Goodbye"}]])
 
     def test_invalid_analysis_falls_back_to_song_context_without_losing_rows(self):
         events, requests = [], []
