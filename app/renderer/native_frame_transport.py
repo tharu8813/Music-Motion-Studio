@@ -152,6 +152,7 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
             bucket = hash_costs.setdefault(layer.stream_key, {
                 "planes": 0, "source_bytes": 0, "hashed_bytes": 0,
                 "identity_reused_bytes": 0, "equality_reused_bytes": 0,
+                "same_frame_identity_reused_bytes": 0,
                 "equality_checks": 0, "equality_checked_bytes": 0,
                 "equality_seconds": 0.0, "hash_task_elapsed_seconds": 0.0,
             })
@@ -185,10 +186,33 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
                     if bucket is not None:
                         bucket["equality_reused_bytes"] += len(layer.pixels)
         cached.append(digest)
-    pending = [layer.pixels for layer, digest in zip(frame.layers, cached) if digest is None]
+    # A frame can carry the same immutable texture in several streams.
+    # Hash that exact object once, even for v1. Strong references in frame
+    # keep identities alive; never deduplicate by a sampled fingerprint or
+    # a user-defined equality method. No additional cross-frame retention.
+    first_by_identity = {}
+    aliases = {}
+    for i, layer in enumerate(frame.layers):
+        if type(layer.pixels) is not bytes:
+            continue
+        first = first_by_identity.setdefault(id(layer.pixels), i)
+        if first != i and cached[i] is None:
+            aliases[i] = first
+    pending = [layer.pixels for i, layer in enumerate(frame.layers)
+               if cached[i] is None and i not in aliases]
     computed = iter(executor.map(_hash_pixels, pending) if parallel and len(pending) > 1
                     else map(_hash_pixels, pending))
-    digests = [next(computed) if digest is None else (digest, 0.0) for digest in cached]
+    digests = []
+    for i, digest in enumerate(cached):
+        if i in aliases:
+            digest = digests[aliases[i]][0]
+            cached[i] = digest
+            _metric(timings, "sha256_same_frame_identity_reused_bytes", sizes[i])
+            if hash_costs is not None:
+                bucket = hash_costs[frame.layers[i].stream_key]
+                bucket["identity_reused_bytes"] += sizes[i]
+                bucket["same_frame_identity_reused_bytes"] += sizes[i]
+        digests.append(next(computed) if digest is None else (digest, 0.0))
     if timings is not None:
         _metric(timings, "sha256_wall_seconds", monotonic() - started_hash)
 
