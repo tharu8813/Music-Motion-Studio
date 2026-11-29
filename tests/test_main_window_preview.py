@@ -667,7 +667,8 @@ class MainWindowPreviewTests(MainWindowTestCase):
         self.assertTrue(preview.performance_monitor.isHidden())
         self.assertFalse(hasattr(preview, "tracks_toggle"))
         self.assertFalse(preview.track_list.isHidden())
-        self.assertEqual(preview.frame_rate_label.toolTip(), "")
+        self.assertIn("FPS", preview.frame_rate_label.toolTip())
+        self.assertIn("--", preview.frame_rate_label.text())
         self.assertTrue(preview.performance_scale_label.text())
         # The scale is relative to the canvas and may drop under playback load.
         scale_tip = preview.performance_scale_label.toolTip()
@@ -1449,6 +1450,48 @@ class MainWindowPreviewTests(MainWindowTestCase):
         preview.gpu_preview_enabled = False
         preview._stop_preview()
         preview.deleteLater()
+
+    def test_preview_telemetry_distinguishes_no_sample_from_measured_zero(self) -> None:
+        preview = ExportPreviewDialog(
+            self.window.canvas.scene_model,
+            [PlaylistTrack("preview.wav", "Preview", duration_seconds=10.0)],
+            self.window.translator, parent=self.window, source_store=self.window.store,
+            embedded=True, preferred_backend="cpu",
+        )
+        try:
+            monitor = preview.performance_monitor
+            self.assertIsNone(preview.preview_fps_sample)
+            preview._playing = True
+            preview._reset_frame_statistics()
+            self.assertIsNone(preview.preview_fps_sample)
+            monitor.refresh()
+            self.assertIn("--", monitor.fields["fps"][2].text())
+            self.assertIsNone(monitor.fields["fps_graph"][2].values[-1])
+            preview._has_frame_statistics = True
+            preview._actual_preview_fps = 0.0
+            preview._update_frame_rate_label()
+            monitor.refresh()
+            self.assertEqual(preview.preview_fps_sample, 0.0)
+            self.assertIn("0.0 /", monitor.fields["fps"][2].text())
+            self.assertEqual(monitor.fields["fps_graph"][2].values[-1], 0.0)
+            preview._actual_preview_fps = 25.0
+            preview._start_scrubbing()
+            self.assertIsNone(preview.preview_fps_sample)
+            monitor.refresh()
+            self.assertIn("--", monitor.fields["fps"][2].text())
+            self.assertIsNone(monitor.fields["fps_graph"][2].values[-1])
+            preview._scrubbing = False
+            preview._toggle_playback(False)
+            self.assertFalse(preview._has_frame_statistics)
+            self.assertIn("--", preview.frame_rate_label.text())
+            preview._gapless_preview_pending = True
+            monitor.refresh()
+            self.assertIn("오디오 준비", monitor.fields["playback"][2].text())
+            preview._gapless_preview_pending = False
+            self.assertIn(f"{preview._active_render_scale:.1%}", preview.performance_scale_label.text())
+        finally:
+            preview._stop_preview()
+            preview.deleteLater()
 
     def test_gpu_preview_adapts_render_scale_without_changing_base_quality(self) -> None:
         preview = ExportPreviewDialog(
