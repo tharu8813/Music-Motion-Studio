@@ -395,12 +395,13 @@ mod tests {
     fn recycled_lz4_buffer_rejects_short_decode_and_forged_digest() {
         let original = [9, 8, 7, 255].repeat(4);
         let changed = [31, 19, 12, 255].repeat(4);
+        let nonopaque = [31, 19, 12, 128].repeat(4);
         let mut truncated = packet_v3(1, true, false, &changed, &changed);
         truncated.pop();
         for invalid in [
             packet_v3(1, true, false, &original[..4], &original),
             packet_v3(1, true, false, &changed, &original),
-            packet_v3(1, true, false, &[31, 19, 12, 128].repeat(4), &changed),
+            packet_v3(1, true, false, &nonopaque, &nonopaque),
             truncated,
         ] {
             let mut prior = read_frame_adaptive(
