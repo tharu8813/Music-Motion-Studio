@@ -4,6 +4,8 @@ import copy
 import json
 from pathlib import Path
 import unittest
+from tempfile import TemporaryDirectory
+import zipfile
 
 from app import __version__
 from app.models.playlist import PlaylistTrack
@@ -238,6 +240,31 @@ class ProjectMigrationTests(unittest.TestCase):
         saved = document.to_dict()["settings"]
         self.assertNotIn("automix_enabled", saved)
         self.assertNotIn("automix_preset", saved)
+
+    def test_legacy_packages_can_be_saved_and_reopened_without_losing_settings(self) -> None:
+        from app.services.project_service import ProjectService
+
+        for name in ("v1.json", "v2_legacy_automix.json"):
+            with self.subTest(fixture=name), TemporaryDirectory() as raw:
+                root = Path(raw)
+                payload = self._fixture(name)
+                # Fixtures reference nonexistent media; use reference mode for
+                # this package test, rather than attempting to embed those paths.
+                payload["settings"]["content_mode"] = "reference"
+                original = root / "legacy.pvsproj"
+                with zipfile.ZipFile(original, "w") as archive:
+                    archive.writestr(ProjectService.MANIFEST_NAME, json.dumps(payload))
+                before = original.read_bytes()
+                document = ProjectService.load(original)
+                expected = document.to_dict()
+                saved = ProjectService.save(root / "converted.pvsproj", document)
+                actual = ProjectService.load(saved).to_dict()
+                # Saving intentionally updates this timestamp.
+                actual["settings"].pop("modified_at")
+                expected["settings"].pop("modified_at")
+                self.assertEqual(actual, expected)
+                self.assertEqual(original.read_bytes(), before)
+                self.assertEqual(document.version, CURRENT_VERSION)
 
     def test_migration_is_pure_and_idempotent(self) -> None:
         for name in ("v1.json", "v2_legacy_automix.json"):
