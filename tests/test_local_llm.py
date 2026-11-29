@@ -964,6 +964,35 @@ class TranslationSetupUITests(unittest.TestCase):
         self.assertEqual(dialog.model_combo.currentIndex(), -1)
         self.assertEqual(dialog._model_value(), "")
 
+    def test_manager_delete_preserves_parent_preference_across_reopen(self):
+        self.settings.setValue("translation/provider", "ollama")
+        key = "translation/config/ollama/model"
+        self.settings.setValue(key, "qwen3:8b")
+        service = Mock(provider="ollama", base="http://localhost:11434")
+        service.discover.return_value = [installed_row("qwen3:8b"), installed_row("qwen3:4b")]
+        service.delete.return_value = [installed_row("qwen3:4b")]
+        dialog = self.dialog(local_llm_factory=lambda *args: service)
+        services = dialog.service_dialog
+        self.until(lambda: dialog.worker is None and services._model_value() == "qwen3:8b")
+        services._open_llm_manager()
+        manager = services.manager
+        self.until(lambda: manager.worker is None and manager.models_verified_at is not None)
+        self.assertEqual(manager._selected()["id"], "qwen3:8b")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            manager._delete()
+        self.until(lambda: manager.worker is None and manager.table.rowCount() == 1)
+        service.discover.return_value = [installed_row("qwen3:4b")]
+        manager.close()
+        self.app.processEvents()
+        self.assertEqual(services._config().model, "")
+        self.assertEqual(self.settings.value(key), "qwen3:8b")
+        reopened = self.dialog(local_llm_factory=lambda *args: service)
+        self.until(lambda: reopened.worker is None and reopened.model_combo.count() == 1)
+        self.assertEqual(reopened._model_value(), "")
+        reopened.model_combo.setCurrentIndex(0)
+        reopened.service_dialog._save_settings()
+        self.assertEqual(self.settings.value(key), "qwen3:4b")
+
     def test_lyric_model_recommendations_download_using_existing_manager(self):
         service = Mock(provider="ollama")
         service.discover.return_value = []
