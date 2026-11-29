@@ -76,6 +76,27 @@ CASES = (
          "Seoul kept our secret until Sunday.",
          "We used to dance when the trains were late.",
      ], "review": "Preserve Maya/Seoul/Sunday and the distinction between past and present."},
+    {"id": "slang_polysemy", "purpose": "Context-dependent slang versus literal meanings",
+     "source_language": "en", "cues": [
+         "The bass drops and the room goes off.",
+         "My phone goes off, but I leave it alone.",
+         "I dropped a verse, then dropped my keys.",
+         "They call the flow cold, but my hands are freezing.",
+     ], "review": "Distinguish audience excitement from a ringing phone, releasing a verse from dropping keys, and praise of skill from physical cold."},
+    {"id": "register_intensity", "purpose": "Profanity, quoted speech, and speaker register",
+     "source_language": "en", "cues": [
+         "Damn, I worked all night for this.",
+         "You said, 'Please come home before dawn.'",
+         "I ain't mad, I just need some space.",
+         "Don't turn my silence into a threat.",
+     ], "review": "Keep mild profanity and informal voice without escalating hostility; distinguish the quoted polite request from the narrator and preserve negation."},
+    {"id": "wordplay_uncertainty", "purpose": "Double meaning, metaphor, and unresolved identity",
+     "source_language": "en", "cues": [
+         "I bank on the beat by the river bank.",
+         "My pockets hold change, but I haven't changed.",
+         "They left a mark; I never caught their name.",
+         "Maybe the crown was only made of paper.",
+     ], "review": "Preserve financial/trust and riverbank wordplay where feasible, coin versus personal change, unspecified identity, and uncertainty; favor meaning over forced rhyme."},
 )
 
 
@@ -135,7 +156,7 @@ def main(argv=None) -> int:
     parser.add_argument("--provider", choices=("ollama", "lmstudio"), default="ollama")
     parser.add_argument("--model", required=True, help="Already installed local generation model")
     parser.add_argument("--endpoint", default="", help="Loopback OpenAI-compatible server URL")
-    parser.add_argument("--limit", type=int, default=len(CASES), help="Number of cases to run (1-8)")
+    parser.add_argument("--limit", type=int, default=len(CASES), help=f"Number of cases to run (1-{len(CASES)})")
     parser.add_argument("--output", default="work/translation-quality-benchmark.json")
     args = parser.parse_args(argv)
     if args.limit < 1 or args.limit > len(CASES):

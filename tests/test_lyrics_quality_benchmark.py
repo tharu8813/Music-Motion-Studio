@@ -27,10 +27,11 @@ class LyricQualityBenchmarkTests(unittest.TestCase):
                                  model="qwen3.5:9b", endpoint="http://localhost:11434/v1")
 
     def test_suite_covers_negation_slang_mixed_language_and_timing(self):
-        self.assertEqual(len(CASES), 8)
+        self.assertEqual(len(CASES), 11)
         self.assertEqual({x["id"] for x in CASES}, {
             "negation", "slang", "code_switch", "refrain",
-            "ambiguous", "split_sentence", "multiline", "entities"})
+            "ambiguous", "split_sentence", "multiline", "entities",
+            "slang_polysemy", "register_intensity", "wordplay_uncertainty"})
         self.assertTrue(all(x["review"] and x["cues"] for x in CASES))
 
     def test_report_keeps_per_case_language_and_human_review_note(self):
@@ -42,6 +43,19 @@ class LyricQualityBenchmarkTests(unittest.TestCase):
         self.assertEqual(report["semantic_accuracy"], "not measured; human review required")
         self.assertEqual(report["cases"][0]["original"][0], "I don't miss you anymore.")
         self.assertTrue(all(case["elapsed_seconds"] >= 0 for case in report["cases"]))
+
+    def test_hip_hop_cases_remain_unscored_human_review_examples(self):
+        samples = CASES[-3:]
+        model = RecordingModel()
+        report = run_benchmark(model, self.config(), cases=samples)
+        self.assertEqual(model.calls, [("en", 4)] * 3)
+        self.assertEqual(report["summary"]["total_cases"], 3)
+        self.assertEqual(report["semantic_accuracy"], "not measured; human review required")
+        for case, sample in zip(report["cases"], samples):
+            self.assertEqual(case["original"], sample["cues"])
+            self.assertEqual(case["review"], sample["review"])
+            self.assertEqual(len(case["translations"]), 4)
+            self.assertNotIn("semantic_score", case)
 
     def test_multiline_case_contains_real_newlines(self):
         sample = next(case for case in CASES if case["id"] == "multiline")

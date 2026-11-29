@@ -27,6 +27,15 @@ class TranslationPromptTests(unittest.TestCase):
         for essential in ("full_song.cues", "glossary", "refrains", "voice"):
             self.assertIn(essential, SONG_ANALYSIS_PROMPT)
 
+    def test_slang_and_wordplay_guidance_preserves_meaning_and_uncertainty(self):
+        for rule in ("context-dependent slang", "wordplay", "uncertain references",
+                     "do not force one gloss"):
+            self.assertIn(rule, SONG_ANALYSIS_PROMPT)
+        for rule in ("nearby lyrics, not dictionary meanings", "profanity intensity",
+                     "without sanitizing or adding insults", "double meanings",
+                     "prioritize meaning", "without evidence"):
+            self.assertIn(rule, DEFAULT_LYRICS_TRANSLATION_PROMPT)
+
     def test_language_pairs_and_regional_variants_are_input_data(self):
         for source, target, text in (("en", "ko", "The moon keeps your name."),
             ("ja", "en-GB", "月は君の名前を覚えている。"),
