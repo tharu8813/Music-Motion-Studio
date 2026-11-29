@@ -38,6 +38,19 @@ def native_child_scope(directory: Path, job_id: str):
         _CHILD_SCOPE.reset(token)
 
 
+def record_scoped_process(process, role: str) -> None:
+    """Read PID only within a diagnostic scope; never block rendering on it."""
+    if _CHILD_SCOPE.get() is None:
+        return
+    try:
+        pid = process.pid
+        if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+            raise ValueError("Invalid child PID")
+        record_scoped_child(pid, role)
+    except Exception:
+        LOGGER.warning("Cannot record scoped child process identity", exc_info=True)
+
+
 def record_scoped_child(pid: int, role: str) -> None:
     """Best-effort diagnostic record, without command line or source paths."""
     scope = _CHILD_SCOPE.get()
