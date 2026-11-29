@@ -527,6 +527,69 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(measured_state.reused_planes, 2)
         self.assertEqual(measured_state.reused_planes, expected_state.reused_planes)
 
+    def test_shared_lz4_results_keep_wire_and_previous_references_identical(self):
+        import random
+        from unittest.mock import patch
+        from app.renderer import native_frame_transport as transport
+        if not transport.supports_lz4_transport():
+            self.skipTest("lz4 wheel not available")
+        width, height = 640, 360
+        solid = bytes((20, 40, 60, 255)) * (width * height)
+        noise = random.Random(81).randbytes(len(solid))
+
+        def make(pixels, clone=False):
+            return NS(width=width, height=height, schema=1, layers=tuple(
+                NS(stream_key="base" if i == 0 else f"layer:{i-1}",
+                   width=width, height=height, opacity=1.0,
+                   pixels=bytes(bytearray(p)) if clone else p)
+                for i, p in enumerate(pixels)
+            ))
+
+        samples = [(solid, solid, noise, noise),
+                   (solid, noise, noise, noise),
+                   (noise, solid, solid, noise)]
+        expected_state, state = FrameReuseState(), FrameReuseState()
+        stats = {}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for index, pixels in enumerate(samples):
+                expected = b"".join(frame_chunks(
+                    make(pixels, clone=True), index, reuse_state=expected_state,
+                    compress_planes=True))
+                with patch.object(transport, "_encode_pixels", wraps=transport._encode_pixels) as encode:
+                    actual = b"".join(frame_chunks(
+                        make(pixels), index, reuse_state=state,
+                        compress_planes=True, executor=pool, timings=stats))
+                    self.assertEqual(encode.call_count, (2, 1, 2)[index])
+                self.assertEqual(actual, expected)
+                meta_size = HEADER.unpack(actual[:28])[3]
+                layers = json.loads(actual[28:28 + meta_size])["layers"]
+                if index == 0:
+                    self.assertEqual([layer["compression"] for layer in layers],
+                                     ["lz4", "lz4", "raw", "raw"])
+                if index == 1:
+                    self.assertEqual([layer["compression"] for layer in layers],
+                                     ["previous", "raw", "previous", "previous"])
+                offset = 28 + meta_size
+                for layer, original in zip(layers, pixels):
+                    length = layer["wire_bytes"]
+                    payload = actual[offset:offset + length]
+                    offset += length
+                    if layer["compression"] == "previous":
+                        self.assertEqual(length, 0)
+                        continue
+                    decoded = (transport._lz4.decompress(payload, uncompressed_size=len(original))
+                               if layer["compression"] == "lz4" else payload)
+                    self.assertEqual(decoded, original)
+                    self.assertEqual(layer["sha256"], hashlib.sha256(decoded).hexdigest())
+                self.assertEqual(offset, len(actual))
+        self.assertEqual(stats["lz4_encode_tasks"], 5)
+        self.assertEqual(stats["lz4_same_frame_identity_reused_planes"], 3)
+        self.assertEqual(stats["lz4_same_frame_identity_reused_bytes"], 3 * len(solid))
+        costs = stats["lz4_layer_cost"].values()
+        self.assertEqual(sum(c["encode_tasks"] for c in costs), 5)
+        self.assertEqual(sum(c["attempted_planes"] for c in costs), 8)
+        self.assertAlmostEqual(sum(c["task_elapsed_seconds"] for c in costs), stats["lz4_cpu_seconds"])
+
     def test_v3_raw_fallback_keeps_noise_identical(self):
         from app.renderer.native_frame_transport import supports_lz4_transport
         if not supports_lz4_transport():
