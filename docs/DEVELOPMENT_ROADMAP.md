@@ -387,7 +387,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `3b3e07c` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46286482393) 9/9, [Native GPU smoke](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46286482400) 1/1. Copilot quota 부족.
 - [x] [#351](https://github.com/tharu8813/Music-Motion-Studio/pull/351) CI 10/10, main `9535217`: Native export dimension preflight hint: 기존 native project dimension 검사(짝수, width 64~3840 / height 64~2160)를 순수 helper로 공유하고 내보내기 설정에서 즉시 경고. 해상도/엔진/출력 종류 변경 시 갱신, 한영, 사용자 선택 및 기존 authoritative preflight/fallback 유지. 하드웨어 probe 없음. 경계 및 UI 회귀 2개 추가. 실제 화면 검증 필요.
   - 최종 HEAD `17d6256` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46287402544) 9/9, [Native GPU smoke](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46287402519) 1/1. Copilot quota 부족.
-- [ ] Preview telemetry clarity: 미측정/일시정지/탐색 FPS와 실제 0 FPS 구분, 신규 장면 FPS와 화면 목표 설명, 오디오 준비/탐색 상태 모니터 표시, 캔버스 원본 대비 배율과 adaptive factor 구분. 기존 500ms 측정·adaptive 정책·출력 품질 유지. 상태 회귀 추가. CI 및 실제 화면 검증 필요.
+- [x] [#352](https://github.com/tharu8813/Music-Motion-Studio/pull/352) CI 10/10, main `f3d639a`: Preview telemetry clarity: 미측정/일시정지/탐색 FPS와 실제 0 FPS 구분, 신규 장면 FPS와 화면 목표 설명, 오디오 준비/탐색 상태 모니터 표시, 캔버스 원본 대비 배율과 adaptive factor 구분. 기존 500ms 측정·adaptive 정책·출력 품질 유지. 상태 회귀 추가. 실제 화면 검증 필요.
+  - 최종 HEAD `3e65934` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46288301639) 9/9, [Preview soak](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46288301694) 1/1(CPU/mock GL). Copilot quota 부족.
+- [ ] Inspector property search: 현재 선택의 visible row만 label/field key/category로 검색, 결과 선택 및 Enter로 기존 tab/section 이동·스크롤. 검색으로 모델 값/가시성/잠금 변경 없음. 다중 선택·숨겨진 종속 속성·검색 초기화 회귀 추가. CI 및 실제 화면 검증 필요.
 
 - [ ] 기존 기능과 실제 화면을 먼저 확인하여 중복 구현을 피한다.
 - [ ] 속성 검색·최근 설정·기본값 복원·다중 소스 편집, 가사 타이밍 경고·중첩 표시·원본/번역 비교·구간 반복 재생의 필요성을 검토한다.
