@@ -157,6 +157,23 @@ class ExportTimelinePlannerTests(unittest.TestCase):
             sum(sample.duration_seconds for sample in samples), 3.0, places=12,
         )
 
+    def test_preview_edge_phase_uses_export_duration_bounds(self) -> None:
+        from types import SimpleNamespace
+        from app.dialogs.export_preview_dialog import ExportPreviewDialog
+
+        track = PlaylistTrack("short.wav", "Short", duration_seconds=4.0)
+        source = Source(SourceType.TEXT, "Animated", animation_in="fade",
+                        animation_out="fade", animation_in_duration=10.0,
+                        animation_out_duration=10.0)
+        intro, outro = ExportTimelinePlanner._animation_durations(track, [source])
+        self.assertEqual((intro, outro), (2.0, 1.0))
+        preview = SimpleNamespace(_cached_animation_in_duration=10.0,
+                                  _cached_animation_out_duration=10.0)
+        self.assertEqual(ExportPreviewDialog._animation_state(preview, track, 1.0),
+                         ("in", 0.5, intro))
+        self.assertEqual(ExportPreviewDialog._animation_state(preview, track, 3.5),
+                         ("out", 0.5, outro))
+
     def test_element_animations_scale_with_selected_output_frame_rate(self) -> None:
         track = PlaylistTrack(
             file_path="animation.mp3", title="Animation", duration_seconds=4.0,
