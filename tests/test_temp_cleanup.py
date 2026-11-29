@@ -11,7 +11,9 @@ from app.utils.native_staging_owner import (
     record_native_staging_process,
 )
 
-from app.utils.temp_cleanup import find_stale_native_temp_dirs, sweep_stale_temp_dirs
+from app.utils.temp_cleanup import (
+    find_stale_native_temp_dirs, inspect_stale_native_jobs, sweep_stale_temp_dirs,
+)
 
 
 class SweepStaleTempDirsTests(unittest.TestCase):
@@ -65,6 +67,57 @@ class NativeStagingInventoryTests(unittest.TestCase):
             self.assertTrue(active.exists())
             self.assertTrue(fresh.exists())
             self.assertTrue(unrelated.exists())
+
+    def test_job_inventory_includes_fresh_siblings_and_live_workers(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            job = "a" * 32
+            audio = root / "mms-native-audio-old"
+            stream = root / "mms-native-stream-live"
+            other = root / "mms-native-complete-other"
+            for directory in (audio, stream, other):
+                directory.mkdir()
+            old = time.time() - 3 * 86_400
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(12345, "running")):
+                for directory in (audio, stream):
+                    record_native_staging_process(directory, job_id=job)
+                record_native_staging_process(stream, worker_pid=123, job_id=job)
+                record_native_staging_process(other, job_id="b" * 32)
+            for path in (audio / OWNER_FILE, audio):
+                os.utime(path, (old, old))
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       side_effect=lambda pid: (12345, "running" if pid == 123 else "exited")):
+                observed, = inspect_stale_native_jobs(root=root)
+                self.assertEqual(observed.job_id, job)
+                self.assertEqual([member.directory for member in observed.members], [audio, stream])
+                self.assertEqual([member.stale for member in observed.members], [True, False])
+                self.assertEqual(observed.status, "running_observed")
+                with self.assertLogs("app.utils.temp_cleanup", level="INFO") as logs:
+                    self.assertEqual(sweep_stale_temp_dirs(root=root), 0)
+                self.assertIn("job_status=running_observed", logs.output[0])
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(12345, "exited")):
+                observed, = inspect_stale_native_jobs(root=root)
+                self.assertEqual(observed.status, "recent_or_uninspected")
+                for path in (*stream.iterdir(), stream):
+                    os.utime(path, (old, old))
+                observed, = inspect_stale_native_jobs(root=root)
+                self.assertEqual(observed.status, "no_running_recorded_process_observed")
+            self.assertTrue(all(directory.exists() for directory in (audio, stream, other)))
+
+    def test_unknown_records_remain_separate_and_incomplete(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            old = time.time() - 3 * 86_400
+            for name in ("mms-native-audio-legacy", "mms-native-stream-unknown"):
+                directory = root / name
+                directory.mkdir()
+                os.utime(directory, (old, old))
+            jobs = inspect_stale_native_jobs(root=root)
+            self.assertEqual(len(jobs), 2)
+            self.assertTrue(all(job.job_id is None and job.status == "incomplete"
+                                and len(job.members) == 1 for job in jobs))
 
     def test_missing_root_is_nonfatal(self):
         with TemporaryDirectory() as raw:
