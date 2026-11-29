@@ -10,6 +10,7 @@ struct Fixture {
     wire: Vec<u8>,
     expected: usize,
     previous: bool,
+    compressed_bytes: usize,
 }
 
 fn fixtures(width: u32, height: u32, case: &str) -> (Vec<Vec<u8>>, Vec<Fixture>) {
@@ -55,21 +56,35 @@ fn fixtures(width: u32, height: u32, case: &str) -> (Vec<Vec<u8>>, Vec<Fixture>)
         wire.extend((data.len() as u64).to_le_bytes());
         wire.extend(metadata);
         wire.extend(data);
-        frames.push(Fixture { wire, expected, previous: algorithm == "previous" });
+        frames.push(Fixture {
+            wire, expected, previous: algorithm == "previous",
+            compressed_bytes: if algorithm == "lz4" { data.len() } else { 0 },
+        });
         prior = expected;
     }
     (pixels, frames)
 }
 
 fn replay<const RECYCLE: bool>(pixels: &[Vec<u8>], frames: &[Fixture], verify: bool) -> f64 {
+    replay_mode::<RECYCLE>(pixels, frames, verify, false)
+}
+
+fn replay_mode<const RECYCLE: bool>(
+    pixels: &[Vec<u8>], frames: &[Fixture], verify: bool, direct: bool,
+) -> f64 {
+    assert!(!direct || RECYCLE, "direct decoder always recycles output");
     let mut prior: Option<CanvasPacketFrame> = None;
     let started = Instant::now();
     for (index, fixture) in frames.iter().enumerate() {
         let old_ptr = prior.as_ref().map(|p| p.layers[0].pixels.as_ptr());
         let mut input = fixture.wire.as_slice();
-        let frame = read_frame_with_refs::<RECYCLE>(
-            &mut input, index as u64, prior.as_mut(), 3, false,
-        ).unwrap().unwrap();
+        let frame = if direct {
+            read_frame_adaptive_slice(&mut input, index as u64, prior.as_mut(), false)
+        } else {
+            read_frame_with_refs::<RECYCLE>(
+                &mut input, index as u64, prior.as_mut(), 3, false,
+            )
+        }.unwrap().unwrap();
         assert!(input.is_empty());
         if verify {
             let layer = &frame.layers[0];
@@ -100,6 +115,7 @@ fn receiver_benchmark_fixtures_preserve_pixels_and_ownership() {
         let (pixels, frames) = fixtures(32, 32, case);
         replay::<false>(&pixels, &frames, true);
         replay::<true>(&pixels, &frames, true);
+        replay_mode::<true>(&pixels, &frames, true, true);
     }
 }
 
@@ -143,6 +159,55 @@ fn receiver_allocation_abba() {
     assert_eq!(results.len(), 8);
     println!("receiver_abba_summary {}", serde_json::json!({
         "scope":"CPU in-memory single opaque base MMSB v3 receiver including parse/decode/SHA/alpha validation",
+        "method":"four ABBA/BAAB groups, eight samples per method, fixture generation and verification excluded",
+        "cases":results
+    }));
+}
+
+
+#[test]
+#[ignore = "CPU performance benchmark; run release mode with --ignored --nocapture"]
+fn receiver_direct_slice_abba() {
+    assert!(!cfg!(debug_assertions), "benchmark requires optimized release build");
+    let mut results = Vec::new();
+    for (width, height) in [(1920, 1080), (3840, 2160)] {
+        for case in CASES {
+            let (pixels, frames) = fixtures(width, height, case);
+            // Both paths recycle output allocations. The only intended
+            // difference is how the compressed input reaches decompress_into.
+            replay_mode::<true>(&pixels, &frames, true, false);
+            replay_mode::<true>(&pixels, &frames, true, true);
+            let mut baseline = Vec::new();
+            let mut candidate = Vec::new();
+            for order in [[false,true,true,false], [true,false,false,true],
+                          [false,true,true,false], [true,false,false,true]] {
+                for direct in order {
+                    let elapsed = replay_mode::<true>(&pixels, &frames, false, direct);
+                    if direct { candidate.push(elapsed); }
+                    else { baseline.push(elapsed); }
+                }
+            }
+            let a = median(&baseline);
+            let b = median(&candidate);
+            assert!(a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0);
+            let copied_bytes: usize = frames.iter().map(|f| f.compressed_bytes).sum();
+            let record = serde_json::json!({
+                "width":width,"height":height,"case":case,"frames_per_sample":FRAMES,
+                "baseline_ms":baseline,"candidate_ms":candidate,
+                "baseline_median_ms":a,"candidate_median_ms":b,
+                "time_reduction_percent":100.0*(a-b)/a,
+                "compressed_input_copy_bytes_avoided_per_sample":copied_bytes,
+                "exact_pixels_digest_and_allocation_parity":true
+            });
+            println!("receiver_slice_abba {}", record);
+            results.push(record);
+        }
+    }
+    assert_eq!(results.len(), 8);
+    println!("receiver_slice_abba_summary {}", serde_json::json!({
+        "scope":"CPU in-memory single opaque base MMSB v3 receiver; solid-color fixtures; no IPC, mapping, Qt, GPU or encoder timing",
+        "baseline":"stream decoder with frame-local compressed scratch and recycled output",
+        "candidate":"borrowed slice LZ4 decode with recycled output",
         "method":"four ABBA/BAAB groups, eight samples per method, fixture generation and verification excluded",
         "cases":results
     }));
