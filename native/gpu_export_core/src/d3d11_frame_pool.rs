@@ -79,14 +79,14 @@ fn validate_pts(last: Option<i64>, pts: i64) -> Result<(), String> {
     Ok(())
 }
 
-fn first_free(slots: &[FrameSlotState]) -> Option<usize> {
-    slots.iter().position(|slot| *slot == FrameSlotState::Free)
+fn first_free(mut slots: impl Iterator<Item = FrameSlotState>) -> Option<usize> {
+    slots.position(|slot| slot == FrameSlotState::Free)
 }
 
-fn oldest_ready(slots: &[FrameSlotState]) -> Option<usize> {
-    slots.iter().enumerate()
+fn oldest_ready(slots: impl Iterator<Item = FrameSlotState>) -> Option<usize> {
+    slots.enumerate()
         .filter_map(|(index, state)| match state {
-            FrameSlotState::Ready { pts } => Some((index, *pts)),
+            FrameSlotState::Ready { pts } => Some((index, pts)),
             _ => None,
         })
         .min_by_key(|(_, pts)| *pts)
@@ -172,8 +172,12 @@ impl NativeNv12FramePool {
         self.completed
     }
 
+    fn slot_states(&self) -> impl Iterator<Item = FrameSlotState> + '_ {
+        self.slots.iter().map(|slot| slot.state)
+    }
+
     pub fn states(&self) -> Vec<FrameSlotState> {
-        self.slots.iter().map(|slot| slot.state).collect()
+        self.slot_states().collect()
     }
 
     /// Upload an opaque preformatted NV12 test frame to a scratch source
@@ -186,8 +190,7 @@ impl NativeNv12FramePool {
         if bytes.len() != self.frame_bytes()? {
             return Err("NV12 pool input has incorrect packed byte length".to_owned());
         }
-        let states = self.states();
-        let index = first_free(&states)
+        let index = first_free(self.slot_states())
             .ok_or_else(|| "D3D11 frame pool is full; encoder backpressure required".to_owned())?;
 
         // Publish the frame as ready only after the upload and GPU copy
@@ -223,7 +226,7 @@ impl NativeNv12FramePool {
         if bridge.device().as_raw() != self.native_device().as_raw() {
             return Err("Cannot share BGRA and NV12 textures across D3D11 devices".into());
         }
-        let index = first_free(&self.states())
+        let index = first_free(self.slot_states())
             .ok_or_else(|| "D3D11 GPU NV12 frame pool full; encoder backpressure required".to_owned())?;
 
         // VideoProcessorBlt and CopyResource share one D3D11 immediate
@@ -248,7 +251,7 @@ impl NativeNv12FramePool {
         &mut self, input: &ID3D11Texture2D, pts: i64,
     ) -> Result<usize, String> {
         validate_pts(self.last_submitted_pts, pts)?;
-        let index = first_free(&self.states())
+        let index = first_free(self.slot_states())
             .ok_or_else(|| "D3D11 NV12 frame pool full; encoder backpressure required".to_owned())?;
         let device = unsafe { input.GetDevice() }
             .map_err(|e| format!("Cannot inspect source NV12 device: {e}"))?;
@@ -291,7 +294,7 @@ impl NativeNv12FramePool {
     ) -> Result<usize, String> {
         // Fail *before* issuing GPU commands when the ring is full.
         validate_pts(self.last_submitted_pts, pts)?;
-        if first_free(&self.states()).is_none() {
+        if first_free(self.slot_states()).is_none() {
             return Err("D3D11 Canvas frame pool full; encoder backpressure required".into());
         }
         if compositor.dimensions() != self.dimensions() ||
@@ -354,13 +357,31 @@ impl NativeNv12FramePool {
     pub fn acquire_gpu_complete_ready(
         &mut self,
     ) -> Result<Option<ReservedGpuFrame>, String> {
-        let Some(index) = oldest_ready(&self.states()) else {
+        let Some(index) = oldest_ready(self.slot_states()) else {
             return Ok(None);
         };
         if !self.gpu_copy_complete(index)? {
             return Ok(None);
         }
-        Ok(self.acquire_ready())
+        Ok(Some(self.reserve_ready_slot(index)))
+    }
+
+    /// Wait and reserve exactly the oldest expected frame. No intervening
+    /// mutation can reissue its EVENT query while this exclusive borrow is
+    /// held, so the successful wait is sufficient for the reservation.
+    /// Encoder completion still requires complete_encode after NVENC.
+    pub fn wait_acquire_gpu_complete_ready(
+        &mut self, expected_slot: usize, expected_pts: i64, timeout: Duration,
+    ) -> Result<ReservedGpuFrame, String> {
+        let index = oldest_ready(self.slot_states())
+            .ok_or("Native D3D11 frame was not ready for NVENC")?;
+        if index != expected_slot ||
+            self.slots[index].state != (FrameSlotState::Ready { pts: expected_pts })
+        {
+            return Err("Native D3D11 completion order or slot mismatch".into());
+        }
+        self.wait_for_gpu_copy(index, timeout)?;
+        Ok(self.reserve_ready_slot(index))
     }
 
     /// Diagnostic-only readback for inspecting the native video processor's
@@ -380,16 +401,20 @@ impl NativeNv12FramePool {
     /// complete_encode only after the actual GPU encode finishes; merely
     /// passing a GPU texture pointer to an encoder is not synchronization.
     pub fn acquire_ready(&mut self) -> Option<ReservedGpuFrame> {
-        let index = oldest_ready(&self.states())?;
+        let index = oldest_ready(self.slot_states())?;
+        Some(self.reserve_ready_slot(index))
+    }
+
+    fn reserve_ready_slot(&mut self, index: usize) -> ReservedGpuFrame {
         let FrameSlotState::Ready { pts } = self.slots[index].state else {
             unreachable!("Only ready slots can be acquired");
         };
         self.slots[index].state = FrameSlotState::InFlight { pts };
-        Some(ReservedGpuFrame {
+        ReservedGpuFrame {
             slot_index: index,
             pts,
             texture: self.slots[index].texture.clone(),
-        })
+        }
     }
 
     /// Simulate the encoder's eventual completion event and recycle one
@@ -455,12 +480,12 @@ mod tests {
             FrameSlotState::Ready { pts: 20 },
             FrameSlotState::InFlight { pts: 10 },
         ];
-        assert_eq!(first_free(&states), Some(1));
-        assert_eq!(oldest_ready(&states), Some(2));
+        assert_eq!(first_free(states.iter().copied()), Some(1));
+        assert_eq!(oldest_ready(states.iter().copied()), Some(2));
         assert_eq!(FrameSlotState::Free.pts(), None);
         assert_eq!(FrameSlotState::Ready { pts: 40 }.pts(), Some(40));
-        assert_eq!(first_free(&[FrameSlotState::InFlight { pts: 1 }]), None);
-        assert_eq!(oldest_ready(&[FrameSlotState::Free]), None);
+        assert_eq!(first_free([FrameSlotState::InFlight { pts: 1 }].into_iter()), None);
+        assert_eq!(oldest_ready([FrameSlotState::Free].into_iter()), None);
     }
 
     #[test]
