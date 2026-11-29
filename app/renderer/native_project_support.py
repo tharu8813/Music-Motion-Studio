@@ -7,6 +7,7 @@ from app.models.project import ProjectDocument
 from app.models.source import SourceType
 from app.renderer.export_timeline import ExportTimelinePlanner
 from app.timeline.compiler import compile_playlist
+from app.services.native_gpu_limits import supports_native_gpu_dimensions
 from app.renderer.native_dynamic_layers import DYNAMIC_TYPES
 from app.renderer.native_project_transitions import frame_window, transition_preflight_reason
 from app.renderer.native_project_video import native_video_rect, supports_native_video, video_preflight_reason
@@ -143,7 +144,7 @@ def validate_project_for_gpu_capture(
         raise TimelineValidationError("GPU project output scale must be 0.25..64.0")
     width = round(project.canvas.width * scale)
     height = round(project.canvas.height * scale)
-    if width < 64 or width > 3840 or height < 64 or height > 2160 or width % 2 or height % 2:
+    if not supports_native_gpu_dimensions(width, height):
         raise TimelineValidationError(
             "Scaled project Canvas must be even and between 64x64 and 3840x2160"
         )
