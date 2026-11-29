@@ -271,8 +271,8 @@ class TranslationWorkflow(QObject):
                              "Connected · no models listed. Enter an available model ID in Advanced settings."))
         elif self.operation == "local_llm_models" and worker.value is not None:
             services.record_connection(True, [row["id"] for row in worker.value])
-            services._installed_llms[services._provider] = worker.value
-            previous = services._model_value() or str(services.settings.value("translation/config/" + services._provider + "/model", ""))
+            services._remember_local_llm_models(worker.value)
+            previous = services._preferred_local_llm_model()
             services._populate_llm_models(worker.value, previous)
             self.set_status(self.tr_text(f"설치된 로컬 LLM {len(worker.value)}개를 불러왔습니다.",
                 f"Loaded {len(worker.value)} installed local LLMs.") if worker.value else self.tr_text(

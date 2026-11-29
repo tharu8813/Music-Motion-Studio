@@ -556,12 +556,44 @@ class TranslationSetupUITests(unittest.TestCase):
         services._open_llm_manager()
         manager = services.manager
         self.until(lambda: manager.worker is None and manager.models_verified_at is not None)
-        previous_connection = services.connection
+        self.assertIsNotNone(services.connection)
+        self.assertGreater(services.model_combo.count(), 0)
         services.endpoint_edit.setText("http://localhost:11435/v1")
+        # Invalidation is immediate, before the old manager closes.
+        self.assertIsNone(services.connection)
+        self.assertEqual(services.model_combo.count(), 0)
+        self.assertNotIn("ollama", services._installed_llms)
         manager.close()
         self.app.processEvents()
-        self.assertEqual(services.connection, previous_connection)
+        self.assertIsNone(services.connection)
         self.assertIsNone(services.verified_connection())
+        self.assertEqual(services.model_combo.count(), 0)
+        self.assertNotIn("ollama", services._installed_llms)
+
+    def test_old_manager_close_cannot_overwrite_fresh_server_discovery(self):
+        self.settings.setValue("translation/provider", "ollama")
+        local = Mock(provider="ollama", base="http://localhost:11434")
+        local.discover.return_value = [installed_row()]
+        dialog = self.dialog(local_llm_factory=lambda *args: local)
+        services = dialog.service_dialog
+        self.until(lambda: dialog.worker is None and services.verified_connection() is not None)
+        services._open_llm_manager()
+        manager = services.manager
+        self.until(lambda: manager.worker is None and manager.models_verified_at is not None)
+        services.endpoint_edit.setText("http://localhost:11435/v1")
+        new_models = [installed_row("new-server:3b")]
+        dialog.workflow.start("local_llm_models", lambda cancel, progress: new_models)
+        self.until(lambda: dialog.worker is None)
+        current_connection = services.connection
+        self.assertEqual(services.verified_connection(), (True, frozenset({"new-server:3b"})))
+        self.assertEqual(services.model_combo.count(), 1)
+        self.assertEqual(services.model_combo.itemData(0), "new-server:3b")
+        manager.close()
+        self.app.processEvents()
+        self.assertEqual(services.connection, current_connection)
+        self.assertEqual(services._installed_llms["ollama"][1], new_models)
+        self.assertEqual(services.model_combo.count(), 1)
+        self.assertEqual(services.model_combo.itemData(0), "new-server:3b")
 
 
     def test_catalog_filter_with_no_matches_clears_stale_model_choice(self):

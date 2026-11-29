@@ -27,6 +27,8 @@ class TranslationServiceDialog(QDialog):
         self.credentials = TranslationCredentials(settings)
         self.source_combo, self.target_combo, self.mode_combo = source_combo, target_combo, mode_combo
         self._provider, self._changing_provider, self._installed_llms = "", False, {}
+        self._local_llm_list_signature = None
+        self._local_llm_pending_model = ""
         # Reuse one local service across refreshes and the model manager, so
         # its successful Ollama capability probes survive repeated openings.
         self._cached_llm_service = None
@@ -146,6 +148,8 @@ class TranslationServiceDialog(QDialog):
         self.test_button.clicked.connect(self._test_connection)
         self.advanced_button.clicked.connect(self.advanced_requested)
         self.cancel_button.clicked.connect(lambda: self.workflow.cancel())
+        self.endpoint_edit.textChanged.connect(self._local_llm_connection_edited)
+        self.key_edit.textChanged.connect(self._local_llm_connection_edited)
         for widget_signal in (self.model_combo.currentTextChanged, self.key_edit.textChanged,
                               self.endpoint_edit.textChanged, self.instructions_edit.textChanged):
             widget_signal.connect(self.changed)
@@ -282,7 +286,10 @@ class TranslationServiceDialog(QDialog):
         if provider == "local_nmt":
             self._refresh_local_models(str(self.settings.value(base + "model", "")))
         elif provider in LOCAL_LLM_PROVIDERS:
-            self._populate_llm_models(self._installed_llms.get(provider, []), str(self.settings.value(base + "model", "")))
+            signature = self.connection_signature()
+            cached = self._installed_llms.get(provider)
+            models = cached[1] if cached and cached[0] == signature else []
+            self._populate_llm_models(models, str(self.settings.value(base + "model", "")))
             QTimer.singleShot(0, lambda expected=provider: self._load_models() if self._provider == expected and self.worker is None else None)
         self._refresh_account()
         self.changed.emit()
@@ -394,14 +401,39 @@ class TranslationServiceDialog(QDialog):
             self._cached_llm_connection = connection
         return self._cached_llm_service
 
+    def _preferred_local_llm_model(self):
+        return (self._model_value() or self._local_llm_pending_model
+                or str(self.settings.value("translation/config/" + self._provider + "/model", "")))
+
+    def _local_llm_connection_edited(self, *_args):
+        if self._changing_provider or self._provider not in LOCAL_LLM_PROVIDERS:
+            return
+        signature = self.connection_signature()
+        if self._local_llm_list_signature == signature:
+            return
+        self._local_llm_pending_model = self._preferred_local_llm_model()
+        self._installed_llms.pop(self._provider, None)
+        self.connection = None
+        self._populate_llm_models([], self._local_llm_pending_model)
+        self.status_label.setText(self.tr_text(
+            "연결 설정이 변경되었습니다. 설치 모델을 다시 확인하세요.",
+            "Connection settings changed. Refresh installed models."))
+
+    def _remember_local_llm_models(self, models):
+        # At most one list per provider, tied to the endpoint and credential
+        # fingerprint. Never retain a plaintext credential in this cache.
+        self._installed_llms[self._provider] = (self.connection_signature(), models)
+
     def _populate_llm_models(self, models, selected=""):
+        self._local_llm_list_signature = self.connection_signature()
+        self._local_llm_pending_model = selected
         self.model_combo.clear()
         for model in models:
             self.model_combo.addItem(model["id"], model["id"])
         index = self.model_combo.findData(selected)
         # A previously configured model may have been deleted externally.
         # Do not silently substitute a different model on the next translation.
-        self.model_combo.setCurrentIndex(-1 if selected and index < 0 else max(0, index))
+        self.model_combo.setCurrentIndex(index if selected else (0 if models else -1))
         self.model_combo.setPlaceholderText(self.tr_text("관리자에서 모델을 설치하세요", "Install a model in the manager"))
 
     def _load_models(self):
@@ -446,8 +478,8 @@ class TranslationServiceDialog(QDialog):
             current = self._provider == provider and signature == self.connection_signature()
             if current:
                 if dialog._discovered and dialog.models_verified_at is not None:
-                    self._installed_llms[provider] = dialog.models
-                    self._populate_llm_models(dialog.models, dialog.selected_model or self._model_value())
+                    self._remember_local_llm_models(dialog.models)
+                    self._populate_llm_models(dialog.models, dialog.selected_model or self._preferred_local_llm_model())
                     if not self._model_value():
                         self.settings.remove("translation/config/" + provider + "/model")
                     # Retain the actual probe time, not the time this dialog
