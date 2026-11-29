@@ -55,6 +55,7 @@ from app.controllers.autosave_controller import AutosaveController
 from app.controllers.background_automix_controller import BackgroundAutoMixController
 from app.controllers.canvas_fit_controller import CanvasFitController
 from app.controllers.export_controller import ExportOrchestrator
+from app.controllers.ffmpeg_management_coordinator import FFmpegManagementCoordinator
 from app.controllers.history_controller import HistoryController
 from app.controllers.manual_track_analysis_controller import ManualTrackAnalysisController
 from app.controllers.preview_controller import PreviewController
@@ -64,7 +65,6 @@ from app.controllers.update_download_coordinator import UpdateDownloadCoordinato
 from app.animation.motion import MotionController
 from app.animation.canvas_preview import CanvasAnimationPreviewController
 from app.dialogs.export_progress_dialog import ExportProgressDialog
-from app.dialogs.ffmpeg_install_progress_dialog import FFmpegInstallProgressDialog
 from app.dialogs.export_preview_dialog import ExportPreviewDialog
 from app.dialogs.missing_media_dialog import MissingMediaDialog
 from app.dialogs.new_project_dialog import NewProjectDialog
@@ -87,13 +87,6 @@ from app.dialogs.text_editor_dialog import TextEditorDialog
 from app.dialogs.about_dialog import AboutDialog
 from app.dialogs.help_dialog import HelpDialog
 from app.dialogs.welcome_dialog import MAIN_GUIDE, MAIN_GUIDE_TITLE, GuideDialog
-from app.ffmpeg.install_worker import FFmpegCatalogWorker, FFmpegInstallWorker
-from app.ffmpeg.managed_installer import (
-    FFmpegInstallError,
-    FFmpegReleaseOption,
-    ManagedFFmpegInstallation,
-    ManagedFFmpegInstaller,
-)
 from app.inspector.source_inspector import SourceInspector
 from app.layers.layer_panel import LayerPanel
 from app.models.source import Source, SourceType
@@ -338,13 +331,7 @@ class MainWindow(QMainWindow):
         self._active_export_output_path: Path | None = None
         self._pending_export_result: RenderResult | None = None
         self._clipboard_paste_serial = 0
-        self._ffmpeg_install_worker: FFmpegInstallWorker | None = None
-        self._ffmpeg_catalog_worker: FFmpegCatalogWorker | None = None
-        self._ffmpeg_catalog_cache: tuple[
-            list[FFmpegReleaseOption], ManagedFFmpegInstallation | None,
-        ] | None = None
-        self._close_after_ffmpeg_catalog_cancel = False
-        self._ffmpeg_install_dialog: FFmpegInstallProgressDialog | None = None
+        self.ffmpeg_management = FFmpegManagementCoordinator(self)
         self._settings_dialog: SettingsDialog | None = None
         self._ffmpeg_notice: QMessageBox | None = None
         self.update_download = UpdateDownloadCoordinator(self)
@@ -3240,7 +3227,7 @@ class MainWindow(QMainWindow):
         self._pending_update_installer = installer
         busy = self.project_controller.saving or self._export_preparation_cancel is not None or any(
             worker is not None and worker.isRunning() for worker in (
-                self._render_worker, self._ffmpeg_install_worker, self._ffmpeg_catalog_worker,
+                self._render_worker, self.ffmpeg_management._ffmpeg_install_worker, self.ffmpeg_management._ffmpeg_catalog_worker,
                 self.update_download._update_check_worker, self.update_download._update_download_worker,
             )
         )
@@ -3297,7 +3284,7 @@ class MainWindow(QMainWindow):
         """Only shut down after the elevated Setup confirms it can install."""
         busy = self.project_controller.saving or self._export_preparation_cancel is not None or any(
             worker is not None and worker.isRunning() for worker in (
-                self._render_worker, self._ffmpeg_install_worker, self._ffmpeg_catalog_worker,
+                self._render_worker, self.ffmpeg_management._ffmpeg_install_worker, self.ffmpeg_management._ffmpeg_catalog_worker,
                 self.update_download._update_check_worker, self.update_download._update_download_worker,
             )
         )
@@ -3351,7 +3338,7 @@ class MainWindow(QMainWindow):
         """Close normally (unsaved work is asked about); closeEvent then resets and restarts."""
         busy = self._export_preparation_cancel is not None or any(
             worker is not None and worker.isRunning() for worker in (
-                self._render_worker, self._ffmpeg_install_worker, self._ffmpeg_catalog_worker,
+                self._render_worker, self.ffmpeg_management._ffmpeg_install_worker, self.ffmpeg_management._ffmpeg_catalog_worker,
                 self.update_download._update_check_worker, self.update_download._update_download_worker,
             )
         )
@@ -3409,19 +3396,19 @@ class MainWindow(QMainWindow):
         )
         self._settings_dialog = dialog
         dialog.catalog_requested.connect(
-            lambda force=False: self._load_ffmpeg_catalog(dialog, force=force)
+            lambda force=False: self.ffmpeg_management._load_ffmpeg_catalog(dialog, force=force)
         )
         dialog.download_requested.connect(
-            lambda: self._start_ffmpeg_install(dialog)
+            lambda: self.ffmpeg_management._start_ffmpeg_install(dialog)
         )
         dialog.update_requested.connect(
-            lambda: self._start_ffmpeg_update(dialog)
+            lambda: self.ffmpeg_management._start_ffmpeg_update(dialog)
         )
         dialog.reinstall_requested.connect(
-            lambda: self._start_ffmpeg_reinstall(dialog)
+            lambda: self.ffmpeg_management._start_ffmpeg_reinstall(dialog)
         )
         dialog.delete_requested.connect(
-            lambda: self._delete_managed_ffmpeg(dialog)
+            lambda: self.ffmpeg_management._delete_managed_ffmpeg(dialog)
         )
         if focus_ffmpeg:
             dialog.open_ffmpeg_page()
@@ -3463,301 +3450,6 @@ class MainWindow(QMainWindow):
             ("설정을 저장했습니다." if korean else "Settings saved."),
             7000 if renderer_changed else 4000,
         )
-
-    def _load_ffmpeg_catalog(
-        self, settings_dialog: SettingsDialog, *, force: bool = False,
-    ) -> None:
-        """Fetch selectable versions and managed state away from the UI thread."""
-        if force:
-            self._ffmpeg_catalog_cache = None
-        if self._ffmpeg_catalog_cache is not None:
-            releases, current = self._ffmpeg_catalog_cache
-            settings_dialog.set_managed_installation(current)
-            settings_dialog.set_ffmpeg_catalog(releases)
-            return
-        if self._ffmpeg_catalog_worker and self._ffmpeg_catalog_worker.isRunning():
-            return
-        worker = FFmpegCatalogWorker(ManagedFFmpegInstaller())
-        self._ffmpeg_catalog_worker = worker
-        worker.succeeded.connect(self._ffmpeg_catalog_succeeded)
-        worker.failed.connect(self._ffmpeg_catalog_failed)
-        worker.finished.connect(self._release_ffmpeg_catalog_worker)
-        worker.start()
-
-    def _ffmpeg_catalog_succeeded(
-        self, payload: object,
-    ) -> None:
-        if not isinstance(payload, tuple) or len(payload) != 2:
-            return
-        releases, current = payload
-        if not isinstance(releases, list) or not all(
-            isinstance(release, FFmpegReleaseOption) for release in releases
-        ):
-            return
-        installation = (
-            current if isinstance(current, ManagedFFmpegInstallation) else None
-        )
-        self._ffmpeg_catalog_cache = (releases, installation)
-        if self._settings_dialog is not None:
-            self._settings_dialog.set_managed_installation(installation)
-            self._settings_dialog.set_ffmpeg_catalog(releases)
-
-    def _ffmpeg_catalog_failed(
-        self, message: str, current: object,
-    ) -> None:
-        if self._settings_dialog is not None:
-            self._settings_dialog.set_managed_installation(
-                current if isinstance(current, ManagedFFmpegInstallation) else None
-            )
-            self._settings_dialog.set_ffmpeg_catalog_error(message)
-
-    def _release_ffmpeg_catalog_worker(self) -> None:
-        if self._ffmpeg_catalog_worker:
-            self._ffmpeg_catalog_worker.deleteLater()
-        self._ffmpeg_catalog_worker = None
-        if self._close_after_ffmpeg_catalog_cancel:
-            self._close_after_ffmpeg_catalog_cancel = False
-            QTimer.singleShot(0, self.close)
-
-    def _start_ffmpeg_install(
-        self, settings_dialog: SettingsDialog,
-        release: FFmpegReleaseOption | None = None, *, force: bool = False,
-    ) -> None:
-        """Install the selected checksum-verified build after required consent."""
-        if self._ffmpeg_install_worker and self._ffmpeg_install_worker.isRunning():
-            return
-        release = release or settings_dialog.selected_ffmpeg_release
-        korean = self.translator.is_korean
-        if release is None:
-            QMessageBox.warning(
-                settings_dialog,
-                "FFmpeg 버전 확인" if korean else "Select an FFmpeg version",
-                "설치할 버전을 먼저 선택해 주세요."
-                if korean else "Select a version to install first.",
-            )
-            return
-        if not release.recommended and not self._confirm_ffmpeg_release(
-            settings_dialog, release,
-            "재설치" if korean and force else "설치" if korean else
-            "Reinstall" if force else "Install",
-        ):
-            return
-        settings_dialog.set_ffmpeg_installing(True)
-        progress = FFmpegInstallProgressDialog(korean, settings_dialog)
-        progress.set_busy(
-            "Preparing download",
-            f"GitHub에서 FFmpeg {release.series} ({release.build}) 설치를 준비하는 중입니다."
-            if korean else
-            f"Preparing FFmpeg {release.series} ({release.build}) from GitHub.",
-        )
-        worker = FFmpegInstallWorker(
-            ManagedFFmpegInstaller(), release, force=force,
-        )
-        self._ffmpeg_install_dialog = progress
-        self._ffmpeg_install_worker = worker
-        worker.progress.connect(progress.update_progress)
-        worker.progress.connect(
-            lambda stage, fraction, message: self.activity_progress.update(
-                "ffmpeg_install", fraction, f"{stage} · {message}",
-            )
-        )
-        worker.succeeded.connect(self._ffmpeg_install_succeeded)
-        worker.failed.connect(self._ffmpeg_install_failed)
-        worker.cancelled.connect(self._ffmpeg_install_cancelled)
-        worker.finished.connect(self._ffmpeg_install_finished)
-        progress.cancel_requested.connect(worker.cancel)
-        # Show the application-modal child before starting the worker so every
-        # other window is disabled and the first network request is visible.
-        # QDialog.open() forces WindowModal for parented dialogs. show() keeps
-        # the explicit ApplicationModal setting from the installer dialog.
-        progress.show()
-        progress.raise_()
-        progress.activateWindow()
-        QApplication.processEvents()
-        self.activity_progress.begin(
-            "ffmpeg_install",
-            (f"FFmpeg {release.series} 재설치" if force else
-             f"FFmpeg {release.series} 다운로드 및 설치") if korean else
-            (f"Reinstalling FFmpeg {release.series}" if force else
-             f"Downloading and installing FFmpeg {release.series}"),
-            detail=(f"선택한 빌드: {release.build}" if korean else
-                    f"Selected build: {release.build}"),
-        )
-        worker.start()
-
-    def _confirm_ffmpeg_release(
-        self, parent: QWidget, release: FFmpegReleaseOption, operation: str,
-    ) -> bool:
-        """Warn for non-recommended or destructive version operations with notes."""
-        korean = self.translator.is_korean
-        box = QMessageBox(parent)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle(
-            "비권장 FFmpeg 버전" if korean else "Non-recommended FFmpeg version"
-        )
-        box.setText(
-            f"FFmpeg {release.series}은(는) 이 Music Motion Studio 패치의 권장 버전이 아닙니다."
-            if korean else
-            f"FFmpeg {release.series} is not recommended for this Music Motion Studio patch."
-        )
-        excerpt = release.notes[:1000]
-        box.setInformativeText(
-            f"호환성이나 내보내기 결과가 달라질 수 있습니다.\n\n패치/배포 내용:\n{excerpt}\n\n{operation}을 계속할까요?"
-            if korean else
-            f"Compatibility or export output may differ.\n\nPatch/release notes:\n{excerpt}\n\nContinue with {operation.lower()}?"
-        )
-        box.setDetailedText(release.notes)
-        box.setStandardButtons(
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        box.setDefaultButton(QMessageBox.StandardButton.No)
-        return box.exec() == QMessageBox.StandardButton.Yes
-
-    def _start_ffmpeg_update(self, settings_dialog: SettingsDialog) -> None:
-        release = settings_dialog.recommended_ffmpeg_release
-        if release is not None:
-            # Updating always targets the app-tested version, so it intentionally
-            # skips the non-recommended warning.
-            self._start_ffmpeg_install(settings_dialog, release)
-
-    def _start_ffmpeg_reinstall(self, settings_dialog: SettingsDialog) -> None:
-        current = settings_dialog.managed_installation
-        release = next((
-            entry for entry in settings_dialog.ffmpeg_releases
-            if current is not None and entry.series == current.series
-        ), None)
-        if current is None or release is None:
-            return
-        korean = self.translator.is_korean
-        response = QMessageBox.question(
-            settings_dialog,
-            "FFmpeg 재설치" if korean else "Reinstall FFmpeg",
-            (f"현재 관리 중인 FFmpeg {current.series or current.version}을(를) "
-             "다시 다운로드하고 검증한 뒤 교체할까요?")
-            if korean else
-            (f"Download, verify, and replace the managed FFmpeg "
-             f"{current.series or current.version}?"),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if response == QMessageBox.StandardButton.Yes:
-            self._start_ffmpeg_install(settings_dialog, release, force=True)
-
-    def _delete_managed_ffmpeg(self, settings_dialog: SettingsDialog) -> None:
-        current = settings_dialog.managed_installation
-        if current is None:
-            return
-        korean = self.translator.is_korean
-        response = QMessageBox.warning(
-            settings_dialog,
-            "FFmpeg 삭제" if korean else "Delete FFmpeg",
-            "앱에서 관리하는 현재 FFmpeg를 삭제합니다. 삭제 후에는 다시 설치하기 전까지 영상을 내보낼 수 없습니다. 계속할까요?"
-            if korean else
-            "Delete the currently app-managed FFmpeg. Video export will be unavailable until it is installed again. Continue?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if response != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            removed = ManagedFFmpegInstaller().uninstall_current()
-        except FFmpegInstallError as error:
-            QMessageBox.critical(
-                settings_dialog,
-                "FFmpeg 삭제 오류" if korean else "Could not delete FFmpeg",
-                str(error),
-            )
-            return
-        if removed is None:
-            return
-        configured_text = self.settings_service.current.ffmpeg_path.strip()
-        removed_was_active = False
-        if configured_text:
-            try:
-                removed_was_active = (
-                    Path(configured_text).resolve(strict=False)
-                    == removed.executable.resolve(strict=False)
-                )
-            except OSError:
-                removed_was_active = Path(configured_text) == removed.executable
-        if removed_was_active:
-            settings_dialog.ffmpeg_edit.clear()
-            self.settings_service.save(replace(
-                self.settings_service.current, ffmpeg_path=""
-            ))
-        settings_dialog.set_managed_installation(None)
-        self._ffmpeg_catalog_cache = None
-        QMessageBox.information(
-            settings_dialog,
-            "FFmpeg 삭제 완료" if korean else "FFmpeg deleted",
-            "관리 설치본을 삭제했습니다. 필요하면 권장 버전을 다시 설치할 수 있습니다."
-            if korean else
-            "The managed installation was deleted. You can reinstall the recommended version when needed.",
-        )
-
-    def _ffmpeg_install_succeeded(self, installation: ManagedFFmpegInstallation) -> None:
-        """Persist the verified managed executable as the active FFmpeg path."""
-        if self._ffmpeg_install_dialog:
-            self._ffmpeg_install_dialog.complete(True)
-            self._ffmpeg_install_dialog = None
-        self.settings_service.save(replace(
-            self.settings_service.current, ffmpeg_path=str(installation.executable)
-        ))
-        if self._settings_dialog:
-            self._settings_dialog.ffmpeg_edit.setText(str(installation.executable))
-            self._settings_dialog.set_managed_installation(installation)
-            self._settings_dialog.set_ffmpeg_installing(False)
-            releases = list(self._settings_dialog.ffmpeg_releases)
-            self._ffmpeg_catalog_cache = (
-                (releases, installation) if releases else None
-            )
-        korean = self.translator.is_korean
-        message = (
-            f"FFmpeg {installation.version} 설치 및 검증 완료"
-            if korean else f"FFmpeg {installation.version} installed and verified"
-        )
-        self.statusBar().showMessage(message, 7000)
-        QMessageBox.information(
-            self._settings_dialog or self,
-            "FFmpeg 설치 완료" if korean else "FFmpeg installed", message
-        )
-
-    def _ffmpeg_install_failed(self, message: str) -> None:
-        """Report a failed installation while retaining every prior installation intact."""
-        LOGGER.error("Managed FFmpeg installation failed: %s", message)
-        if self._ffmpeg_install_dialog:
-            self._ffmpeg_install_dialog.complete(False)
-            self._ffmpeg_install_dialog = None
-        if self._settings_dialog:
-            self._settings_dialog.set_ffmpeg_install_error(message)
-        korean = self.translator.is_korean
-        QMessageBox.warning(
-            self._settings_dialog or self,
-            "FFmpeg 설치 오류" if korean else "FFmpeg installation error", message
-        )
-
-    def _ffmpeg_install_cancelled(self) -> None:
-        """Close the install UI after the worker has removed temporary download data."""
-        if self._ffmpeg_install_dialog:
-            self._ffmpeg_install_dialog.complete(False)
-            self._ffmpeg_install_dialog = None
-        if self._settings_dialog:
-            self._settings_dialog.set_ffmpeg_installing(False)
-        self.statusBar().showMessage(
-            "FFmpeg 설치를 취소했습니다."
-            if self.translator.is_korean else "FFmpeg installation cancelled.",
-            5000,
-        )
-
-    def _ffmpeg_install_finished(self) -> None:
-        """Release completed installer resources after queued outcome signals are handled."""
-        self.activity_progress.finish("ffmpeg_install")
-        QTimer.singleShot(0, self._release_ffmpeg_install_worker)
-
-    def _release_ffmpeg_install_worker(self) -> None:
-        if self._ffmpeg_install_worker:
-            self._ffmpeg_install_worker.deleteLater()
-        self._ffmpeg_install_worker = None
 
     def _export_playlist_files(self) -> None:
         """Create companion timestamps using the same timing as the selected mix."""
@@ -5034,15 +4726,15 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(message, 5000)
             event.ignore()
             return
-        if self._ffmpeg_install_worker and self._ffmpeg_install_worker.isRunning():
-            self._ffmpeg_install_worker.cancel()
+        if self.ffmpeg_management._ffmpeg_install_worker and self.ffmpeg_management._ffmpeg_install_worker.isRunning():
+            self.ffmpeg_management._ffmpeg_install_worker.cancel()
             message = "FFmpeg 다운로드를 취소하는 중입니다." if self.translator.is_korean else "Cancelling FFmpeg download..."
             self.statusBar().showMessage(message, 5000)
             event.ignore()
             return
-        if self._ffmpeg_catalog_worker and self._ffmpeg_catalog_worker.isRunning():
-            self._ffmpeg_catalog_worker.cancel()
-            self._close_after_ffmpeg_catalog_cancel = True
+        if self.ffmpeg_management._ffmpeg_catalog_worker and self.ffmpeg_management._ffmpeg_catalog_worker.isRunning():
+            self.ffmpeg_management._ffmpeg_catalog_worker.cancel()
+            self.ffmpeg_management._close_after_ffmpeg_catalog_cancel = True
             message = (
                 "FFmpeg 버전 확인을 중단한 뒤 종료합니다."
                 if self.translator.is_korean else
