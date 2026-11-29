@@ -207,6 +207,53 @@ class MainWindowExportTests(MainWindowTestCase):
         finally:
             dialog.close()
 
+    def test_native_export_dimension_warning_updates_with_resolution_engine_and_type(self) -> None:
+        dialog = ExportSettingsDialog(
+            AppSettings(), 1, 60.0, self.window.translator,
+            Path("portrait-export.mp4"), canvas_size=(1080, 1920),
+        )
+        try:
+            # Select by dimensions rather than localized label.
+            def select_height(height):
+                index = next(i for i in range(dialog.resolution_combo.count())
+                             if dialog.resolution_combo.itemData(i)[1] == height)
+                dialog.resolution_combo.setCurrentIndex(index)
+
+            select_height(1920)
+            self.assertTrue(dialog.native_dimensions_warning.isHidden())
+            select_height(3840)
+            self.assertFalse(dialog.native_dimensions_warning.isHidden())
+            self.assertIn("3840", dialog.native_dimensions_warning.text())
+            self.assertIn("FFmpeg", dialog.native_dimensions_warning.text())
+            self.assertEqual(dialog.engine_combo.currentData(), "native_gpu")
+            with patch.object(type(dialog.translator), "is_korean", False):
+                dialog._update_workload_hint()
+                self.assertIn("Choose a supported resolution", dialog.native_dimensions_warning.text())
+
+            dialog.engine_combo.setCurrentIndex(dialog.engine_combo.findData("ffmpeg"))
+            self.assertTrue(dialog.native_dimensions_warning.isHidden())
+            dialog.engine_combo.setCurrentIndex(dialog.engine_combo.findData("native_gpu"))
+            self.assertFalse(dialog.native_dimensions_warning.isHidden())
+            dialog.export_type_combo.setCurrentIndex(dialog.export_type_combo.findData("audio"))
+            self.assertTrue(dialog.native_dimensions_warning.isHidden())
+            dialog.export_type_combo.setCurrentIndex(dialog.export_type_combo.findData("video"))
+            self.assertFalse(dialog.native_dimensions_warning.isHidden())
+            select_height(1920)
+            self.assertTrue(dialog.native_dimensions_warning.isHidden())
+        finally:
+            dialog.close()
+
+    def test_native_gpu_dimension_limits_match_encoder_bounds(self) -> None:
+        from app.services.native_gpu_limits import supports_native_gpu_dimensions
+
+        for width, height, expected in (
+            (64, 64, True), (3840, 2160, True), (1080, 1920, True),
+            (2160, 3840, False), (3842, 2160, False), (1920, 2162, False),
+            (62, 64, False), (65, 64, False), (64, 65, False),
+        ):
+            with self.subTest(width=width, height=height):
+                self.assertEqual(supports_native_gpu_dimensions(width, height), expected)
+
     def test_export_settings_modal_requires_explicit_stub_and_engine_selection(self) -> None:
         # Never allow a real QDialog.exec() to trap headless Windows CI.
         with self.assertRaisesRegex(
