@@ -8,7 +8,7 @@ from copy import deepcopy
 import re
 
 from PySide6.QtCore import QSize, QStandardPaths, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QKeyEvent, QKeySequence, QPalette, QShortcut
+from PySide6.QtGui import QColor, QIcon, QKeyEvent, QKeySequence, QPalette, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -305,6 +305,11 @@ class LrcGeneratorDialog(QDialog):
         help_row.addStretch(1)
         help_row.addWidget(self.timing_cursor_help)
         timing_layout.addLayout(help_row)
+        self.timing_warning_label = QLabel()
+        self.timing_warning_label.setObjectName("warningLabel")
+        self.timing_warning_label.setWordWrap(True)
+        self.timing_warning_label.hide()
+        timing_layout.addWidget(self.timing_warning_label)
 
         tool_buttons = (
             self.undo_button, self.redo_button, self.use_selected_button,
@@ -1307,6 +1312,7 @@ class LrcGeneratorDialog(QDialog):
                        self.timing_cursor_help, self.calibration_label, self.calibration_spin,
                        self.calibration_help):
             widget.setVisible(not enabled)
+        self._update_timing_warning()
         self.timeline_table.clearSelection()
         self.timeline_table.setSelectionMode(
             QAbstractItemView.SelectionMode.NoSelection
@@ -1455,6 +1461,60 @@ class LrcGeneratorDialog(QDialog):
             else:
                 item.setToolTip("")
 
+    def _timing_issues(self) -> dict[int, list[str]]:
+        """Advisory checks for line-timed LRC only; never reorder or edit cues."""
+        if self._preserved_cues is not None:
+            return {}
+        issues: dict[int, list[str]] = {}
+        by_time: dict[str, list[int]] = {}
+        previous = None
+        for row, timestamp in enumerate(self.timestamps):
+            if timestamp is None:
+                continue
+            # Match the precision of the actual LRC serializer.
+            by_time.setdefault(LyricsService.lrc_timestamp(timestamp), []).append(row)
+            if previous is not None and timestamp < previous:
+                issues.setdefault(row, []).append("order")
+            previous = timestamp
+        for rows in by_time.values():
+            if len(rows) > 1:
+                for row in rows:
+                    issues.setdefault(row, []).append("duplicate")
+        return issues
+
+    def _timing_warning_text(self, issues: dict[int, list[str]]) -> str:
+        if not issues:
+            return ""
+        duplicate = sum("duplicate" in reasons for reasons in issues.values())
+        order = sum("order" in reasons for reasons in issues.values())
+        return (
+            f"타이밍 확인: 중복 시간 {duplicate}줄 · 순서 역전 {order}줄. "
+            "시간 칸에 마우스를 올려 확인하세요. 저장 시 시간순으로 정렬되며 중복 시간은 유지됩니다."
+            if self._korean else
+            f"Timing review: {duplicate} rows share a timestamp · {order} out of order. "
+            "Hover over a time cell for details. Saving sorts by time and retains duplicates."
+        )
+
+    def _update_timing_warning(self) -> None:
+        issues = self._timing_issues()
+        self.timing_warning_label.setText(self._timing_warning_text(issues))
+        self.timing_warning_label.setVisible(bool(issues) and not self.preview_mode_check.isChecked())
+        for row in range(self.timeline_table.rowCount()):
+            item = self.timeline_table.item(row, 1)
+            if item is None:
+                continue
+            reasons = issues.get(row, ())
+            tips = []
+            if "order" in reasons:
+                tips.append("앞서 기록한 줄보다 시간이 빠릅니다." if self._korean else
+                            "Earlier than the preceding timed row.")
+            if "duplicate" in reasons:
+                tips.append("LRC 저장 정밀도에서 다른 줄과 같은 시간입니다." if self._korean else
+                            "Shares a timestamp with another row at LRC precision.")
+            item.setToolTip("\n".join(tips))
+            item.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
+                         if tips else QIcon())
+
     def _refresh_table(
         self,
         selected_row: int | None = None,
@@ -1507,6 +1567,7 @@ class LrcGeneratorDialog(QDialog):
             self._last_playback_position
         )
         self._apply_timeline_visuals(changed_rows)
+        self._update_timing_warning()
         self.timeline_table.setUpdatesEnabled(True)
         self._update_enabled()
 
@@ -1784,6 +1845,9 @@ class LrcGeneratorDialog(QDialog):
             if self._korean else
             f"{len(cues)} timed · {missing} untimed · last timing {self._clock(round(duration * 1000))}"
         )
+        warning = self._timing_warning_text(self._timing_issues())
+        if warning:
+            self.review_summary.setText(self.review_summary.text() + "\n" + warning)
         self.review_text.setPlainText(LyricsService.format_lrc(
             cues,
             title=self.title_edit.text(),
