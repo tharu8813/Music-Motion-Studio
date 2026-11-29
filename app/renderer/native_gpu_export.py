@@ -24,6 +24,8 @@ import re
 import subprocess
 import tempfile
 from threading import Event
+from uuid import uuid4
+from app.utils.native_staging_owner import record_native_staging_process
 from typing import TYPE_CHECKING
 from app.utils.cancellable_subprocess import run_probe
 
@@ -166,6 +168,7 @@ def finalize_native_gpu_mp4(
     cancel_event: Event | None = None,
     progress_callback: "Callable[[str, float, str], None] | None" = None,
     storage_path_callback=None,
+    staging_job_id: str | None = None,
 ) -> RenderResult:
     """Make the app's final MP4 from a complete GPU video and prepared AAC mix.
 
@@ -226,6 +229,8 @@ def finalize_native_gpu_mp4(
 
     # Same filesystem: preserve an existing destination until all checks pass.
     with tempfile.TemporaryDirectory(prefix=".mms-native-mux-", dir=target.parent) as staging:
+        job_id = staging_job_id if staging_job_id is not None else uuid4().hex
+        record_native_staging_process(Path(staging), job_id=job_id)
         if storage_path_callback is not None:
             storage_path_callback("output", Path(staging))
         staged = Path(staging) / "complete.mp4"

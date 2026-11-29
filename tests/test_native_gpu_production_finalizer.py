@@ -90,7 +90,8 @@ def fake_mp4_probe():
 
 class NativeGpuProductionFinalizerTests(unittest.TestCase):
     def _call(self, root, *, report_update=None, probe=None, mux_probe=None, progress=None,
-              integrity=False, corrupt=None, duration=1.0, cancel_event=None):
+              integrity=False, corrupt=None, duration=1.0, cancel_event=None,
+              staging_job_id=None, storage_path_callback=None):
         params = fixture(root, duration=duration)
         video, prepared, report_file, report, track, plan, settings = params
         if integrity:
@@ -130,6 +131,7 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
                 compiled_plan=plan, output_path=root / "final.mp4",
                 settings=settings, metadata=ExportMetadata(title="My Playlist"),
                 progress_callback=progress, cancel_event=cancel_event,
+                staging_job_id=staging_job_id, storage_path_callback=storage_path_callback,
             )
         return result, renderer, params
 
@@ -150,6 +152,25 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
             self.assertEqual(kwargs["visualizers"], [])
             self.assertEqual(kwargs["static_layers"], [])
             self.assertEqual(kwargs["video_clips"], [])
+
+    def test_mux_marker_uses_supplied_job_id(self):
+        from app.utils.native_staging_owner import native_staging_job_id
+
+        with TemporaryDirectory() as temp:
+            job_id = "a" * 32
+            seen = []
+
+            def storage(kind, path):
+                self.assertEqual(kind, "output")
+                seen.append((path, native_staging_job_id(path)))
+
+            # Mock Windows identity to keep this diagnostic test platform independent.
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(12345, "running")):
+                self._call(Path(temp), staging_job_id=job_id, storage_path_callback=storage)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][1], job_id)
+            self.assertFalse(seen[0][0].exists())
 
     def test_finalization_reports_checks_before_running_them(self):
         with TemporaryDirectory() as temp:

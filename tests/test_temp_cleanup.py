@@ -7,7 +7,8 @@ import json
 from unittest.mock import patch
 
 from app.utils.native_staging_owner import (
-    OWNER_FILE, WORKER_FILE, observe_native_staging_process, record_native_staging_process,
+    OWNER_FILE, WORKER_FILE, native_staging_job_id, observe_native_staging_process,
+    record_native_staging_process,
 )
 
 from app.utils.temp_cleanup import find_stale_native_temp_dirs, sweep_stale_temp_dirs
@@ -110,6 +111,38 @@ class NativeOwnerRecordTests(unittest.TestCase):
             with patch("app.utils.native_staging_owner._windows_process_identity",
                        return_value=(12345, "exited")):
                 self.assertEqual(observe_native_staging_process(directory), "exited")
+
+    def test_job_correlation_rejects_mismatched_or_malformed_markers(self):
+        with TemporaryDirectory() as raw:
+            directory = Path(raw)
+            job = "a" * 32
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(12345, "running")):
+                record_native_staging_process(directory, job_id=job)
+                record_native_staging_process(directory, worker_pid=123, job_id="b" * 32)
+                self.assertEqual(native_staging_job_id(directory), job)
+                self.assertEqual(observe_native_staging_process(directory), "running")
+                self.assertEqual(observe_native_staging_process(directory, worker=True), "unknown")
+                marker = directory / WORKER_FILE
+                payload = json.loads(marker.read_text())
+                payload["job_id"] = job
+                marker.write_text(json.dumps(payload))
+                self.assertEqual(observe_native_staging_process(directory, worker=True), "running")
+                owner = directory / OWNER_FILE
+                payload = json.loads(owner.read_text())
+                payload["job_id"] = "not-a-job"
+                owner.write_text(json.dumps(payload))
+                self.assertIsNone(native_staging_job_id(directory))
+                self.assertEqual(observe_native_staging_process(directory), "unknown")
+
+    def test_legacy_owner_has_no_job_id_but_remains_readable(self):
+        with TemporaryDirectory() as raw:
+            directory = Path(raw)
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(12345, "running")):
+                record_native_staging_process(directory)
+                self.assertIsNone(native_staging_job_id(directory))
+                self.assertEqual(observe_native_staging_process(directory), "running")
 
     def test_unknown_or_untrusted_markers_never_prove_inactivity(self):
         with TemporaryDirectory() as raw:

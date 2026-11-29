@@ -176,6 +176,7 @@ def stream_native_canvas_h264(
     adapter_luid: int | None = None,
     video_sources=(),
     encoder_flush_callback: Callable[[], None] | None = None,
+    staging_job_id: str | None = None,
 ) -> dict:
     """Stream CFR frames with bounded memory and an upload/submission ACK.
 
@@ -211,7 +212,8 @@ def stream_native_canvas_h264(
         raise RenderError("Native export refuses to replace existing output or report.")
     with tempfile.TemporaryDirectory(prefix="mms-native-stream-") as stream_directory, ExitStack() as resources:
         stream_root = Path(stream_directory)
-        record_native_staging_process(stream_root)
+        job_id = staging_job_id if staging_job_id is not None else uuid4().hex
+        record_native_staging_process(stream_root, job_id=job_id)
         stream_started = monotonic()
         reuse_enabled = (
             optimizations.reuse_layers if optimizations is not None
@@ -257,7 +259,7 @@ def stream_native_canvas_h264(
             )
         except OSError as exc:
             raise RenderError(f"Could not launch native GPU exporter: {exc}") from exc
-        record_native_staging_process(stream_root, worker_pid=worker.pid)
+        record_native_staging_process(stream_root, worker_pid=worker.pid, job_id=job_id)
         events: Queue[str | None] = Queue(maxsize=2)
         reader_stop = Event()
         error_tail = ""
@@ -668,6 +670,7 @@ def render_native_gpu_playlist(
     optimizations: NativeGpuOptimizations | None = None,
     adapter_luid: int | None = None,
     video_sources=(),
+    staging_job_id: str | None = None,
 ) -> RenderResult:
     """Full native production hand-off: lazy frames -> H264 -> final AAC MP4.
 
@@ -683,7 +686,8 @@ def render_native_gpu_playlist(
 
     with tempfile.TemporaryDirectory(prefix="mms-native-complete-") as staging:
         root = Path(staging)
-        record_native_staging_process(root)
+        job_id = staging_job_id if staging_job_id is not None else uuid4().hex
+        record_native_staging_process(root, job_id=job_id)
         if storage_path_callback is not None:
             storage_path_callback("render", root)
         video = root / "complete.h264"
@@ -699,6 +703,7 @@ def render_native_gpu_playlist(
             native_nvenc_cq=settings.native_nvenc_cq,
             adapter_luid=adapter_luid,
             encoder_flush_callback=report_encoder_flush,
+            staging_job_id=job_id,
             **({"video_sources": video_sources} if video_sources else {}),
         )
         ffprobe = Path(renderer.executable).with_name(
@@ -711,6 +716,6 @@ def render_native_gpu_playlist(
             settings=settings, ffprobe=ffprobe,
             metadata=metadata, cancel_event=cancel_event,
             progress_callback=mux_progress_callback,
-            storage_path_callback=storage_path_callback,
+            storage_path_callback=storage_path_callback, staging_job_id=job_id,
         )
         return replace(result, native_report=native_report)
