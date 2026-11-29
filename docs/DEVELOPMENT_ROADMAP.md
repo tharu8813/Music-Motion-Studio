@@ -389,7 +389,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `17d6256` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46287402544) 9/9, [Native GPU smoke](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46287402519) 1/1. Copilot quota 부족.
 - [x] [#352](https://github.com/tharu8813/Music-Motion-Studio/pull/352) CI 10/10, main `f3d639a`: Preview telemetry clarity: 미측정/일시정지/탐색 FPS와 실제 0 FPS 구분, 신규 장면 FPS와 화면 목표 설명, 오디오 준비/탐색 상태 모니터 표시, 캔버스 원본 대비 배율과 adaptive factor 구분. 기존 500ms 측정·adaptive 정책·출력 품질 유지. 상태 회귀 추가. 실제 화면 검증 필요.
   - 최종 HEAD `3e65934` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46288301639) 9/9, [Preview soak](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46288301694) 1/1(CPU/mock GL). Copilot quota 부족.
-- [ ] Inspector property search: 현재 선택의 visible row만 label/field key/category로 검색, 결과 선택 및 Enter로 기존 tab/section 이동·스크롤. 검색으로 모델 값/가시성/잠금 변경 없음. 다중 선택·숨겨진 종속 속성·검색 초기화 회귀 추가. CI 및 실제 화면 검증 필요.
+- [x] [#353](https://github.com/tharu8813/Music-Motion-Studio/pull/353) CI 9/9, main `4ad943f`: Inspector property search: 현재 선택의 visible row만 label/field key/category로 검색, 결과 선택 및 Enter로 기존 tab/section 이동·스크롤. 검색으로 모델 값/가시성/잠금 변경 없음. 다중 선택·숨겨진 종속 속성·검색 초기화 회귀 추가. 실제 화면 검증 필요.
+  - 최종 HEAD `fd409f3` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46289245502) 9/9. Copilot quota 부족.
+- [ ] LRC timing warnings: LRC 저장 정밀도(0.01초) 중복 및 직전 기록 줄보다 빠른 시간의 행에 경고 아이콘/tooltip 및 요약 표시. 편집/검토 단계에서 안내, 저장 정렬/중복 유지 및 TTML 보호 계약 유지. 재생 tick에서 전체 검사하지 않음. 수정 후 경고 해제 회귀 추가. Windows CI 및 실제 화면 검증 필요.
 
 - [ ] 기존 기능과 실제 화면을 먼저 확인하여 중복 구현을 피한다.
 - [ ] 속성 검색·최근 설정·기본값 복원·다중 소스 편집, 가사 타이밍 경고·중첩 표시·원본/번역 비교·구간 반복 재생의 필요성을 검토한다.
