@@ -24,11 +24,54 @@ from app.preview.native_canvas_layer_packets import (
 from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderCancelledError, RenderError, RenderSettings, RenderResult
 from app.renderer.native_gpu_stream import (
     NativeGpuPreflightError, probe_native_gpu, render_native_gpu_playlist, stream_native_canvas_h264,
+    _publish_enriched_report,
 )
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_frame_transport import supports_lz4_transport
 from app.timeline.compiler import compile_playlist
 from app.models.playlist import PlaylistTrack
+
+
+class NativeEnrichedReportPublicationTests(unittest.TestCase):
+    def test_complete_unicode_json_replaces_worker_report_after_write(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "결과.json"
+            original = b'{"status":"measured"}'
+            report.write_bytes(original)
+            result = {"status": "measured", "diagnostic": "가사", "count": 0}
+            real_replace = os.replace
+
+            def verify_then_replace(source, destination):
+                self.assertEqual(report.read_bytes(), original)
+                self.assertEqual(Path(destination), report)
+                self.assertEqual(json.loads(Path(source).read_text(encoding="utf-8")), result)
+                real_replace(source, destination)
+
+            with patch("app.renderer.native_gpu_stream.os.replace",
+                       side_effect=verify_then_replace) as replace_file:
+                _publish_enriched_report(report, result)
+            replace_file.assert_called_once()
+            self.assertEqual(json.loads(report.read_text(encoding="utf-8")), result)
+            self.assertTrue(report.read_bytes().endswith(b"\n"))
+            self.assertEqual(list(root.iterdir()), [report])
+
+    def test_failed_serialization_sync_or_replace_preserves_original(self):
+        for operation in ("json.dump", "os.fsync", "os.replace"):
+            with self.subTest(operation=operation), TemporaryDirectory() as directory:
+                root = Path(directory)
+                report = root / "report.json"
+                original = b'{"status":"measured"}'
+                report.write_bytes(original)
+                unrelated = root / "report.json.part"
+                unrelated.write_bytes(b"another owner")
+                with patch("app.renderer.native_gpu_stream." + operation,
+                           side_effect=OSError("injected publication error")):
+                    with self.assertRaisesRegex(RenderError, "Cannot publish enriched"):
+                        _publish_enriched_report(report, {"status": "measured", "frames": 1})
+                self.assertEqual(report.read_bytes(), original)
+                self.assertEqual(unrelated.read_bytes(), b"another owner")
+                self.assertEqual(set(root.iterdir()), {report, unrelated})
 
 
 class NativeGpuPreflightTests(unittest.TestCase):
