@@ -302,6 +302,12 @@ class NativeGpuP1BenchmarkTests(unittest.TestCase):
             "frame_pipe_syswrite_calls": 1801, "frame_pipe_syswrite_seconds": 1.25,
             "frame_lz4_wall_seconds": 2.5, "frame_lz4_cpu_seconds": 3.5,
             "frame_lz4_auto_choice": "raw", "frame_lz4_probe_samples": {"true": 8, "false": 8},
+            "native_stage_seconds": {"nvenc_encode": 3.5, "h264_buffered_write_and_sha256": 0.25,
+                                     "h264_flush_sync_publish": 0.1},
+            "nvenc_stage_diagnostics": {"lock_wait_seconds": 2.5, "bitstream_copy_seconds": 0.2,
+                                        "lock_busy_retries": 0, "copied_bitstream_bytes": 4000,
+                                        "lock_mode": "blocking"},
+            "nvenc_encoding": {"preset": "p3", "cq": 0},
             "raster_cache": {
                 "frame_layer_source_types": {"base": ["TEXT"], "layer:0": ["LYRICS"]},
                 "qt_canvas_band_timing": {"base": {"seconds": 1.0}},
@@ -330,6 +336,9 @@ class NativeGpuP1BenchmarkTests(unittest.TestCase):
         self.assertEqual(transport["frame_pipe_syswrite_calls"], 1801)
         self.assertEqual(transport["frame_lz4_probe_samples"], {"true": 8, "false": 8})
         self.assertNotIn("frame_shared_packet_bytes", transport)
+        for key in ("native_stage_seconds", "nvenc_stage_diagnostics", "nvenc_encoding"):
+            self.assertEqual(transport[key], native[key])
+        self.assertEqual(transport["nvenc_stage_diagnostics"]["lock_busy_retries"], 0)
         self.assertEqual(raster["frame_layer_source_types"], native["raster_cache"]["frame_layer_source_types"])
         self.assertEqual(raster["qt_canvas_text_stage_costs"], native["raster_cache"]["qt_canvas_text_stage_costs"])
         self.assertEqual(raster["peak_retained_bytes"], 4096)
