@@ -127,7 +127,9 @@ mod windows_export {
     use std::io::{self, BufWriter, Read, Write};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
-    use windows::core::{HSTRING, Interface};
+    use windows::core::{HSTRING, Interface, PCWSTR};
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, ID3D11RenderTargetView};
     use windows::Win32::Graphics::Dxgi::{
@@ -367,56 +369,87 @@ mod windows_export {
         Err(last_error)
     }
 
+    // Both paths are in the same canonical parent, including Windows
+    // extended-length paths. Omitting REPLACE_EXISTING makes the filesystem
+    // operation itself reject collisions, not a racy exists/rename pair.
+    fn publish_without_replace(source: &Path, target: &Path) -> Result<(), String> {
+        fn wide(path: &Path) -> Result<Vec<u16>, String> {
+            let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if value.contains(&0) {
+                return Err("Native H264 path contains NUL".into());
+            }
+            value.push(0);
+            Ok(value)
+        }
+        let source = wide(source)?;
+        let target = wide(target)?;
+        unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr()), MOVE_FILE_FLAGS(0)) }
+            .map_err(|e| format!("Cannot publish completed H264 video without replacement: {e}"))
+    }
+
     /// Retains only a small buffered writer, never all NVENC packets in RAM.
     /// Rust Drop removes the staging file on every ordinary error path.
     struct StagedVideo {
         partial: PathBuf,
+        target: PathBuf,
+        owns_partial: bool,
         writer: Option<BufWriter<File>>,
         bytes_written: u64,
         digest: Sha256,
     }
     impl StagedVideo {
         fn open(video: &Path) -> Result<Self, String> {
-            if let Some(parent) = video.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Cannot prepare native video folder: {e}"))?;
-            }
-            let partial = video.with_extension("h264.part");
+            let parent = video.parent().filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot prepare native video folder: {e}"))?;
+            let parent = fs::canonicalize(parent)
+                .map_err(|e| format!("Cannot resolve native video folder: {e}"))?;
+            let target = parent.join(video.file_name().ok_or("Native H264 filename missing")?);
+            let partial = target.with_extension("h264.part");
             let file = OpenOptions::new().write(true).create_new(true)
                 .open(&partial)
                 .map_err(|e| format!("Cannot create native H264 staging file: {e}"))?;
             Ok(Self {
-                partial, writer: Some(BufWriter::with_capacity(256 * 1024, file)),
+                partial, target, owns_partial: true,
+                writer: Some(BufWriter::with_capacity(256 * 1024, file)),
                 bytes_written: 0,
                 digest: Sha256::new(),
             })
         }
         fn write_packet(&mut self, packet: &[u8]) -> Result<(), String> {
             if packet.is_empty() { return Err("NVENC returned an empty H264 packet".into()); }
-            self.bytes_written = self.bytes_written.checked_add(packet.len() as u64)
+            let next_bytes = self.bytes_written.checked_add(packet.len() as u64)
                 .ok_or("Native H264 output size overflow")?;
             self.writer.as_mut().ok_or("Native H264 writer closed")?
                 .write_all(packet).map_err(|e| format!("Cannot write H264: {e}"))?;
             self.digest.update(packet);
+            self.bytes_written = next_bytes;
             Ok(())
         }
-        fn publish(&mut self, video: &Path) -> Result<String, String> {
+        fn publish(&mut self) -> Result<String, String> {
             let mut writer = self.writer.take().ok_or("Native H264 writer missing")?;
-            writer.flush().map_err(|e| format!("H264 flush failed: {e}"))?;
+            if let Err(error) = writer.flush() {
+                // Do not let BufWriter::drop retry a failed flush.
+                drop(writer.into_parts());
+                return Err(format!("H264 flush failed: {error}"));
+            }
             writer.get_ref().sync_all().map_err(|e| format!("H264 sync failed: {e}"))?;
             drop(writer);
-            if video.exists() {
-                return Err("Refusing to overwrite newly created target H264".into());
-            }
-            fs::rename(&self.partial, video)
-                .map_err(|e| format!("Cannot publish completed H264 video: {e}"))?;
+            publish_without_replace(&self.partial, &self.target)?;
+            self.owns_partial = false;
             Ok(format!("{:x}", std::mem::take(&mut self.digest).finalize()))
         }
     }
     impl Drop for StagedVideo {
         fn drop(&mut self) {
-            self.writer.take();
-            let _ = fs::remove_file(&self.partial);
+            if let Some(writer) = self.writer.take() {
+                // Aborted exports need no final buffered write.
+                drop(writer.into_parts());
+            }
+            if self.owns_partial {
+                let _ = fs::remove_file(&self.partial);
+            }
         }
     }
 
@@ -681,7 +714,7 @@ mod windows_export {
         }
         let bytes = writer.bytes_written;
         let publishing = Instant::now();
-        let h264_sha256 = writer.publish(&options.video)?;
+        let h264_sha256 = writer.publish()?;
         let h264_publish_seconds = publishing.elapsed().as_secs_f64();
         let nvenc = encoder.encode_timings();
         let stage_seconds = json!({
