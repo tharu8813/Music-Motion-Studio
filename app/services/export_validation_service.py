@@ -79,6 +79,15 @@ def _frame_rate(value: object) -> float:
     return rate if isfinite(rate) and rate > 0 else 0.0
 
 
+def _stream_duration(value: object) -> float | None:
+    """Some containers omit per-stream duration; do not invent a value."""
+    try:
+        duration = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return duration if isfinite(duration) and duration > 0 else None
+
+
 def validate_export_output(
     output_path: str | Path,
     *,
@@ -88,14 +97,16 @@ def validate_export_output(
     expected_duration_seconds: float = 0.0,
     ffmpeg_executable: str | Path | None = None,
     cancel_event: Event | None = None,
+    require_audio: bool = False,
 ) -> ExportValidationResult:
     """Probe the completed file without failing exports when ffprobe is absent."""
     probe = _find_ffprobe(ffmpeg_executable)
     if probe is None:
         return ExportValidationResult(False, error="FFprobe was not found.")
     try:
-        arguments = [str(probe), "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames,codec_name,pix_fmt",
+        arguments = [str(probe), "-v", "error",
+             *([] if require_audio else ["-select_streams", "v:0"]),
+             "-show_entries", "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames,codec_name,pix_fmt,duration",
              "-show_entries", "format=duration", "-of", "json", str(output_path)]
         if cancel_event is None:
             completed = subprocess.run(arguments, capture_output=True, text=True,
@@ -110,10 +121,15 @@ def validate_export_output(
         if not isinstance(payload, dict):
             return ExportValidationResult(False, error="FFprobe returned invalid video metadata.")
         streams = payload.get("streams")
-        if (not isinstance(streams, list) or not streams
-                or not isinstance(streams[0], dict) or not streams[0]):
+        if not isinstance(streams, list):
+            streams = []
+        stream = next((item for item in streams if isinstance(item, dict) and item
+                       and (item.get("codec_type") == "video"
+                            or (not require_audio and "codec_type" not in item))), None)
+        if stream is None:
             return ExportValidationResult(False, error="FFprobe found no video stream.")
-        stream = streams[0]
+        audio = next((item for item in streams if isinstance(item, dict)
+                      and item.get("codec_type") == "audio"), None)
         format_data = payload.get("format")
         if not isinstance(format_data, dict):
             format_data = {}
@@ -126,8 +142,24 @@ def validate_export_output(
             warnings.append(f"resolution {stream.get('width')}×{stream.get('height')} (expected {expected_width}×{expected_height})")
         if abs(observed_fps - expected_fps) > 0.05:
             warnings.append(f"FPS {observed_fps:.3f} (expected {expected_fps})")
-        if expected_duration_seconds > 0 and abs(duration - expected_duration_seconds) > max(0.12, 2.0 / max(1, expected_fps)):
+        tolerance = max(0.12, 2.0 / max(1, expected_fps))
+        if not isfinite(duration) or duration <= 0:
+            warnings.append("Container duration is unavailable or invalid.")
+        elif expected_duration_seconds > 0 and abs(duration - expected_duration_seconds) > tolerance:
             warnings.append(f"duration {duration:.2f}s (expected {expected_duration_seconds:.2f}s)")
+        if require_audio:
+            if audio is None:
+                warnings.append("No audio stream was found.")
+            # Compare reported stream durations independently: the container
+            # duration alone can hide a truncated audio or video stream.
+            for kind, metadata in (("video", stream), ("audio", audio)):
+                observed = _stream_duration(metadata.get("duration")) if metadata else None
+                if (observed is not None and expected_duration_seconds > 0
+                        and abs(observed - expected_duration_seconds) > tolerance):
+                    warnings.append(
+                        f"{kind} stream duration {observed:.2f}s "
+                        f"(expected {expected_duration_seconds:.2f}s)"
+                    )
         return ExportValidationResult(
             True, int(stream.get("width") or 0), int(stream.get("height") or 0),
             observed_fps, duration, frame_count, str(stream.get("codec_name") or ""),
