@@ -25,7 +25,7 @@ import subprocess
 import tempfile
 from threading import Event
 from uuid import uuid4
-from app.utils.native_staging_owner import record_native_staging_process
+from app.utils.native_staging_owner import record_native_staging_process, native_child_scope
 from typing import TYPE_CHECKING
 from app.utils.cancellable_subprocess import run_probe
 
@@ -228,8 +228,8 @@ def finalize_native_gpu_mp4(
                               "Writing the MP4 file" if message == "Finishing the MP4 file" else message)
 
     # Same filesystem: preserve an existing destination until all checks pass.
-    with tempfile.TemporaryDirectory(prefix=".mms-native-mux-", dir=target.parent) as staging:
-        job_id = staging_job_id if staging_job_id is not None else uuid4().hex
+    job_id = staging_job_id if staging_job_id is not None else uuid4().hex
+    with tempfile.TemporaryDirectory(prefix=".mms-native-mux-", dir=target.parent) as staging, native_child_scope(Path(staging), job_id):
         record_native_staging_process(Path(staging), job_id=job_id)
         if storage_path_callback is not None:
             storage_path_callback("output", Path(staging))

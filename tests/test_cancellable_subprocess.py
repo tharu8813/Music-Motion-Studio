@@ -6,12 +6,31 @@ import sys
 from threading import Event, Timer
 from time import monotonic
 import unittest
+from tempfile import TemporaryDirectory
+import json
+from app.utils.native_staging_owner import native_child_scope, record_native_staging_process
 from unittest.mock import patch
 
 from app.utils.cancellable_subprocess import run_probe
 
 
 class CancellableProbeTests(unittest.TestCase):
+    def test_probe_records_child_even_on_timeout_and_restores_scope(self):
+        with TemporaryDirectory() as raw:
+            directory = Path(raw)
+            job = "a" * 32
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(12345, "running")):
+                record_native_staging_process(directory, job_id=job)
+                with self.assertRaises(subprocess.TimeoutExpired), native_child_scope(directory, job):
+                    run_probe([sys.executable, "-c", "import time; time.sleep(30)"],
+                              cancel_event=Event(), timeout=0.15)
+                run_probe([sys.executable, "-c", "print('outside')"], cancel_event=Event())
+            record, = directory.glob(".mms-child-*.json")
+            payload = json.loads(record.read_text())
+            self.assertEqual(payload["role"], "probe")
+            self.assertEqual(payload["job_id"], job)
+
     def test_drains_both_noisy_pipes_with_bounded_retention(self):
         result = run_probe([sys.executable, "-c",
                             "import sys; sys.stdout.write('x'*200000); "

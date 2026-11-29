@@ -38,7 +38,7 @@ from app.renderer.native_gpu_export import finalize_native_gpu_mp4
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.services.video_encoder_service import DEFAULT_NATIVE_NVENC_PRESET, NATIVE_NVENC_PRESETS
 from app.utils.cancellable_subprocess import run_probe
-from app.utils.native_staging_owner import record_native_staging_process
+from app.utils.native_staging_owner import record_native_staging_process, native_child_scope
 
 
 _DEFAULT_FRAME_SLOTS = 2
@@ -684,9 +684,9 @@ def render_native_gpu_playlist(
             mux_progress_callback("Finishing GPU encoding", 0.0,
                                   "Writing the last encoded frames to H.264")
 
-    with tempfile.TemporaryDirectory(prefix="mms-native-complete-") as staging:
+    job_id = staging_job_id if staging_job_id is not None else uuid4().hex
+    with tempfile.TemporaryDirectory(prefix="mms-native-complete-") as staging, native_child_scope(Path(staging), job_id):
         root = Path(staging)
-        job_id = staging_job_id if staging_job_id is not None else uuid4().hex
         record_native_staging_process(root, job_id=job_id)
         if storage_path_callback is not None:
             storage_path_callback("render", root)
