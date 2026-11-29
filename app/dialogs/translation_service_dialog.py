@@ -29,6 +29,7 @@ class TranslationServiceDialog(QDialog):
         self._provider, self._changing_provider, self._installed_llms = "", False, {}
         self._local_llm_list_signature = None
         self._local_llm_pending_model = ""
+        self._local_nmt_pending_model = ""
         # Reuse one local service across refreshes and the model manager, so
         # its successful Ollama capability probes survive repeated openings.
         self._cached_llm_service = None
@@ -195,7 +196,9 @@ class TranslationServiceDialog(QDialog):
         if not self._provider:
             return
         base = "translation/config/" + self._provider + "/"
-        for name, value in (("model", self._model_value()),
+        model = (self._preferred_local_nmt_model() if self._provider == "local_nmt"
+                 else self._model_value())
+        for name, value in (("model", model),
             ("endpoint", self.endpoint_edit.text()),
             ("instructions", self.instructions_edit.toPlainText())):
             if name != "model" or self._provider not in LOCAL_LLM_PROVIDERS or value:
@@ -324,7 +327,12 @@ class TranslationServiceDialog(QDialog):
         self.provider_combo.blockSignals(False)
         self._provider_changed()
 
+    def _preferred_local_nmt_model(self):
+        # The preference is not an executable model ID while it is absent.
+        return self._model_value() or self._local_nmt_pending_model
+
     def _refresh_local_models(self, selected=""):
+        self._local_nmt_pending_model = selected
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
         source, target = self._language_value(self.source_combo), self._language_value(self.target_combo)
@@ -337,6 +345,7 @@ class TranslationServiceDialog(QDialog):
         # first installed one. With no saved preference, keep the normal
         # first-available default for a new local translation setup.
         self.model_combo.setCurrentIndex(index if selected else (0 if matching else -1))
+        self._local_nmt_pending_model = self._model_value() or selected
         if not matching:
             self.model_combo.setPlaceholderText(self.tr_text(
                 "이 언어 방향의 모델이 없습니다", "No model for these languages"))
@@ -363,7 +372,7 @@ class TranslationServiceDialog(QDialog):
 
     def _pair_changed(self, *_args):
         if self._provider == "local_nmt" and not self._changing_provider:
-            self._refresh_local_models(self._model_value())
+            self._refresh_local_models(self._preferred_local_nmt_model())
 
     def connection_signature(self):
         import hashlib
@@ -547,7 +556,7 @@ class TranslationServiceDialog(QDialog):
         if config.provider in LOCAL_LLM_PROVIDERS or config.provider == "chatgpt":
             self._load_models()
         elif config.provider == "local_nmt":
-            self._refresh_local_models(self._model_value())
+            self._refresh_local_models(self._preferred_local_nmt_model())
             self.status_label.setText(self.local_pair_note.text())
         else:
             self._start("connection", lambda cancel, _progress: available_models(self.service.request, config, cancel))
