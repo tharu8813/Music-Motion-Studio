@@ -15,6 +15,8 @@ from copy import deepcopy
 from dataclasses import replace
 import json
 import math
+import os
+from tempfile import TemporaryDirectory
 from time import monotonic
 import hashlib
 from pathlib import Path
@@ -28,6 +30,30 @@ from app.services.project_service import ProjectService
 from app.renderer.native_project_frames import produce_complete_project_frames
 from app.renderer.native_project_export import export_project_document
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
+
+
+def _validate_report_destination(report: Path, output: Path) -> Path:
+    if report.resolve() == output.resolve():
+        raise ValueError("Diagnostic report must be distinct from the MP4 output")
+    if report.exists() or report.is_symlink() or not report.parent.is_dir():
+        raise ValueError("Choose a new diagnostic report in an existing directory")
+    return report
+
+
+def _publish_cli_report(report: Path, payload: dict) -> None:
+    """Publish complete JSON without replacing a competing destination."""
+    with TemporaryDirectory(prefix=".mms-cli-report-", dir=report.parent) as staging:
+        temporary = Path(staging) / "report.json"
+        with temporary.open("x", encoding="utf-8", newline="\n") as writer:
+            json.dump(payload, writer, ensure_ascii=False, indent=2)
+            writer.write("\n")
+            writer.flush()
+            os.fsync(writer.fileno())
+        # Windows rename is exclusive; POSIX rename would overwrite a target.
+        if os.name == "nt":
+            temporary.rename(report)
+        else:
+            os.link(temporary, report)
 
 
 def make_short_smoke_project(
@@ -90,9 +116,8 @@ def export_complete_project(
         raise ValueError("Choose a new .mp4 output path; existing videos will not be overwritten")
     if not 1 <= fps <= 120:
         raise ValueError("Full native export FPS must be 1..120")
-    if report_path is not None and (Path(report_path).exists() or Path(report_path).is_symlink()
-                                    or not Path(report_path).parent.is_dir()):
-        raise ValueError("Choose a new diagnostic report in an existing directory")
+    if report_path is not None:
+        report_path = _validate_report_destination(Path(report_path), output)
     # Developer-only A/B switch. The regular application exposes no
     # optimization options, and always uses the automatic GPU profile.
     optimizations = (
@@ -166,11 +191,15 @@ def export_complete_project(
         PROFILE.observe("export.total_wall_seconds", elapsed)
         PROFILE.observe("export.completed_wall_seconds", elapsed)
     if report_path is not None:
-        with Path(report_path).open("x", encoding="utf-8") as writer:
-            json.dump(dict(status="completed", source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        try:
+            _publish_cli_report(report_path, dict(
+                status="completed", source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                 output=str(result.output_path), native_report=result.native_report,
                 complete_cli_wall_seconds=monotonic()-started,
-                scope="short_clip_gpu_smoke" if smoke_seconds is not None else "full_original_project"), writer, indent=2)
+                scope="short_clip_gpu_smoke" if smoke_seconds is not None else "full_original_project",
+            ))
+        except (OSError, ValueError, TypeError) as exc:
+            raise RuntimeError(f"MP4 was completed at {result.output_path}, but diagnostic report publication failed: {exc}") from exc
     return result.output_path
 
 
@@ -227,7 +256,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Create a real 1..30 second first-song MP4 test instead of the full playlist",
     )
     args = parser.parse_args(argv)
+    report_destination = None
     try:
+        if args.report is not None:
+            report_destination = _validate_report_destination(args.report, args.output)
         if not getattr(sys, "frozen", False):
             from scripts.rust_prerequisites import require_developer_environment
             require_developer_environment()
@@ -235,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
         output = export_complete_project(
             args.project, args.output, native_exe=args.native_exe,
             fps=args.fps, scale=args.scale, ffmpeg=args.ffmpeg,
-            smoke_seconds=args.smoke_seconds, report_path=args.report,
+            smoke_seconds=args.smoke_seconds, report_path=report_destination,
             gpu_profile=args.gpu_profile, gpu_profile_qt_paint=args.gpu_profile_qt_paint,
             gpu_profile_qt_state=args.gpu_profile_qt_state,
             gpu_shared_packet_transport=args.gpu_shared_packet_transport,
@@ -246,11 +278,10 @@ def main(argv: list[str] | None = None) -> int:
             gpu_reuse_equal_pixels=args.gpu_reuse_equal_pixels,
         )
     except Exception as exc:
-        if args.report is not None and not args.report.exists():
+        if report_destination is not None:
             try:
-                with args.report.open("x", encoding="utf-8") as writer:
-                    json.dump(dict(status="failed", reason=str(exc)), writer, ensure_ascii=False, indent=2)
-            except OSError:
+                _publish_cli_report(report_destination, dict(status="failed", reason=str(exc)))
+            except (OSError, ValueError, TypeError):
                 pass  # stderr remains the fallback if diagnostics cannot be created.
         print(json.dumps({
             "status": "native_full_export_failed",
