@@ -17,7 +17,7 @@ from app.models.source import Source, SourceType
 from app.renderer.render_worker import RenderWorker
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_gpu_stream import NativeGpuPreflightError
-from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderSettings
+from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderError, RenderSettings
 from app.services.app_settings_service import AppSettings
 from tests.test_native_canvas_project_probe import project_fixture
 
@@ -211,6 +211,32 @@ class GpuUiTests(unittest.TestCase):
         self.assertIn("3840×2160", message)
         self.assertNotIn("기존 FFmpeg", message)
 
+    def test_missing_gpu_worker_guidance_matches_execution_environment_and_language(self):
+        for frozen, korean, expected, forbidden in (
+            (False, True, "디버그 터미널", "강제 재설치"),
+            (False, False, "F5 in VS Code", "Force reinstall"),
+            (True, True, "무결성 검사", "Cargo"),
+            (True, False, "Integrity check", "F5 in VS Code"),
+        ):
+            with self.subTest(frozen=frozen, korean=korean):
+                self.window.translator.is_korean = korean
+                with (
+                    patch("app.controllers.export_controller.sys.frozen", frozen, create=True),
+                    patch("app.renderer.native_project_export.resolve_native_executable",
+                          side_effect=RenderError("Native GPU executable is missing. Expected: private/path")),
+                    patch.object(QMessageBox, "information") as notice,
+                ):
+                    self.assertFalse(self.controller.start_gpu_export(
+                        MagicMock(), [], self.output, self.options,
+                    ))
+                message = notice.call_args.args[2]
+                self.assertIn(expected, message)
+                self.assertNotIn(forbidden, message)
+                self.assertNotIn("private/path", message)
+                self.assertIn("FFmpeg", message)
+        self.assertFalse(self.bridges)
+        self.controller.start_storage_monitor.assert_not_called()
+
     def test_unsupported_preflight_uses_ffmpeg_before_worker(self):
         self.project.settings.transition_mode = "crossfade"
         with patch.object(QMessageBox, "information"):
@@ -265,6 +291,7 @@ class GpuUiTests(unittest.TestCase):
             self.app.processEvents()
             retry.assert_called_once_with(self.options)
         self.assertIn("Rust GPU", notice.call_args.args[2])
+        self.assertIn("NVIDIA 드라이버", notice.call_args.args[2])
         self.assertIn("FFmpeg", notice.call_args.args[2])
         self.assertNotIn("driver rejected resolution", notice.call_args.args[2])
         question.assert_not_called()
