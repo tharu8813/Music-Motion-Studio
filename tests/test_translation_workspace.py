@@ -386,8 +386,21 @@ class TranslationWorkspaceTests(unittest.TestCase):
         self.assertIn("전에 선택한", services.local_pair_note.text())
         self.assertIn("직접 선택", services.local_pair_note.text())
 
-        services.model_combo.setCurrentIndex(0)
-        self.assertEqual(services._model_value(), "available-package")
+        for _ in range(2):
+            services._test_connection()
+            self.assertEqual(services.model_combo.currentIndex(), -1)
+            self.assertEqual(services._config().model, "")
+        services._save_settings()
+        self.assertEqual(self.settings.value("translation/config/local_nmt/model"), "removed-package")
+
+        reopened = self.dialog(service=LyricsTranslationService(local_models=local_models))
+        restored = reopened.service_dialog
+        self.assertEqual(restored.model_combo.currentIndex(), -1)
+        self.assertEqual(restored._config().model, "")
+        restored.model_combo.setCurrentIndex(0)
+        restored._save_settings()
+        self.assertEqual(restored._model_value(), "available-package")
+        self.assertEqual(self.settings.value("translation/config/local_nmt/model"), "available-package")
 
     def test_local_nmt_initial_setup_still_selects_only_available_model(self):
         self.settings.setValue("translation/provider", "local_nmt")
@@ -417,8 +430,36 @@ class TranslationWorkspaceTests(unittest.TestCase):
         self.assertEqual(services.model_combo.currentIndex(), -1)
         self.assertEqual(services._model_value(), "")
         self.assertIn("직접 선택", services.local_pair_note.text())
+        services._test_connection()
+        self.assertEqual(services._model_value(), "")
+        dialog.target_combo.setCurrentIndex(dialog.target_combo.findData("ko"))
+        self.assertEqual(services._model_value(), "en-ko-package")
+        dialog.target_combo.setCurrentIndex(dialog.target_combo.findData("ja"))
+        self.assertEqual(services._model_value(), "")
         services.model_combo.setCurrentIndex(0)
         self.assertEqual(services._model_value(), "en-ja-package")
+        services._test_connection()
+        self.assertEqual(services._model_value(), "en-ja-package")
+
+    def test_local_nmt_missing_preference_restores_only_matching_reinstalled_package(self):
+        self.settings.setValue("translation/provider", "local_nmt")
+        self.settings.setValue("translation/config/local_nmt/model", "chosen-package")
+        local_models = Mock()
+        other = SimpleNamespace(id="other-package", name="Other")
+        chosen = SimpleNamespace(id="chosen-package", name="Chosen")
+        local_models.for_pair.return_value = [other]
+        dialog = self.dialog(service=LyricsTranslationService(local_models=local_models))
+        services = dialog.service_dialog
+        self.assertEqual(services._config().model, "")
+        local_models.for_pair.return_value = []
+        services._test_connection()
+        self.assertEqual(services._config().model, "")
+        local_models.for_pair.return_value = [other, chosen]
+        services._test_connection()
+        self.assertEqual(services._config().model, "chosen-package")
+        services.model_combo.setCurrentIndex(0)
+        services._save_settings()
+        self.assertEqual(self.settings.value("translation/config/local_nmt/model"), "other-package")
 
     def test_provider_switch_save_failure_restores_selection_and_preserves_values(self):
         dialog = self.dialog()

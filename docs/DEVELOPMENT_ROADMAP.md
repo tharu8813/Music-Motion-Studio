@@ -311,8 +311,18 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - #333 최종 HEAD `856beef` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46267081681) 9/9. Copilot quota 부족.
 - [x] [#334](https://github.com/tharu8813/Music-Motion-Studio/pull/334) CI 9/9, main `ae19820`: Credential diagnostic boundary: request_json의 기존 HTTP body 비노출/redirect 차단, DPAPI user-bound 저장, safe_config의 key/endpoint/instructions 제외 확인. local LLM raw diagnostics에서 현재 literal API key 표시 전 제거, provider 임의 finish reason 및 pull error body 출력 제거, Ollama/LM Studio download status의 현재 literal key 제거. mock 회귀 3개. 알려지지 않은 secret/인코딩 변형·정상 번역/plan 응답 및 crash dump 전체 비노출 보장은 아님; DPAPI 실패/clear 저장 및 실제 Windows 검증 추가 필요.
   - 최종 HEAD `c3b337a` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46267936892) 9/9. Copilot quota 부족.
-- [ ] Credential clear verification: QSettings sync/status/contains 확인, 실패 시 process-local pending tombstone으로 재로드 차단, 재시도 가능 UI 및 실제 삭제 미확인 안내. signout/refresh 동일 lock, remote revoke 불확실성 보수적 표시. 기존 DPAPI 형식 변경 없음. mock 회귀 2개. 프로세스 재시작/다른 프로세스에서 실패한 삭제 방지 보장 아님, QSettings 권한 복구 및 실제 Windows/서버 검증 필요.
+- [x] [#335](https://github.com/tharu8813/Music-Motion-Studio/pull/335) CI 9/9, main `745334f`: Credential clear verification: QSettings sync/status/contains 확인, 실패 시 process-local pending tombstone으로 재로드 차단, 재시도 가능 UI 및 실제 삭제 미확인 안내. signout/refresh 동일 lock, remote revoke 불확실성 보수적 표시. 기존 DPAPI 형식 변경 없음. mock 회귀 2개. 프로세스 재시작/다른 프로세스에서 실패한 삭제 방지 보장 아님, QSettings 권한 복구 및 실제 Windows/서버 검증 필요.
+  - 최종 HEAD `fdeb80b` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46268878861) 9/9. Copilot quota 부족.
+- [ ] NMT missing model preference: 반복 refresh/언어 변경/설정 저장·재오픈에서 미설치 ID 선택 의도 유지; 실제 config는 일치하는 설치 모델만 사용, 명시적 모델 선택/설치 시 변경. 최초 선택 의도 없는 setup 기본값 유지. Qt 기존 회귀 2개 강화 및 신규 1개. 실제 모델 및 Windows CI 필요.
 - [ ] 기존 Windows DPAPI 저장 경계, API 인증 정보 및 크래시/로그 비밀 정보 노출 여부를 검사한다.
+
+#### Phase 5 통합 검수 체크포인트 (2026-11-29)
+- #323~#335 구현 변경 및 Windows CI 각각 9/9 확인. 모의 응답·Qt 회귀와 실제 모델 품질/실행 검증을 구분한다.
+- [ ] NMT missing preference 보완 PR CI 확인, local LLM 부모 설정의 missing preference 저장/재오픈 및 관리자 삭제 후 동작 추가 점검.
+- [ ] 실제 Windows Ollama/LM Studio 설치·서버 변경·삭제·재설치 및 NMT 모델 파일/실행/언어 방향 검증. 임의 모델 선택 없는지 확인.
+- [ ] 동일 모델/동일 11개 original fixture로 baseline/candidate `scripts/benchmark_lyrics_translation.py` 실행, 모델 버전/실행 조건 및 보고서 보존, 사람 검토로 의미·슬랭·말투·중의성 비교. 구조 flag는 의미 정확도 점수가 아님.
+- [ ] 긴 입력/출력 한도/취소/네트워크 장애/부분 결과 보존 실제 환경 점검. DPAPI 권한 실패와 앱 재시작, 원격 로그아웃 확인, 알려진 secret의 진단/저장 경계 및 crash dump 정책 검토.
+- Phase 6 작업을 병행할 수 있으나 Phase 5의 실제 환경 완료 조건은 검증 전 닫지 않는다.
 
 완료 조건: 모델 선택·설치 상태와 실제 결과 일치, 취소/실패 시 기존 번역 보존, 로컬/클라우드 모드 회귀 및 평가 결과 기록. 단일 모델 출력만으로 번역 품질 향상을 단정하지 않는다.
 
