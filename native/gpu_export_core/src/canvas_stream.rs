@@ -65,10 +65,48 @@ pub fn read_frame_parallel(
     read_frame_with_refs::<true>(reader, index, previous, if adaptive { 3 } else { 2 }, true)
 }
 
+/// Decode a complete, immutable shared-memory packet without copying its
+/// compressed blocks into a temporary Vec. The caller must keep the input
+/// stable until this function returns. Returned pixel planes are owned.
+pub fn read_frame_adaptive_slice(
+    reader: &mut &[u8], index: u64, previous: Option<&mut CanvasPacketFrame>, parallel: bool,
+) -> Result<Option<CanvasPacketFrame>, String> {
+    read_frame_with_refs_impl::<true, _>(
+        reader, index, previous, 3, parallel,
+        |reader, _, encoded_size, pixels| {
+            let input = *reader;
+            if input.len() < encoded_size {
+                return Err("Truncated binary-v3 compressed plane".into());
+            }
+            let (encoded, rest) = input.split_at(encoded_size);
+            *reader = rest;
+            lz4_flex::block::decompress_into(encoded, pixels)
+                .map_err(|e| format!("Invalid binary-v3 LZ4 payload: {e}"))
+        },
+    )
+}
+
 fn read_frame_with_refs<const RECYCLE_CHANGED: bool>(
     reader: &mut impl Read, index: u64, previous: Option<&mut CanvasPacketFrame>,
     expected_version: u32,
     parallel: bool,
+) -> Result<Option<CanvasPacketFrame>, String> {
+    read_frame_with_refs_impl::<RECYCLE_CHANGED, _>(
+        reader, index, previous, expected_version, parallel,
+        |reader, scratch, encoded_size, pixels| {
+            scratch.resize(encoded_size, 0);
+            reader.read_exact(scratch)
+                .map_err(|e| format!("Truncated binary-v3 compressed plane: {e}"))?;
+            lz4_flex::block::decompress_into(scratch, pixels)
+                .map_err(|e| format!("Invalid binary-v3 LZ4 payload: {e}"))
+        },
+    )
+}
+
+fn read_frame_with_refs_impl<const RECYCLE_CHANGED: bool, R: Read>(
+    reader: &mut R, index: u64, previous: Option<&mut CanvasPacketFrame>,
+    expected_version: u32, parallel: bool,
+    mut decode_lz4: impl FnMut(&mut R, &mut Vec<u8>, usize, &mut [u8]) -> Result<usize, String>,
 ) -> Result<Option<CanvasPacketFrame>, String> {
     let mut header = [0u8; 28];
     loop {
@@ -176,11 +214,7 @@ fn read_frame_with_refs<const RECYCLE_CHANGED: bool>(
                 vec![0; size]
             };
             if algorithm == "lz4" {
-                encoded_scratch.resize(encoded_size, 0);
-                reader.read_exact(&mut encoded_scratch)
-                    .map_err(|e| format!("Truncated binary-v3 compressed plane: {e}"))?;
-                let decoded_len = lz4_flex::block::decompress_into(&encoded_scratch, &mut pixels)
-                    .map_err(|e| format!("Invalid binary-v3 LZ4 payload: {e}"))?;
+                let decoded_len = decode_lz4(reader, &mut encoded_scratch, encoded_size, &mut pixels)?;
                 if decoded_len != size {
                     return Err("Binary-v3 LZ4 decoded length mismatch".into());
                 }
@@ -366,6 +400,51 @@ mod tests {
             let forged = make(true);
             assert!(read_frame_with_refs::<true>(&mut &forged[..], 0, None, 3, parallel).is_err());
             assert!(read_frame_with_refs::<true>(&mut &wire[..wire.len()-1], 0, None, 3, parallel).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_slice_v3_matches_stream_decoder_and_rejects_invalid_blocks() {
+        let original = [9u8, 8, 7, 255].repeat(4);
+        let changed = [31u8, 19, 12, 255].repeat(4);
+        for parallel in [false, true] {
+            let mut stream_previous = None;
+            let mut slice_previous = None;
+            for (index, compressed, reuse, pixels) in [
+                (0, true, false, &original),
+                (1, false, false, &changed),
+                (2, false, true, &changed),
+                (3, true, false, &original),
+            ] {
+                let wire = packet_v3(index, compressed, reuse, pixels, pixels);
+                let mut input = wire.as_slice();
+                let direct = read_frame_adaptive_slice(
+                    &mut input, index, slice_previous.as_mut(), parallel,
+                ).unwrap().unwrap();
+                assert!(input.is_empty());
+                let stream = read_frame_with_refs::<true>(
+                    &mut wire.as_slice(), index, stream_previous.as_mut(), 3, parallel,
+                ).unwrap().unwrap();
+                assert_eq!(direct.layers[0].pixels, stream.layers[0].pixels);
+                assert_eq!(&direct.layers[0].pixels, pixels);
+                assert_eq!(direct.layers[0].validated_sha256, stream.layers[0].validated_sha256);
+                slice_previous = Some(direct);
+                stream_previous = Some(stream);
+            }
+            let valid = packet_v3(0, true, false, &original, &original);
+            for cut in 1..valid.len() {
+                assert!(read_frame_adaptive_slice(&mut &valid[..cut], 0, None, parallel).is_err());
+            }
+            let forged = packet_v3(0, true, false, &changed, &original);
+            assert!(read_frame_adaptive_slice(&mut forged.as_slice(), 0, None, parallel).is_err());
+            let short = packet_v3(0, true, false, &original[..4], &original);
+            assert!(read_frame_adaptive_slice(&mut short.as_slice(), 0, None, parallel).is_err());
+            let mut trailing = valid;
+            trailing.push(99);
+            let mut input = trailing.as_slice();
+            assert!(read_frame_adaptive_slice(&mut input, 0, None, parallel).unwrap().is_some());
+            // The shared mapping caller rejects nonempty remainder.
+            assert_eq!(input, &[99]);
         }
     }
 
