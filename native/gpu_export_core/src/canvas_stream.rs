@@ -168,7 +168,16 @@ fn read_frame_with_refs(
                 }
                 decoded
             } else {
-                let mut pixels = vec![0; size];
+                // The preceding packet is exclusively owned after GPU submission.
+                // Reuse its same-position, same-size allocation for a changed
+                // raw plane. read_exact overwrites EVERY byte or fails; never
+                // carry the old validated digest into this new plane.
+                // No spare pool, resize, extra retained bytes or unsafe writes.
+                let mut pixels = previous.as_deref_mut()
+                    .and_then(|p| p.layers.get_mut(i))
+                    .filter(|old| old.pixels.len() == size)
+                    .map(|old| std::mem::take(&mut old.pixels))
+                    .unwrap_or_else(|| vec![0; size]);
                 reader.read_exact(&mut pixels)
                     .map_err(|e| format!("Truncated binary plane: {e}"))?;
                 pixels
@@ -316,6 +325,45 @@ mod tests {
         assert_eq!(final_frame.layers[0].pixels, pixels);
         // Format version is explicitly negotiated, never interpreted as v2.
         assert!(read_frame_reuse(&mut &compressed[..], 0, None).is_err());
+    }
+
+    #[test]
+    fn changed_raw_planes_reuse_allocation_but_revalidate_new_bytes() {
+        let original = [9, 8, 7, 255].repeat(4);
+        let changed = [12, 19, 31, 255].repeat(4);
+        for version in [2, 3] {
+            let make = |index, reuse, raw: &[u8], claim: &[u8]| {
+                if version == 2 { packet_v2(index, reuse, raw, claim) }
+                else { packet_v3(index, false, reuse, raw, claim) }
+            };
+            for parallel in [false, true] {
+                let decode = |wire: &[u8], index, previous: Option<&mut CanvasPacketFrame>| {
+                    read_frame_with_refs(&mut &wire[..], index, previous, version, parallel)
+                        .map(|frame| frame.unwrap())
+                };
+                let mut first = decode(&make(0, false, &original, &original), 0, None).unwrap();
+                let allocation = first.layers[0].pixels.as_ptr();
+                let mut next = decode(&make(1, false, &changed, &changed), 1, Some(&mut first)).unwrap();
+                assert!(first.layers[0].pixels.is_empty());
+                assert_eq!(next.layers[0].pixels.as_ptr(), allocation);
+                assert_eq!(next.layers[0].pixels, changed);
+                assert_eq!(next.layers[0].validated_sha256, <[u8; 32]>::from(Sha256::digest(&changed)));
+                let reused = decode(&make(2, true, &[], &changed), 2, Some(&mut next)).unwrap();
+                assert_eq!(reused.layers[0].pixels.as_ptr(), allocation);
+                assert_eq!(reused.layers[0].pixels, changed);
+
+                // A recycled allocation is not evidence of matching pixels.
+                let mut prior = decode(&make(0, false, &original, &original), 0, None).unwrap();
+                assert!(decode(&make(1, false, &changed, &original), 1, Some(&mut prior)).is_err());
+                let mut prior = decode(&make(0, false, &original, &original), 0, None).unwrap();
+                let mut truncated = make(1, false, &changed, &changed);
+                truncated.pop();
+                assert!(decode(&truncated, 1, Some(&mut prior)).is_err());
+                let mut prior = decode(&make(0, false, &original, &original), 0, None).unwrap();
+                let nonopaque = [12, 19, 31, 128].repeat(4);
+                assert!(decode(&make(1, false, &nonopaque, &nonopaque), 1, Some(&mut prior)).is_err());
+            }
+        }
     }
 
     #[test]
