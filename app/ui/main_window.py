@@ -418,7 +418,7 @@ class MainWindow(QMainWindow):
                 self.translator.is_korean
             )
         )
-        self.translator.language_changed.connect(lambda: self._update_automix_analysis_activity())
+        self.translator.language_changed.connect(lambda: self.background_automix.update_activity())
         self.translator.language_changed.connect(self._sync_language_actions)
         self.translator.packs_changed.connect(self._rebuild_language_menu)
         self.theme_service.theme_changed.connect(self._on_theme_changed)
