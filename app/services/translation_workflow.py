@@ -200,7 +200,7 @@ class TranslationWorkflow(QObject):
             if self._snapshot is not None:
                 self.draft.rows = self._snapshot
                 self.draft.has_result = self._previous_result
-                if worker.error:
+                if worker.error and not worker.cancel.is_set():
                     recovered = 0
                     for index, (text, missing_lines) in self._received.items():
                         if index not in self._rows:
@@ -224,7 +224,10 @@ class TranslationWorkflow(QObject):
                     self.draft.dirty = True
                 review.restore_draft()
                 save_error = self._save_draft()
-            if worker.error and self.operation == "translate":
+            if worker.cancel.is_set():
+                self.set_status(self.tr_text("취소했습니다. 번역은 적용되지 않았습니다.",
+                                            "Cancelled. No translations were applied."))
+            elif worker.error and self.operation == "translate":
                 preserved = len(set(self._rows) & self._received.keys())
                 failed = len(self._rows) - preserved
                 suffix = self.tr_text(" 'LLM 응답 확인'에서 원문 출력과 실패 원인을 볼 수 있습니다.",

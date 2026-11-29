@@ -650,6 +650,53 @@ class TranslationWorkspaceTests(unittest.TestCase):
         self.until(lambda: dialog.worker is None)
         self.assertEqual([(row.text, row.checked, row.status, row.edited) for row in dialog.draft.rows], before)
 
+    def test_cancel_wins_over_late_network_failure_and_restores_full_draft(self):
+        dialog = self.dialog()
+        dialog.table.item(0, 3).setText("보존할 편집")
+        dialog.table.item(1, 3).setText("기존 번역")
+        dialog.review_panel._commit_editor()
+        dialog.review_panel.capture_draft()
+        before = [(row.text, row.checked, row.status, row.edited, row.detail)
+                  for row in dialog.draft.rows]
+        entered, release = Event(), Event()
+
+        def work(cancel, progress):
+            dialog.worker.activity.emit({"stage": "complete", "row": 0, "text": "임시 번역"})
+            entered.set()
+            release.wait(4)
+            raise TranslationError("Network disconnected during cancellation")
+
+        dialog.workflow._rows = [0, 1]
+        dialog.workflow.start("translate", work)
+        self.until(lambda: entered.is_set() and dialog.table.item(0, 3).text() == "임시 번역")
+        dialog.workflow.cancel()
+        release.set()
+        self.until(lambda: dialog.worker is None)
+        self.assertEqual([(row.text, row.checked, row.status, row.edited, row.detail)
+                          for row in dialog.draft.rows], before)
+        self.assertIn("취소", dialog.workflow.status)
+        self.assertNotIn("Network disconnected", dialog.workflow.status)
+        self.assertNotIn("임시 번역", str(self.settings.value(dialog.draft.key)))
+
+    def test_provider_cancellation_without_ui_cancel_restores_draft(self):
+        dialog = self.dialog()
+        dialog.table.item(0, 3).setText("기존 번역")
+        dialog.review_panel._commit_editor()
+        dialog.review_panel.capture_draft()
+        before = [(row.text, row.checked, row.status, row.edited) for row in dialog.draft.rows]
+
+        def work(cancel, progress):
+            dialog.worker.activity.emit({"stage": "complete", "row": 0, "text": "임시 번역"})
+            raise TranslationCancelled()
+
+        dialog.workflow._rows = [0]
+        dialog.workflow.start("translate", work)
+        self.until(lambda: dialog.worker is None)
+        self.assertEqual([(row.text, row.checked, row.status, row.edited)
+                          for row in dialog.draft.rows], before)
+        self.assertIn("취소", dialog.workflow.status)
+        self.assertNotIn("임시 번역", str(self.settings.value(dialog.draft.key)))
+
     def test_cancelled_translation_ignores_delayed_activity_and_progress(self):
         dialog = self.dialog()
         entered, release = Event(), Event()
