@@ -4,6 +4,12 @@ import subprocess
 import sys
 import threading
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+from app.utils.native_staging_owner import (
+    native_child_scope, record_native_staging_process, observe_native_staging_children,
+)
 from unittest.mock import patch
 
 from app.ffmpeg.process import (
@@ -29,6 +35,30 @@ class FFmpegProcessTests(unittest.TestCase):
                 self.assertIsNotNone(process.poll(), "child must be reaped on every exit path")
                 self.assertTrue(process.stdout.closed)
                 self.assertTrue(process.stderr.closed)
+
+    def test_scoped_child_records_are_distinct_and_context_is_restored(self):
+        with TemporaryDirectory() as raw:
+            directory = Path(raw)
+            job = "a" * 32
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(12345, "running")):
+                record_native_staging_process(directory, job_id=job)
+                with native_child_scope(directory, job):
+                    self.run_child("print('one')")
+                    self.run_child("print('two')")
+                self.run_child("print('outside scope')")
+                records = list(directory.glob(".mms-child-*.json"))
+                self.assertEqual(len(records), 2)
+                for record in records:
+                    payload = json.loads(record.read_text())
+                    self.assertEqual(payload["job_id"], job)
+                    self.assertEqual(payload["role"], "ffmpeg")
+                    self.assertNotIn("command", payload)
+                self.assertEqual(observe_native_staging_children(directory), {"running": 2})
+                payload = json.loads(records[0].read_text())
+                payload["job_id"] = "b" * 32
+                records[0].write_text(json.dumps(payload))
+                self.assertEqual(observe_native_staging_children(directory), {"unknown": 1, "running": 1})
 
     def test_drains_both_pipes_and_bounds_diagnostics(self):
         progress = []

@@ -6,6 +6,9 @@ processes may outlive their parent and an abrupt stop may omit a marker.
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
+from contextvars import ContextVar
+from uuid import uuid4
 import json
 import logging
 import os
@@ -17,6 +20,46 @@ import time
 LOGGER = logging.getLogger(__name__)
 OWNER_FILE = ".mms-owner.json"
 WORKER_FILE = ".mms-worker.json"
+CHILD_PREFIX = ".mms-child-"
+_CHILD_SCOPE: ContextVar[tuple[Path, str] | None] = ContextVar("native_child_scope", default=None)
+
+
+@contextmanager
+def native_child_scope(directory: Path, job_id: str):
+    """Associate synchronous process launches with a private staging root.
+
+    Context is local to the calling thread/task. Executor threads do not
+    inherit it automatically; uninstrumented launches are not covered.
+    """
+    token = _CHILD_SCOPE.set((directory, job_id))
+    try:
+        yield
+    finally:
+        _CHILD_SCOPE.reset(token)
+
+
+def record_scoped_child(pid: int, role: str) -> None:
+    """Best-effort diagnostic record, without command line or source paths."""
+    scope = _CHILD_SCOPE.get()
+    if scope is None:
+        return
+    directory, job_id = scope
+    try:
+        if role not in ("ffmpeg", "probe") or not _valid_job_id(job_id):
+            raise ValueError("Invalid native child record")
+        identity, _ = _windows_process_identity(pid)
+        payload = {
+            "schema": 2, "directory": directory.name, "role": role,
+            "pid": pid, "creation_filetime": identity,
+            "recorded_unix_ns": time.time_ns(), "job_id": job_id,
+        }
+        with (directory / (CHILD_PREFIX + uuid4().hex + ".json")).open("x", encoding="utf-8") as writer:
+            json.dump(payload, writer, separators=(",", ":"))
+            writer.flush()
+            os.fsync(writer.fileno())
+    except (OSError, ValueError, TypeError):
+        LOGGER.warning("Cannot record native child process: %s", directory, exc_info=True)
+
 
 
 def _windows_process_identity(pid: int) -> tuple[int | None, str]:
@@ -86,8 +129,10 @@ def _valid_job_id(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
 
 
-def _read_marker(directory: Path, *, worker: bool = False) -> dict | None:
-    path = directory / (WORKER_FILE if worker else OWNER_FILE)
+def _read_marker(directory: Path, *, worker: bool = False,
+                 child_path: Path | None = None) -> dict | None:
+    path = child_path if child_path is not None else directory / (WORKER_FILE if worker else OWNER_FILE)
+    roles = ("ffmpeg", "probe") if child_path is not None else (("worker",) if worker else ("owner",))
     try:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
@@ -100,7 +145,8 @@ def _read_marker(directory: Path, *, worker: bool = False) -> dict | None:
         data = json.loads(raw)
         if (not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] not in (1, 2)
                 or data.get("directory") != directory.name
-                or data.get("role") != ("worker" if worker else "owner")
+                or data.get("role") not in roles
+                or (child_path is not None and data["schema"] != 2)
                 or type(data.get("pid")) is not int or not 0 < data["pid"] <= 0xFFFFFFFF
                 or type(data.get("creation_filetime")) is not int or data["creation_filetime"] <= 0
                 or (data["schema"] == 2 and not _valid_job_id(data.get("job_id")))
@@ -124,6 +170,10 @@ def observe_native_staging_process(directory: Path, *, worker: bool = False) -> 
         return "unknown"
     if worker and data["schema"] == 2 and native_staging_job_id(directory) != data["job_id"]:
         return "unknown"
+    return _observe_identity(data)
+
+
+def _observe_identity(data: dict) -> str:
     try:
         identity, state = _windows_process_identity(data["pid"])
         if identity is not None and identity != data["creation_filetime"]:
@@ -133,3 +183,25 @@ def observe_native_staging_process(directory: Path, *, worker: bool = False) -> 
         return "not_observed" if state == "not_observed" else "unknown"
     except (OSError, ValueError, TypeError):
         return "unknown"
+
+
+def observe_native_staging_children(directory: Path) -> dict[str, int]:
+    """Summarize up to 256 recorded children; not a complete process inventory."""
+    counts: dict[str, int] = {}
+    job_id = native_staging_job_id(directory)
+    try:
+        seen = 0
+        for path in directory.iterdir():
+            if not (path.name.startswith(CHILD_PREFIX) and path.name.endswith(".json")):
+                continue
+            seen += 1
+            if seen > 256:
+                counts["truncated"] = 1
+                break
+            data = _read_marker(directory, child_path=path)
+            state = (_observe_identity(data) if data is not None and job_id is not None
+                     and data["job_id"] == job_id else "unknown")
+            counts[state] = counts.get(state, 0) + 1
+    except OSError:
+        counts["scan_unknown"] = 1
+    return counts

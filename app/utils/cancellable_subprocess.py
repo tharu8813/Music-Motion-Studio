@@ -7,6 +7,7 @@ from threading import Event, Thread
 from time import monotonic
 
 from app.utils.subprocess_utils import hidden_process_kwargs
+from app.utils.native_staging_owner import record_scoped_child
 
 
 def run_probe(arguments: list[str], *, cancel_event: Event, timeout: float = 180,
@@ -25,6 +26,7 @@ def run_probe(arguments: list[str], *, cancel_event: Event, timeout: float = 180
 
     with subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           **hidden_process_kwargs()) as process:
+        record_scoped_child(process.pid, "probe")
         readers = [Thread(target=drain, args=(pipe, buffer), daemon=True)
                    for pipe, buffer in zip((process.stdout, process.stderr), buffers)]
         for reader in readers:

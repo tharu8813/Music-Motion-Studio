@@ -14,7 +14,7 @@ from threading import Event
 from uuid import uuid4
 
 from app.models.source import SourceType
-from app.utils.native_staging_owner import record_native_staging_process
+from app.utils.native_staging_owner import record_native_staging_process, native_child_scope
 from app.renderer.ffmpeg_renderer import (
     FFmpegRenderer, ExportMetadata, RenderSettings, RenderError, RenderCancelledError,
     uses_gapless_playlist,
@@ -180,9 +180,9 @@ def _export_project_document(
     output.parent.mkdir(parents=True, exist_ok=True)
     frames = frame_source
     raster_counters = frame_source.raster_counters if frame_source is not None else {}
+    job_id = uuid4().hex
     try:
-        with TemporaryDirectory(prefix="mms-native-audio-") as directory:
-            job_id = uuid4().hex
+        with TemporaryDirectory(prefix="mms-native-audio-") as directory, native_child_scope(Path(directory), job_id):
             record_native_staging_process(Path(directory), job_id=job_id)
             if storage_path_callback is not None:
                 storage_path_callback("audio", Path(directory))
