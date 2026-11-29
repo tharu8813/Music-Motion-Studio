@@ -174,6 +174,36 @@ class LyricsResponsivenessTests(unittest.TestCase):
         dialog._position_changed(0)
         self.assertEqual(dialog._playback_highlight_row, 0)
 
+    def test_lrc_timing_warnings_preserve_duplicates_and_clear_after_correction(self):
+        dialog = self.dialog(LrcGeneratorDialog([], Translator()))
+        dialog.lines = ["First", "Second", "Third", "Untimed"]
+        dialog.timestamps = [2.001, 1.0, 2.002, None]
+        before = list(dialog.timestamps)
+        dialog._refresh_table()
+        self.assertEqual(dialog._timing_issues(), {
+            0: ["duplicate"], 1: ["order"], 2: ["duplicate"],
+        })
+        self.assertFalse(dialog.timing_warning_label.isHidden())
+        for row in (0, 1, 2):
+            self.assertTrue(dialog.timeline_table.item(row, 1).toolTip())
+            self.assertFalse(dialog.timeline_table.item(row, 1).icon().isNull())
+        self.assertEqual(dialog.timeline_table.item(3, 1).toolTip(), "")
+        self.assertEqual(dialog.timestamps, before)
+        self.assertEqual([cue["start"] for cue in dialog.timed_cues()], [1.0, 2.001, 2.002])
+        dialog._refresh_review()
+        self.assertIn(dialog._timing_warning_text(dialog._timing_issues()), dialog.review_summary.text())
+        dialog.timestamps = [1.0, 2.0, 3.0, None]
+        dialog._refresh_table()
+        self.assertTrue(dialog.timing_warning_label.isHidden())
+        for row in range(4):
+            self.assertEqual(dialog.timeline_table.item(row, 1).toolTip(), "")
+            self.assertTrue(dialog.timeline_table.item(row, 1).icon().isNull())
+        # Protected TTML cues can deliberately overlap and are not LRC edits.
+        dialog._preserved_cues = [{"start": 1, "end": 4, "text": "A"},
+                                  {"start": 1, "end": 5, "text": "B"}]
+        dialog.timestamps = [1.0, 1.0, 3.0, None]
+        self.assertEqual(dialog._timing_issues(), {})
+
     def test_preview_mode_gives_lyrics_room_and_restores_editing_tools(self):
         dialog = self.dialog(LrcGeneratorDialog([], Translator()))
         dialog.resize(1200, 760)
