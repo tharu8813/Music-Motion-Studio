@@ -352,11 +352,34 @@ class LyricsTranslationService:
         # user edits or infer provenance from an unrelated draft.
         selected_ids = {index for index, _ in rows}
         history: list[tuple[int, str, str]] = []
-        for raw_index, target_text in sorted((existing_translations or {}).items()):
+        existing_references: dict[str, list[tuple[int, str]]] = {}
+        for raw_index, target_text in (existing_translations or {}).items():
             if (type(raw_index) is int and 0 <= raw_index < len(cues)
                     and raw_index not in selected_ids and isinstance(target_text, str)
                     and target_text.strip()):
-                history.append((raw_index, lyric_text(cues[raw_index]), target_text.strip()))
+                source = lyric_text(cues[raw_index])
+                if not source.strip():
+                    continue
+                history.append((raw_index, source, target_text.strip()))
+                existing_references.setdefault(source, []).append((raw_index, target_text.strip()))
+        history.sort(key=lambda record: record[0])
+
+        def references_for(subset):
+            # Previously accepted/edited non-selected translations are
+            # read-only references, including a chorus later in the song.
+            # Prefer already completed rows from this request; otherwise use
+            # the nearest exact source match, with deterministic earlier ties.
+            # Never seed canonical_refrains from the user's existing edits.
+            matches = {}
+            for index, source in subset:
+                if source in matches:
+                    continue
+                if source in completed:
+                    matches[source] = completed[source]
+                elif source in existing_references:
+                    matches[source] = min(existing_references[source],
+                        key=lambda item: (abs(item[0] - index), item[0]))
+            return reference_translations(subset, matches)
         # One bounded first pass creates a shared song-wide editorial plan.
         # If the model cannot return a usable plan, preserve the older context
         # translation path rather than discarding valid work or user edits.
@@ -394,7 +417,7 @@ class LyricsTranslationService:
                             max_recent=6 if config.provider in LOCAL_LLM_PROVIDERS else 8)
                         common = dict(
                             neighbors=neighboring_context(cues, subset[0][0], subset[-1][0]),
-                            references=reference_translations(subset, completed),
+                            references=references_for(subset),
                             previous_translations=memory, song_context=song_context,
                             plan=plan, activity=activity, output_tokens=output_tokens)
                         translated = self._translate_batch(subset, config, cancel, **common)
@@ -416,6 +439,7 @@ class LyricsTranslationService:
                             correction = self._translate_batch(subset_bad, config, cancel,
                                 **{**common,
                                    "neighbors": neighboring_context(cues, subset_bad[0][0], subset_bad[-1][0]),
+                                   "references": references_for(subset_bad),
                                    "quality_feedback": issues})
                         except TranslationError as error:
                             partial = dict(initial_good)
