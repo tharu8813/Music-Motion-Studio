@@ -204,6 +204,49 @@ class LyricsResponsivenessTests(unittest.TestCase):
         dialog.timestamps = [1.0, 1.0, 3.0, None]
         self.assertEqual(dialog._timing_issues(), {})
 
+    def test_lyrics_shortcuts_respect_editors_sliders_and_preview_lock(self):
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtCore import QEvent
+
+        dialog = self.dialog(LrcGeneratorDialog([], Translator()))
+        dialog.pages.setCurrentIndex(2)
+        shortcuts = (
+            dialog.record_shortcut, dialog.undo_shortcut, dialog.redo_shortcut,
+            dialog.edit_line_shortcut, dialog.delete_line_shortcut,
+            dialog.seek_back_shortcut, dialog.seek_forward_shortcut,
+            dialog.play_pause_shortcut,
+        )
+        for focus in (dialog.calibration_spin, dialog.calibration_spin.lineEdit(),
+                      dialog.lyrics_editor.viewport(), dialog.input_mode_combo):
+            with self.subTest(focus=type(focus).__name__):
+                dialog._sync_shortcuts_for_focus(None, focus)
+                self.assertTrue(all(not shortcut.isEnabled() for shortcut in shortcuts))
+        dialog._sync_shortcuts_for_focus(None, dialog.position_slider)
+        self.assertFalse(dialog.seek_back_shortcut.isEnabled())
+        self.assertFalse(dialog.seek_forward_shortcut.isEnabled())
+        dialog._sync_shortcuts_for_focus(None, dialog.timeline_table)
+        self.assertTrue(all(shortcut.isEnabled() for shortcut in shortcuts))
+
+        def undo_event():
+            return QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Z,
+                             Qt.KeyboardModifier.ControlModifier)
+
+        with patch.object(dialog, "focusWidget", return_value=dialog.timeline_table), \
+                patch.object(dialog, "_undo_record") as undo:
+            dialog.keyPressEvent(undo_event())
+            undo.assert_called_once()
+            undo.reset_mock()
+            dialog.preview_mode_check.setChecked(True)
+            dialog._sync_shortcuts_for_focus(None, dialog.timeline_table)
+            self.assertFalse(dialog.undo_shortcut.isEnabled())
+            self.assertTrue(dialog.seek_back_shortcut.isEnabled())
+            dialog.keyPressEvent(undo_event())
+            undo.assert_not_called()
+            dialog.preview_mode_check.setChecked(False)
+            dialog.pages.setCurrentIndex(3)
+            dialog.keyPressEvent(undo_event())
+            undo.assert_not_called()
+
     def test_preview_mode_gives_lyrics_room_and_restores_editing_tools(self):
         dialog = self.dialog(LrcGeneratorDialog([], Translator()))
         dialog.resize(1200, 760)
