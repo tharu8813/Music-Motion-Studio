@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QIcon, QKeyEvent, QKeySequence, QPalette, QSho
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -1924,20 +1925,28 @@ class LrcGeneratorDialog(QDialog):
         seconds, fraction = divmod(remainder, 100)
         return f"{minutes:02d}:{seconds:02d}.{fraction:02d}"
 
+    def _focus_owns_editing_keys(self, focus: QWidget | None) -> bool:
+        """Protect native editor input, including child line edits and viewports."""
+        widget = focus
+        while widget is not None and widget is not self:
+            if isinstance(widget, (QLineEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox)):
+                return True
+            widget = widget.parentWidget()
+        return False
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         focus = self.focusWidget()
-        editing_text = focus in {
-            self.lyrics_editor, self.title_edit, self.artist_edit,
-            self.regex_filter_edit, self.local_audio_path_edit,
-        }
-        if (event.key() == Qt.Key.Key_Space and not editing_text
-                and event.modifiers() == Qt.KeyboardModifier.NoModifier
-                and self.pages.currentIndex() == 2
-                and not self.preview_mode_check.isChecked()):
+        editing_text = self._focus_owns_editing_keys(focus)
+        timing_edit = (
+            self.pages.currentIndex() == 2 and not self.preview_mode_check.isChecked()
+            and not editing_text
+        )
+        if (event.key() == Qt.Key.Key_Space and timing_edit
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
             self._record_timestamp()
             event.accept()
             return
-        if event.matches(QKeySequence.StandardKey.Undo) and not editing_text:
+        if event.matches(QKeySequence.StandardKey.Undo) and timing_edit:
             self._undo_record()
             event.accept()
             return
@@ -1946,23 +1955,20 @@ class LrcGeneratorDialog(QDialog):
     def _sync_shortcuts_for_focus(
         self, _old: QWidget | None, focus: QWidget | None,
     ) -> None:
-        editing_text = (
-            focus in {
-                self.lyrics_editor, self.title_edit, self.artist_edit,
-                self.regex_filter_edit, self.local_audio_path_edit,
-            }
-            or (focus is not None and self.lyrics_editor.isAncestorOf(focus))
-        )
+        editing_text = self._focus_owns_editing_keys(focus)
         timing_step = self.pages.currentIndex() == 2
         preview_mode = self.preview_mode_check.isChecked()
-        self.record_shortcut.setEnabled(timing_step and not editing_text and not preview_mode)
-        self.undo_shortcut.setEnabled(timing_step and not editing_text and not preview_mode)
-        self.redo_shortcut.setEnabled(timing_step and not editing_text and not preview_mode)
+        timing_edit = timing_step and not editing_text and not preview_mode
+        self.record_shortcut.setEnabled(timing_edit)
+        self.undo_shortcut.setEnabled(timing_edit)
+        self.redo_shortcut.setEnabled(timing_edit)
         self.play_pause_shortcut.setEnabled(timing_step and not editing_text)
-        self.seek_back_shortcut.setEnabled(timing_step and not editing_text)
-        self.seek_forward_shortcut.setEnabled(timing_step and not editing_text)
-        self.edit_line_shortcut.setEnabled(timing_step and not editing_text and not preview_mode)
-        self.delete_line_shortcut.setEnabled(timing_step and not editing_text and not preview_mode)
+        # Sliders keep native arrow-key adjustment while focused.
+        seek = timing_step and not editing_text and not isinstance(focus, QSlider)
+        self.seek_back_shortcut.setEnabled(seek)
+        self.seek_forward_shortcut.setEnabled(seek)
+        self.edit_line_shortcut.setEnabled(timing_edit)
+        self.delete_line_shortcut.setEnabled(timing_edit)
 
     def _clear_recovery_draft(self) -> bool:
         self._draft_timer.stop()
