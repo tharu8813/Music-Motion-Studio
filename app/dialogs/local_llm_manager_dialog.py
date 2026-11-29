@@ -43,6 +43,9 @@ class LocalLLMManagerDialog(QDialog):
         self.worker, self._closing, self.selected_model = None, False, ""
         self.models = []
         self.preferred_model = preferred_model
+        # Preserve the requested ID even while its row is absent. An empty
+        # table selection is not permission to choose an unrelated model.
+        self._selection_preference = preferred_model
         self._download_target = ""
         self._before_download = set()
         self._before_download_verified = False
@@ -661,7 +664,6 @@ class LocalLLMManagerDialog(QDialog):
             # All successful non-details operations return a freshly queried
             # model index. Do not refresh the proof timestamp on dialog close.
             self.models_verified_at = monotonic()
-            first_discovery = not self._discovered
             self._discovered = True
             previous = self._selected()
             self._updating_models = True
@@ -676,8 +678,10 @@ class LocalLLMManagerDialog(QDialog):
                 for index, row in enumerate(self.models):
                     self.table.setRowHidden(index, self.search.text().casefold() not in row["id"].casefold())
                 requested = (self._download_target if self.operation == "download" else
-                             self.preferred_model if first_discovery and self.operation in {"refresh", "setup"} and self.preferred_model
-                             else (previous or {}).get("id", ""))
+                             self._deleted_name if self.operation == "delete" else
+                             (previous or {}).get("id", "") or self._selection_preference)
+                if requested:
+                    self._selection_preference = requested
                 selected = self._installed_index(requested)
                 if (self.operation == "download" and selected < 0
                         and self.service.provider == "lmstudio" and self._before_download_verified):
@@ -737,9 +741,14 @@ class LocalLLMManagerDialog(QDialog):
                         "서버에서 완료 응답을 받았지만 요청한 설치 모델을 목록에서 확인하지 못했습니다. 목록을 새로고침하세요.",
                         "Server reported completion, but the requested model was not found in the installed list. Refresh models."))
             elif self.operation == "delete":
-                self.status.setText(self.tr_text(
-                    f"{self._deleted_name} 삭제 완료 · 다른 모델을 사용하려면 직접 선택하세요.",
-                    f"{self._deleted_name} deleted · choose another model explicitly."))
+                if self._installed_index(self._deleted_name) >= 0:
+                    self.status.setText(self.tr_text(
+                        f"{self._deleted_name} 삭제 미확인 · 설치 목록에 남아 있습니다. 목록을 새로고침하세요.",
+                        f"Deletion of {self._deleted_name} unverified · still in the installed list. Refresh models."))
+                else:
+                    self.status.setText(self.tr_text(
+                        f"{self._deleted_name} 삭제 완료 · 다른 모델을 사용하려면 직접 선택하세요.",
+                        f"{self._deleted_name} deleted · choose another model explicitly."))
                 self._deleted_name = ""
             elif not self.models:
                 self.tabs.setCurrentIndex(1)

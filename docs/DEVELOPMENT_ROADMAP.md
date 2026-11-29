@@ -286,7 +286,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 초기 HEAD `75c72e1` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46246243875): 기존 manager-close 테스트가 endpoint 변경 후 이전 connection tuple 보존을 기대해 실패 (빌드 성공, 7/9 jobs). 즉시 무효화 계약에 맞게 기존 테스트를 강화하고 새 서버 조회 후 이전 관리자 종료가 최신 목록/연결을 덮어쓰지 않는 회귀를 추가. 제품 코드 무효화 동작은 유지, 재검증 필요.
 
   - 최종 HEAD `a53cab2` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46247071529) 9/9. Copilot quota 부족.
-- [ ] Local LLM failed/cancelled discovery: 현재 connection의 실패/취소 시 cache 및 combo 비우고 선택 의도 보존, 실패 proof false/취소 unknown, stale request 무시 유지. 관리자 실패/취소 종료도 부모 목록 무효화, 재조회 시 정확한 preferred ID만 복원. 실패 readiness 표시 보존. workspace 2개 및 manager 기존 회귀 강화. 실제 서버 검증 및 Windows CI 필요.
+- [x] [#324](https://github.com/tharu8813/Music-Motion-Studio/pull/324) CI 9/9, main `2cbb32d`: Local LLM failed/cancelled discovery: 현재 connection의 실패/취소 시 cache 및 combo 비우고 선택 의도 보존, 실패 proof false/취소 unknown, stale request 무시 유지. 관리자 실패/취소 종료도 부모 목록 무효화, 재조회 시 정확한 preferred ID만 복원. 실패 readiness 표시 보존. workspace 2개 및 manager 기존 회귀 강화. 실제 서버 검증 및 Windows CI 필요.
+  - 최종 HEAD `c2e9361` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46247867076) 9/9. Copilot quota 부족.
+- [ ] Local LLM manager delete/refresh selection: 삭제 요청 후 새 설치 목록에서 대상 부재를 확인해야 삭제 완료 표시, 남아 있으면 미확인 표시. manager 내 missing/deleted preference 유지하여 반복 refresh의 임의 첫 행 선택 방지, 동일 모델 재설치 시 해당 행만 복원(Use 명시적 적용 유지). Qt 회귀 2개 추가 및 기존 2개 강화. 실제 서버·Windows CI 필요.
 - [ ] #238/#239 처리 후 Ollama/LM Studio/NMT의 모델 설치·삭제·선택·언어 방향·서버 재연결을 검증한다. 다른 모델을 성공으로 오인하거나 임의 선택하지 않는다.
 - [ ] 2단계 번역의 문맥 유지·반복 가사·힙합/슬랭·중의적 표현을 고정 평가 fixture에서 비교한다. 기존 승인 번역을 임의 덮어쓰지 않는다.
 - [ ] 출력 잘림/finish_reason, 잘못된 번역 불필요 응답, 긴 입력, 제한된 재시도·취소·부분 성공·네트워크 복구를 검증한다.
