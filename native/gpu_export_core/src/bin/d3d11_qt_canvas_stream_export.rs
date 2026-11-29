@@ -303,8 +303,10 @@ mod windows_export {
         {
             return Err("Native export needs distinct .h264 video and .json report paths".into());
         }
-        if options.video.exists() || options.report.exists() {
-            return Err("Native export refuses to overwrite an existing video or report".into());
+        if options.video.exists() || options.report.exists()
+            || options.report.with_extension("json.part").exists()
+        {
+            return Err("Native export refuses to overwrite an existing video, report or report staging file".into());
         }
         Ok(Command::Export(options))
     }
@@ -376,7 +378,7 @@ mod windows_export {
         fn wide(path: &Path) -> Result<Vec<u16>, String> {
             let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
             if value.contains(&0) {
-                return Err("Native H264 path contains NUL".into());
+                return Err("Native output path contains NUL".into());
             }
             value.push(0);
             Ok(value)
@@ -384,7 +386,36 @@ mod windows_export {
         let source = wide(source)?;
         let target = wide(target)?;
         unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr()), MOVE_FILE_FLAGS(0)) }
-            .map_err(|e| format!("Cannot publish completed H264 video without replacement: {e}"))
+            .map_err(|e| format!("Cannot publish native output without replacement: {e}"))
+    }
+
+    /// A report is the completion marker, never a partially written JSON.
+    /// On ordinary errors only a staging name created by this invocation
+    /// is cleaned up; a competing final report is never replaced.
+    fn publish_report(report: &Path, result: &Value) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(result)
+            .map_err(|e| format!("Cannot serialize GPU export report: {e}"))?;
+        let parent = report.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create report directory: {e}"))?;
+        let parent = fs::canonicalize(parent)
+            .map_err(|e| format!("Cannot resolve report directory: {e}"))?;
+        let target = parent.join(report.file_name().ok_or("Native report filename missing")?);
+        let partial = target.with_extension("json.part");
+        let mut file = OpenOptions::new().write(true).create_new(true)
+            .open(&partial)
+            .map_err(|e| format!("Cannot create GPU export staging report: {e}"))?;
+        let written = file.write_all(text.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("Cannot write GPU export staging report: {e}"));
+        drop(file);
+        let published = written.and_then(|_| publish_without_replace(&partial, &target));
+        if published.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        published
     }
 
     /// Retains only a small buffered writer, never all NVENC packets in RAM.
@@ -801,32 +832,13 @@ mod windows_export {
             "preset": format!("p{nvenc_preset}"),
             "cq": nvenc_cq,
         });
-        // A failed report means no completed deliverable. If the runner
-        // closes/crashes mid-export, no report is emitted at all.
-        let result_text = serde_json::to_string_pretty(&result)
-            .map_err(|e| format!("Cannot serialize GPU export report: {e}"))?;
-        let mut report_created = false;
-        let report_write = (|| -> Result<(), String> {
-            if let Some(parent) = options.report.parent()
-                .filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Cannot create report directory: {e}"))?;
-            }
-            let mut file = OpenOptions::new().write(true).create_new(true)
-                .open(&options.report)
-                .map_err(|e| format!("Cannot create GPU export report: {e}"))?;
-            report_created = true;
-            file.write_all(result_text.as_bytes()).and_then(|_| file.write_all(b"\n"))
-                .and_then(|_| file.sync_all())
-                .map_err(|e| format!("Cannot write GPU export report: {e}"))
-        })();
-        if let Err(reason) = report_write {
-            if report_created {
-                let _ = fs::remove_file(&options.report);
-            }
-            let _ = fs::remove_file(&options.video);
-            return Err(reason);
-        }
+        // Publish the report last, as the completion marker. Two files
+        // cannot be committed atomically as a pair. On report failure keep
+        // the already-published H264 rather than unlinking a final pathname
+        // that may have been replaced by another process. The application
+        // owns a private temporary directory and removes it on failure.
+        publish_report(&options.report, &result)
+            .map_err(|e| format!("{e}; H264 was published but report is incomplete"))?;
         Ok(result)
     }
 
