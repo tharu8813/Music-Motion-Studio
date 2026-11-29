@@ -7,6 +7,7 @@ import json
 DEFAULT_LYRICS_TRANSLATION_PROMPT = """Translate ONLY input lyrics into target_language. If source_language is auto, detect each cue's language.
 
 Write natural, faithful lyrics: keep meaning, imagery, ambiguity, emotion, slang, speaker and negation. Invent nothing. For Korean, use fluent sentences and a consistent level of politeness; never mix honorifics arbitrarily. Do not blank a mixed-language cue when part of it needs translation.
+Resolve slang and idioms from nearby lyrics, not dictionary meanings. Match profanity intensity and register without sanitizing or adding insults. Preserve plausible double meanings; if rhyme conflicts with meaning, prioritize meaning. Do not infer gender, identity or cultural references without evidence.
 
 Use translation_plan for song-wide tone; context_only.previous_translations and reference_translations for established wording and repeated refrains. Read nearby context_only and song_context only when provided. These are references, NOT new lyrics to translate; the source wins if they conflict.
 For sentences spanning adjacent requested cues, adapt Korean grammar naturally without changing their IDs or timing. If quality_feedback is present, correct those specific errors.
@@ -18,7 +19,7 @@ Use each supplied integer id exactly once, in order. No extra IDs, keys, notes o
 
 SONG_ANALYSIS_PROMPT = """Read ALL full_song.cues in order and plan a faithful translation; do NOT translate the song yet.
 
-Briefly identify its theme, emotional shifts, speaker/address, natural target-language register and recurring phrases. Preserve metaphors and uncertainty; never invent details. For Korean choose consistent, natural lyric diction.
+Briefly identify its theme, emotional shifts, speaker/address, natural target-language register and recurring phrases. Preserve metaphors and uncertainty; never invent details. For Korean choose consistent, natural lyric diction. Note context-dependent slang, wordplay and uncertain references in style or glossary; do not force one gloss on different senses.
 
 Return ONLY JSON:
 {"plan":{"story":"theme","tone":"emotion","voice":"speaker and register","style":"translation approach","refrains":[],"glossary":[{"source":"repeated phrase","target":"preferred wording"}]}}
