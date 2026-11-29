@@ -873,6 +873,12 @@ class TranslationSetupUITests(unittest.TestCase):
         self.until(lambda: manager.worker is None and manager.table.rowCount() == 1)
         self.assertIsNone(manager._selected())
         self.assertIn("전에 선택한 모델", manager.status.text())
+        # Repeated refreshes must not turn a missing preference into a
+        # first-row default.
+        manager._refresh()
+        self.until(lambda: manager.worker is None)
+        self.assertIsNone(manager._selected())
+        self.assertFalse(manager.use_button.isEnabled())
         manager.table.selectRow(0)
         manager._refresh()
         self.until(lambda: manager.worker is None)
@@ -894,9 +900,45 @@ class TranslationSetupUITests(unittest.TestCase):
         self.assertEqual(service.delete.call_args.args[0], "qwen3:4b")
         self.assertIsNone(manager._selected())
         self.assertIn("다른 모델", manager.status.text())
+        service.discover.return_value = [installed_row("qwen2.5-coder:7b")]
+        manager._refresh()
+        self.until(lambda: manager.worker is None)
+        self.assertIsNone(manager._selected())
+        self.assertFalse(manager.use_button.isEnabled())
         manager.table.selectRow(0)
         manager._use()
         self.assertEqual(manager.selected_model, "qwen2.5-coder:7b")
+
+    def test_manager_delete_response_requires_target_absent_from_fresh_list(self):
+        service = Mock(provider="ollama")
+        rows = [installed_row("qwen3:4b"), installed_row("qwen2.5-coder:7b")]
+        service.discover.return_value = rows
+        service.delete.return_value = rows
+        manager = LocalLLMManagerDialog(Translator(), service=service, preferred_model="qwen3:4b")
+        self.addCleanup(manager.deleteLater)
+        self.until(lambda: manager.worker is None and manager.table.rowCount() == 2)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            manager._delete()
+        self.until(lambda: manager.worker is None)
+        service.delete.assert_called_once()
+        self.assertIn("삭제 미확인", manager.status.text())
+        self.assertNotIn("삭제 완료", manager.status.text())
+        self.assertIsNone(manager._selected())
+        self.assertIsNotNone(manager.models_verified_at)
+        self.assertEqual(manager.table.rowCount(), 2)
+
+    def test_manager_reinstalled_preference_restores_only_matching_row(self):
+        service = Mock(provider="ollama")
+        service.discover.return_value = [installed_row("other:3b")]
+        manager = LocalLLMManagerDialog(Translator(), service=service, preferred_model="chosen:3b")
+        self.addCleanup(manager.deleteLater)
+        self.until(lambda: manager.worker is None and manager.table.rowCount() == 1)
+        self.assertIsNone(manager._selected())
+        service.discover.return_value = [installed_row("other:3b"), installed_row("chosen:3b")]
+        manager._refresh()
+        self.until(lambda: manager.worker is None)
+        self.assertEqual(manager._selected()["id"], "chosen:3b")
+        self.assertEqual(manager.selected_model, "")
 
     def test_deleted_saved_model_is_not_replaced_with_first_model(self):
         self.settings.setValue("translation/provider", "ollama")
