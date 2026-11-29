@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import QRectF
@@ -32,6 +33,46 @@ class NativeTextLayerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_text_cache_atlas_lru_budget_preserves_packet_pixels(self):
+        cache = NativeTextCache([], enabled=True)
+        image = QImage(4, 4, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(0xFF123456)
+        draw = [(1, image, (0, 0, 4, 4), (0, 0, 4, 4), 1.0)]
+        with patch("app.renderer.native_text_layers._ATLAS_CACHE_BYTES", 128):
+            first = cache._layer("layer:0", draw)
+            cache._layer("layer:1", draw)
+            self.assertEqual(cache.atlas_bytes, 128)
+            self.assertEqual(cache._layer("layer:0", draw), first)
+            cache._layer("layer:2", draw)
+            self.assertEqual(list(cache.atlases), ["layer:0", "layer:2"])
+            self.assertEqual(cache.atlas_hits, 1)
+            self.assertEqual(cache.atlas_evictions, 1)
+            rebuilt = cache._layer("layer:1", draw)
+            self.assertEqual(rebuilt.pixels, first.pixels)
+            self.assertEqual(rebuilt.quads, first.quads)
+            self.assertLessEqual(cache.peak_atlas_bytes, 128)
+        cache.clear()
+        self.assertEqual(cache.atlas_bytes, 0)
+        self.assertFalse(cache.atlases)
+        self.assertGreater(cache.atlas_evictions, 0)
+
+    def test_oversized_tile_is_not_retained_and_hits_are_counted(self):
+        cache = NativeTextCache([], enabled=True)
+        small = QImage(2, 2, QImage.Format.Format_ARGB32_Premultiplied)
+        large = QImage(4, 4, QImage.Format.Format_ARGB32_Premultiplied)
+        with patch("app.renderer.native_text_layers._CACHE_BYTES", 32):
+            original = cache.tile("small", lambda: (small, 1, 1, 0, 0))
+            self.assertEqual(cache.tile("small", lambda: self.fail("cache miss")), original)
+            transient = cache.tile("large", lambda: (large, 1, 1, 0, 0))
+            self.assertIs(transient[1], large)
+            self.assertNotIn("large", cache.tiles)
+            self.assertEqual(cache.tile_hits, 1)
+            self.assertEqual(cache.tile_bytes, 16)
+            self.assertEqual(cache.peak_tile_bytes, 16)
+        cache.clear()
+        self.assertEqual(cache.tile_bytes, 0)
+        self.assertFalse(cache.tiles)
 
     def test_wrapped_glyph_shadow_is_clipped_in_qt_and_native_text_quads(self):
         source = Source(

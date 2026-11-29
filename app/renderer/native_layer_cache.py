@@ -554,6 +554,7 @@ class NativeRasterCache:
         self.translation_texture_bytes = 0
         self.cover_textures.clear()
         self.cover_texture_bytes = 0
+        self.text.clear()
         self.frozen_lyric_settings_cache.clear()
         self.personal_colors.clear()
         self.retained_bytes = 0

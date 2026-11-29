@@ -16,6 +16,7 @@ from app.preview.native_canvas_layer_packets import (
 
 _FORMAT = QImage.Format.Format_ARGB32_Premultiplied
 _CACHE_BYTES = 16 * 1024 * 1024
+_ATLAS_CACHE_BYTES = 64 * 1024 * 1024
 
 
 def supports_gpu_text(source):
@@ -81,11 +82,22 @@ class NativeTextCache:
         self.tiles = OrderedDict()
         self.tile_bytes = 0
         self.next_id = 0
-        self.atlases = {}
+        self.atlases = OrderedDict()
+        self.atlas_bytes = 0
+        self.peak_tile_bytes = self.peak_atlas_bytes = 0
+        self.tile_hits = self.tile_evictions = 0
+        self.atlas_hits = self.atlas_evictions = 0
         self.frames = self.fallbacks = self.tile_renders = self.atlas_uploads = 0
+
+    def clear(self):
+        """Release owned rasters, preserving diagnostic counters."""
+        self.tiles.clear()
+        self.atlases.clear()
+        self.tile_bytes = self.atlas_bytes = 0
 
     def tile(self, key, create):
         if key in self.tiles:
+            self.tile_hits += 1
             self.tiles.move_to_end(key)
             return self.tiles[key]
         entry = create()
@@ -93,13 +105,18 @@ class NativeTextCache:
         if entry is None:
             return None
         size = entry[0].sizeInBytes()
+        entry = (self.next_id, *entry)
+        self.next_id += 1
+        if size > _CACHE_BYTES:
+            # Keep the current draw valid, but do not retain oversized tiles.
+            return entry
         while self.tiles and (len(self.tiles) >= 512 or self.tile_bytes + size > _CACHE_BYTES):
             _, old = self.tiles.popitem(last=False)
             self.tile_bytes -= old[1].sizeInBytes()
-        entry = (self.next_id, *entry)
-        self.next_id += 1
+            self.tile_evictions += 1
         self.tiles[key] = entry
         self.tile_bytes += size
+        self.peak_tile_bytes = max(self.peak_tile_bytes, self.tile_bytes)
         return entry
 
     def capture(self, key, artboard, width, height):
@@ -147,6 +164,8 @@ class NativeTextCache:
         tiles = {token: image for token, image, *_ in draws}
         old = self.atlases.get(key)
         if old is not None and tiles.keys() <= old[3].keys():
+            self.atlas_hits += 1
+            self.atlases.move_to_end(key)
             w, h, pixels, positions = old
         else:
             # Rows normally pack vertically. Use a shelf when many short tiles
@@ -175,8 +194,20 @@ class NativeTextCache:
                 painter.drawImage(*positions[token][:2], image)
             painter.end()
             pixels = bytes(atlas.constBits())
-            self.atlases[key] = w, h, pixels, positions
             self.atlas_uploads += 1
+            # Atlas ownership is export-wide, not 16 MiB multiplied by every
+            # band. Eviction never changes the current packet's immutable bytes.
+            previous = self.atlases.pop(key, None)
+            if previous is not None:
+                self.atlas_bytes -= len(previous[2])
+            if len(pixels) <= _ATLAS_CACHE_BYTES:
+                while self.atlases and self.atlas_bytes + len(pixels) > _ATLAS_CACHE_BYTES:
+                    _, evicted = self.atlases.popitem(last=False)
+                    self.atlas_bytes -= len(evicted[2])
+                    self.atlas_evictions += 1
+                self.atlases[key] = w, h, pixels, positions
+                self.atlas_bytes += len(pixels)
+                self.peak_atlas_bytes = max(self.peak_atlas_bytes, self.atlas_bytes)
         return NativeCanvasTextLayer(
             key, w, h, pixels,
             quads=tuple((positions[token], target, clip, opacity)
