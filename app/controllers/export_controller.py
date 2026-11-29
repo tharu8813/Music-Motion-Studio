@@ -2259,19 +2259,32 @@ class ExportOrchestrator:
 
     # -- completion handlers -----------------------------------------------
 
+    @staticmethod
+    def _finish_step(name, action) -> None:
+        """Attempt independent terminal UI work even if another step failed."""
+        try:
+            action()
+        except Exception:
+            LOGGER.exception("Export terminal step failed: %s", name)
+
     def succeeded(self, result: RenderResult) -> None:
-        """Present a completed background export."""
+        """Present a completed background export without losing its result."""
         window = self.window
-        if window._export_dialog:
-            window._export_dialog.complete(True)
-            window._export_dialog = None
-        korean = window.translator.is_korean
-        media = ("오디오" if korean else "Audio") if is_audio_export(result.output_path) else ("영상" if korean else "Video")
-        message = f"{media} 생성 완료: {result.output_path}" if korean else f"{media} created: {result.output_path}"
-        window.statusBar().showMessage(message, 7000)
+        # Record the committed result before optional UI notifications.
         window._active_export_output_path = result.output_path
         window._pending_export_result = result
-        window._notify_export_stage("Complete")
+        dialog, window._export_dialog = window._export_dialog, None
+        if dialog:
+            self._finish_step("close successful progress dialog", lambda: dialog.complete(True))
+
+        def show_status():
+            korean = window.translator.is_korean
+            media = ("오디오" if korean else "Audio") if is_audio_export(result.output_path) else ("영상" if korean else "Video")
+            message = f"{media} 생성 완료: {result.output_path}" if korean else f"{media} created: {result.output_path}"
+            window.statusBar().showMessage(message, 7000)
+
+        self._finish_step("show success status", show_status)
+        self._finish_step("notify completion", lambda: window._notify_export_stage("Complete"))
 
     def failed(self, message: str) -> None:
         """Show FFmpeg failure details reported by the worker thread."""
@@ -2301,18 +2314,19 @@ class ExportOrchestrator:
         """Release the UI export lock after any worker completion path."""
         window = self.window
         completed_result = window._pending_export_result
-        self.record_video_export_total_wall_time(completed=completed_result is not None)
         window._pending_export_result = None
-        window.activity_progress.finish("export")
-        window._unlock_main_form_after_export()
-        window._clear_export_frame_staging()
-        self.clear_audio_staging()
-        QTimer.singleShot(0, window._release_render_worker)
-        window._resume_close_after_export_cancel()
-        # Make current export timings available without closing the editor.
-        # With profiling disabled, this is an immediate no-op.
+        self._finish_step("record export timing", lambda: self.record_video_export_total_wall_time(
+            completed=completed_result is not None,
+        ))
+        self._finish_step("finish activity indicator", lambda: window.activity_progress.finish("export"))
+        self._finish_step("unlock main form", window._unlock_main_form_after_export)
+        self._finish_step("clear frame staging", window._clear_export_frame_staging)
+        self._finish_step("clear audio staging", self.clear_audio_staging)
+        self._finish_step("schedule worker release", lambda: QTimer.singleShot(0, window._release_render_worker))
+        self._finish_step("resume deferred close", window._resume_close_after_export_cancel)
+        # Optional profiling must never block release or the completion dialog.
         from app.utils.performance import save as save_profile
-        save_profile()
+        self._finish_step("save export profile", save_profile)
         if completed_result is not None:
             QTimer.singleShot(
                 0,
