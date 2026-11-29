@@ -268,7 +268,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `441f6ef` [Windows deployment](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46236529861) 9/9, [Rust GPU compositor](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46236529859) 2/2, [installer acceptance](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46236529865) 1/1. Copilot quota 부족.
 - [x] [#321](https://github.com/tharu8813/Music-Motion-Studio/pull/321) CI 12/12, main `2eed6cc`: Native shared-mapping LZ4 direct decode: v3 shared input에서 검증된 encoded length만큼 read-only slice 분리, scratch 복사 없이 decompress_into owned BGRA. 공통 header/metadata/length/SHA/previous-frame 검증, trailing byte 검사 및 ACK 수명 유지; inline/pipe v3는 기존 scratch, v1/v2 변경 없음. serial/parallel raw/LZ4/previous parity, truncation/forged/short decode/remainder 회귀. 전체 zero-copy 아님, 실제 RTX 및 속도 계측 필요.
   - 최종 HEAD `b2b25c6` [Windows deployment](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46237627822) 9/9, [Rust GPU compositor](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46237627715) 2/2, [installer acceptance](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46237627714) 1/1. Copilot quota 부족.
-- [ ] Native receiver direct slice ABBA: 실제 parser 기존 scratch vs direct slice, 두 방식 모두 output recycle, 1080p/4K × raw/LZ4/previous/mixed 8 cases, 8-frame × 8 samples/method, alternating ABBA/BAAB. exact pixel/digest/ownership parity 측정 외 검증, 압축 입력 복사 제거 bytes와 median/raw samples JSON CI artifact. solid-color 단일 base CPU in-memory 실험, 실제 shared mapping/IPC/Qt/GPU/NVENC throughput 아님. 속도 threshold 강제하지 않고 결과 검토. Windows CI 필요.
+- [x] [#322](https://github.com/tharu8813/Music-Motion-Studio/pull/322) CI 12/12, main `5c37910`: Native receiver direct slice ABBA: 실제 parser 기존 scratch vs direct slice, 두 방식 모두 output recycle, 1080p/4K × raw/LZ4/previous/mixed 8 cases, 8-frame × 8 samples/method, alternating ABBA/BAAB. exact pixel/digest/ownership parity 측정 외 검증, 압축 입력 복사 제거 bytes와 median/raw samples JSON CI artifact. solid-color 단일 base CPU in-memory 실험, 실제 shared mapping/IPC/Qt/GPU/NVENC throughput 아님. 속도 threshold 강제하지 않고 결과 검토. Windows CI 필요.
+  - 최종 HEAD `b7c92ea` [Windows deployment](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46238508260) 9/9, [Rust GPU compositor/ABBA](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46238508293) 2/2, [installer acceptance attempt 2](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46238508258) 1/1 (초기 취소 후 재실행). Copilot quota 부족.
+  - CPU median ms (scratch → slice): 1080p raw 45.6462→45.8038, LZ4 69.9885→70.01725, previous 6.7211→6.67485, mixed 44.96235→45.05905; 4K raw 182.36125→182.45365, LZ4 280.3461→280.4002, previous 26.55345→26.63365, mixed 180.0414→179.63725. 8/8 pixel/digest/ownership parity. 4K LZ4 910861 compressed input bytes/sample 복사 생략. 변화 절댓값 0.69% 미만: 유의미한 속도 개선 근거 없음. 실제 RTX 및 전체 프로젝트 검증은 미완료, 추가 미세 최적화보다 Phase 5 우선.
 - [ ] Qt 가사·텍스트 raster/state 비용, 안전한 glyph/레이어 캐시, 해시·전송 비용, static layer 재사용을 우선 계측한다. 캐시 정확성·메모리 한도를 보존한다.
 - [ ] 장기 GPU 텍스트 렌더링은 CPU 병목 및 지원 기능의 근거가 있을 때 별도 후보로 개발한다. 검증되지 않은 GPU 효과로 기존 구현을 대체하지 않는다.
 - [ ] FFmpeg/Rust GPU의 실제 전체 프로젝트 출력, 준비/인코딩 중 취소, 실패·재시도, 출력 파일 충돌·임시 파일·프로세스 정리를 검증한다.
@@ -279,6 +281,8 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 완료 조건: 화질/시간축 동등성과 성능 개선을 별도 판정하고, 실제 RTX 환경 및 두 엔진의 내보내기/취소 검수 성공. 속도 개선이 입증되지 않은 후보는 기본값으로 승격하지 않는다.
 
 ### Phase 5 / P1: AI 가사 번역 안정화
+
+- [ ] Local LLM discovery scope: provider별 1개 목록을 endpoint/credential fingerprint와 결합, endpoint/key 변경 즉시 이전 목록/connection 폐기, 선택 의도는 보존하되 새 서버에 없으면 자동 대체하지 않음. 재조회·관리자 결과 동일 경계. Ollama endpoint/LM Studio key 변경 Qt 회귀 2개, 실제 서버 검증 별도. Windows CI 필요.
 
 - [ ] #238/#239 처리 후 Ollama/LM Studio/NMT의 모델 설치·삭제·선택·언어 방향·서버 재연결을 검증한다. 다른 모델을 성공으로 오인하거나 임의 선택하지 않는다.
 - [ ] 2단계 번역의 문맥 유지·반복 가사·힙합/슬랭·중의적 표현을 고정 평가 fixture에서 비교한다. 기존 승인 번역을 임의 덮어쓰지 않는다.

@@ -222,6 +222,53 @@ class TranslationWorkspaceTests(unittest.TestCase):
         self.assertNotIn("연결 실패", services.connection_hint.text())
         self.assertEqual(services.connection_hint.text(), dialog.readiness_label.text())
 
+    def test_local_llm_endpoint_edit_invalidates_old_list_and_preserves_preference(self):
+        self.settings.setValue("translation/provider", "ollama")
+        self.settings.setValue("translation/config/ollama/model", "chosen:3b")
+        local = Mock(provider="ollama", base="http://localhost:11434")
+        local.discover.return_value = [{"id": "chosen:3b"}, {"id": "other:3b"}]
+        dialog = self.dialog(local_llm_factory=lambda *args: local)
+        self.until(lambda: dialog.worker is None and local.discover.called)
+        services = dialog.service_dialog
+        self.assertEqual(services._model_value(), "chosen:3b")
+        services.endpoint_edit.setText("http://localhost:11435/v1")
+        self.assertEqual(services.model_combo.count(), 0)
+        self.assertEqual(services._model_value(), "")
+        self.assertIsNone(services.verified_connection())
+        local.discover.return_value = [{"id": "different:3b"}]
+        services._load_models()
+        self.until(lambda: dialog.worker is None)
+        self.assertEqual(services.model_combo.count(), 1)
+        self.assertEqual(services.model_combo.currentIndex(), -1)
+        self.assertEqual(services._model_value(), "")
+        self.assertEqual(services.verified_connection(), (True, frozenset({"different:3b"})))
+        services._load_models()
+        self.until(lambda: dialog.worker is None)
+        self.assertEqual(services.model_combo.currentIndex(), -1)
+        services.model_combo.setCurrentIndex(0)
+        self.assertEqual(services._model_value(), "different:3b")
+
+    def test_local_llm_credential_edit_invalidates_list_without_provider_change(self):
+        self.settings.setValue("translation/provider", "lmstudio")
+        local = Mock(provider="lmstudio", base="http://localhost:1234")
+        local.discover.return_value = [{"id": "local-model"}]
+        dialog = self.dialog(local_llm_factory=lambda *args: local)
+        self.until(lambda: dialog.worker is None and local.discover.called)
+        services = dialog.service_dialog
+        self.assertEqual(services._model_value(), "local-model")
+        signature, rows = services._installed_llms["lmstudio"]
+        self.assertNotIn("private-test-key", repr(signature))
+        self.assertEqual(rows, [{"id": "local-model"}])
+        services.key_edit.setText("rotated-local-key")
+        self.assertEqual(services.model_combo.count(), 0)
+        self.assertNotIn("lmstudio", services._installed_llms)
+        self.assertIsNone(services.verified_connection())
+        local.discover.return_value = [{"id": "local-model"}]
+        services._load_models()
+        self.until(lambda: dialog.worker is None)
+        self.assertEqual(services._model_value(), "local-model")
+        self.assertEqual(services.verified_connection(), (True, frozenset({"local-model"})))
+
     def test_service_readiness_matches_editor_during_model_management(self):
         dialog = self.dialog()
         services = dialog.service_dialog
