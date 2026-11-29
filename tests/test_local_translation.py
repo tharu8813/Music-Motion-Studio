@@ -146,6 +146,83 @@ class LocalModelTests(unittest.TestCase):
             with self.assertRaises(TranslationError):
                 engine.translate(["First"], TranslationConfig("local_nmt", source="ja", target="ko", model=model.id))
 
+    def test_failed_model_switch_never_mixes_old_translator_and_new_tokenizer(self):
+        first = self.models.install(self.archive)
+        self.archive.write_bytes(package_bytes(top="second/"))
+        second = self.models.install(self.archive)
+        self.assertNotEqual(first.id, second.id)
+        first_tokenizer, second_tokenizer = Mock(), Mock()
+        first_tokenizer.encode.return_value = ["first-token"]
+        first_tokenizer.decode.return_value = "첫 모델"
+        second_tokenizer.encode.return_value = ["second-token"]
+        second_tokenizer.decode.return_value = "둘째 모델"
+        first_translator, recovered_translator = Mock(), Mock()
+        first_translator.translate_batch.return_value = [Mock(hypotheses=[["first-output"]])]
+        recovered_translator.translate_batch.return_value = [Mock(hypotheses=[["first-output"]])]
+        fake_ct2 = Mock()
+        fake_ct2.Translator.side_effect = [first_translator, RuntimeError("bad weights"), recovered_translator]
+        fake_sp = Mock()
+        fake_sp.SentencePieceProcessor.side_effect = [first_tokenizer, second_tokenizer, first_tokenizer]
+        config_a = TranslationConfig("local_nmt", source="en", target="ko", model=first.id)
+        config_b = TranslationConfig("local_nmt", source="en", target="ko", model=second.id)
+        with patch.dict("sys.modules", {"ctranslate2": fake_ct2, "sentencepiece": fake_sp}):
+            engine = LocalTranslationEngine(self.models)
+            self.assertEqual(engine.translate(["First"], config_a), ["첫 모델"])
+            with self.assertRaisesRegex(TranslationError, "Cannot run the local model"):
+                engine.translate(["Second"], config_b)
+            self.assertEqual((engine.model, engine.translator, engine.tokenizer), (None, None, None))
+            self.assertEqual(engine.translate(["First again"], config_a), ["첫 모델"])
+            self.assertEqual(fake_ct2.Translator.call_count, 3)
+            self.assertEqual(fake_sp.SentencePieceProcessor.call_count, 3)
+            recovered_translator.translate_batch.assert_called_once()
+            self.assertEqual(recovered_translator.translate_batch.call_args.args[0], [["first-token"]])
+            second_tokenizer.encode.assert_not_called()
+
+    def test_cancelled_native_load_does_not_publish_runtime_and_retry_loads_again(self):
+        model = self.models.install(self.archive)
+        cancel = Event()
+        tokenizer, translator = Mock(), Mock()
+        tokenizer.encode.return_value = ["source"]
+        tokenizer.decode.return_value = "번역"
+        translator.translate_batch.return_value = [Mock(hypotheses=[["output"]])]
+        def interrupted_load(*args, **kwargs):
+            cancel.set()
+            return translator
+        fake_ct2 = Mock()
+        fake_ct2.Translator.side_effect = interrupted_load
+        fake_sp = Mock(SentencePieceProcessor=Mock(return_value=tokenizer))
+        config = TranslationConfig("local_nmt", source="en", target="ko", model=model.id)
+        with patch.dict("sys.modules", {"ctranslate2": fake_ct2, "sentencepiece": fake_sp}):
+            engine = LocalTranslationEngine(self.models)
+            with self.assertRaises(TranslationCancelled):
+                engine.translate(["First"], config, cancel)
+            self.assertEqual((engine.model, engine.translator, engine.tokenizer), (None, None, None))
+            translator.translate_batch.assert_not_called()
+            cancel.clear()
+            fake_ct2.Translator.side_effect = None
+            fake_ct2.Translator.return_value = translator
+            self.assertEqual(engine.translate(["Retry"], config, cancel), ["번역"])
+            self.assertEqual(fake_ct2.Translator.call_count, 2)
+            self.assertEqual(fake_sp.SentencePieceProcessor.call_count, 2)
+
+    def test_native_inference_failure_invalidates_runtime_for_retry(self):
+        model = self.models.install(self.archive)
+        tokenizer, broken, recovered = Mock(), Mock(), Mock()
+        tokenizer.encode.return_value = ["source"]
+        tokenizer.decode.return_value = "번역"
+        broken.translate_batch.side_effect = RuntimeError("native inference failed")
+        recovered.translate_batch.return_value = [Mock(hypotheses=[["output"]])]
+        fake_ct2 = Mock(Translator=Mock(side_effect=[broken, recovered]))
+        fake_sp = Mock(SentencePieceProcessor=Mock(return_value=tokenizer))
+        config = TranslationConfig("local_nmt", source="en", target="ko", model=model.id)
+        with patch.dict("sys.modules", {"ctranslate2": fake_ct2, "sentencepiece": fake_sp}):
+            engine = LocalTranslationEngine(self.models)
+            with self.assertRaisesRegex(TranslationError, "Cannot run the local model"):
+                engine.translate(["First"], config)
+            self.assertEqual((engine.model, engine.translator, engine.tokenizer), (None, None, None))
+            self.assertEqual(engine.translate(["Retry"], config), ["번역"])
+            self.assertEqual(fake_ct2.Translator.call_count, 2)
+
     def test_local_results_and_activity_are_delivered_one_cue_at_a_time(self):
         cancel, events = Event(), []
         engine = Mock()
