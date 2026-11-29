@@ -196,8 +196,14 @@ class TranslationServiceDialog(QDialog):
         if not self._provider:
             return
         base = "translation/config/" + self._provider + "/"
-        model = (self._preferred_local_nmt_model() if self._provider == "local_nmt"
-                 else self._model_value())
+        if self._provider == "local_nmt":
+            model = self._preferred_local_nmt_model()
+        elif self._provider in LOCAL_LLM_PROVIDERS:
+            # Persist intent even when the verified list is empty. Execution
+            # still uses only the actual selected item from _model_value().
+            model = self._preferred_local_llm_model()
+        else:
+            model = self._model_value()
         for name, value in (("model", model),
             ("endpoint", self.endpoint_edit.text()),
             ("instructions", self.instructions_edit.toPlainText())):
@@ -499,8 +505,6 @@ class TranslationServiceDialog(QDialog):
                 if dialog._discovered and dialog.models_verified_at is not None:
                     self._remember_local_llm_models(dialog.models)
                     self._populate_llm_models(dialog.models, dialog.selected_model or self._preferred_local_llm_model())
-                    if not self._model_value():
-                        self.settings.remove("translation/config/" + provider + "/model")
                     # Retain the actual probe time, not the time this dialog
                     # happened to close. A five-minute-old result stays stale.
                     self.record_connection(True, [model["id"] for model in dialog.models],

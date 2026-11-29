@@ -313,12 +313,15 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `c3b337a` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46267936892) 9/9. Copilot quota 부족.
 - [x] [#335](https://github.com/tharu8813/Music-Motion-Studio/pull/335) CI 9/9, main `745334f`: Credential clear verification: QSettings sync/status/contains 확인, 실패 시 process-local pending tombstone으로 재로드 차단, 재시도 가능 UI 및 실제 삭제 미확인 안내. signout/refresh 동일 lock, remote revoke 불확실성 보수적 표시. 기존 DPAPI 형식 변경 없음. mock 회귀 2개. 프로세스 재시작/다른 프로세스에서 실패한 삭제 방지 보장 아님, QSettings 권한 복구 및 실제 Windows/서버 검증 필요.
   - 최종 HEAD `fdeb80b` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46268878861) 9/9. Copilot quota 부족.
-- [ ] NMT missing model preference: 반복 refresh/언어 변경/설정 저장·재오픈에서 미설치 ID 선택 의도 유지; 실제 config는 일치하는 설치 모델만 사용, 명시적 모델 선택/설치 시 변경. 최초 선택 의도 없는 setup 기본값 유지. Qt 기존 회귀 2개 강화 및 신규 1개. 실제 모델 및 Windows CI 필요.
+- [x] [#336](https://github.com/tharu8813/Music-Motion-Studio/pull/336) CI 9/9, main `45f41c4`: NMT missing model preference: 반복 refresh/언어 변경/설정 저장·재오픈에서 미설치 ID 선택 의도 유지; 실제 config는 일치하는 설치 모델만 사용, 명시적 모델 선택/설치 시 변경. 최초 선택 의도 없는 setup 기본값 유지. Qt 기존 회귀 2개 강화 및 신규 1개. 실제 모델 및 Windows CI 필요.
+  - 최종 HEAD `37cc4bc` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46269796513) 9/9. Copilot quota 부족.
+- [ ] Local LLM parent preference persistence: 저장 시 실제 combo ID가 없더라도 현재 pending preference 유지, 관리자 삭제/닫기에서 saved model ID 제거하지 않음. 실행 config는 실제 선택만 사용. 미저장 선택→endpoint 무효화→provider 전환/재오픈 및 삭제→재오픈/명시적 교체 Qt 회귀 2개. 실제 서버/Windows CI 필요.
 - [ ] 기존 Windows DPAPI 저장 경계, API 인증 정보 및 크래시/로그 비밀 정보 노출 여부를 검사한다.
 
 #### Phase 5 통합 검수 체크포인트 (2026-11-29)
-- #323~#335 구현 변경 및 Windows CI 각각 9/9 확인. 모의 응답·Qt 회귀와 실제 모델 품질/실행 검증을 구분한다.
-- [ ] NMT missing preference 보완 PR CI 확인, local LLM 부모 설정의 missing preference 저장/재오픈 및 관리자 삭제 후 동작 추가 점검.
+- #323~#336 구현 변경 및 Windows CI 각각 9/9 확인. 모의 응답·Qt 회귀와 실제 모델 품질/실행 검증을 구분한다.
+- [x] NMT missing preference 보완 PR CI 확인 (#336).
+- [ ] Local LLM 부모 설정의 missing preference 저장/재오픈 및 관리자 삭제 후 동작 보완 PR CI 확인.
 - [ ] 실제 Windows Ollama/LM Studio 설치·서버 변경·삭제·재설치 및 NMT 모델 파일/실행/언어 방향 검증. 임의 모델 선택 없는지 확인.
 - [ ] 동일 모델/동일 11개 original fixture로 baseline/candidate `scripts/benchmark_lyrics_translation.py` 실행, 모델 버전/실행 조건 및 보고서 보존, 사람 검토로 의미·슬랭·말투·중의성 비교. 구조 flag는 의미 정확도 점수가 아님.
 - [ ] 긴 입력/출력 한도/취소/네트워크 장애/부분 결과 보존 실제 환경 점검. DPAPI 권한 실패와 앱 재시작, 원격 로그아웃 확인, 알려진 secret의 진단/저장 경계 및 crash dump 정책 검토.

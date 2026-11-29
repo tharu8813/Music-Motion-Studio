@@ -248,6 +248,40 @@ class TranslationWorkspaceTests(unittest.TestCase):
         services.model_combo.setCurrentIndex(0)
         self.assertEqual(services._model_value(), "different:3b")
 
+    def test_local_llm_unsaved_selection_survives_invalidation_and_provider_switch(self):
+        self.settings.setValue("translation/provider", "ollama")
+        key = "translation/config/ollama/model"
+        self.settings.setValue(key, "old:3b")
+        ollama = Mock(provider="ollama", base="http://localhost:11434")
+        lmstudio = Mock(provider="lmstudio", base="http://localhost:1234")
+        ollama.discover.return_value = [{"id": "old:3b"}, {"id": "chosen:3b"}]
+        lmstudio.discover.return_value = [{"id": "studio-model"}]
+        def factory(provider, *args):
+            return ollama if provider == "ollama" else lmstudio
+        dialog = self.dialog(local_llm_factory=factory)
+        services = dialog.service_dialog
+        self.until(lambda: dialog.worker is None and services._model_value() == "old:3b")
+        services.model_combo.setCurrentIndex(services.model_combo.findData("chosen:3b"))
+        services.endpoint_edit.setText("http://localhost:11435/v1")
+        self.assertEqual(services._config().model, "")
+        ollama.discover.return_value = [{"id": "old:3b"}]
+        services.provider_combo.setCurrentIndex(services.provider_combo.findData("lmstudio"))
+        self.until(lambda: dialog.worker is None and services._model_value() == "studio-model")
+        self.assertEqual(self.settings.value(key), "chosen:3b")
+        services.provider_combo.setCurrentIndex(services.provider_combo.findData("ollama"))
+        self.until(lambda: dialog.worker is None and services.model_combo.count() == 1)
+        self.assertEqual(services._config().model, "")
+        self.assertEqual(services._preferred_local_llm_model(), "chosen:3b")
+        services._save_settings()
+        reopened = self.dialog(local_llm_factory=factory)
+        restored = reopened.service_dialog
+        self.until(lambda: reopened.worker is None and restored.model_combo.count() == 1)
+        self.assertEqual(restored._config().model, "")
+        ollama.discover.return_value = [{"id": "old:3b"}, {"id": "chosen:3b"}]
+        restored._load_models()
+        self.until(lambda: reopened.worker is None and restored.model_combo.count() == 2)
+        self.assertEqual(restored._config().model, "chosen:3b")
+
     def test_local_llm_credential_edit_invalidates_list_without_provider_change(self):
         self.settings.setValue("translation/provider", "lmstudio")
         local = Mock(provider="lmstudio", base="http://localhost:1234")
