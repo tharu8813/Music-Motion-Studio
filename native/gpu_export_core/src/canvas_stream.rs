@@ -156,32 +156,29 @@ fn read_frame_with_refs(
             if encoded_size as u64 > remaining {
                 return Err("Binary frame payload shorter than declared planes".into());
             }
-            let pixels = if algorithm == "lz4" {
+            // The preceding packet is exclusively owned after GPU submission.
+            // Recycle a same-size allocation for either changed plane encoding.
+            // read_exact and successful full-length LZ4 decode replace every
+            // byte; a short decode is rejected even if old bytes remain.
+            // No spare pool, resize, unsafe writes or inherited digest.
+            let mut pixels = previous.as_deref_mut()
+                .and_then(|p| p.layers.get_mut(i))
+                .filter(|old| old.pixels.len() == size)
+                .map(|old| std::mem::take(&mut old.pixels))
+                .unwrap_or_else(|| vec![0; size]);
+            if algorithm == "lz4" {
                 let mut encoded = vec![0; encoded_size];
                 reader.read_exact(&mut encoded)
                     .map_err(|e| format!("Truncated binary-v3 compressed plane: {e}"))?;
-                let mut decoded = vec![0; size];
-                let decoded_len = lz4_flex::block::decompress_into(&encoded, &mut decoded)
+                let decoded_len = lz4_flex::block::decompress_into(&encoded, &mut pixels)
                     .map_err(|e| format!("Invalid binary-v3 LZ4 payload: {e}"))?;
                 if decoded_len != size {
                     return Err("Binary-v3 LZ4 decoded length mismatch".into());
                 }
-                decoded
             } else {
-                // The preceding packet is exclusively owned after GPU submission.
-                // Reuse its same-position, same-size allocation for a changed
-                // raw plane. read_exact overwrites EVERY byte or fails; never
-                // carry the old validated digest into this new plane.
-                // No spare pool, resize, extra retained bytes or unsafe writes.
-                let mut pixels = previous.as_deref_mut()
-                    .and_then(|p| p.layers.get_mut(i))
-                    .filter(|old| old.pixels.len() == size)
-                    .map(|old| std::mem::take(&mut old.pixels))
-                    .unwrap_or_else(|| vec![0; size]);
                 reader.read_exact(&mut pixels)
                     .map_err(|e| format!("Truncated binary plane: {e}"))?;
-                pixels
-            };
+            }
             remaining -= encoded_size as u64;
             Ok((pixels, None))
         }
