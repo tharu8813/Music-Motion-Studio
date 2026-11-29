@@ -4429,3 +4429,4 @@ class ExportPreviewDialog(QDialog):
         self.forward_button.setToolTip("5초 앞으로 (→)" if korean else "Forward 5 seconds (→)")
         self._update_frame_rate_label()
         self._set_play_text()
+        self.performance_monitor.retranslate()

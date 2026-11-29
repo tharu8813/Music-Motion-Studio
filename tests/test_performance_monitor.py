@@ -55,6 +55,37 @@ class PerformanceMonitorTests(unittest.TestCase):
             self.assertEqual(m.enabled, expected)
             self.assertEqual((m.font_size, m.background_opacity, m.text_opacity), appearance)
 
+    def test_language_switch_updates_open_monitor_without_resetting_history(self):
+        from app.utils.i18n import Language
+        translator = self.preview.translator
+        previous = translator.language
+        self.addCleanup(translator.set_language, previous)
+        translator.set_language(Language.KOREAN)
+        m = self.monitor
+        m.configure()
+        m.select_preset('video')
+        m.font_spin.setValue(17)
+        m.settings_tabs.setCurrentIndex(2)
+        m.refresh()
+        options = m.options
+        history = tuple(m.fields['fps_graph'][2].values)
+        rate = m._rate_sample
+        settings = dict(m.enabled), m.font_size, m.background_opacity, m.text_opacity
+        for language, index in ((Language.ENGLISH, 1), (Language.KOREAN, 0)):
+            translator.set_language(language)
+            self.assertIs(m.options, options)
+            self.assertEqual(m.settings_tabs.currentIndex(), 2)
+            self.assertEqual(m.heading.text(), ('성능 모니터', 'Performance monitor')[index])
+            self.assertEqual(m.settings_tabs.tabText(2), ('프리셋', 'Presets')[index])
+            self.assertEqual(m.fields['fps'][1].text(), FIELDS[1][1 + index])
+            self.assertEqual(m.checks['fps'].text(), FIELDS[1][1 + index])
+            self.assertEqual(m.preset_buttons['video'].text(), ('영상 디코더', 'Video decoders')[index])
+            self.assertEqual(m.fields['playback'][2].text(), ('일시정지', 'Paused')[index])
+            self.assertEqual(tuple(m.fields['fps_graph'][2].values), history)
+            self.assertEqual(m._rate_sample, rate)
+            self.assertEqual((dict(m.enabled), m.font_size, m.background_opacity, m.text_opacity), settings)
+        m.options.hide()
+
     def test_settings_restore_in_new_monitor(self):
         m = self.monitor
         m.configure()

@@ -395,7 +395,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `8ffc0b7` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46290110430) 9/9. Copilot quota 부족.
 - [x] [#355](https://github.com/tharu8813/Music-Motion-Studio/pull/355) CI 9/9, main `b91f108`: Recent/recovery status: 단일 확인창과 다중 복구 목록에서 snapshot 제목/시각/편집 상태/원본 경로 및 원본 누락·접근 불가 안내 공유. 최근 프로젝트 metadata 읽기 실패를 표시하되 기존 열기/부분 복구 경로 유지. 무확인 startup/update 복구, snapshot 소유권·base revision·파일 삭제 정책 변경 없음. 회귀 추가. 실제 화면 검증 필요.
   - 최종 HEAD `f2edbd0` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46291094873) 9/9. Copilot quota 부족.
-- [ ] Lyrics keyboard focus safety: LRC 편집기 단축키와 keyPress fallback에 동일 editor ancestry 판정 적용, 숫자/콤보/텍스트 입력 보호, slider focus 방향키 유지, preview 및 timing 단계 외 Undo fallback 차단. 기존 timeline 기록/재생 단축키 유지. 회귀 추가. Windows CI 및 실제 키보드 조작 검증 필요.
+- [x] [#356](https://github.com/tharu8813/Music-Motion-Studio/pull/356) CI 9/9, main `948b9c4`: Lyrics keyboard focus safety: LRC 편집기 단축키와 keyPress fallback에 동일 editor ancestry 판정 적용, 숫자/콤보/텍스트 입력 보호, slider focus 방향키 유지, preview 및 timing 단계 외 Undo fallback 차단. 기존 timeline 기록/재생 단축키 유지. 회귀 추가. 실제 키보드 조작 검증 필요.
+  - 최종 HEAD `3573ab5` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46292010776) 9/9. Copilot quota 부족.
+- [ ] Performance monitor localization: preview runtime 한영 전환에 overlay/설정창의 제목·항목·탭·프리셋·설명 및 상태값 갱신. 설정창 재생성 없이 샘플/속도 baseline/선택/외형 보존. 한영 왕복 회귀 추가. 외부 언어팩 전수 검증 및 실제 화면은 별도. Windows CI 필요.
 
 - [ ] 기존 기능과 실제 화면을 먼저 확인하여 중복 구현을 피한다.
 - [ ] 속성 검색·최근 설정·기본값 복원·다중 소스 편집, 가사 타이밍 경고·중첩 표시·원본/번역 비교·구간 반복 재생의 필요성을 검토한다.

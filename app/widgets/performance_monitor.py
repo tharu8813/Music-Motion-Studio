@@ -134,6 +134,7 @@ class PerformanceMonitor(QFrame):
         self._preferred_position = QPoint(16, 16)
         self.setMouseTracking(True)
         self.options = None
+        self._option_translations = []
         self._settings_ready = False
         self.move(16, 16)
         root = QVBoxLayout(self)
@@ -147,9 +148,9 @@ class PerformanceMonitor(QFrame):
                                        'Drag the title to move · drag an edge to resize'))
         self.heading.installEventFilter(self)
         header.addWidget(self.heading, 1)
-        configure = QPushButton(self.tr('설정', 'Settings'))
+        configure = self.configure_button = QPushButton(self.tr('설정', 'Settings'))
         configure.clicked.connect(self.configure)
-        close = QPushButton('×')
+        close = self.close_button = QPushButton('×')
         close.setAccessibleName(self.tr('닫기', 'Close'))
         close.clicked.connect(self.close_monitor)
         for button in (configure, close):
@@ -255,6 +256,30 @@ class PerformanceMonitor(QFrame):
     def tr(self, ko, en):
         return ko if self.korean else en
 
+    def retranslate(self):
+        """Update the existing overlay and settings without resetting telemetry."""
+        korean = self.preview.translator.is_korean
+        if self.korean == korean:
+            return
+        self.korean = korean
+        self.heading.setText(self.tr('성능 모니터', 'Performance monitor'))
+        self.heading.setToolTip(self.tr('제목을 드래그하여 이동 · 가장자리를 드래그하여 크기 조절',
+                                       'Drag the title to move · drag an edge to resize'))
+        self.configure_button.setText(self.tr('설정', 'Settings'))
+        self.close_button.setAccessibleName(self.tr('닫기', 'Close'))
+        self.footer.setText(self.tr('0.5초마다 갱신 · GPU 값은 GPU 모드에서만 수집',
+                                    'Updates every 0.5 s · GPU metrics require GPU mode'))
+        for group, titles in GROUPS.items():
+            self.sections[group].setText(self.tr(*titles))
+        for key, ko, en, group, default in FIELDS:
+            _, label, value = self.fields[key]
+            title = self.tr(ko, en)
+            label.setText(title)
+            self.fields[key] = (title, label, value)
+        for setter, ko, en in self._option_translations:
+            setter(self.tr(ko, en))
+        self.refresh(record_sample=False)
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -300,7 +325,7 @@ class PerformanceMonitor(QFrame):
         self.unsetCursor()
         super().hideEvent(event)
 
-    def refresh(self):
+    def refresh(self, *, record_sample=True):
         p = self.preview
         unavailable = self.tr('— GPU 미사용', '— GPU inactive')
         values = {}
@@ -354,9 +379,13 @@ class PerformanceMonitor(QFrame):
         swaps = gpu.presented_frames if gpu is not None else 0
         received = total("received_frames")
         previous = getattr(self, "_rate_sample", None)
-        self._rate_sample = now, swaps, received, len(decoders)
+        if record_sample:
+            self._rate_sample = now, swaps, received, len(decoders)
         values['swap_fps'] = values['received_fps'] = '—'
-        if previous is not None and now > previous[0]:
+        if not record_sample:
+            for key in ('swap_fps', 'received_fps'):
+                values[key] = self.fields[key][2].text()
+        elif previous is not None and now > previous[0]:
             elapsed = now - previous[0]
             if gpu is not None and swaps >= previous[1]:
                 values['swap_fps'] = f'{(swaps - previous[1]) / elapsed:.1f}'
@@ -394,7 +423,8 @@ class PerformanceMonitor(QFrame):
             graph.empty_text = (self.tr('GPU 모드에서 측정됩니다', 'Requires GPU mode')
                 if key != 'fps_graph' and not p.gpu_preview_enabled else
                 self.tr('재생하면 그래프가 표시됩니다', 'Play to collect samples'))
-            graph.values.append(value)
+            if record_sample:
+                graph.values.append(value)
             graph.update()
 
     def configure(self):
@@ -404,15 +434,21 @@ class PerformanceMonitor(QFrame):
             return
         # A sibling window, deliberately outside the overlay's style hierarchy.
         self.options = QDialog(self.preview)
-        self.options.setWindowTitle(self.tr('성능 모니터 설정', 'Performance monitor settings'))
+        def bind(setter, ko, en):
+            self._option_translations.append((setter, ko, en))
+            setter(self.tr(ko, en))
+
+        bind(self.options.setWindowTitle, '성능 모니터 설정', 'Performance monitor settings')
         self.options.resize(570, 640)
         layout = QVBoxLayout(self.options)
         layout.setContentsMargins(24, 20, 24, 18)
-        title = QLabel(self.tr('성능 모니터', 'Performance monitor'))
+        title = QLabel()
+        bind(title.setText, '성능 모니터', 'Performance monitor')
         title.setObjectName('dialogTitle')
         layout.addWidget(title)
-        hint = QLabel(self.tr('프리셋이나 표시 항목을 고르고 모양을 조절하세요. 변경은 바로 적용되고 자동 저장됩니다.',
-            'Choose a preset or metrics and adjust appearance. Changes apply immediately and save automatically.'))
+        hint = QLabel()
+        bind(hint.setText, '프리셋이나 표시 항목을 고르고 모양을 조절하세요. 변경은 바로 적용되고 자동 저장됩니다.',
+            'Choose a preset or metrics and adjust appearance. Changes apply immediately and save automatically.')
         hint.setObjectName('mutedLabel')
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -424,18 +460,21 @@ class PerformanceMonitor(QFrame):
         preset_scroll.setFrameShape(QFrame.Shape.NoFrame)
         preset_page = QWidget()
         preset_layout = QVBoxLayout(preset_page)
-        preset_hint = QLabel(self.tr('프리셋은 표시 항목만 변경합니다. 글꼴과 투명도는 유지됩니다.',
-            'Presets change metrics only. Font size and transparency are kept.'))
+        preset_hint = QLabel()
+        bind(preset_hint.setText, '프리셋은 표시 항목만 변경합니다. 글꼴과 투명도는 유지됩니다.',
+            'Presets change metrics only. Font size and transparency are kept.')
         preset_hint.setWordWrap(True)
         preset_hint.setObjectName('mutedLabel')
         preset_layout.addWidget(preset_hint)
         self.preset_buttons = {}
         for mode, ko, en, description_ko, description_en, fields in PRESETS:
             row = QHBoxLayout()
-            button = QPushButton(self.tr(ko, en))
+            button = QPushButton()
+            bind(button.setText, ko, en)
             button.setMinimumWidth(130)
             button.clicked.connect(lambda checked=False, mode=mode: self.select_preset(mode))
-            description = QLabel(self.tr(description_ko, description_en))
+            description = QLabel()
+            bind(description.setText, description_ko, description_en)
             description.setWordWrap(True)
             row.addWidget(button)
             row.addWidget(description, 1)
@@ -450,19 +489,22 @@ class PerformanceMonitor(QFrame):
         choices = QVBoxLayout(content)
         actions = QHBoxLayout()
         self.checks = {}
-        for text, mode in ((self.tr('전체 표시', 'All'), 'all'),):
-            button = QPushButton(text)
+        for ko, en, mode in (('전체 표시', 'All', 'all'),):
+            button = QPushButton()
+            bind(button.setText, ko, en)
             button.clicked.connect(lambda checked=False, mode=mode: self.select_preset(mode))
             actions.addWidget(button)
         choices.addLayout(actions)
         for group, titles in GROUPS.items():
-            label = QLabel(titles[0 if self.korean else 1])
+            label = QLabel()
+            bind(label.setText, *titles)
             label.setObjectName('panelTitle')
             choices.addSpacing(12)
             choices.addWidget(label)
             grid = QGridLayout()
             for i, (key, ko, en, section, default) in enumerate(f for f in FIELDS if f[3] == group):
-                check = QCheckBox(self.tr(ko, en))
+                check = QCheckBox()
+                bind(check.setText, ko, en)
                 check.setChecked(self.enabled[key])
                 check.toggled.connect(lambda enabled, key=key: self.set_field(key, enabled))
                 self.checks[key] = check
@@ -470,7 +512,8 @@ class PerformanceMonitor(QFrame):
             choices.addLayout(grid)
         choices.addStretch()
         scroll.setWidget(content)
-        tabs.addTab(scroll, self.tr('표시 항목', 'Metrics'))
+        tabs.addTab(scroll, '')
+        bind(lambda text: tabs.setTabText(0, text), '표시 항목', 'Metrics')
         appearance = QWidget()
         form = QFormLayout(appearance)
         form.setContentsMargins(18, 24, 18, 18)
@@ -480,10 +523,13 @@ class PerformanceMonitor(QFrame):
         self.font_spin.setSuffix(' px')
         self.font_spin.setValue(self.font_size)
         self.font_spin.valueChanged.connect(lambda value: self.change_appearance('font_size', value))
-        form.addRow(self.tr('모니터 글꼴 크기', 'Monitor font size'), self.font_spin)
+        font_label = QLabel()
+        bind(font_label.setText, '모니터 글꼴 크기', 'Monitor font size')
+        font_label.setBuddy(self.font_spin)
+        form.addRow(font_label, self.font_spin)
         self.opacity_sliders = {}
-        for key, title in (('background_opacity', self.tr('배경 투명도', 'Background transparency')),
-                           ('text_opacity', self.tr('텍스트 투명도', 'Text transparency'))):
+        for key, ko, en in (('background_opacity', '배경 투명도', 'Background transparency'),
+                            ('text_opacity', '텍스트 투명도', 'Text transparency')):
             row = QWidget()
             row_layout = QHBoxLayout(row)
             row_layout.setContentsMargins(0, 0, 0, 0)
@@ -497,15 +543,22 @@ class PerformanceMonitor(QFrame):
             row_layout.addWidget(slider, 1)
             row_layout.addWidget(readout)
             self.opacity_sliders[key] = slider
-            form.addRow(title, row)
-        note = QLabel(self.tr('0%는 불투명, 100%는 완전히 투명합니다.\n설정 창의 글꼴과 투명도는 바뀌지 않습니다.',
-            '0% is opaque; 100% is fully transparent.\nThe settings window keeps its own font and opacity.'))
+            label = QLabel()
+            bind(label.setText, ko, en)
+            label.setBuddy(slider)
+            form.addRow(label, row)
+        note = QLabel()
+        bind(note.setText, '0%는 불투명, 100%는 완전히 투명합니다.\n설정 창의 글꼴과 투명도는 바뀌지 않습니다.',
+            '0% is opaque; 100% is fully transparent.\nThe settings window keeps its own font and opacity.')
         note.setWordWrap(True)
         note.setObjectName('mutedLabel')
         form.addRow(note)
-        tabs.addTab(appearance, self.tr('모양', 'Appearance'))
-        tabs.addTab(preset_scroll, self.tr('프리셋', 'Presets'))
+        tabs.addTab(appearance, '')
+        bind(lambda text: tabs.setTabText(1, text), '모양', 'Appearance')
+        tabs.addTab(preset_scroll, '')
+        bind(lambda text: tabs.setTabText(2, text), '프리셋', 'Presets')
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bind(buttons.button(QDialogButtonBox.StandardButton.Close).setText, '닫기', 'Close')
         buttons.rejected.connect(self.options.hide)
         layout.addWidget(buttons)
         self.options.show()
