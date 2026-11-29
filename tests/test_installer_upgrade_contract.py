@@ -36,6 +36,24 @@ class PreviousInstallerUpgradeContractTests(unittest.TestCase):
         self.assertIn("Registry::HKEY_CLASSES_ROOT\\PlaylistCanvas.Project\\shell\\open\\command", script)
         self.assertIn("--smoke-test", script)
 
+    def test_installers_verify_content_and_stale_runtime_not_only_file_presence(self) -> None:
+        for name in ("verify_installer_smoke.ps1", "verify_installer_upgrade_smoke.ps1"):
+            with self.subTest(script=name):
+                script = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+                self.assertIn("$markerHashes[$marker] = (Get-FileHash", script)
+                self.assertIn("-ne $markerHashes[$marker]", script)
+                self.assertIn("ci-obsolete-runtime-marker.txt", script)
+                self.assertIn("if (Test-Path -LiteralPath $stalePayload)", script)
+                self.assertIn("retained obsolete managed runtime payload", script)
+        upgrade = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("Upgrade modified a user-owned marker", upgrade)
+        self.assertIn("Uninstall modified a user-owned marker", upgrade)
+        self.assertIn("Upgrade did not retain the stable .pvsproj ProgID", upgrade)
+        self.assertIn("Upgraded uninstall left a file association", upgrade)
+        reinstall = (ROOT / "scripts/verify_installer_smoke.ps1").read_text(encoding="utf-8")
+        self.assertIn("Confirm-PreservedMarkers -Phase 'In-place reinstall'", reinstall)
+        self.assertIn("Confirm-PreservedMarkers -Phase 'Uninstallation'", reinstall)
+
 
 if __name__ == "__main__":
     unittest.main()
