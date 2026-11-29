@@ -60,6 +60,65 @@ class StructuredLyricOutputTests(unittest.TestCase):
         self.assertEqual([e["stage"] for e in events if e["stage"] == "format_retry"],
                          ["format_retry"])
 
+    def test_format_retry_generation_limit_can_still_split_local_batch(self):
+        calls, events = [], []
+        def transport(url, body=None, headers=None, **kwargs):
+            payload = json.loads(body["messages"][1]["content"])
+            if payload.get("stage") == "song_analysis":
+                return self.native(json.dumps({"plan": PLAN}))
+            ids = [row["id"] for row in payload["lyrics"]]
+            calls.append(ids)
+            if len(calls) == 1:
+                return self.native('{"translations":[')
+            if len(ids) == 2:
+                # Even valid-looking JSON must not be accepted when the
+                # provider explicitly reports output exhaustion.
+                return {"done": True, "done_reason": "length", "message": {
+                    "content": json.dumps({"translations": [{"id": i, "text": "잘린 번역"} for i in ids]})}}
+            return self.native(json.dumps({"translations": [
+                {"id": i, "text": "안녕" if i == 0 else "잘 가"} for i in ids]}))
+        output = LyricsTranslationService(transport).translate(
+            [{"text": "Hello"}, {"text": "Goodbye"}], self.config(), activity=events.append)
+        self.assertEqual(output, ["안녕", "잘 가"])
+        self.assertEqual(calls, [[0, 1], [0, 1], [0], [1]])
+        self.assertEqual([e["row"] for e in events if e["stage"] == "complete"], [0, 1])
+
+    def test_quality_retry_limit_can_raise_single_row_budget_once(self):
+        budgets = []
+        def transport(url, body=None, headers=None, **kwargs):
+            payload = json.loads(body["messages"][1]["content"])
+            if payload.get("stage") == "song_analysis":
+                return self.native(json.dumps({"plan": PLAN}))
+            budgets.append(body["options"]["num_predict"])
+            if len(budgets) == 1:
+                return self.native(json.dumps({"translations": [{"id": 0, "text": ""}]}))
+            if len(budgets) == 2:
+                self.assertTrue(payload["quality_feedback"])
+                return {"done": True, "done_reason": "length", "message": {"content": ""}}
+            return self.native(json.dumps({"translations": [{"id": 0, "text": "안녕"}]}))
+        self.assertEqual(LyricsTranslationService(transport).translate(
+            [{"text": "Hello"}], self.config()), ["안녕"])
+        self.assertEqual(budgets, [3072, 3072, 6144])
+
+    def test_limit_after_format_recovery_preserves_valid_partial_if_split_fails(self):
+        calls, events = [], []
+        def transport(url, body=None, headers=None, **kwargs):
+            payload = json.loads(body["messages"][1]["content"])
+            if payload.get("stage") == "song_analysis":
+                return self.native(json.dumps({"plan": PLAN}))
+            ids = [row["id"] for row in payload["lyrics"]]
+            calls.append((ids, body["options"]["num_predict"]))
+            if len(calls) == 1:
+                return self.native(json.dumps({"translations": [{"id": 1, "text": "잘 가"}]}))
+            return {"done": True, "done_reason": "length", "message": {"content": ""}}
+        with self.assertRaises(TranslationError) as error:
+            LyricsTranslationService(transport).translate(
+                [{"text": "Hello"}, {"text": "Goodbye"}], self.config(), activity=events.append)
+        self.assertEqual(calls, [([0, 1], 3072), ([0, 1], 3072), ([0], 3072), ([0], 6144)])
+        self.assertEqual(error.exception.partial, {1: "잘 가"})
+        self.assertEqual([(e["row"], e["text"]) for e in events if e["stage"] == "complete"], [(1, "잘 가")])
+        self.assertEqual(next(e for e in events if e["stage"] == "failure")["rows"], [0])
+
     def test_format_error_never_retries_indefinitely(self):
         calls = []
         def transport(url, body=None, headers=None, **kwargs):
