@@ -2,6 +2,7 @@
 
 from concurrent.futures import Future
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import subprocess
@@ -266,7 +267,7 @@ class AuditWorkspaceTests(MainWindowTestCase):
             self.window.current_project_path = None
             with patch("app.ui.main_window.launch_setup", return_value=True) as launch, \
                  patch("app.ui.main_window.QTimer.singleShot"), patch.object(self.window, "close") as close:
-                self.window._launch_update_setup(installer)
+                self.window._launch_update_setup(installer, len(b"verified"), sha256(b"verified").hexdigest())
                 arguments = launch.call_args.args[1]
                 ready = Path(next(value.split("=", 1)[1] for value in arguments if value.startswith("/UPDATEREADY=")))
                 recovery = Path(next(value.split("=", 1)[1] for value in arguments if value.startswith("/UPDATERECOVERY=")))
@@ -293,7 +294,7 @@ class AuditWorkspaceTests(MainWindowTestCase):
                  patch("app.ui.main_window.QTimer.singleShot") as timer, \
                  patch.object(self.window, "close", side_effect=[False, True]) as close, \
                  patch.object(self.window, "isVisible", return_value=True):
-                self.window._launch_update_setup(installer)
+                self.window._launch_update_setup(installer, len(b"verified"), sha256(b"verified").hexdigest())
                 arguments = launch.call_args.args[1]
                 ready = Path(next(
                     value.split("=", 1)[1] for value in arguments
