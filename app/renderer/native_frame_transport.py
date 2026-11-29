@@ -242,14 +242,39 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
     if compress_planes:
         candidates = [i for i, reuse in enumerate(reused) if not reuse and sizes[i]]
         started_lz4 = monotonic() if timings is not None else 0.0
-        if parallel and len(candidates) >= 2:
+        # Only encode candidates that need a wire payload. A previous-frame
+        # reference must not stand in for a different stream's new payload.
+        # Share one encode result for exactly the same immutable bytes object,
+        # including the raw fallback. Each stream still sends its own payload.
+        encode_owners = {}
+        encode_aliases = {}
+        unique = []
+        for i in candidates:
+            pixels = frame.layers[i].pixels
+            if type(pixels) is bytes:
+                owner = encode_owners.setdefault(id(pixels), i)
+                if owner != i:
+                    encode_aliases[i] = owner
+                    continue
+            unique.append(i)
+        if parallel and len(unique) >= 2:
             results = list(executor.map(_encode_pixels,
-                                        (frame.layers[i].pixels for i in candidates)))
+                                        (frame.layers[i].pixels for i in unique)))
         else:
-            results = [_encode_pixels(frame.layers[i].pixels) for i in candidates]
+            results = [_encode_pixels(frame.layers[i].pixels) for i in unique]
+        by_owner = dict(zip(unique, results))
         if timings is not None:
             _metric(timings, "lz4_wall_seconds", monotonic() - started_lz4)
-        for i, (data, algorithm, elapsed) in zip(candidates, results):
+        for i in candidates:
+            owner = encode_aliases.get(i, i)
+            data, algorithm, elapsed = by_owner[owner]
+            shared = owner != i
+            if shared:
+                elapsed = 0.0
+                _metric(timings, "lz4_same_frame_identity_reused_planes", 1)
+                _metric(timings, "lz4_same_frame_identity_reused_bytes", sizes[i])
+            else:
+                _metric(timings, "lz4_encode_tasks", 1)
             encoded[i] = (data, algorithm)
             _metric(timings, "lz4_cpu_seconds", elapsed)
             if timings is not None:
@@ -262,8 +287,14 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
                     "attempted_planes": 0, "source_bytes": 0,
                     "wire_bytes": 0, "saved_bytes": 0,
                     "task_elapsed_seconds": 0.0, "compressed_planes": 0,
+                    "encode_tasks": 0, "same_frame_identity_reused_planes": 0,
+                    "same_frame_identity_reused_bytes": 0,
                 })
+                # attempted_planes counts eligible wire planes, not CPU tasks.
                 bucket["attempted_planes"] += 1
+                bucket["encode_tasks"] += int(not shared)
+                bucket["same_frame_identity_reused_planes"] += int(shared)
+                bucket["same_frame_identity_reused_bytes"] += sizes[i] if shared else 0
                 bucket["source_bytes"] += sizes[i]
                 bucket["wire_bytes"] += len(data)
                 bucket["saved_bytes"] += sizes[i] - len(data)
