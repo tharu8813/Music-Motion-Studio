@@ -276,6 +276,9 @@ class LocalTranslationEngine:
         self.models = models
         self.model = self.translator = self.tokenizer = None
 
+    def _clear_runtime(self):
+        self.model = self.translator = self.tokenizer = None
+
     def translate(self, texts, config, cancel=None):
         model = self.models.get(config.model)
         if not same_language(config.source, model.source) or not same_language(config.target, model.target):
@@ -294,12 +297,18 @@ class LocalTranslationEngine:
             return False
         try:
             if self.model != model:
+                # Release the previous runtime before loading another package.
+                # Publish only a complete, matching tokenizer/translator pair;
+                # a failed switch must never leave the old model with new tokens.
+                self._clear_runtime()
                 import ctranslate2
                 import sentencepiece
-                self.tokenizer = sentencepiece.SentencePieceProcessor(model_file=str(model.directory / "sentencepiece.model"))
-                self.translator = ctranslate2.Translator(str(model.directory / "model"), device="cpu",
+                tokenizer = sentencepiece.SentencePieceProcessor(model_file=str(model.directory / "sentencepiece.model"))
+                check_cancel(cancel)
+                translator = ctranslate2.Translator(str(model.directory / "model"), device="cpu",
                     compute_type="int8", inter_threads=1, intra_threads=min(4, os.cpu_count() or 1))
-                self.model = model
+                check_cancel(cancel)
+                self.model, self.translator, self.tokenizer = model, translator, tokenizer
             result = []
             for text in texts:
                 if already_target(text):
@@ -352,6 +361,9 @@ class LocalTranslationEngine:
         except TranslationError:
             raise
         except ImportError:
+            self._clear_runtime()
             raise TranslationError("로컬 번역 실행 구성요소가 없습니다. 앱을 다시 설치하세요. / Local translation runtime is missing; reinstall the app.") from None
         except (RuntimeError, ValueError, OSError):
+            # Retrying after a native runtime error must load a clean pair.
+            self._clear_runtime()
             raise TranslationError("로컬 번역 모델을 실행할 수 없습니다. 모델 파일을 확인하세요. / Cannot run the local model; check its files.") from None
