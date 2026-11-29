@@ -1,4 +1,5 @@
 """Protocol units require no Qt, GPU or frame spool."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -134,6 +135,61 @@ class TransportTests(unittest.TestCase):
         header, *_ = frame_chunks(sample, 2, reuse_state=state, timings=timings)
         self.assertEqual(HEADER.unpack(header)[-1], 0)
         self.assertEqual(timings["sha256_bytes"], 32)
+
+    def test_shared_pixel_object_is_hashed_once_without_wire_changes(self):
+        shared = bytes(range(16))
+        changed = shared[:-1] + b"\xff"
+
+        def make(first, second):
+            return NS(width=2, height=2, schema=1, layers=(
+                NS(stream_key="base", width=2, height=2, opacity=1.0, pixels=first),
+                NS(stream_key="layer:0", width=2, height=2, opacity=.5, pixels=second),
+            ))
+
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                state = FrameReuseState() if version >= 2 else None
+                reference_state = FrameReuseState() if version >= 2 else None
+                stats = {}
+                samples = [(shared, shared), (shared, changed), (changed, changed)]
+                for index, (a, b) in enumerate(samples):
+                    actual = b"".join(frame_chunks(
+                        make(a, b), index, reuse_state=state, timings=stats, v3_wire=version == 3))
+                    expected = b"".join(frame_chunks(
+                        make(bytes(bytearray(a)), bytes(bytearray(b))), index,
+                        reuse_state=reference_state, v3_wire=version == 3))
+                    self.assertEqual(actual, expected)
+                    meta_size = HEADER.unpack(actual[:28])[3]
+                    layers = json.loads(actual[28:28 + meta_size])["layers"]
+                    self.assertEqual([layer["sha256"] for layer in layers],
+                                     [hashlib.sha256(p).hexdigest() for p in (a, b)])
+                self.assertEqual(stats["sha256_same_frame_identity_reused_bytes"],
+                                 32 if version == 1 else 16)
+                for entry in stats["sha256_layer_cost"].values():
+                    self.assertEqual(entry["source_bytes"],
+                                     entry["hashed_bytes"] + entry["identity_reused_bytes"]
+                                     + entry["equality_reused_bytes"])
+
+    def test_parallel_hash_deduplicates_shared_objects_but_not_distinct_bytes(self):
+        width, height = 512, 512
+        shared = bytes((1, 2, 3, 255)) * (width * height)
+        distinct = bytes(bytearray(shared))
+        self.assertIsNot(shared, distinct)
+        sample = NS(width=width, height=height, schema=1, layers=tuple(
+            NS(stream_key="base" if i == 0 else f"layer:{i-1}", width=width, height=height,
+               opacity=1.0, pixels=pixels)
+            for i, pixels in enumerate((shared, distinct, shared))
+        ))
+        stats = {}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            actual = b"".join(frame_chunks(sample, 0, executor=pool, timings=stats))
+        self.assertEqual(stats["sha256_bytes"], 2 * len(shared))
+        self.assertEqual(stats["sha256_same_frame_identity_reused_bytes"], len(shared))
+        self.assertEqual(stats["sha256_layer_cost"]["layer:1"]["same_frame_identity_reused_bytes"],
+                         len(shared))
+        meta_size = HEADER.unpack(actual[:28])[3]
+        self.assertEqual(actual[28 + meta_size:], shared * 3)
+        self.assertEqual(HEADER.unpack(actual[:28])[-1], len(shared) * 3)
 
     def test_exact_byte_equality_experiment_preserves_wire_and_receiver_hash(self):
         source = bytes(range(16))
