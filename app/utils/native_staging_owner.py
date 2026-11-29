@@ -9,6 +9,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import stat
 import time
@@ -53,20 +54,25 @@ def _windows_process_identity(pid: int) -> tuple[int | None, str]:
         close_handle(handle)
 
 
-def record_native_staging_process(directory: Path, *, worker_pid: int | None = None) -> None:
+def record_native_staging_process(directory: Path, *, worker_pid: int | None = None,
+                                  job_id: str | None = None) -> None:
     """Best-effort exclusive marker in a directory newly owned by the caller."""
     name = OWNER_FILE if worker_pid is None else WORKER_FILE
     pid = os.getpid() if worker_pid is None else worker_pid
     try:
         identity, _ = _windows_process_identity(pid)
+        if job_id is not None and not _valid_job_id(job_id):
+            raise ValueError("Invalid native staging job identifier")
         payload = {
-            "schema": 1,
+            "schema": 2 if job_id is not None else 1,
             "directory": directory.name,
             "role": "owner" if worker_pid is None else "worker",
             "pid": pid,
             "creation_filetime": identity,
             "recorded_unix_ns": time.time_ns(),
         }
+        if job_id is not None:
+            payload["job_id"] = job_id
         # No replace: an incomplete marker remains unknown and is not trusted.
         with (directory / name).open("x", encoding="utf-8") as writer:
             json.dump(payload, writer, separators=(",", ":"))
@@ -76,26 +82,49 @@ def record_native_staging_process(directory: Path, *, worker_pid: int | None = N
         LOGGER.warning("Cannot record native staging process: %s", directory, exc_info=True)
 
 
-def observe_native_staging_process(directory: Path, *, worker: bool = False) -> str:
-    """Conservatively classify a marker; never assert that a directory is safe."""
+def _valid_job_id(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
+def _read_marker(directory: Path, *, worker: bool = False) -> dict | None:
     path = directory / (WORKER_FILE if worker else OWNER_FILE)
     try:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
                 or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-            return "unknown"
+            return None
         with path.open("rb") as reader:
             raw = reader.read(4097)
         if len(raw) > 4096:
-            return "unknown"
+            return None
         data = json.loads(raw)
-        if (not isinstance(data, dict) or data.get("schema") != 1
+        if (not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] not in (1, 2)
                 or data.get("directory") != directory.name
                 or data.get("role") != ("worker" if worker else "owner")
                 or type(data.get("pid")) is not int or not 0 < data["pid"] <= 0xFFFFFFFF
                 or type(data.get("creation_filetime")) is not int or data["creation_filetime"] <= 0
+                or (data["schema"] == 2 and not _valid_job_id(data.get("job_id")))
                 or type(data.get("recorded_unix_ns")) is not int or data["recorded_unix_ns"] <= 0):
-            return "unknown"
+            return None
+        return data
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def native_staging_job_id(directory: Path) -> str | None:
+    """Return a validated correlation hint, never evidence of ownership."""
+    data = _read_marker(directory)
+    return data["job_id"] if data is not None and data["schema"] == 2 else None
+
+
+def observe_native_staging_process(directory: Path, *, worker: bool = False) -> str:
+    """Conservatively classify a marker; never assert that a directory is safe."""
+    data = _read_marker(directory, worker=worker)
+    if data is None:
+        return "unknown"
+    if worker and data["schema"] == 2 and native_staging_job_id(directory) != data["job_id"]:
+        return "unknown"
+    try:
         identity, state = _windows_process_identity(data["pid"])
         if identity is not None and identity != data["creation_filetime"]:
             return "pid_reused"

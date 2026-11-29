@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
+from uuid import uuid4
 
 from app.models.source import SourceType
 from app.utils.native_staging_owner import record_native_staging_process
@@ -181,7 +182,8 @@ def _export_project_document(
     raster_counters = frame_source.raster_counters if frame_source is not None else {}
     try:
         with TemporaryDirectory(prefix="mms-native-audio-") as directory:
-            record_native_staging_process(Path(directory))
+            job_id = uuid4().hex
+            record_native_staging_process(Path(directory), job_id=job_id)
             if storage_path_callback is not None:
                 storage_path_callback("audio", Path(directory))
             if preparation_progress_callback is not None:
@@ -240,6 +242,7 @@ def _export_project_document(
                 adapter_luid=adapter_luid,
                 **({"video_sources": tuple(video_sources.values())} if video_sources else {}),
                 storage_path_callback=storage_path_callback,
+                staging_job_id=job_id,
                 metadata=ExportMetadata(title=project.settings.title,
                     artist=project.settings.author, comment=project.settings.description),
             )

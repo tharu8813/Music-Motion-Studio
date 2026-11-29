@@ -9,7 +9,7 @@ import stat
 from tempfile import gettempdir
 import time
 
-from app.utils.native_staging_owner import observe_native_staging_process
+from app.utils.native_staging_owner import native_staging_job_id, observe_native_staging_process
 
 # Legacy TemporaryDirectory prefixes eligible for the existing age-based sweep.
 # "playlist-video-" also covers "playlist-video-frames-".
@@ -93,7 +93,8 @@ def sweep_stale_temp_dirs(max_age_days: float = 2.0, root: Path | None = None) -
         except OSError:
             continue  # still locked or already gone; retry next launch
     for candidate in find_stale_native_temp_dirs(max_age_days=max_age_days, root=root):
-        LOGGER.info("Possible stale native export staging (preserved): %s owner=%s worker=%s",
-                    candidate, observe_native_staging_process(candidate),
+        LOGGER.info("Possible stale native export staging (preserved): %s job=%s owner=%s worker=%s",
+                    candidate, native_staging_job_id(candidate) or "unknown",
+                    observe_native_staging_process(candidate),
                     observe_native_staging_process(candidate, worker=True))
     return removed

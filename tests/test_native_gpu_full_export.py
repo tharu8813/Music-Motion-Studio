@@ -481,6 +481,7 @@ class NativeGpuFullProjectTests(unittest.TestCase):
                 self.assertEqual(kwargs["settings"].video_codec, "h264_nvenc")
                 self.assertEqual(kwargs["metadata"].title, "Native audio project")
                 self.assertEqual(kwargs["compiled_plan"].duration_seconds, 1.0)
+                self.assertRegex(kwargs["staging_job_id"], r"^[0-9a-f]{32}$")
                 return RenderResult(target, 1)
 
             with patch(

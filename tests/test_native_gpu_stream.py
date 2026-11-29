@@ -865,6 +865,9 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
             self.assertIs(result.native_report, stream.return_value)
             self.assertIs(stream.call_args.args[0], passed)
             self.assertEqual(stream.call_args.kwargs["expected_frames"], 30)
+            job_id = stream.call_args.kwargs["staging_job_id"]
+            self.assertRegex(job_id, r"^[0-9a-f]{32}$")
+            self.assertEqual(finalizer.call_args.kwargs["staging_job_id"], job_id)
             self.assertEqual(stream.call_args.kwargs["native_nvenc_preset"], "p5")
             self.assertEqual(stream.call_args.kwargs["native_nvenc_cq"], 17)
             stream.call_args.kwargs["encoder_flush_callback"]()
