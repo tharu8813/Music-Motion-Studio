@@ -226,6 +226,9 @@ class MainWindowPreviewTests(MainWindowTestCase):
         ])
         self.application.processEvents()
         expected_sidebar_width = self.window.main_splitter.sizes()[0]
+        # The automatic refit intentionally preserves manual zoom; explicitly
+        # establish the fit mode required by this test.
+        self.window.canvas.fit_artboard()
 
         class StubPreview(QDialog):
             def __init__(self, *_args, **kwargs) -> None:
@@ -293,10 +296,26 @@ class MainWindowPreviewTests(MainWindowTestCase):
             self.window.toolbar.widgetForAction(self.window.preview_action),
         )
 
-        with patch.object(self.window.canvas, "fit_artboard") as fit_artboard:
-            self.window.bottom_tabs.setCurrentIndex(1)
-            QTest.qWait(250)
-        fit_artboard.assert_called_once_with()
+        # The scheduled refit uses a 230 ms Qt timer, not a wall-clock
+        # guarantee. A loaded runner may deliver it after a fixed 250 ms wait.
+        # Observe the scheduled refit separately from resize-driven fits, which
+        # can legitimately occur while the sidebar animates.
+        with patch.object(self.window.canvas, "refit_artboard",
+                          wraps=self.window.canvas.refit_artboard) as refit_artboard:
+            with patch.object(self.window.canvas, "fit_artboard",
+                              wraps=self.window.canvas.fit_artboard) as fit_artboard:
+                self.window.bottom_tabs.setCurrentIndex(1)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if (refit_artboard.called and not self.window._sidebar_transition
+                            and not self.window._canvas_fit_pending):
+                        break
+                    QTest.qWait(25)
+                refit_artboard.assert_called_once_with()
+                fit_artboard.assert_called()
+                self.assertFalse(self.window._sidebar_transition)
+                self.assertFalse(self.window._canvas_fit_pending)
+                self.assertFalse(self.window._canvas_fit_timer.isActive())
 
         self.assertIsNone(self.window._inline_preview)
         self.assertEqual(self.window.bottom_tabs.currentIndex(), 1)
