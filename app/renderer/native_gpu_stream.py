@@ -38,6 +38,7 @@ from app.renderer.native_gpu_export import finalize_native_gpu_mp4
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.services.video_encoder_service import DEFAULT_NATIVE_NVENC_PRESET, NATIVE_NVENC_PRESETS
 from app.utils.cancellable_subprocess import run_probe
+from app.utils.native_staging_owner import record_native_staging_process
 
 
 _DEFAULT_FRAME_SLOTS = 2
@@ -208,7 +209,9 @@ def stream_native_canvas_h264(
                               for path in (video, report, video.with_suffix(".h264.part"),
                                            report.with_suffix(".json.part"))):
         raise RenderError("Native export refuses to replace existing output or report.")
-    with tempfile.TemporaryDirectory(prefix="mms-native-stream-"), ExitStack() as resources:
+    with tempfile.TemporaryDirectory(prefix="mms-native-stream-") as stream_directory, ExitStack() as resources:
+        stream_root = Path(stream_directory)
+        record_native_staging_process(stream_root)
         stream_started = monotonic()
         reuse_enabled = (
             optimizations.reuse_layers if optimizations is not None
@@ -254,6 +257,7 @@ def stream_native_canvas_h264(
             )
         except OSError as exc:
             raise RenderError(f"Could not launch native GPU exporter: {exc}") from exc
+        record_native_staging_process(stream_root, worker_pid=worker.pid)
         events: Queue[str | None] = Queue(maxsize=2)
         reader_stop = Event()
         error_tail = ""
@@ -679,6 +683,7 @@ def render_native_gpu_playlist(
 
     with tempfile.TemporaryDirectory(prefix="mms-native-complete-") as staging:
         root = Path(staging)
+        record_native_staging_process(root)
         if storage_path_callback is not None:
             storage_path_callback("render", root)
         video = root / "complete.h264"
