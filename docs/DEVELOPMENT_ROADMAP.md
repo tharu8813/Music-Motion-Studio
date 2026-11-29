@@ -283,6 +283,7 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 ### Phase 5 / P1: AI 가사 번역 안정화
 
 - [ ] Local LLM discovery scope: provider별 1개 목록을 endpoint/credential fingerprint와 결합, endpoint/key 변경 즉시 이전 목록/connection 폐기, 선택 의도는 보존하되 새 서버에 없으면 자동 대체하지 않음. 재조회·관리자 결과 동일 경계. Ollama endpoint/LM Studio key 변경 Qt 회귀 2개, 실제 서버 검증 별도. Windows CI 필요.
+  - 초기 HEAD `75c72e1` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46246243875): 기존 manager-close 테스트가 endpoint 변경 후 이전 connection tuple 보존을 기대해 실패 (빌드 성공, 7/9 jobs). 즉시 무효화 계약에 맞게 기존 테스트를 강화하고 새 서버 조회 후 이전 관리자 종료가 최신 목록/연결을 덮어쓰지 않는 회귀를 추가. 제품 코드 무효화 동작은 유지, 재검증 필요.
 
 - [ ] #238/#239 처리 후 Ollama/LM Studio/NMT의 모델 설치·삭제·선택·언어 방향·서버 재연결을 검증한다. 다른 모델을 성공으로 오인하거나 임의 선택하지 않는다.
 - [ ] 2단계 번역의 문맥 유지·반복 가사·힙합/슬랭·중의적 표현을 고정 평가 fixture에서 비교한다. 기존 승인 번역을 임의 덮어쓰지 않는다.
