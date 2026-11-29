@@ -14,6 +14,7 @@ from app.services.update_service import (
     REPOSITORY_URL,
     ReleaseInfo,
     UpdateError,
+    UpdateCancelled,
     is_newer_version,
     normalized_version,
     automatic_setup_arguments,
@@ -134,8 +135,68 @@ class UpdateServiceTests(unittest.TestCase):
                     threading.Event(),
                 )
             self.assertEqual(destination.read_bytes(), data)
-            self.assertFalse(destination.with_suffix(".exe.download").exists())
+            self.assertEqual(list(destination.parent.glob("*.download")), [])
         self.assertEqual(updates[-1][0], 1.0)
+
+    def test_download_failures_preserve_existing_setup_and_other_partial(self) -> None:
+        data = b"verified setup"
+        release = GitHubUpdateService.release_from_payload(self._payload(data))
+        for received in (data[:-1], data + b"extra", b"x" * len(data)):
+            with self.subTest(received=received), TemporaryDirectory() as raw:
+                root = Path(raw)
+                destination = root / release.asset_name
+                destination.write_bytes(b"previous verified setup")
+                other = root / (release.asset_name + ".other.download")
+                other.write_bytes(b"another download")
+                with patch("app.services.update_service.urlopen", return_value=BytesIO(received)):
+                    with self.assertRaises(UpdateError):
+                        GitHubUpdateService().download_setup(release, root, None, threading.Event())
+                self.assertEqual(destination.read_bytes(), b"previous verified setup")
+                self.assertEqual(other.read_bytes(), b"another download")
+                self.assertEqual(set(root.glob("*.download")), {other})
+
+    def test_cancel_during_final_read_does_not_publish_setup(self) -> None:
+        data = b"verified setup"
+        release = GitHubUpdateService.release_from_payload(self._payload(data))
+        cancelled = threading.Event()
+
+        class CancelAtEof(BytesIO):
+            def read(self, size=-1):
+                block = super().read(size)
+                if not block:
+                    cancelled.set()
+                return block
+
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            destination = root / release.asset_name
+            destination.write_bytes(b"previous verified setup")
+            with patch("app.services.update_service.urlopen", return_value=CancelAtEof(data)):
+                with self.assertRaises(UpdateCancelled):
+                    GitHubUpdateService().download_setup(release, root, None, cancelled)
+            self.assertEqual(destination.read_bytes(), b"previous verified setup")
+            self.assertEqual(list(root.glob("*.download")), [])
+            with patch("app.services.update_service.urlopen") as opener:
+                with self.assertRaises(UpdateCancelled):
+                    GitHubUpdateService().download_setup(release, root, None, cancelled)
+                opener.assert_not_called()
+
+    def test_cancel_from_progress_callback_cleans_only_owned_partial(self) -> None:
+        data = b"verified setup"
+        release = GitHubUpdateService.release_from_payload(self._payload(data))
+        cancelled = threading.Event()
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            other = root / (release.asset_name + ".download")
+            other.write_bytes(b"another process")
+            with patch("app.services.update_service.urlopen", return_value=BytesIO(data)):
+                with self.assertRaises(UpdateCancelled):
+                    GitHubUpdateService().download_setup(
+                        release, root, lambda *_: cancelled.set(), cancelled,
+                    )
+            self.assertEqual(other.read_bytes(), b"another process")
+            self.assertEqual(set(root.glob("*.download")), {other})
+            self.assertFalse((root / release.asset_name).exists())
 
     def test_automatic_install_shows_progress_without_wizard_or_restart_and_resumes_snapshot(self) -> None:
         installer = Path("한글 경로/Playlist Canvas-setup.exe").resolve()

@@ -196,23 +196,30 @@ class GitHubUpdateService:
         self._validate_asset_url(release.asset_url)
         if release.asset_size < 1 or release.asset_size > _MAX_SETUP_SIZE:
             raise UpdateError("The Setup asset size is missing or outside the allowed range.")
+        def check_cancelled() -> None:
+            if cancelled.is_set():
+                raise UpdateCancelled("The update download was cancelled.")
+
+        check_cancelled()
         target_directory.mkdir(parents=True, exist_ok=True)
         destination = target_directory / Path(release.asset_name).name
-        partial = destination.with_suffix(destination.suffix + ".download")
+        # Separate windows/processes must never truncate or delete each other's
+        # in-flight downloads. Publish only a fully verified file.
+        partial = destination.with_name(f"{destination.name}.{uuid4().hex}.download")
         request = Request(
             release.asset_url,
             headers={"User-Agent": f"MusicMotionStudio/{__version__}"},
         )
         digest = hashlib.sha256()
         downloaded = 0
+        owns_partial = False
         try:
-            if partial.exists():
-                partial.unlink()
-            with urlopen(request, timeout=30) as response, partial.open("wb") as output:
+            with urlopen(request, timeout=30) as response, partial.open("xb") as output:
+                owns_partial = True
                 while True:
-                    if cancelled.is_set():
-                        raise UpdateCancelled("The update download was cancelled.")
+                    check_cancelled()
                     block = response.read(1024 * 1024)
+                    check_cancelled()
                     if not block:
                         break
                     downloaded += len(block)
@@ -230,16 +237,14 @@ class GitHubUpdateService:
                 raise UpdateError("The Setup download size did not match the GitHub release.")
             if digest.hexdigest().lower() != release.asset_sha256.lower():
                 raise UpdateError("The Setup SHA-256 verification failed.")
+            # Cancellation is honored until publication of the verified file.
+            check_cancelled()
             partial.replace(destination)
-        except UpdateCancelled:
-            partial.unlink(missing_ok=True)
-            raise
-        except UpdateError:
-            partial.unlink(missing_ok=True)
-            raise
         except (HTTPError, URLError, TimeoutError, OSError) as error:
-            partial.unlink(missing_ok=True)
             raise UpdateError("The Music Motion Studio Setup download failed.") from error
+        finally:
+            if owns_partial:
+                partial.unlink(missing_ok=True)
         if progress:
             progress(1.0, "Setup download and SHA-256 verification complete")
         return destination
