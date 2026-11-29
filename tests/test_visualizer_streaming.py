@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import replace
 import os
+import json
+import sys
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -23,11 +25,71 @@ from app.renderer.ffmpeg_renderer import (
 from app.renderer.python_visualizer import PythonVisualizerError, PythonVisualizerRenderer
 from app.timeline.compiler import compile_playlist
 from app.utils.subprocess_utils import hidden_process_kwargs
+from app.utils.native_staging_owner import native_child_scope, record_native_staging_process
 
 
 def _threads() -> set[str]:
     return {thread.name for thread in threading.enumerate()
             if thread.name.startswith(("visualizer-stream-", "canvas-pipe-visualizer"))}
+
+
+class VisualizerChildRecordTests(unittest.TestCase):
+    def test_pcm_decoder_records_scoped_child_without_changing_samples(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            job = "a" * 32
+            renderer = PythonVisualizerRenderer(Path("unused-ffmpeg"))
+            original = subprocess.Popen
+            children = []
+
+            def launch(_command, **kwargs):
+                process = original([sys.executable, "-c",
+                                    "import sys,struct; sys.stdout.buffer.write(struct.pack('<3h', -32768, 0, 16384))"],
+                                   **kwargs)
+                children.append(process)
+                return process
+
+            with (patch("app.renderer.python_visualizer.subprocess.Popen", side_effect=launch),
+                  patch("app.utils.native_staging_owner._windows_process_identity",
+                        return_value=(12345, "running"))):
+                record_native_staging_process(root, job_id=job)
+                with native_child_scope(root, job):
+                    samples = renderer._decode_mono_audio(root / "test.wav", threading.Event())
+                outside = renderer._decode_mono_audio(root / "test.wav", threading.Event())
+            np.testing.assert_array_equal(samples, [-1.0, 0.0, 0.5])
+            np.testing.assert_array_equal(outside, samples)
+            marker, = root.glob(".mms-child-*.json")
+            payload = json.loads(marker.read_text())
+            self.assertEqual(payload["job_id"], job)
+            self.assertEqual(payload["pid"], children[0].pid)
+            self.assertEqual(payload["role"], "ffmpeg")
+            self.assertTrue(all(child.poll() == 0 for child in children))
+
+    def test_parallel_visualizer_layers_keep_native_scope(self):
+        from app.utils.native_staging_owner import record_scoped_child
+
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            job = "b" * 32
+            renderer = PythonVisualizerRenderer(Path("unused-ffmpeg"))
+            overlays = [VisualizerOverlay(0, 0, 16, 16, "bars", "#FF0000", bar_count=8)] * 2
+
+            def encode(*args):
+                record_scoped_child(os.getpid(), "ffmpeg")
+
+            with (patch.object(renderer, "_audio_levels",
+                               return_value=(np.zeros((1, 8), dtype=np.float32), None, None)),
+                  patch.object(renderer, "_encode_layer", side_effect=encode),
+                  patch("app.utils.native_staging_owner._windows_process_identity",
+                        return_value=(12345, "running"))):
+                record_native_staging_process(root, job_id=job)
+                with native_child_scope(root, job):
+                    paths = renderer.render_layers(root / "test.wav", overlays, 30, root, threading.Event())
+                renderer.render_layers(root / "test.wav", overlays, 30, root, threading.Event())
+            self.assertEqual(paths, [root / "python_visualizer_00.mov", root / "python_visualizer_01.mov"])
+            records = list(root.glob(".mms-child-*.json"))
+            self.assertEqual(len(records), 2)
+            self.assertTrue(all(json.loads(path.read_text())["job_id"] == job for path in records))
 
 
 @unittest.skipUnless(piped_export_supported(), "named pipes unavailable")

@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Callable
 
 from app.utils.subprocess_utils import hidden_process_kwargs
-from app.utils.native_staging_owner import record_scoped_child
+from app.utils.native_staging_owner import record_scoped_process
 
 
 class FFmpegProcessError(RuntimeError):
@@ -42,7 +42,7 @@ def run_ffmpeg(
     except OSError as error:
         raise FFmpegProcessError(f"Could not start FFmpeg: {error}") from error
 
-    record_scoped_child(process.pid, "ffmpeg")
+    record_scoped_process(process, "ffmpeg")
     stderr_lines: deque[str] = deque(maxlen=400)
     reader_errors: list[Exception] = []
     reader_failed = threading.Event()

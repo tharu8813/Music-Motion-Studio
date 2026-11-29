@@ -21,6 +21,7 @@ from app.preview.export_canvas_capture import ExportCanvasCapturer
 from app.renderer.export_timeline import ExportFrameSample, ExportTimelinePlanner
 from app.renderer.ffmpeg_renderer import VisualizerOverlay
 from app.renderer.python_visualizer import PythonVisualizerRenderer
+from app.utils.native_staging_owner import native_child_scope, record_scoped_process
 from app.services.history_service import HistoryService
 from app.services.project_service import ProjectLoadCancelled, ProjectService
 
@@ -56,6 +57,29 @@ class AudioOptimizationTests(unittest.TestCase):
             levels, _, _ = renderer._audio_levels(Path("unused"), [overlay], 30, threading.Event(), None)
         self.assertEqual(levels.shape, (30, 32))
         fft.assert_called_once()
+
+    def test_optional_child_diagnostics_does_not_require_pid_outside_scope(self):
+        class NoPidAccess:
+            @property
+            def pid(self):
+                raise AssertionError("PID must not be accessed outside scope")
+
+        record_scoped_process(NoPidAccess(), "ffmpeg")
+
+    def test_pcm_decode_survives_missing_scoped_child_identity(self):
+        renderer = PythonVisualizerRenderer(Path("unused"))
+        values = np.array([-32768, 0, 32767], dtype="<i2")
+        process = SimpleNamespace(stdout=io.BytesIO(values.tobytes()),
+                                  stderr=io.BytesIO(), wait=lambda: 0)
+        with TemporaryDirectory() as raw, native_child_scope(Path(raw), "a" * 32):
+            with (patch("app.renderer.python_visualizer.subprocess.Popen", return_value=process),
+                  self.assertLogs("app.utils.native_staging_owner", level="WARNING") as logs):
+                decoded = renderer._decode_pcm(Path("unused"), 1, threading.Event())
+            np.testing.assert_array_equal(decoded, values.astype(np.float32) / 32768.0)
+            self.assertIn("Cannot record scoped child process identity", logs.output[0])
+            self.assertEqual(list(Path(raw).iterdir()), [])
+        self.assertTrue(process.stdout.closed)
+        self.assertTrue(process.stderr.closed)
 
     def test_pcm_scaling_preserves_signed_extremes(self):
         renderer = PythonVisualizerRenderer(Path("unused"))
