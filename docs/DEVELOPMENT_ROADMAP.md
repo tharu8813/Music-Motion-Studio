@@ -304,7 +304,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - #330 최종 HEAD `d75b08a` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46252810842) 9/9. Copilot quota 부족.
 - [x] [#331](https://github.com/tharu8813/Music-Motion-Studio/pull/331) CI 9/9, main `527d16b`: Generation limit retry propagation: format/quality correction 중 명시적 output limit 오류 subtype 유지, local-only split/단일 행 3072→6144 1회 확대 기존 정책 재사용. terminal limit에 추가 retry 이벤트 없음. split 실패 시 이전 검증 후보 partial 보존 후 기존 quality gate 적용. 취소/클라우드 요청 재시도 정책 유지. mock 회귀 3개 (format→limit→split, quality→limit→6144, partial 보존 및 bounded exhaustion). 실제 모델·Windows CI 필요.
   - 최종 HEAD `4f8db01` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46253582581) 9/9. 기존 main 병합 확인.
-- [ ] Translation terminal cancellation priority: provider TranslationCancelled도 worker cancellation flag로 통일. UI 취소 후 늦은 network/worker error가 도착해도 기존 draft snapshot 복원, 부분 결과/failed 상태 적용하지 않음. 취소 아닌 정상 오류의 기존 부분 복구 유지. Qt 회귀 2개 (cancel→late error, provider-origin cancel), 실제 서버 및 Windows CI 필요.
+- [x] [#332](https://github.com/tharu8813/Music-Motion-Studio/pull/332) CI 9/9, main `83874dc`: Translation terminal cancellation priority: provider TranslationCancelled도 worker cancellation flag로 통일. UI 취소 후 늦은 network/worker error가 도착해도 기존 draft snapshot 복원, 부분 결과/failed 상태 적용하지 않음. 취소 아닌 정상 오류의 기존 부분 복구 유지. Qt 회귀 2개 (cancel→late error, provider-origin cancel), 실제 서버 및 Windows CI 필요.
+  - 최종 HEAD `897ad66` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46263694667) 9/9. Copilot quota 부족.
+- [ ] Selected cue length preflight: prepare에서 selected IDs 검증 후 선택 대상만 4000자 hard cap 적용, 전체 번역은 기존 cap 유지. UI preflight와 service 동일 계약. 선택 제외 긴 원문은 bounded song analysis/context 정책 유지; local 1200자 soft batch 초과~4000자 단일 cue는 원문/ID/타이밍 변경 없이 단독 요청하는 기존 동작 회귀 검증. service mock 2개, Qt 1개. 실제 모델 context/token 한도 검증 및 Windows CI 필요.
 - [ ] 출력 잘림/finish_reason, 잘못된 번역 불필요 응답, 긴 입력, 제한된 재시도·취소·부분 성공·네트워크 복구를 검증한다.
 - [ ] 기존 Windows DPAPI 저장 경계, API 인증 정보 및 크래시/로그 비밀 정보 노출 여부를 검사한다.
 

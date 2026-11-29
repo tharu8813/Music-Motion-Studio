@@ -311,16 +311,25 @@ class LyricsTranslationService:
         self.local_models, self.local_engine = local_models, local_engine
 
     @staticmethod
-    def prepare(cues: list[dict]) -> list[tuple[int, str]]:
-        """Validate every cue before sending any potentially billable request."""
+    def prepare(cues: list[dict], *, selected_rows=None) -> list[tuple[int, str]]:
+        """Validate requested cues before any potentially billable request."""
+        selected = None
+        if selected_rows is not None:
+            selected = set(selected_rows)
+            if any(type(index) is not int or not 0 <= index < len(cues) for index in selected):
+                raise TranslationError("재번역할 행을 확인하세요. / Check rows selected for retranslation.")
         rows = []
         for index, cue in enumerate(cues):
+            if selected is not None and index not in selected:
+                continue
             text = lyric_text(cue)
             if len(text) > 4000:
                 raise TranslationError(f"{index + 1}번째 가사가 너무 깁니다(최대 4,000자). / Lyric row {index + 1} exceeds 4,000 characters.")
             if text:
                 rows.append((index, text))
         if not rows:
+            if selected is not None:
+                raise TranslationError("재번역할 가사 행이 없습니다. / No lyric rows selected for retranslation.")
             raise TranslationError("번역할 가사가 없습니다. 먼저 원문 가사를 추가하세요. / Add original lyrics before translating.")
         return rows
 
@@ -328,14 +337,7 @@ class LyricsTranslationService:
                   selected_rows=None, existing_translations=None) -> list[str]:
         check_cancel(cancel)
         config.validate()
-        rows = self.prepare(cues)
-        if selected_rows is not None:
-            selected = set(selected_rows)
-            if any(type(index) is not int or not 0 <= index < len(cues) for index in selected):
-                raise TranslationError("재번역할 행을 확인하세요. / Check rows selected for retranslation.")
-            rows = [(index, text) for index, text in rows if index in selected]
-            if not rows:
-                raise TranslationError("재번역할 가사 행이 없습니다. / No lyric rows selected for retranslation.")
+        rows = self.prepare(cues, selected_rows=selected_rows)
         result = [""] * len(cues)
         if config.same_language:
             if activity:

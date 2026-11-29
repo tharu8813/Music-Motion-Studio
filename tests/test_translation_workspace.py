@@ -580,6 +580,23 @@ class TranslationWorkspaceTests(unittest.TestCase):
         self.assertFalse(review.table.isRowHidden(0))
         self.assertTrue(review.table.isRowHidden(1))
 
+    def test_selective_translation_preflight_ignores_oversized_unselected_row(self):
+        self.cues = [{"text": "x" * 4001, "start": 0}, {"text": "Hello", "start": 1}]
+        calls = []
+        def transport(url, body=None, headers=None, **kwargs):
+            payload = json.loads(body["input"][0]["content"])
+            if payload.get("stage") == "song_analysis":
+                return '{"plan":{}}'
+            calls.append(payload["lyrics"])
+            return json.dumps({"translations": [{"id": 1, "text": "안녕"}]})
+        dialog = self.dialog(service=LyricsTranslationService(transport))
+        dialog.workflow.translate([1])
+        self.until(lambda: dialog.worker is None)
+        self.assertEqual(calls, [[{"id": 1, "text": "Hello"}]])
+        self.assertEqual(dialog.draft.rows[1].text, "안녕")
+        self.assertEqual(dialog.draft.rows[1].status, "complete")
+        self.assertEqual(dialog.draft.cues[0]["text"], "x" * 4001)
+
     def test_real_second_batch_failure_keeps_first_batch_results(self):
         self.cues = [{"text": f"Line {i}", "start": i} for i in range(21)]
         calls = []
