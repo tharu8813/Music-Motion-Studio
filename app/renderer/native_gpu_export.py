@@ -17,6 +17,7 @@ from dataclasses import replace
 from fractions import Fraction
 from hashlib import sha256
 import math
+import logging
 import os
 from pathlib import Path
 import re
@@ -171,6 +172,9 @@ def finalize_native_gpu_mp4(
     The same FFmpegRenderer.render production code performs metadata, chapters,
     audio muxing, temporary output staging, cancellation and final validation.
     A native encoder must first produce EVERY CFR frame and report full scope.
+    Cancellation is honored until the final publication attempt. Once the
+    exclusive rename/link succeeds, the complete MP4 is committed and late
+    cancellation or a completion notification failure cannot undo it.
     """
     cancel_event = cancel_event or Event()
     if cancel_event.is_set():
@@ -228,6 +232,8 @@ def finalize_native_gpu_mp4(
         try:
             if progress_callback is not None:
                 progress_callback("Saving MP4", 0.20, "Muxing prepared video and audio")
+            if cancel_event.is_set():
+                raise RenderCancelledError("Native GPU export was cancelled.")
             result = renderer.render(
                 PreparedVideoInput(
                     path=video, duration_seconds=duration,
@@ -240,14 +246,20 @@ def finalize_native_gpu_mp4(
                 metadata=metadata, compiled_plan=compiled_plan,
                 prepared_audio_path=audio,
             )
+            if cancel_event.is_set():
+                raise RenderCancelledError("Native GPU export was cancelled.")
             if progress_callback is not None:
                 progress_callback("Checking MP4", 0.90,
                                   "Checking video and audio timing before publishing the file")
+            if cancel_event.is_set():
+                raise RenderCancelledError("Native GPU export was cancelled.")
             probe = run_probe([
                 str(ffprobe), "-v", "error", "-show_entries",
                 "stream=codec_type,codec_name,width,height,nb_frames,avg_frame_rate,start_time,duration",
                 "-of", "json", str(staged),
             ], cancel_event=cancel_event, timeout=30)
+            if cancel_event.is_set():
+                raise RenderCancelledError("Native GPU export was cancelled.")
             streams = json.loads(probe.stdout)["streams"]
             if not isinstance(streams, list) or any(not isinstance(s, dict) for s in streams):
                 raise ValueError("MP4 streams must be objects")
@@ -275,13 +287,21 @@ def finalize_native_gpu_mp4(
                 raise RenderError("Native GPU MP4 does not match the CFR video/audio timeline.")
             if cancel_event.is_set():
                 raise RenderCancelledError("Native GPU export was cancelled.")
+            # Commit point: cancellation is cooperative, not atomic with the
+            # filesystem call. If publication wins the race, keep the MP4
+            # and return success; never unlink a published destination.
             # Windows rename refuses replacement; other hosts use an exclusive link.
             if os.name == "nt":
                 staged.rename(target)
             else:
                 os.link(staged, target)
             if progress_callback is not None:
-                progress_callback("Complete", 1.0, "Export completed")
+                try:
+                    progress_callback("Complete", 1.0, "Export completed")
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Native MP4 was published but completion notification failed"
+                    )
             return replace(result, output_path=target)
         except CancelledError as exc:
             raise RenderCancelledError("Native GPU export was cancelled.") from exc

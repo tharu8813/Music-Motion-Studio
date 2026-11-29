@@ -90,7 +90,7 @@ def fake_mp4_probe():
 
 class NativeGpuProductionFinalizerTests(unittest.TestCase):
     def _call(self, root, *, report_update=None, probe=None, mux_probe=None, progress=None,
-              integrity=False, corrupt=None, duration=1.0):
+              integrity=False, corrupt=None, duration=1.0, cancel_event=None):
         params = fixture(root, duration=duration)
         video, prepared, report_file, report, track, plan, settings = params
         if integrity:
@@ -129,7 +129,7 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
                 prepared_audio_path=prepared, tracks=[track],
                 compiled_plan=plan, output_path=root / "final.mp4",
                 settings=settings, metadata=ExportMetadata(title="My Playlist"),
-                progress_callback=progress,
+                progress_callback=progress, cancel_event=cancel_event,
             )
         return result, renderer, params
 
@@ -255,6 +255,77 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
                     cancel_event=cancelled,
                 )
             renderer.render.assert_not_called()
+
+    def test_cancel_before_mux_or_probe_preserves_destination_and_cleans_staging(self):
+        for boundary in ("Saving MP4", "Checking MP4", "probe"):
+            with self.subTest(boundary=boundary), TemporaryDirectory() as temp:
+                root = Path(temp)
+                target = root / "final.mp4"
+                target.write_bytes(b"KEEP")
+                cancelled = Event()
+                events = []
+
+                def progress(stage, fraction, message):
+                    events.append((stage, message))
+                    if stage == boundary and (stage != "probe" or message == "MP4"):
+                        cancelled.set()
+
+                with self.assertRaises(RenderCancelledError):
+                    self._call(root, progress=progress, cancel_event=cancelled)
+                self.assertEqual(target.read_bytes(), b"KEEP")
+                self.assertFalse(list(root.glob(".mms-native-mux-*")))
+                self.assertNotIn(("Complete", "Export completed"), events)
+                if boundary == "Saving MP4":
+                    self.assertNotIn(("Checking MP4", "Checking video and audio timing before publishing the file"), events)
+                    self.assertEqual(sum(stage == "Saving MP4" for stage, _ in events), 1)
+                if boundary == "Checking MP4":
+                    self.assertNotIn(("probe", "MP4"), events)
+
+    def test_cancel_in_publication_race_keeps_committed_output(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            cancelled = Event()
+            target = root / "final.mp4"
+            if os.name == "nt":
+                original = Path.rename
+
+                def publish(staged, destination):
+                    cancelled.set()
+                    return original(staged, destination)
+
+                context = patch.object(Path, "rename", autospec=True, side_effect=publish)
+            else:
+                original = os.link
+
+                def publish(staged, destination):
+                    cancelled.set()
+                    return original(staged, destination)
+
+                context = patch("app.renderer.native_gpu_export.os.link", side_effect=publish)
+            with context:
+                result, _, _ = self._call(root, cancel_event=cancelled)
+            self.assertTrue(cancelled.is_set())
+            self.assertEqual(result.output_path, target)
+            self.assertEqual(target.read_bytes(), b"TEST-MP4")
+            self.assertFalse(list(root.glob(".mms-native-mux-*")))
+
+    def test_completion_notification_failure_cannot_turn_committed_mp4_into_failure(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            cancelled = Event()
+
+            def progress(stage, fraction, message):
+                if stage == "Complete":
+                    cancelled.set()
+                    raise RenderCancelledError("too late to cancel")
+
+            with self.assertLogs("app.renderer.native_gpu_export", level="ERROR") as logs:
+                result, _, _ = self._call(root, progress=progress, cancel_event=cancelled)
+            self.assertTrue(cancelled.is_set())
+            self.assertIn("completion notification failed", logs.output[0])
+            self.assertEqual(result.output_path, root / "final.mp4")
+            self.assertEqual(result.output_path.read_bytes(), b"TEST-MP4")
+            self.assertFalse(list(root.glob(".mms-native-mux-*")))
 
     def test_bad_mux_or_cancel_keeps_existing_destination_and_removes_staging(self):
         with TemporaryDirectory() as temp:
