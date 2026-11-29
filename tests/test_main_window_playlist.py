@@ -947,7 +947,10 @@ class MainWindowPlaylistTests(MainWindowTestCase):
         track = PlaylistTrack(str(Path("analyze-me.wav").resolve()), "Analyze me", duration_seconds=200.0)
         self.window.playlist_service.replace([track])
         analysis = TrackAnalysis(track.id, track.file_path, 200.0, bpm=120.0, bpm_confidence=0.8, energy=0.4)
-        controller = self.window.track_analysis_controller
+        manual = self.window.manual_track_analysis
+        controller = manual.analysis
+        self.assertIs(manual.parent(), self.window)
+        self.assertIs(controller.parent(), manual)
         shown: list[TrackDetailsDialog] = []
 
         def press_analyze(dialog: TrackDetailsDialog) -> int:
@@ -962,7 +965,8 @@ class MainWindowPlaylistTests(MainWindowTestCase):
             return QDialog.DialogCode.Rejected
 
         with (
-            patch("app.ui.main_window.FFmpegRenderer") as renderer,
+            patch("app.ui.main_window.FFmpegRenderer"),
+            patch("app.controllers.manual_track_analysis_controller.FFmpegRenderer") as renderer,
             patch.object(controller, "start") as start,
             patch.object(TrackDetailsDialog, "exec", press_analyze),
         ):
@@ -970,6 +974,7 @@ class MainWindowPlaylistTests(MainWindowTestCase):
             self.window._show_track_details(track.id)
         (tracks, executable), options = start.call_args
         self.assertEqual([entry.id for entry in tracks], [track.id])
+        self.assertEqual(executable, Path("ffmpeg.exe"))
         self.assertEqual(options, {"provider_id": "auto", "enable_structure_analysis": True})
         panel = shown[0].analysis_panel
         self.assertEqual(panel.step_states["decode"], "done")
@@ -977,7 +982,47 @@ class MainWindowPlaylistTests(MainWindowTestCase):
         self.assertEqual(panel.cards[0][1].text(), "120.0 BPM")
         self.assertIn("120 BPM", shown[0].header_facts.text())
         self.assertIs(self.window.automix_analyses[track.id], analysis)  # reaches the Playlist badges
-        self.assertNotIn(self.window.TRACK_ANALYSIS_ACTIVITY, self.window.activity_progress.active_keys)
+        self.assertNotIn("track_analysis", self.window.activity_progress.active_keys)
+        self.assertEqual(manual.track_id, "")
+
+    def test_manual_track_analysis_replacement_keeps_new_activity_until_completion(self) -> None:
+        from app.controllers.automix_analysis_controller import _AutoMixAnalysisWorker
+
+        self.window.project_settings = replace(self.window.project_settings, transition_mode="none")
+        first = PlaylistTrack("first.wav", "First", duration_seconds=20.0)
+        second = PlaylistTrack("second.wav", "Second", duration_seconds=20.0)
+        self.window.playlist_service.replace([first, second])
+        manual = self.window.manual_track_analysis
+        engine = manual.analysis
+        progress = self.window.activity_progress
+        self.assertIsNot(engine, self.window.automix_analysis_controller)
+        with (
+            patch("app.controllers.manual_track_analysis_controller.FFmpegRenderer") as renderer,
+            patch.object(_AutoMixAnalysisWorker, "start"),
+        ):
+            renderer.return_value.executable = Path("ffmpeg.exe")
+            manual.analyze("missing-id")
+            self.assertFalse(engine.is_running)
+            renderer.assert_not_called()
+            try:
+                manual.analyze(first.id)
+                old_worker = engine._worker
+                manual.analyze(second.id)
+                self.assertEqual(manual.track_id, second.id)
+                engine._forget(old_worker)
+                self.assertEqual(manual.track_id, second.id)
+                self.assertIn("track_analysis", progress.active_keys)
+                engine.track_step_changed.emit(first.id, "decode", 0.1)
+                self.assertEqual(progress.progress_bar.value(), 0)
+                engine.track_step_changed.emit(second.id, "decode", 0.5)
+                self.assertEqual(progress.progress_bar.value(), 425)
+                engine.analyses_failed.emit({second.id: "decode failed"})
+                self.assertIn("decode failed", self.window.statusBar().currentMessage())
+                engine._forget(engine._worker)
+                self.assertEqual(manual.track_id, "")
+                self.assertNotIn("track_analysis", progress.active_keys)
+            finally:
+                manual.shutdown()
 
     def test_empty_playlist_offers_the_add_action_and_rows_hide_placeholder_metadata(self) -> None:
         editor = self.window.playlist_editor

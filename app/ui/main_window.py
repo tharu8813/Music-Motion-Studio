@@ -56,6 +56,7 @@ from app.controllers.background_automix_controller import BackgroundAutoMixContr
 from app.controllers.canvas_fit_controller import CanvasFitController
 from app.controllers.export_controller import ExportOrchestrator
 from app.controllers.history_controller import HistoryController
+from app.controllers.manual_track_analysis_controller import ManualTrackAnalysisController
 from app.controllers.preview_controller import PreviewController
 from app.controllers.project_controller import ProjectController
 from app.controllers.source_layout_controller import SourceLayoutController
@@ -299,13 +300,7 @@ class MainWindow(QMainWindow):
         )
         # "Analyze this track" in Track information: its own pass, whatever the
         # transition mode, so it never cancels (or waits for) the background one.
-        self.track_analysis_controller = AutoMixAnalysisController(self)
-        self.track_analysis_controller.analyses_updated.connect(self._automix_analyses_received)
-        self.track_analysis_controller.structures_updated.connect(self._automix_structures_received)
-        self.track_analysis_controller.track_step_changed.connect(self._track_analysis_step)
-        self.track_analysis_controller.analyses_failed.connect(self._track_analysis_failed)
-        self.track_analysis_controller.running_changed.connect(self._track_analysis_running_changed)
-        self._analyzing_track_id = ""
+        self.manual_track_analysis = ManualTrackAnalysisController(self)
         self.background_automix = BackgroundAutoMixController(self, self.automix_analysis_controller)
         recovery_directory = QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.AppLocalDataLocation
@@ -2265,65 +2260,6 @@ class MainWindow(QMainWindow):
         self.automix_structures.update(structures)
         self._refresh_keyframe_timing()
 
-    TRACK_ANALYSIS_ACTIVITY = "track_analysis"
-
-    def _analyze_track(self, track_id: str, dialog: TrackDetailsDialog | None = None) -> None:
-        """Analyze one track now, whatever the transition mode (Track information's button)."""
-        track = next((entry for entry in self.playlist_service.tracks if entry.id == track_id), None)
-        if track is None:
-            return
-        korean = self.translator.is_korean
-        try:
-            ffmpeg_executable = FFmpegRenderer(self.settings_service.current.ffmpeg_path or None).executable
-        except FFmpegNotFoundError:
-            ffmpeg_executable = None
-        # Same analyzer and cache as AutoMix, so Preview/Export reuse the result.
-        self.track_analysis_controller.start(
-            [track], ffmpeg_executable, provider_id="auto", enable_structure_analysis=True,
-        )
-        self._analyzing_track_id = track_id
-        self.activity_progress.begin(
-            self.TRACK_ANALYSIS_ACTIVITY,
-            f"곡 분석 · {track.title}" if korean else f"Analyzing · {track.title}",
-            0.0,
-        )
-        if dialog is not None:
-            dialog.begin_analysis()
-
-    def _track_analysis_step(self, track_id: str, step: str, fraction: float) -> None:
-        from app.widgets.track_analysis_panel import STEP_NAMES, STEPS
-
-        if track_id != self._analyzing_track_id:
-            return
-        korean = self.translator.is_korean
-        name = STEP_NAMES[step][0 if korean else 1] if step in STEPS else (
-            "저장된 결과 불러오기" if korean else "Loading the stored result")
-        self.activity_progress.update(
-            self.TRACK_ANALYSIS_ACTIVITY, 0.9 if step == STEPS[-1] else 0.85 * fraction, detail=name,
-        )
-
-    def _track_analysis_failed(self, failures: dict[str, str]) -> None:
-        if self._analyzing_track_id in failures:
-            korean = self.translator.is_korean
-            self.statusBar().showMessage(
-                f"곡을 분석하지 못했습니다: {failures[self._analyzing_track_id]}" if korean
-                else f"Could not analyze the track: {failures[self._analyzing_track_id]}",
-                8000,
-            )
-
-    def _track_analysis_running_changed(self, running: bool) -> None:
-        if running:
-            return
-        self.activity_progress.finish(self.TRACK_ANALYSIS_ACTIVITY)
-        track_id, self._analyzing_track_id = self._analyzing_track_id, ""
-        track = next((entry for entry in self.playlist_service.tracks if entry.id == track_id), None)
-        if track is not None and track_id in self.automix_analyses:
-            self.statusBar().showMessage(
-                f"'{track.title}' 분석을 마쳤습니다." if self.translator.is_korean
-                else f"Finished analyzing '{track.title}'.",
-                5000,
-            )
-
     def _show_track_details(self, track_id: str) -> None:
         """Open track metadata and timed-lyrics editing for a playlist card."""
         track = next((entry for entry in self.playlist_service.tracks if entry.id == track_id), None)
@@ -2344,16 +2280,8 @@ class MainWindow(QMainWindow):
             structure=self.automix_structures.get(track_id),
             ffmpeg_executable=ffmpeg_executable,
         )
-        controller = self.track_analysis_controller
         dialog.translation_style_callback = self._edit_translation_style_from_review
-        dialog.analysis_requested.connect(lambda: self._analyze_track(track_id, dialog))
-        controller.track_step_changed.connect(dialog.analysis_step)
-        controller.analyses_updated.connect(dialog.analyses_received)
-        controller.structures_updated.connect(dialog.structures_received)
-        controller.analyses_failed.connect(dialog.analyses_failed)
-        controller.running_changed.connect(dialog.analysis_running_changed)
-        if controller.is_running and self._analyzing_track_id == track_id:
-            dialog.begin_analysis()  # reopened while its analysis still runs
+        self.manual_track_analysis.bind_dialog(track_id, dialog)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         dialog.deleteLater()  # drops its connections to the analysis controller
         if accepted:
@@ -5377,7 +5305,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         self.background_automix.shutdown()
-        self.track_analysis_controller.shutdown()
+        self.manual_track_analysis.shutdown()
         if self._workspace_settings_timer.isActive():
             self._workspace_settings_timer.stop()
         self._autosave_timer.stop()
