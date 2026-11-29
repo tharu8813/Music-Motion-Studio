@@ -417,7 +417,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `acdf4e0` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46296044219) 9/9. Copilot quota 부족.
 - [x] [#361](https://github.com/tharu8813/Music-Motion-Studio/pull/361) CI 9/9, main `01faa04`: Update prelaunch integrity: download worker의 원본 release 크기/SHA-256을 timer handoff 및 busy retry에 전달, 최종 autosave 이후 Setup 실행 직전 디스크 파일 재검증(최대 750MiB, 1MiB chunk). 실패 시 실행/종료 없이 재다운로드 안내, 복구본 유지. 서비스 및 busy 변경 회귀 추가. 동기 검사 지연, 검사 직후 OS 실행 사이 race/동시 최종 파일 교체 및 실제 UAC 별도 검수. Windows CI 성공.
   - 최종 HEAD `46eae56` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46297001687) 9/9. Copilot quota 부족.
-- [ ] Project/preset compatibility: 기존 v1/v2 합성 fixture를 reference-mode ZIP package로 열고 다른 이름 저장/재열기 후 modified_at 제외 비교 및 원본 bytes 보존. user preset v1/누락 version 허용, 명시적 미지원 version 및 malformed source/비정상 canvas 거부, import/list 공통 검증, builder nested copy로 반복 적용 독립화. 저장 전 검증 및 회귀 추가. 실제 공개 버전 사용자 파일 및 시각적 동일성 검수 별도. Windows CI 필요.
+- [x] [#362](https://github.com/tharu8813/Music-Motion-Studio/pull/362) CI 9/9, main `1a90fdb`: Project/preset compatibility: 기존 v1/v2 합성 fixture를 reference-mode ZIP package로 열고 다른 이름 저장/재열기 후 modified_at 제외 비교 및 원본 bytes 보존. user preset v1/누락 version 허용, 명시적 미지원 version 및 malformed source/비정상 canvas 거부, import/list 공통 검증, builder nested copy로 반복 적용 독립화. 저장 전 검증 및 회귀 추가. 실제 공개 버전 사용자 파일 및 시각적 동일성 검수 별도. Windows CI 성공.
+  - 최종 HEAD `baec795` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46298015241) 9/9. Copilot quota 부족.
+- [ ] FFmpeg A/V validation: FFmpeg renderer의 ExportPolicy에서 audio stream 필수 검증, video/audio stream duration 제공 시 각각 예상 시간과 비교, 기존 container/FPS/해상도 검사 유지. stream duration 미제공 허용(추정하지 않음), 기존 tolerance 및 advisory 검증 유지. mock 회귀와 실제 합성 MP4/영상-only remux 검사 추가. 출력 publish/취소 정책 변경 없음. Windows CI 필요, 실제 RTX 1080p60 및 청감/화면 검수 별도.
 
 - [ ] 필수 Windows 빌드/격리 Python/관련 native·Rust·실제 미디어 CI가 최신 HEAD에서 성공. 관련 리뷰와 충돌 검토 완료.
 - [ ] 실제 Windows 11 일반 사용자 환경에서 개발 도구 없이 새 설치/이전 공개 버전 업그레이드/제거, .pvsproj 파일 연결, 설정·프리셋·복구 보존을 확인한다.

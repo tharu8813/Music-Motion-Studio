@@ -57,6 +57,32 @@ class ExportValidationServiceTests(unittest.TestCase):
         self.assertFalse(result.passed)
         self.assertIn("FPS", result.warnings[0])
 
+    def test_video_export_requires_audio_and_checks_individual_stream_durations(self):
+        video = {"codec_type": "video", "width": 640, "height": 360,
+                 "avg_frame_rate": "30/1", "duration": "5.0"}
+        audio = {"codec_type": "audio", "duration": "5.0"}
+        for streams, warning in (
+            ([audio, video], None),
+            ([video], "No audio stream"),
+            ([video, {**audio, "duration": "2.0"}], "audio stream duration"),
+            ([{**video, "duration": "2.0"}, audio], "video stream duration"),
+            ([{**video, "duration": "N/A"}, {**audio, "duration": "N/A"}], None),
+        ):
+            with self.subTest(streams=streams):
+                completed = CompletedProcess([], 0, json.dumps({
+                    "streams": streams, "format": {"duration": "5.0"},
+                }), "")
+                with patch("app.services.export_validation_service._find_ffprobe", return_value=Path("ffprobe")), \
+                     patch("app.services.export_validation_service.subprocess.run", return_value=completed) as probe:
+                    result = validate_export_output(
+                        "video.mp4", expected_width=640, expected_height=360,
+                        expected_fps=30, expected_duration_seconds=5.0, require_audio=True,
+                    )
+                self.assertNotIn("-select_streams", probe.call_args.args[0])
+                self.assertEqual(result.passed, warning is None)
+                if warning:
+                    self.assertTrue(any(warning in value for value in result.warnings))
+
     def test_video_probe_uses_nominal_rate_when_average_or_frame_count_is_unavailable(self):
         payload = {
             "streams": [{"width": 640, "height": 360, "avg_frame_rate": "0/0",

@@ -23,6 +23,7 @@ from app.renderer.ffmpeg_renderer import (
     VideoClipOverlay,
 )
 from app.renderer.static_video_stream import StaticVideoStreamEncoder
+from app.services.export_validation_service import validate_export_output
 
 
 class ExportFfmetadataTests(unittest.TestCase):
@@ -170,6 +171,26 @@ class FFmpegStreamingIntegrationTests(unittest.TestCase):
 
             self.assertTrue(output_path.is_file())
             self.assertGreater(output_path.stat().st_size, 0)
+            validation = validate_export_output(
+                output_path, expected_width=width, expected_height=height,
+                expected_fps=fps, expected_duration_seconds=duration,
+                ffmpeg_executable=executable, require_audio=True,
+            )
+            self.assertTrue(validation.passed, (validation.error, validation.warnings))
+            self.assertEqual(validation.frame_count, round(duration * fps))
+            # A real video-only file must be detected, even when the video
+            # resolution, frame rate and total duration still match.
+            muted = directory / "video-only.mp4"
+            renderer._run(["-i", str(output_path), "-map", "0:v:0",
+                           "-c:v", "copy", "-an", "-y", str(muted)])
+            missing_audio = validate_export_output(
+                muted, expected_width=width, expected_height=height,
+                expected_fps=fps, expected_duration_seconds=duration,
+                ffmpeg_executable=executable, require_audio=True,
+            )
+            self.assertTrue(missing_audio.available)
+            self.assertFalse(missing_audio.passed)
+            self.assertIn("No audio stream was found.", missing_audio.warnings)
             decoded = subprocess.run(
                 [
                     str(executable), "-hide_banner", "-loglevel", "error",

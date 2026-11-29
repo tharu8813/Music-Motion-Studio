@@ -38,4 +38,5 @@ class ExportPolicy:
             expected_duration_seconds=duration_seconds,
             ffmpeg_executable=ffmpeg_executable,
             cancel_event=cancel_event,
+            require_audio=True,
         )
