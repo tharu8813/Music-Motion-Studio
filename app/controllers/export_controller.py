@@ -51,7 +51,7 @@ from app.preview.export_session import (
     PngStaging,
 )
 from app.controllers.render_outcome_gate import RenderOutcomeGate
-from app.dialogs.export_complete_dialog import ExportCompleteDialog
+from app.controllers.export_terminal_coordinator import ExportTerminalCoordinator
 from app.dialogs.export_progress_dialog import ExportProgressDialog
 from app.dialogs.export_settings_dialog import ExportSettingsDialog
 from app.renderer.ffmpeg_renderer import (
@@ -184,6 +184,7 @@ class ExportOrchestrator:
     def __init__(self, window: "MainWindow") -> None:
         self.window = window
         self.frames = ExportFrameState()
+        self.terminal = ExportTerminalCoordinator(self)
         # Blended audio must outlive frame-staging relocation. The export disk-
         # space preflight intentionally tears down and recreates the frame temp
         # directory, so storing AutoMix/crossfade audio there made its returned
@@ -2259,107 +2260,23 @@ class ExportOrchestrator:
 
     # -- completion handlers -----------------------------------------------
 
-    @staticmethod
-    def _finish_step(name, action) -> None:
-        """Attempt independent terminal UI work even if another step failed."""
-        try:
-            action()
-        except Exception:
-            LOGGER.exception("Export terminal step failed: %s", name)
-
     def succeeded(self, result: RenderResult) -> None:
-        """Present a completed background export without losing its result."""
-        window = self.window
-        # Record the committed result before optional UI notifications.
-        window._active_export_output_path = result.output_path
-        window._pending_export_result = result
-        dialog, window._export_dialog = window._export_dialog, None
-        if dialog:
-            self._finish_step("close successful progress dialog", lambda: dialog.complete(True))
-
-        def show_status():
-            korean = window.translator.is_korean
-            media = ("오디오" if korean else "Audio") if is_audio_export(result.output_path) else ("영상" if korean else "Video")
-            message = f"{media} 생성 완료: {result.output_path}" if korean else f"{media} created: {result.output_path}"
-            window.statusBar().showMessage(message, 7000)
-
-        self._finish_step("show success status", show_status)
-        self._finish_step("notify completion", lambda: window._notify_export_stage("Complete"))
+        self.terminal.succeeded(result)
 
     def failed(self, message: str) -> None:
-        """Show FFmpeg failure details reported by the worker thread."""
-        window = self.window
-        LOGGER.error("Video export failed: %s", message)
-        if window._export_dialog:
-            window._export_dialog.complete(False)
-            window._export_dialog = None
-        korean = window.translator.is_korean
-        window._pending_export_result = None
-        self.notify_problem(message)
-        QMessageBox.critical(window, "내보내기 오류" if korean else "Export error", message)
-        window.statusBar().showMessage(message, 7000)
+        self.terminal.failed(message)
 
     def cancelled(self) -> None:
-        """Close the progress window after safe cancellation and temp cleanup."""
-        window = self.window
-        if window._export_dialog:
-            window._export_dialog.complete(False)
-            window._export_dialog = None
-        message = "내보내기를 취소했습니다." if window.translator.is_korean else "Export cancelled."
-        window._pending_export_result = None
-        self.notify_problem(message, cancelled=True)
-        window.statusBar().showMessage(message, 5000)
+        self.terminal.cancelled()
 
     def finished(self) -> None:
-        """Release the UI export lock after any worker completion path."""
-        window = self.window
-        completed_result = window._pending_export_result
-        window._pending_export_result = None
-        self._finish_step("record export timing", lambda: self.record_video_export_total_wall_time(
-            completed=completed_result is not None,
-        ))
-        self._finish_step("finish activity indicator", lambda: window.activity_progress.finish("export"))
-        self._finish_step("unlock main form", window._unlock_main_form_after_export)
-        self._finish_step("clear frame staging", window._clear_export_frame_staging)
-        self._finish_step("clear audio staging", self.clear_audio_staging)
-        self._finish_step("schedule worker release", lambda: QTimer.singleShot(0, window._release_render_worker))
-        self._finish_step("resume deferred close", window._resume_close_after_export_cancel)
-        # Optional profiling must never block release or the completion dialog.
-        from app.utils.performance import save as save_profile
-        self._finish_step("save export profile", save_profile)
-        if completed_result is not None:
-            QTimer.singleShot(
-                0,
-                lambda result=completed_result: self.show_complete_dialog(
-                    result,
-                ),
-            )
-        else:
-            window._active_export_output_path = None
+        self.terminal.finished()
 
     def show_complete_dialog(self, result: RenderResult) -> None:
-        """Offer useful next actions only after the editor has been unlocked."""
-        window = self.window
-        dialog = ExportCompleteDialog(
-            result.output_path, window.translator, window, validation=result.validation,
-        )
-        dialog.exec()
-        export_again = dialog.export_again_requested
-        window._active_export_output_path = None
-        if export_again:
-            QTimer.singleShot(0, window._export_video)
+        self.terminal.show_complete_dialog(result)
 
     def resume_close_after_cancel(self) -> None:
-        """Continue a window-close request only after export resources stop."""
-        window = self.window
-        if not window._close_after_export_cancel:
-            return
-        window._close_after_export_cancel = False
-        QTimer.singleShot(0, window.close)
+        self.terminal.resume_close_after_cancel()
 
     def release_render_worker(self) -> None:
-        """Delete the completed worker after its queued result signal is delivered."""
-        window = self.window
-        if window._render_worker:
-            window._render_worker.deleteLater()
-        window._render_worker = None
+        self.terminal.release_render_worker()

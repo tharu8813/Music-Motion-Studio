@@ -59,7 +59,7 @@ class ExportTerminalCleanupTests(unittest.TestCase):
         dialog = window._export_dialog
         dialog.complete.side_effect = RuntimeError("dialog failure")
         window.statusBar.return_value.showMessage.side_effect = RuntimeError("status failure")
-        with self.assertLogs("app.controllers.export_controller", level="ERROR") as logs:
+        with self.assertLogs("app.controllers.export_terminal_coordinator", level="ERROR") as logs:
             controller.succeeded(result)
         self.assertIs(window._pending_export_result, result)
         self.assertEqual(window._active_export_output_path, result.output_path)
@@ -79,9 +79,9 @@ class ExportTerminalCleanupTests(unittest.TestCase):
                 controller.clear_audio_staging = MagicMock()
                 controller.show_complete_dialog = MagicMock()
                 with patch("app.utils.performance.save", side_effect=OSError("profile")), patch(
-                    "app.controllers.export_controller.QTimer.singleShot",
+                    "app.controllers.export_terminal_coordinator.QTimer.singleShot",
                     side_effect=lambda delay, action: action(),
-                ), self.assertLogs("app.controllers.export_controller", level="ERROR") as logs:
+                ), self.assertLogs("app.controllers.export_terminal_coordinator", level="ERROR") as logs:
                     controller.finished()
                 self.assertEqual(len(logs.records), 3)
                 self.assertIsNone(window._pending_export_result)
@@ -96,6 +96,28 @@ class ExportTerminalCleanupTests(unittest.TestCase):
                 else:
                     controller.show_complete_dialog.assert_not_called()
                     self.assertIsNone(window._active_export_output_path)
+
+
+    def test_deferred_release_cannot_delete_replacement_render_worker(self):
+        window = MagicMock()
+        controller = ExportOrchestrator(window)
+        old_worker = MagicMock()
+        replacement = MagicMock()
+        window._render_worker = old_worker
+        window._pending_export_result = None
+        controller.clear_audio_staging = MagicMock()
+        with patch("app.utils.performance.save"), patch(
+            "app.controllers.export_terminal_coordinator.QTimer.singleShot"
+        ) as schedule:
+            controller.finished()
+        callback = schedule.call_args_list[0].args[1]
+        window._render_worker = replacement
+        callback()
+        window._release_render_worker.assert_not_called()
+        self.assertIs(window._render_worker, replacement)
+        window._render_worker = old_worker
+        callback()
+        window._release_render_worker.assert_called_once_with()
 
 
 if __name__ == "__main__":
