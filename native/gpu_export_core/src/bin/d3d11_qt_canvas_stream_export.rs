@@ -425,6 +425,7 @@ mod windows_export {
         gpu_submit: f64,
         gpu_wait: f64,
         nvenc: f64,
+        h264_write: f64,
         shared_packet_decode: f64,
     }
 
@@ -451,7 +452,9 @@ mod windows_export {
         if actual_pts != expected_pts as u64 {
             return Err("NVENC picture presentation timestamp mismatch".into());
         }
+        let writing = Instant::now();
         writer.write_packet(&packet)?;
+        timings.h264_write += writing.elapsed().as_secs_f64();
         clock.confirm_encoded(actual_pts)?;
         drop(ready);
         pool.complete_encode(slot, expected_pts)?;
@@ -677,11 +680,16 @@ mod windows_export {
             return Err("Native D3D11/NVENC completion counters did not match".into());
         }
         let bytes = writer.bytes_written;
+        let publishing = Instant::now();
         let h264_sha256 = writer.publish(&options.video)?;
+        let h264_publish_seconds = publishing.elapsed().as_secs_f64();
+        let nvenc = encoder.encode_timings();
         let stage_seconds = json!({
             "d3d11_upload_and_submit": timings.gpu_submit,
             "d3d11_completion_wait": timings.gpu_wait,
             "nvenc_encode": timings.nvenc,
+            "h264_buffered_write_and_sha256": timings.h264_write,
+            "h264_flush_sync_publish": h264_publish_seconds,
             "shared_packet_decode": timings.shared_packet_decode,
         });
         let mut result = json!({
@@ -742,6 +750,18 @@ mod windows_export {
             "cpu_pixel_bytes": 0,
             "cpu_readbacks": 0,
             "decode_and_submit_seconds": video_decode_seconds,
+        });
+        result["nvenc_stage_diagnostics"] = json!({
+            "prepare_and_map_seconds": nvenc.prepare_and_map_seconds,
+            "submit_seconds": nvenc.submit_seconds,
+            "lock_wait_seconds": nvenc.lock_wait_seconds,
+            "bitstream_copy_seconds": nvenc.bitstream_copy_seconds,
+            "unlock_seconds": nvenc.unlock_seconds,
+            "unmap_seconds": nvenc.unmap_seconds,
+            "lock_busy_retries": nvenc.lock_busy_retries,
+            "copied_bitstream_bytes": nvenc.copied_bitstream_bytes,
+            "lock_mode": encoder.bitstream_lock_mode().as_str(),
+            "timing_scope": "host_wall_substages_of_nvenc_encode_lock_includes_driver_wait"
         });
         result["nvenc_encoding"] = json!({
             "preset": format!("p{nvenc_preset}"),
