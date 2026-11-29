@@ -394,6 +394,8 @@ def produce_complete_project_frames(
                     gpu_text_tile_renders=raster_cache.text.tile_renders,
                     gpu_text_atlases_built=raster_cache.text.atlas_uploads,
                     gpu_text_tile_hits=raster_cache.text.tile_hits,
+                    gpu_text_empty_tile_hits=raster_cache.text.empty_tile_hits,
+                    gpu_text_empty_tile_renders=raster_cache.text.empty_tile_renders,
                     gpu_text_tile_evictions=raster_cache.text.tile_evictions,
                     gpu_text_atlas_hits=raster_cache.text.atlas_hits,
                     gpu_text_atlas_evictions=raster_cache.text.atlas_evictions,

@@ -19,7 +19,7 @@ from app.preview.native_canvas_layer_packets import (
     NativeCanvasBgraLayer, NativeCanvasFrame, NativeCanvasTextLayer, save_native_canvas_frame,
 )
 from app.renderer.native_frame_transport import FrameReuseState, frame_chunks, HEADER
-from app.renderer.native_text_layers import NativeTextCache
+from app.renderer.native_text_layers import NativeTextCache, _TextQuads
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_project_frames import produce_complete_project_frames
 from tests.test_native_canvas_dynamic_overlays import sample_wav
@@ -73,6 +73,45 @@ class NativeTextLayerTests(unittest.TestCase):
         cache.clear()
         self.assertEqual(cache.tile_bytes, 0)
         self.assertFalse(cache.tiles)
+
+    def test_transparent_tile_reuses_successful_empty_raster_only(self):
+        cache = NativeTextCache([], enabled=True)
+        canvas = QImage(1, 1, QImage.Format.Format_ARGB32_Premultiplied)
+        painter = QPainter(canvas)
+        try:
+            recorder = _TextQuads(cache, painter, 1, 1, 64, 64)
+            self.assertIsNone(cache.tile("blank", lambda: recorder._raster(8, 8, 0, lambda p: None)))
+            self.assertIsNone(cache.tile("blank", lambda: self.fail("empty raster was repeated")))
+            self.assertEqual(cache.empty_tile_renders, 1)
+            self.assertEqual(cache.empty_tile_hits, 1)
+            self.assertEqual(cache.tile_bytes, 0)
+
+            for _ in range(2):
+                recorder.unsupported = False
+                self.assertIsNone(cache.tile("unsupported", lambda: recorder._raster(4000, 8, 0, lambda p: None)))
+                self.assertTrue(recorder.unsupported)
+                self.assertNotIn("unsupported", cache.tiles)
+            self.assertEqual(cache.tile_renders, 3)
+        finally:
+            painter.end()
+        cache.clear()
+        self.assertFalse(cache.tiles)
+
+    def test_empty_tiles_share_existing_lru_entry_limit(self):
+        cache = NativeTextCache([], enabled=True)
+        transparent = QImage(2, 2, QImage.Format.Format_ARGB32_Premultiplied)
+        transparent.fill(0)
+        for index in range(513):
+            self.assertIsNone(cache.tile(index, lambda: _TextQuads._trim(transparent, 1, 1, 0, 0)))
+        self.assertEqual(len(cache.tiles), 512)
+        self.assertNotIn(0, cache.tiles)
+        self.assertEqual(cache.tile_evictions, 1)
+        self.assertEqual(cache.tile_bytes, 0)
+        # Blank packets retain exact wire data while sharing immutable bytes.
+        first = cache._layer("layer:0", ())
+        second = cache._layer("layer:0", ())
+        self.assertEqual(first, second)
+        self.assertIs(first.pixels, second.pixels)
 
     def test_wrapped_glyph_shadow_is_clipped_in_qt_and_native_text_quads(self):
         source = Source(

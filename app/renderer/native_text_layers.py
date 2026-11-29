@@ -17,6 +17,8 @@ from app.preview.native_canvas_layer_packets import (
 _FORMAT = QImage.Format.Format_ARGB32_Premultiplied
 _CACHE_BYTES = 16 * 1024 * 1024
 _ATLAS_CACHE_BYTES = 64 * 1024 * 1024
+_EMPTY_TILE = object()
+_EMPTY_BGRA = bytes(4)
 
 
 def supports_gpu_text(source):
@@ -86,6 +88,7 @@ class NativeTextCache:
         self.atlas_bytes = 0
         self.peak_tile_bytes = self.peak_atlas_bytes = 0
         self.tile_hits = self.tile_evictions = 0
+        self.empty_tile_hits = self.empty_tile_renders = 0
         self.atlas_hits = self.atlas_evictions = 0
         self.frames = self.fallbacks = self.tile_renders = self.atlas_uploads = 0
 
@@ -99,25 +102,36 @@ class NativeTextCache:
         if key in self.tiles:
             self.tile_hits += 1
             self.tiles.move_to_end(key)
-            return self.tiles[key]
+            entry = self.tiles[key]
+            if entry is _EMPTY_TILE:
+                self.empty_tile_hits += 1
+                return None
+            return entry
         entry = create()
         self.tile_renders += 1
         if entry is None:
+            # Unsupported geometry/allocation failures must retry, not become
+            # a cached transparent result that suppresses the Qt fallback.
             return None
-        size = entry[0].sizeInBytes()
-        entry = (self.next_id, *entry)
-        self.next_id += 1
-        if size > _CACHE_BYTES:
-            # Keep the current draw valid, but do not retain oversized tiles.
-            return entry
+        if entry is _EMPTY_TILE:
+            self.empty_tile_renders += 1
+            size = 0
+        else:
+            size = entry[0].sizeInBytes()
+            entry = (self.next_id, *entry)
+            self.next_id += 1
+            if size > _CACHE_BYTES:
+                # Keep the current draw valid, but do not retain oversized tiles.
+                return entry
         while self.tiles and (len(self.tiles) >= 512 or self.tile_bytes + size > _CACHE_BYTES):
             _, old = self.tiles.popitem(last=False)
-            self.tile_bytes -= old[1].sizeInBytes()
+            if old is not _EMPTY_TILE:
+                self.tile_bytes -= old[1].sizeInBytes()
             self.tile_evictions += 1
         self.tiles[key] = entry
         self.tile_bytes += size
         self.peak_tile_bytes = max(self.peak_tile_bytes, self.tile_bytes)
-        return entry
+        return None if entry is _EMPTY_TILE else entry
 
     def capture(self, key, artboard, width, height):
         active = [item for item in reversed(self.bands[key]) if item.isVisible() and item.opacity() > 0]
@@ -160,7 +174,7 @@ class NativeTextCache:
 
     def _layer(self, key, draws):
         if not draws:
-            return NativeCanvasBgraLayer(key, 1, 1, bytes(4), clip=(0, 0, 1, 1))
+            return NativeCanvasBgraLayer(key, 1, 1, _EMPTY_BGRA, clip=(0, 0, 1, 1))
         tiles = {token: image for token, image, *_ in draws}
         old = self.atlases.get(key)
         if old is not None and tiles.keys() <= old[3].keys():
@@ -248,9 +262,11 @@ class _TextQuads:
     @staticmethod
     def _trim(image, sx, sy, x, y):
         alpha = np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.width(), 4)[..., 3]
-        rows, cols = np.flatnonzero(alpha.any(axis=1)), np.flatnonzero(alpha.any(axis=0))
+        rows = np.flatnonzero(alpha.any(axis=1))
         if not rows.size:
-            return None
+            # Only a successful raster with no visible alpha is cacheable.
+            return _EMPTY_TILE
+        cols = np.flatnonzero(alpha.any(axis=0))
         # Keep one transparent texel on either side for fractional sampling.
         left, top = max(0, int(cols[0]) - 1), max(0, int(rows[0]) - 1)
         right = min(image.width(), int(cols[-1]) + 2)
