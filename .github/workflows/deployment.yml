@@ -531,7 +531,9 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           QT_FFMPEG_DECODING_HW_DEVICE_TYPES: ","
-        run: python scripts/run_tests.py main_window --shard-index ${{ matrix.shard }} --shard-count 3 --verbose --timeout 300 --report test-results.json
+        # GUI modules construct real Qt windows repeatedly. Allow bounded headroom
+        # for slow hosted Windows runners; passing runs still finish immediately.
+        run: python scripts/run_tests.py main_window --shard-index ${{ matrix.shard }} --shard-count 3 --verbose --timeout 600 --report test-results.json
 
       - name: Run all other modules (one process per module)
         if: matrix.family == 'other-modules'

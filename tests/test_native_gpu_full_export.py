@@ -37,7 +37,69 @@ from app.timeline.compiler import compile_playlist
 from tests.test_native_canvas_dynamic_overlays import dynamic_project, sample_wav
 from tools.native_gpu_full_export import (
     export_complete_project, make_short_smoke_project, produce_complete_project_frames,
+    _publish_cli_report, main as cli_main,
 )
+
+
+class NativeCliReportTests(unittest.TestCase):
+    def test_publish_complete_unicode_and_refuse_existing_report(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "결과.json"
+            payload = {"status": "completed", "title": "가사", "frames": 0}
+            _publish_cli_report(report, payload)
+            original = report.read_bytes()
+            self.assertEqual(json.loads(original), payload)
+            self.assertTrue(original.endswith(b"\n"))
+            with self.assertRaises(OSError):
+                _publish_cli_report(report, {"status": "failed"})
+            self.assertEqual(report.read_bytes(), original)
+            self.assertEqual(list(root.iterdir()), [report])
+
+    def test_serialization_and_sync_failure_never_expose_partial_json(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "report.json"
+            with self.assertRaises(TypeError):
+                _publish_cli_report(report, {"status": "completed", "invalid": object()})
+            self.assertEqual(list(root.iterdir()), [])
+            with patch("tools.native_gpu_full_export.os.fsync", side_effect=OSError("disk error")):
+                with self.assertRaises(OSError):
+                    _publish_cli_report(report, {"status": "failed"})
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_cli_rejects_report_alias_of_output_without_creating_fake_mp4(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "movie.mp4"
+            with patch("tools.native_gpu_full_export.export_complete_project") as export:
+                code = cli_main(["--project", str(root / "source.pvsproj"),
+                                 "--output", str(output), "--report", str(output)])
+            self.assertEqual(code, 1)
+            export.assert_not_called()
+            self.assertFalse(output.exists())
+
+    def test_completed_video_preserved_when_report_collides_late(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.pvsproj"
+            source.write_bytes(b"project")
+            output = root / "movie.mp4"
+            report = root / "report.json"
+
+            def finish(*args, **kwargs):
+                output.write_bytes(b"complete mp4")
+                report.write_bytes(b"other owner")
+                return RenderResult(output, 1)
+
+            with patch("tools.native_gpu_full_export.ProjectService.load"), patch(
+                "tools.native_gpu_full_export.export_project_document", side_effect=finish,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "MP4 was completed"):
+                    export_complete_project(source, output, report_path=report)
+            self.assertEqual(output.read_bytes(), b"complete mp4")
+            self.assertEqual(report.read_bytes(), b"other owner")
+            self.assertEqual(set(root.iterdir()), {source, output, report})
 
 
 class NativeGpuFullProjectTests(unittest.TestCase):
