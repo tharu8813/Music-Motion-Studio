@@ -10,6 +10,7 @@ from itertools import pairwise
 from math import ceil
 from typing import Sequence
 
+from app.animation.track_edges import bound_edge_durations, maximum_edge_durations
 from app.models.playlist import PlaylistTrack
 from app.models.source import Source, SourceType
 from app.preview.album_art import AMBIENT_FLOW_HZ
@@ -356,23 +357,7 @@ class ExportTimelinePlanner:
     def _animation_durations(
         track: PlaylistTrack, sources: Sequence[Source],
     ) -> tuple[float, float]:
-        intro = min(
-            track.duration_seconds / 2,
-            max(
-                (source.animation_in_duration for source in sources
-                 if source.animation_in != "none"),
-                default=0.0,
-            ),
-        )
-        outro = min(
-            (track.duration_seconds - intro) / 2,
-            max(
-                (source.animation_out_duration for source in sources
-                 if source.animation_out != "none"),
-                default=0.0,
-            ),
-        )
-        return intro, outro
+        return bound_edge_durations(track.duration_seconds, *maximum_edge_durations(sources))
 
     @staticmethod
     def _animation_samples(
