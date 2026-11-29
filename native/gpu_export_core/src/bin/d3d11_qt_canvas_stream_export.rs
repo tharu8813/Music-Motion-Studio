@@ -865,6 +865,49 @@ mod windows_export {
         }
 
         #[test]
+        fn completion_report_is_complete_json_and_preserves_existing_target() {
+            let root = Folder::new();
+            let report = root.0.join("결과.json");
+            let partial = report.with_extension("json.part");
+            let result = json!({"status":"measured","frames_encoded":2});
+            publish_report(&report, &result).unwrap();
+            let bytes = fs::read(&report).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), result);
+            assert_eq!(bytes.last(), Some(&b'\n'));
+            assert!(!partial.exists());
+            assert!(publish_report(&report, &json!({"status":"other"})).is_err());
+            assert_eq!(fs::read(&report).unwrap(), bytes);
+            assert!(!partial.exists());
+        }
+
+        #[test]
+        fn report_staging_collision_never_deletes_other_owner() {
+            let root = Folder::new();
+            let report = root.0.join("report.json");
+            let partial = report.with_extension("json.part");
+            fs::write(&partial, b"other owner").unwrap();
+            assert!(publish_report(&report, &json!({"status":"measured"})).is_err());
+            assert!(!report.exists());
+            assert_eq!(fs::read(&partial).unwrap(), b"other owner");
+        }
+
+        #[test]
+        fn failed_report_publication_preserves_completed_video() {
+            let root = Folder::new();
+            let target = root.0.join("out.h264");
+            let report = root.0.join("report.json");
+            let mut video = StagedVideo::open(&target).unwrap();
+            video.write_packet(b"complete video").unwrap();
+            video.publish().unwrap();
+            fs::write(&report, b"existing report").unwrap();
+            assert!(publish_report(&report, &json!({"status":"measured"})).is_err());
+            drop(video);
+            assert_eq!(fs::read(&target).unwrap(), b"complete video");
+            assert_eq!(fs::read(&report).unwrap(), b"existing report");
+            assert!(!report.with_extension("json.part").exists());
+        }
+
+        #[test]
         fn publishes_exact_packets_and_does_not_delete_next_staging_file() {
             let root = Folder::new();
             let target = root.0.join("동영상.h264");
