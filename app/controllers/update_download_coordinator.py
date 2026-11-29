@@ -37,7 +37,8 @@ class UpdateDownloadCoordinator(QObject):
 
     def schedule_automatic_update_check(self) -> None:
         """Check once after startup without delaying project selection or first paint."""
-        QTimer.singleShot(1200, self, lambda: self._check_for_updates(manual=False))
+        # Keep automatic and manual requests on the same window entry point.
+        QTimer.singleShot(1200, self, lambda: self.window._check_for_updates(manual=False))
 
     def _check_for_updates(self, manual: bool, reinstall: bool = False) -> None:
         """Request the latest stable GitHub Release on a background thread.
