@@ -489,7 +489,7 @@ class MainWindowProjectTests(MainWindowTestCase):
                     self.assertFalse(self.window._offer_recovery())
                 message = question.call_args.args[2]
                 self.assertIn(saved.saved_at.astimezone().strftime("%Y-%m-%d"), message)
-                self.assertIn("복구 파일은 유지", message)
+                self.assertIn("복구 파일은 유지" if self.window.translator.is_korean else "keeps the recovery file", message)
                 self.assertEqual(saved.path.read_bytes(), before)
             finally:
                 self.window.autosave = original
