@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -1475,8 +1476,30 @@ class ExportOrchestrator:
                 detail_ko = "프로젝트에서 사용하는 이미지 파일을 찾을 수 없습니다."
                 detail_en = "An image required by this project could not be found."
             elif "missing" in reason.lower() and "executable" in reason.lower():
-                detail_ko = "GPU 내보내기에 필요한 Rust 실행 파일이 없습니다."
-                detail_en = "The native Rust GPU exporter executable is missing."
+                if getattr(sys, "frozen", False):
+                    detail_ko = (
+                        "GPU 내보내기에 필요한 Rust 실행 파일이 없습니다.\n"
+                        "설정 → 유지 관리에서 무결성 검사를 실행하고, "
+                        "누락 또는 손상이 확인되면 강제 재설치로 복구해 주세요."
+                    )
+                    detail_en = (
+                        "The native Rust GPU exporter executable is missing.\n"
+                        "Open Settings → Maintenance and run Integrity check. "
+                        "If missing or damaged files are detected, use Force reinstall."
+                    )
+                else:
+                    detail_ko = (
+                        "GPU 내보내기에 필요한 Rust 실행 파일이 없습니다.\n"
+                        "개발 환경에서는 프로그램을 종료한 뒤 VS Code에서 main.py를 "
+                        "F5로 다시 실행하면 누락된 GPU 실행 파일을 자동으로 빌드합니다. "
+                        "빌드에 실패하면 디버그 터미널의 Cargo 오류를 확인해 주세요."
+                    )
+                    detail_en = (
+                        "The native Rust GPU exporter executable is missing.\n"
+                        "In a source checkout, close the app and start main.py again "
+                        "with F5 in VS Code to build the missing GPU worker automatically. "
+                        "If the build fails, check the Cargo error in the debug terminal."
+                    )
             else:
                 detail_ko = "현재 프로젝트 또는 설정은 GPU 내보내기에서 지원되지 않습니다."
                 detail_en = reason
@@ -1577,10 +1600,14 @@ class ExportOrchestrator:
                         QMessageBox.information(
                             window, "GPU 내보내기를 사용할 수 없음" if korean else "GPU export unavailable",
                             (
-                                "선택한 설정이나 영상 소스로 Rust GPU 내보내기를 시작할 수 없습니다.\n\n"
+                                "선택한 설정이나 영상 소스로 Rust GPU 내보내기를 시작할 수 없습니다.\n"
+                                "NVIDIA 드라이버, 다른 프로그램의 GPU 인코딩 사용 여부, "
+                                "선택한 출력 설정 및 영상 소스를 확인해 주세요.\n\n"
                                 "FFmpeg 방식으로 내보내기를 계속합니다."
                             ) if korean else (
-                                "Rust GPU export could not start with the selected settings or video sources.\n\n"
+                                "Rust GPU export could not start with the selected settings or video sources.\n"
+                                "Check the NVIDIA driver, other applications using GPU encoding, "
+                                "the selected output settings, and video sources.\n\n"
                                 "Continuing with FFmpeg export."
                             ),
                         )
