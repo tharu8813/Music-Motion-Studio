@@ -51,6 +51,20 @@ impl NvencBitstreamLockMode {
     }
 }
 
+/// Cumulative host wall times for the synchronous encode path. The lock
+/// includes driver completion wait and polling sleep, not just CPU work.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NvencEncodeTimings {
+    pub prepare_and_map_seconds: f64,
+    pub submit_seconds: f64,
+    pub lock_wait_seconds: f64,
+    pub bitstream_copy_seconds: f64,
+    pub unlock_seconds: f64,
+    pub unmap_seconds: f64,
+    pub lock_busy_retries: u64,
+    pub copied_bitstream_bytes: u64,
+}
+
 struct RegisteredNv12 {
     // A COM reference must outlive NVENC's registration handle.
     texture: ID3D11Texture2D,
@@ -74,6 +88,7 @@ pub struct NativeNvencRegistrationSession {
     // Session teardown will abort and discard this pending work.
     incomplete_encode: bool,
     bitstream_lock_mode: NvencBitstreamLockMode,
+    encode_timings: NvencEncodeTimings,
 }
 
 fn check(status: NVENCSTATUS, stage: &str) -> Result<(), String> {
@@ -207,6 +222,7 @@ impl NativeNvencRegistrationSession {
                 output_bitstream: ptr::null_mut(), last_encoded_pts: None,
                 incomplete_encode: false,
                 bitstream_lock_mode: NvencBitstreamLockMode::Blocking,
+                encode_timings: NvencEncodeTimings::default(),
             };
             if !supported_codec(api, session)? {
                 return Err("NVENC device does not support H.264".into());
@@ -296,6 +312,10 @@ impl NativeNvencRegistrationSession {
 
     pub fn successful_map_count(&self) -> usize {
         self.successful_maps
+    }
+
+    pub fn encode_timings(&self) -> NvencEncodeTimings {
+        self.encode_timings
     }
 
     pub fn bitstream_lock_mode(&self) -> NvencBitstreamLockMode {
@@ -468,8 +488,10 @@ impl NativeNvencRegistrationSession {
         if frame.pts < 0 || self.last_encoded_pts.is_some_and(|p| frame.pts as u64 <= p) {
             return Err("NVENC frame PTS must increase strictly".into());
         }
+        let preparing = Instant::now();
         let output = self.ensure_bitstream_buffer()?;
         let map = self.map_native_nv12(frame)?;
+        self.encode_timings.prepare_and_map_seconds += preparing.elapsed().as_secs_f64();
         self.incomplete_encode = true;
 
         let mut pic: NV_ENC_PIC_PARAMS = unsafe { std::mem::zeroed() };
@@ -489,7 +511,9 @@ impl NativeNvencRegistrationSession {
             pic.encodePicFlags |= NV_ENC_PIC_FLAG_OUTPUT_SPSPPS | NV_ENC_PIC_FLAG_FORCEIDR;
         }
 
+        let submitting = Instant::now();
         let submitted = unsafe { (self.api.nvEncEncodePicture)(self.encoder, &mut pic) };
+        self.encode_timings.submit_seconds += submitting.elapsed().as_secs_f64();
         if submitted != NVENCSTATUS::SUCCESS {
             // An accepted input may still be queued on NEED_MORE_INPUT.
             // Never unmap or recycle it before GPU completion is proven.
@@ -510,6 +534,7 @@ impl NativeNvencRegistrationSession {
             ));
             let status = unsafe { (self.api.nvEncLockBitstream)(self.encoder, &mut locked) };
             if status == NVENCSTATUS::ERR_LOCK_BUSY {
+                self.encode_timings.lock_busy_retries += 1;
                 if start.elapsed() >= Duration::from_secs(20) {
                     break Err("Timed out waiting for H.264 NVENC output".to_owned());
                 }
@@ -521,16 +546,20 @@ impl NativeNvencRegistrationSession {
                 // retry a driver/resource error as a transient condition.
                 break Err(self.driver_status_message("NvEncLockBitstream", status));
             }
+            self.encode_timings.lock_wait_seconds += start.elapsed().as_secs_f64();
             let valid = !locked.bitstreamBufferPtr.is_null()
                 && locked.bitstreamSizeInBytes > 0
                 && locked.bitstreamSizeInBytes <= 32 * 1024 * 1024;
             let result = if valid {
+                let copying = Instant::now();
                 let bytes = unsafe {
                     std::slice::from_raw_parts(
                         locked.bitstreamBufferPtr.cast::<u8>(),
                         locked.bitstreamSizeInBytes as usize,
                     ).to_vec()
                 };
+                self.encode_timings.bitstream_copy_seconds += copying.elapsed().as_secs_f64();
+                self.encode_timings.copied_bitstream_bytes += bytes.len() as u64;
                 if locked.outputTimeStamp != frame.pts as u64 {
                     Err(format!(
                         "NVENC output PTS mismatch: expected {}, got {}",
@@ -542,10 +571,12 @@ impl NativeNvencRegistrationSession {
             } else {
                 Err("NVENC returned empty, invalid or oversized H.264 packet".into())
             };
+            let unlocking = Instant::now();
             let unlocked = check(
                 unsafe { (self.api.nvEncUnlockBitstream)(self.encoder, output) },
                 "NvEncUnlockBitstream",
             );
+            self.encode_timings.unlock_seconds += unlocking.elapsed().as_secs_f64();
             break result.and_then(|value| unlocked.map(|_| value));
         };
 
@@ -553,7 +584,9 @@ impl NativeNvencRegistrationSession {
         // If the lock failed, the caller must abort rather than reclaiming
         // its slot: we do not claim encoder completion.
         if bytes_and_pts.is_ok() {
+            let unmapping = Instant::now();
             self.unmap_input(map.mappedResource)?;
+            self.encode_timings.unmap_seconds += unmapping.elapsed().as_secs_f64();
             self.incomplete_encode = false;
             self.last_encoded_pts = Some(frame.pts as u64);
         }
