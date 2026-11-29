@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 
 from app.models.source import SourceType
+from app.utils.native_staging_owner import record_native_staging_process
 from app.renderer.ffmpeg_renderer import (
     FFmpegRenderer, ExportMetadata, RenderSettings, RenderError, RenderCancelledError,
     uses_gapless_playlist,
@@ -180,6 +181,7 @@ def _export_project_document(
     raster_counters = frame_source.raster_counters if frame_source is not None else {}
     try:
         with TemporaryDirectory(prefix="mms-native-audio-") as directory:
+            record_native_staging_process(Path(directory))
             if storage_path_callback is not None:
                 storage_path_callback("audio", Path(directory))
             if preparation_progress_callback is not None:

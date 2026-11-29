@@ -3,6 +3,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
+import json
+from unittest.mock import patch
+
+from app.utils.native_staging_owner import (
+    OWNER_FILE, WORKER_FILE, observe_native_staging_process, record_native_staging_process,
+)
 
 from app.utils.temp_cleanup import find_stale_native_temp_dirs, sweep_stale_temp_dirs
 
@@ -81,6 +87,50 @@ class NativeStagingInventoryTests(unittest.TestCase):
             self.assertEqual(find_stale_native_temp_dirs(root=root), ())
             self.assertEqual(sweep_stale_temp_dirs(root=root), 0)
             self.assertEqual((target / "keep.txt").read_bytes(), b"keep")
+
+
+class NativeOwnerRecordTests(unittest.TestCase):
+    def test_exclusive_owner_and_worker_markers_and_pid_reuse(self):
+        with TemporaryDirectory() as raw:
+            directory = Path(raw)
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(12345, "running")):
+                record_native_staging_process(directory)
+                record_native_staging_process(directory, worker_pid=123)
+                self.assertEqual(observe_native_staging_process(directory), "running")
+                self.assertEqual(observe_native_staging_process(directory, worker=True), "running")
+                self.assertEqual(json.loads((directory / WORKER_FILE).read_text())["pid"], 123)
+            original = (directory / OWNER_FILE).read_bytes()
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(54321, "running")), self.assertLogs(
+                           "app.utils.native_staging_owner", level="WARNING"):
+                record_native_staging_process(directory)
+                self.assertEqual(observe_native_staging_process(directory), "pid_reused")
+            self.assertEqual((directory / OWNER_FILE).read_bytes(), original)
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(12345, "exited")):
+                self.assertEqual(observe_native_staging_process(directory), "exited")
+
+    def test_unknown_or_untrusted_markers_never_prove_inactivity(self):
+        with TemporaryDirectory() as raw:
+            directory = Path(raw)
+            marker = directory / OWNER_FILE
+            self.assertEqual(observe_native_staging_process(directory), "unknown")
+            for data in (b"{", b"x" * 4097, b"{}", b'{"schema":1,"pid":true}'):
+                marker.write_bytes(data)
+                self.assertEqual(observe_native_staging_process(directory), "unknown")
+            marker.unlink()
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(None, "unknown")):
+                record_native_staging_process(directory)
+                self.assertEqual(observe_native_staging_process(directory), "unknown")
+
+    @unittest.skipUnless(os.name == "nt", "Windows process identity API")
+    def test_real_current_process_identity_is_observed(self):
+        with TemporaryDirectory() as raw:
+            directory = Path(raw)
+            record_native_staging_process(directory)
+            self.assertEqual(observe_native_staging_process(directory), "running")
 
 
 if __name__ == "__main__":
