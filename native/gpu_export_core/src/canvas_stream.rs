@@ -168,7 +168,16 @@ fn read_frame_with_refs(
                 }
                 decoded
             } else {
-                let mut pixels = vec![0; size];
+                // The preceding packet is exclusively owned after GPU submission.
+                // Reuse its same-position, same-size allocation for a changed
+                // raw plane. read_exact overwrites EVERY byte or fails; never
+                // carry the old validated digest into this new plane.
+                // No spare pool, resize, extra retained bytes or unsafe writes.
+                let mut pixels = previous.as_deref_mut()
+                    .and_then(|p| p.layers.get_mut(i))
+                    .filter(|old| old.pixels.len() == size)
+                    .map(|old| std::mem::take(&mut old.pixels))
+                    .unwrap_or_else(|| vec![0; size]);
                 reader.read_exact(&mut pixels)
                     .map_err(|e| format!("Truncated binary plane: {e}"))?;
                 pixels
