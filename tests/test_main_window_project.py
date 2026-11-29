@@ -580,11 +580,11 @@ class MainWindowProjectTests(MainWindowTestCase):
             published_at="2026-08-12T00:00:00Z",
             html_url="https://github.com/tharu8813/Playlist-Canvas/releases/tag/v9.0.0",
         )
-        self.window._update_check_manual = False
-        with patch("app.ui.main_window.QSettings") as settings_type:
+        self.window.update_download._update_check_manual = False
+        with patch("app.controllers.update_download_coordinator.QSettings") as settings_type:
             settings_type.return_value.value.return_value = release.tag_name
-            with patch("app.ui.main_window.UpdateAvailableDialog") as dialog:
-                self.window._update_release_found(release)
+            with patch("app.controllers.update_download_coordinator.UpdateAvailableDialog") as dialog:
+                self.window.update_download._update_release_found(release)
             dialog.assert_not_called()
 
     def test_newer_installed_version_shows_warning_without_update(self) -> None:
@@ -596,11 +596,11 @@ class MainWindowProjectTests(MainWindowTestCase):
             published_at="2026-08-12T00:00:00Z",
             html_url="https://github.com/tharu8813/Playlist-Canvas/releases/tag/v1.0.0",
         )
-        self.window._update_check_manual = False
+        self.window.update_download._update_check_manual = False
         with patch.object(QMessageBox, "warning") as warning, patch(
-            "app.ui.main_window.UpdateAvailableDialog"
+            "app.controllers.update_download_coordinator.UpdateAvailableDialog"
         ) as dialog:
-            self.window._update_release_found(release)
+            self.window.update_download._update_release_found(release)
         warning.assert_called_once()
         self.assertIn(__version__, warning.call_args.args[2])
         dialog.assert_not_called()
@@ -617,11 +617,11 @@ class MainWindowProjectTests(MainWindowTestCase):
                 + __version__
             ),
         )
-        self.window._update_check_manual = True
+        self.window.update_download._update_check_manual = True
         with patch(
-            "app.ui.main_window.UpdateAvailableDialog"
+            "app.controllers.update_download_coordinator.UpdateAvailableDialog"
         ) as dialog:
-            self.window._update_release_found(release)
+            self.window.update_download._update_release_found(release)
         dialog.assert_called_once()
         self.assertTrue(dialog.call_args.kwargs.get("up_to_date"))
 
@@ -825,25 +825,44 @@ class MainWindowProjectTests(MainWindowTestCase):
         self.assertIsNotNone(self.window.store.get(marker.id))
         self.assertTrue(self.window.smooth_scroll._installed)
 
+    def test_update_check_does_not_replace_worker_before_finished_is_delivered(self) -> None:
+        coordinator = self.window.update_download
+        worker = MagicMock()
+        worker.isRunning.return_value = False
+        self.assertIs(coordinator.parent(), self.window)
+        with patch("app.controllers.update_download_coordinator.UpdateCheckWorker", return_value=worker) as factory:
+            coordinator._check_for_updates(manual=False)
+            try:
+                coordinator._check_for_updates(manual=False)
+                factory.assert_called_once_with(coordinator._update_service)
+                worker.setParent.assert_called_once_with(coordinator)
+                worker.start.assert_called_once_with()
+                self.assertIs(coordinator._update_check_worker, worker)
+            finally:
+                coordinator._update_check_finished()
+        self.assertIsNone(coordinator._update_check_worker)
+        self.assertNotIn("update_check", self.window.activity_progress.active_keys)
+        worker.deleteLater.assert_called_once_with()
+
     def test_close_waits_for_a_running_update_check_then_closes(self) -> None:
         # Destroying a still-running QThread at exit aborts the process.
         worker = MagicMock()
         worker.isRunning.return_value = True
-        self.window._update_check_worker = worker
+        self.window.update_download._update_check_worker = worker
         event = QCloseEvent()
         self.window.closeEvent(event)
         self.assertFalse(event.isAccepted())
         self.assertTrue(self.window.smooth_scroll._installed)
 
-        with patch("app.ui.main_window.normalized_version") as compare_versions:
-            self.window._update_release_found(MagicMock(version="999.0.0"))
+        with patch("app.controllers.update_download_coordinator.normalized_version") as compare_versions:
+            self.window.update_download._update_release_found(MagicMock(version="999.0.0"))
         compare_versions.assert_not_called()  # returned before any release UI
         with patch.object(QTimer, "singleShot") as single_shot:
-            self.window._update_check_finished()
+            self.window.update_download._update_check_finished()
         single_shot.assert_called_once_with(0, self.window.close)
         worker.deleteLater.assert_called_once()
-        self.assertFalse(self.window._close_after_update_check)
-        self.assertIsNone(self.window._update_check_worker)
+        self.assertFalse(self.window.update_download._close_after_update_check)
+        self.assertIsNone(self.window.update_download._update_check_worker)
 
     def test_external_project_save_conflict_can_preserve_edits_in_a_copy(self) -> None:
         with TemporaryDirectory(prefix="pvs-save-conflict-") as raw:
