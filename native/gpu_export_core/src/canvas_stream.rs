@@ -156,32 +156,29 @@ fn read_frame_with_refs(
             if encoded_size as u64 > remaining {
                 return Err("Binary frame payload shorter than declared planes".into());
             }
-            let pixels = if algorithm == "lz4" {
+            // The preceding packet is exclusively owned after GPU submission.
+            // Recycle a same-size allocation for either changed plane encoding.
+            // read_exact and successful full-length LZ4 decode replace every
+            // byte; a short decode is rejected even if old bytes remain.
+            // No spare pool, resize, unsafe writes or inherited digest.
+            let mut pixels = previous.as_deref_mut()
+                .and_then(|p| p.layers.get_mut(i))
+                .filter(|old| old.pixels.len() == size)
+                .map(|old| std::mem::take(&mut old.pixels))
+                .unwrap_or_else(|| vec![0; size]);
+            if algorithm == "lz4" {
                 let mut encoded = vec![0; encoded_size];
                 reader.read_exact(&mut encoded)
                     .map_err(|e| format!("Truncated binary-v3 compressed plane: {e}"))?;
-                let mut decoded = vec![0; size];
-                let decoded_len = lz4_flex::block::decompress_into(&encoded, &mut decoded)
+                let decoded_len = lz4_flex::block::decompress_into(&encoded, &mut pixels)
                     .map_err(|e| format!("Invalid binary-v3 LZ4 payload: {e}"))?;
                 if decoded_len != size {
                     return Err("Binary-v3 LZ4 decoded length mismatch".into());
                 }
-                decoded
             } else {
-                // The preceding packet is exclusively owned after GPU submission.
-                // Reuse its same-position, same-size allocation for a changed
-                // raw plane. read_exact overwrites EVERY byte or fails; never
-                // carry the old validated digest into this new plane.
-                // No spare pool, resize, extra retained bytes or unsafe writes.
-                let mut pixels = previous.as_deref_mut()
-                    .and_then(|p| p.layers.get_mut(i))
-                    .filter(|old| old.pixels.len() == size)
-                    .map(|old| std::mem::take(&mut old.pixels))
-                    .unwrap_or_else(|| vec![0; size]);
                 reader.read_exact(&mut pixels)
                     .map_err(|e| format!("Truncated binary plane: {e}"))?;
-                pixels
-            };
+            }
             remaining -= encoded_size as u64;
             Ok((pixels, None))
         }
@@ -364,6 +361,62 @@ mod tests {
                 assert!(decode(&make(1, false, &nonopaque, &nonopaque), 1, Some(&mut prior)).is_err());
             }
         }
+    }
+
+    #[test]
+    fn lz4_changed_planes_recycle_allocation_across_encoding_transitions() {
+        let original = [9, 8, 7, 255].repeat(4);
+        let changed = [31, 19, 12, 255].repeat(4);
+        let final_pixels = [7, 42, 11, 255].repeat(4);
+        for parallel in [false, true] {
+            let decode = |wire: &[u8], index, previous: Option<&mut CanvasPacketFrame>| {
+                read_frame_with_refs(&mut &wire[..], index, previous, 3, parallel)
+                    .map(|frame| frame.unwrap())
+            };
+            let mut prior = decode(&packet_v3(0, false, false, &original, &original), 0, None).unwrap();
+            let allocation = prior.layers[0].pixels.as_ptr();
+            for (index, compressed, raw) in [(1, true, &changed), (2, true, &original),
+                                              (3, false, &final_pixels)] {
+                let next = decode(&packet_v3(index, compressed, false, raw, raw),
+                                  index, Some(&mut prior)).unwrap();
+                assert!(prior.layers[0].pixels.is_empty());
+                assert_eq!(next.layers[0].pixels.as_ptr(), allocation);
+                assert_eq!(next.layers[0].pixels.as_slice(), raw.as_slice());
+                assert_eq!(next.layers[0].validated_sha256, <[u8; 32]>::from(Sha256::digest(raw)));
+                prior = next;
+            }
+            let next = decode(&packet_v3(4, false, true, &[], &final_pixels), 4, Some(&mut prior)).unwrap();
+            assert_eq!(next.layers[0].pixels.as_ptr(), allocation);
+            assert_eq!(next.layers[0].pixels, final_pixels);
+        }
+    }
+
+    #[test]
+    fn recycled_lz4_buffer_rejects_short_decode_and_forged_digest() {
+        let original = [9, 8, 7, 255].repeat(4);
+        let changed = [31, 19, 12, 255].repeat(4);
+        let nonopaque = [31, 19, 12, 128].repeat(4);
+        let mut truncated = packet_v3(1, true, false, &changed, &changed);
+        truncated.pop();
+        for invalid in [
+            packet_v3(1, true, false, &original[..4], &original),
+            packet_v3(1, true, false, &changed, &original),
+            packet_v3(1, true, false, &nonopaque, &nonopaque),
+            truncated,
+        ] {
+            let mut prior = read_frame_adaptive(
+                &mut &packet_v3(0, false, false, &original, &original)[..], 0, None,
+            ).unwrap().unwrap();
+            assert!(read_frame_adaptive(&mut &invalid[..], 1, Some(&mut prior)).is_err());
+        }
+        // Even when a partial decode leaves old bytes that would match the
+        // manifest digest, success requires the complete declared output.
+        let mut prior = read_frame_adaptive(
+            &mut &packet_v3(0, false, false, &original, &original)[..], 0, None,
+        ).unwrap().unwrap();
+        let short = packet_v3(1, true, false, &original[..4], &original);
+        let error = read_frame_adaptive(&mut &short[..], 1, Some(&mut prior)).err().unwrap();
+        assert!(error.contains("decoded length mismatch"), "{error}");
     }
 
     #[test]
