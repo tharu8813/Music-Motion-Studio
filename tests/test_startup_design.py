@@ -63,6 +63,22 @@ class StartupDesignTests(unittest.TestCase):
             self.assertFalse(self.dialog.remove_button.isVisible())
             self.assertTrue(path.is_file())
 
+    def test_recent_unreadable_project_stays_openable_for_recovery(self):
+        with TemporaryDirectory() as raw:
+            path = Path(raw) / "Broken.pvsproj"
+            path.write_bytes(b"invalid project")
+            self.recent.add(path)
+            self.app.processEvents()
+            self.assertEqual(self.dialog.recent_list.count(), 1)
+            item = self.dialog.recent_list.item(0)
+            expected = ("프로젝트 정보 읽기 실패" if self.translator.is_korean
+                        else "Project details unavailable")
+            self.assertIn(expected, item.toolTip())
+            self.assertTrue(self.dialog.open_recent_button.isEnabled())
+            self.dialog._open_recent()
+            self.assertEqual(self.dialog.project_path, path.resolve())
+            self.assertEqual(path.read_bytes(), b"invalid project")
+
     def test_recent_list_prunes_unsupported_entries_without_removing_files(self):
         with TemporaryDirectory() as raw:
             path = ProjectService.save(Path(raw) / "Evening.pvsproj", ProjectDocument())
