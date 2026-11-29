@@ -61,6 +61,64 @@ class TwoStageTranslationTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in requests[1]["lyrics"]], [2, 5])
         self.assertEqual(output, ["", "", "완료", "", "", "완료"])
 
+    def test_selective_retranslation_uses_nearest_existing_exact_refrain_as_reference_only(self):
+        refrain = "We keep the rhythm burning through the night"
+        cues = [{"text": refrain if i in (0, 12, 24, 30) else f"Verse line {i}"}
+                for i in range(31)]
+        requests = []
+        def transport(url, body=None, headers=None, **kwargs):
+            data = json.loads(body["input"][0]["content"])
+            requests.append(data)
+            if data.get("stage") == "song_analysis":
+                return json.dumps({"plan": PLAN})
+            return json.dumps({"translations": [{"id": row["id"], "text": "밤새 리듬을 이어가"}
+                                                for row in data["lyrics"]]})
+
+        existing = {0: "먼 옛 후렴", 12: "교체할 초안", 24: "가까운 승인 후렴",
+                    30: "마지막 후렴", 11: "다른 원문 번역", "invalid": "ignore"}
+        before = dict(existing)
+        output = LyricsTranslationService(transport).translate(
+            cues, TranslationConfig("chatgpt", model="model", key="test"),
+            selected_rows=[12], existing_translations=existing)
+        # Equal-distance candidates 0 and 24 select the earlier one.
+        self.assertEqual(requests[1]["context_only"]["reference_translations"],
+                         [{"id": 0, "source_text": refrain, "text": "먼 옛 후렴"}])
+        self.assertEqual(output[12], "밤새 리듬을 이어가")
+        self.assertTrue(all(not value for i, value in enumerate(output) if i != 12))
+        self.assertEqual(existing, before)
+        requests.clear()
+        output = LyricsTranslationService(transport).translate(
+            cues, TranslationConfig("chatgpt", model="model", key="test"),
+            selected_rows=[12], existing_translations={24: "뒤쪽 승인 후렴", 12: "교체할 초안"})
+        self.assertEqual(requests[1]["context_only"]["reference_translations"],
+                         [{"id": 24, "source_text": refrain, "text": "뒤쪽 승인 후렴"}])
+        self.assertEqual(requests[1]["context_only"]["previous_translations"], [])
+        self.assertEqual(output[12], "밤새 리듬을 이어가")
+
+    def test_completed_refrain_reference_takes_priority_over_existing_draft(self):
+        refrain = "We keep the rhythm burning through the night"
+        cues = [{"text": refrain if i in (0, 20, 24) else f"Verse line {i}"}
+                for i in range(25)]
+        requests = []
+        def transport(url, body=None, headers=None, **kwargs):
+            data = json.loads(body["input"][0]["content"])
+            if data.get("stage") == "song_analysis":
+                return json.dumps({"plan": PLAN})
+            requests.append(data)
+            return json.dumps({"translations": [
+                {"id": row["id"], "text": "밤새 리듬을 이어가" if row["id"] == 0 else f"번역 {row['id']}"}
+                for row in data["lyrics"]]})
+        # 21 selected rows produce a second batch containing cue 20.
+        output = LyricsTranslationService(transport).translate(
+            cues, TranslationConfig("chatgpt", model="model", key="test"),
+            selected_rows=list(range(21)), existing_translations={24: "예전 승인 후렴"})
+        self.assertEqual(requests[0]["context_only"]["reference_translations"],
+                         [{"id": 24, "source_text": refrain, "text": "예전 승인 후렴"}])
+        self.assertEqual(requests[1]["context_only"]["reference_translations"],
+                         [{"id": 0, "source_text": refrain, "text": "밤새 리듬을 이어가"}])
+        self.assertEqual(output[20], output[0])
+        self.assertEqual(output[24], "")
+
     def test_invalid_analysis_falls_back_to_song_context_without_losing_rows(self):
         events, requests = [], []
 
