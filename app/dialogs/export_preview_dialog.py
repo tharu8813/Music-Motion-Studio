@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.animation.curves import TrackTempo, motion_padding
+from app.animation.track_edges import maximum_edge_durations, resolve_track_edge_phase
 from app.canvas.live_canvas import CanvasScene
 from app.canvas.source_item import SourceItem
 from app.models.playlist import PlaylistTrack
@@ -3842,36 +3843,10 @@ class ExportPreviewDialog(QDialog):
                 item.source for item in self.scene.items()
                 if isinstance(item, SourceItem)
             ]
-            maximum_intro = max(
-                (
-                    source.animation_in_duration for source in sources
-                    if source.animation_in != "none"
-                ),
-                default=0.0,
-            )
-            maximum_outro = max(
-                (
-                    source.animation_out_duration for source in sources
-                    if source.animation_out != "none"
-                ),
-                default=0.0,
-            )
-        intro = min(
-            track.duration_seconds / 2,
-            maximum_intro,
+            maximum_intro, maximum_outro = maximum_edge_durations(sources)
+        return resolve_track_edge_phase(
+            track.duration_seconds, elapsed, maximum_intro, maximum_outro,
         )
-        outro = min(
-            max(0.0, track.duration_seconds - intro) / 2,
-            maximum_outro,
-        )
-        if intro > 0 and elapsed < intro:
-            return "in", elapsed / intro, intro
-        if outro > 0 and elapsed > max(0.0, track.duration_seconds - outro):
-            return (
-                "out", (elapsed - (track.duration_seconds - outro)) / outro,
-                outro,
-            )
-        return None, 1.0, 0.0
 
     def _playlist_duration(self) -> float:
         plan = getattr(self, "_compiled_plan", None)
