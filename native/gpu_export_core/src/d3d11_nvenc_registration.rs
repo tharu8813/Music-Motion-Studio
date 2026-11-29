@@ -685,6 +685,33 @@ mod nvenc_lock_diagnostics_tests {
     }
 
     #[test]
+    fn compressed_packet_storage_reuses_capacity_and_exact_bytes() {
+        let mut packet = Vec::new();
+        let large = vec![0x41; 8192];
+        replace_bitstream_packet(&mut packet, &large).unwrap();
+        let allocation = packet.as_ptr();
+        let capacity = packet.capacity();
+        assert_eq!(packet, large);
+        for bytes in [vec![0x77; 17], vec![0x55; 8192], vec![0x99; 1]] {
+            replace_bitstream_packet(&mut packet, &bytes).unwrap();
+            assert_eq!(packet, bytes);
+            assert_eq!(packet.as_ptr(), allocation);
+            assert_eq!(packet.capacity(), capacity);
+        }
+        let grown = vec![0x12; capacity + 1];
+        replace_bitstream_packet(&mut packet, &grown).unwrap();
+        assert_eq!(packet, grown);
+        assert!(packet.capacity() >= grown.len());
+        assert!(replace_bitstream_packet(&mut packet, &[]).is_err());
+        assert!(packet.is_empty());
+        let oversized = vec![0; MAX_BITSTREAM_BYTES + 1];
+        assert!(replace_bitstream_packet(&mut packet, &oversized).is_err());
+        assert!(packet.is_empty());
+        replace_bitstream_packet(&mut packet, &[1, 2, 3]).unwrap();
+        assert_eq!(packet, [1, 2, 3]);
+    }
+
+    #[test]
     fn sync_default_is_explicit_and_polling_is_opt_in() {
         assert_eq!(NvencBitstreamLockMode::Blocking.as_str(), "blocking");
         assert_eq!(NvencBitstreamLockMode::Polling.as_str(), "polling");
