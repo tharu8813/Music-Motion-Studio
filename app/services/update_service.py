@@ -212,8 +212,10 @@ class GitHubUpdateService:
         )
         digest = hashlib.sha256()
         downloaded = 0
+        owns_partial = False
         try:
             with urlopen(request, timeout=30) as response, partial.open("xb") as output:
+                owns_partial = True
                 while True:
                     check_cancelled()
                     block = response.read(1024 * 1024)
@@ -241,7 +243,8 @@ class GitHubUpdateService:
         except (HTTPError, URLError, TimeoutError, OSError) as error:
             raise UpdateError("The Music Motion Studio Setup download failed.") from error
         finally:
-            partial.unlink(missing_ok=True)
+            if owns_partial:
+                partial.unlink(missing_ok=True)
         if progress:
             progress(1.0, "Setup download and SHA-256 verification complete")
         return destination
