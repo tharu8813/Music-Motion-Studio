@@ -1548,14 +1548,27 @@ class ExportOrchestrator:
             dialog, stage, fraction, message, 0.0,
         ))
         worker.storage_path_changed.connect(window._handle_export_storage_path)
-        state = {"closed": False, "finished": False, "error": None, "gpu_unavailable": False}
+        state = {
+            "closed": False, "finished": False, "finalized": False,
+            "outcome": None, "error": None, "gpu_unavailable": False,
+        }
 
         def finish_when_closed():
-            if not state["closed"] or not state["finished"]:
+            if (state["finalized"] or not state["closed"] or not state["finished"]
+                    or state["outcome"] is None):
                 return
+            # Latch before dialogs or callbacks can re-enter the Qt event loop.
+            state["finalized"] = True
             window._export_preparation_cancel = None
             retry = False
-            if state["error"] is not None:
+            outcome, value = state["outcome"]
+            if outcome == "success":
+                # The renderer already committed the MP4. A late request is
+                # not a terminal cancellation and must not clear this result.
+                self.succeeded(value)
+            elif outcome == "cancelled":
+                self.cancelled()
+            elif state["error"] is not None:
                 if cancel.is_set():
                     self.cancelled()
                 elif not Path(output).exists():
@@ -1611,20 +1624,30 @@ class ExportOrchestrator:
             state["finished"] = True
             finish_when_closed()
 
+        def record_outcome(kind, value=None, *, gpu_unavailable=False):
+            # RenderWorker emits exactly one terminal signal. Ignore duplicate
+            # or stale terminal notifications rather than repeating teardown.
+            if state["outcome"] is not None:
+                return
+            state["outcome"] = (kind, value)
+            if kind == "error":
+                state["error"] = value
+                state["gpu_unavailable"] = gpu_unavailable
+            finish_when_closed()
+
         def record_error(message):
-            state["error"] = message
+            record_outcome("error", message)
 
         def record_probe_error(message):
             logging.warning("Native GPU hardware preflight rejected: %s", message)
-            state["gpu_unavailable"] = True
-            record_error(message)
+            record_outcome("error", message, gpu_unavailable=True)
 
         source.closed.connect(mark_closed)
         worker.finished.connect(mark_finished)
         worker.failed.connect(record_error)
         worker.native_preflight_failed.connect(record_probe_error)
-        worker.succeeded.connect(self.succeeded)
-        worker.cancelled.connect(self.cancelled)
+        worker.succeeded.connect(lambda result: record_outcome("success", result))
+        worker.cancelled.connect(lambda: record_outcome("cancelled"))
         window._lock_main_form_for_export()
         self._video_export_started_at = monotonic()
         window.activity_progress.begin("export", "GPU export", detail=checking_gpu)
@@ -1635,9 +1658,10 @@ class ExportOrchestrator:
             dialog.show()
             worker.start()
         except Exception as error:
-            state["error"] = str(error)
+            record_error(str(error))
             state["finished"] = True
             source.close()
+            finish_when_closed()
         return True
 
     def export_subtitles(
