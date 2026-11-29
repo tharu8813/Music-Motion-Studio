@@ -264,7 +264,11 @@ class AutoMixAnalysisController(QObject):
         if self._worker is worker:
             self._worker = None
             self._stages = {}
-            self.running_changed.emit(False)
+            # cancel() already published the end of this pass. A second
+            # False while the old worker drains would clear the progress
+            # and track ID of a replacement request queued in start().
+            if not worker._cancel_event.is_set():
+                self.running_changed.emit(False)
         if self._shutting_down:
             # shutdown() takes exclusive ownership of this worker's
             # wait()/deleteLater() sequence once shutdown has started (see
