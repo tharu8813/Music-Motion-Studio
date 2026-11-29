@@ -406,6 +406,7 @@ class ExportPreviewDialog(QDialog):
         self._frame_stats_clock.start()
         self._presented_frames = 0
         self._actual_preview_fps = 0.0
+        self._has_frame_statistics = False
 
         if embedded:
             self.setMinimumSize(0, 0)
@@ -1203,6 +1204,7 @@ class ExportPreviewDialog(QDialog):
         if self._closing:
             return
         self._scrubbing = True
+        self._reset_frame_statistics()
         self.play_timer.stop()
         self.media_player.pause()
         if self._live_mix is not None:
@@ -3411,6 +3413,7 @@ class ExportPreviewDialog(QDialog):
             self.media_player.pause()
             if self._live_mix is not None:
                 self._live_mix.pause()
+            self._reset_frame_statistics()
         if getattr(self, "_progressive", False):
             self._report_playhead(force=True)
             self._try_apply_pending_swap()
@@ -3873,6 +3876,7 @@ class ExportPreviewDialog(QDialog):
         self._frame_stats_clock.restart()
         self._presented_frames = 0
         self._actual_preview_fps = 0.0
+        self._has_frame_statistics = False
         if PROFILE_ENABLED:
             self._profile_presented_at = None
         self._update_frame_rate_label()
@@ -3897,6 +3901,7 @@ class ExportPreviewDialog(QDialog):
         if elapsed < 500:
             return
         self._actual_preview_fps = self._presented_frames * 1000.0 / elapsed
+        self._has_frame_statistics = True
         self._frame_stats_clock.restart()
         self._presented_frames = 0
         dropped = 0
@@ -3991,27 +3996,46 @@ class ExportPreviewDialog(QDialog):
             self._gpu_ordered_plan = None
         self._clear_overlay_frames()
 
+    @property
+    def preview_fps_sample(self) -> float | None:
+        """Newly presented scenes per second, not a monitor refresh rate."""
+        if not self._playing or self._scrubbing or not self._has_frame_statistics:
+            return None
+        return self._actual_preview_fps
+
     def _update_frame_rate_label(self) -> None:
         korean = self.translator.is_korean
-        actual = "--" if self._actual_preview_fps <= 0 else f"{self._actual_preview_fps:.0f}"
+        sample = self.preview_fps_sample
+        actual = "--" if sample is None else f"{sample:.0f}"
         self.frame_rate_label.setText(
             f"FPS {actual} / {self.presentation_fps}"
         )
-        self.frame_rate_label.setToolTip("")
+        self.frame_rate_label.setToolTip(
+            "새로 표시된 장면 수 / 화면 표시 목표 FPS입니다. "
+            "정적인 장면은 다시 그릴 필요가 없어 FPS가 낮을 수 있습니다. "
+            "--는 일시정지, 탐색 또는 측정 대기 상태입니다."
+            if korean else
+            "Newly presented scenes / display target FPS. Static scenes may need "
+            "fewer updates. -- means paused, seeking, or waiting for a sample."
+        )
         factor = round(self._adaptive_quality.factor * 100)
         preset = PREVIEW_QUALITY_PRESETS[self.preview_quality]
         quality_name = preset.name_ko if korean else preset.name_en
         self.performance_scale_label.setText(
-            f"{quality_name} · 렌더 {factor}% · ×{self._active_render_scale:.3f}"
+            f"{quality_name} · 원본의 {self._active_render_scale:.1%} · 렌더 {factor}%"
             if korean else
-            f"{quality_name} · Render {factor}% · ×{self._active_render_scale:.3f}"
+            f"{quality_name} · {self._active_render_scale:.1%} of canvas · Render {factor}%"
         )
         self.performance_scale_label.setToolTip(
             ("캔버스 원본 크기 기준의 미리보기 전용 배율입니다. "
-             "최상 모드는 100% 해상도를 유지하고, 절전·균형 모드는 부하에 따라 조절합니다.")
+             "렌더 %는 선택한 품질의 기본 배율에 적용되는 자동 조절 비율입니다. "
+             "최상 모드는 100% 해상도를 유지하고, 절전·균형 모드는 부하에 따라 조절합니다. "
+             "최종 내보내기 해상도에는 영향을 주지 않습니다.")
             if korean else
             ("Preview-only scale relative to the original canvas dimensions. "
-             "Maximum quality stays at 100%; Power saving and Balanced may adapt to load.")
+             "Render % is the adaptive factor applied to the preset's base scale. "
+             "Maximum quality stays at 100%; Power saving and Balanced may adapt to load. "
+             "Final export resolution is unaffected.")
         )
         stats = (
             getattr(self.gpu_surface, "upload_stats", None)
