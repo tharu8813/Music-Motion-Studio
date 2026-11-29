@@ -105,6 +105,10 @@ fn read_frame_with_refs<const RECYCLE_CHANGED: bool>(
     let mut remaining = payload;
     let mut previous = previous;
     let mut layer_index = 0usize;
+    // The loader is sequential even when final SHA validation is parallel.
+    // Reuse one frame-local compressed scratch allocation across layers.
+    // No compressed data is retained by the returned frame or next packet.
+    let mut encoded_scratch = Vec::new();
     let frame = parse_qt_canvas_packet_with_refs(&root, parallel, |_, size| {
         let i = layer_index;
         layer_index += 1;
@@ -172,10 +176,10 @@ fn read_frame_with_refs<const RECYCLE_CHANGED: bool>(
                 vec![0; size]
             };
             if algorithm == "lz4" {
-                let mut encoded = vec![0; encoded_size];
-                reader.read_exact(&mut encoded)
+                encoded_scratch.resize(encoded_size, 0);
+                reader.read_exact(&mut encoded_scratch)
                     .map_err(|e| format!("Truncated binary-v3 compressed plane: {e}"))?;
-                let decoded_len = lz4_flex::block::decompress_into(&encoded, &mut pixels)
+                let decoded_len = lz4_flex::block::decompress_into(&encoded_scratch, &mut pixels)
                     .map_err(|e| format!("Invalid binary-v3 LZ4 payload: {e}"))?;
                 if decoded_len != size {
                     return Err("Binary-v3 LZ4 decoded length mismatch".into());
@@ -306,6 +310,63 @@ mod tests {
         v.extend(meta);
         v.extend(encoded);
         v
+    }
+
+    #[test]
+    fn v3_multiple_compressed_planes_with_different_lengths_reuse_scratch_safely() {
+        let width = 64usize;
+        let height = 64usize;
+        let first = [9u8, 8, 7, 255].repeat(width * height);
+        let second: Vec<u8> = (0..width * height)
+            .flat_map(|i| [(i % 251) as u8, ((i / 16) % 7) as u8, 12, 255])
+            .collect();
+        let third = [4u8, 5, 6, 128].repeat(width * height);
+        let make = |forged: bool| {
+            let originals = [&first, &second, &third];
+            let encoded: Vec<_> = originals.iter()
+                .map(|pixels| lz4_flex::block::compress(pixels)).collect();
+            assert!(encoded[1].len() > encoded[0].len());
+            assert!(encoded[1].len() > encoded[2].len());
+            let layers: Vec<_> = originals.iter().zip(&encoded).enumerate()
+                .map(|(i, (raw, packed))| {
+                    let claim = if forged && i == 2 { &first } else { *raw };
+                    serde_json::json!({
+                        "file":format!("layer-{i}.bgra"),
+                        "stream_key":if i == 0 {"base".to_owned()} else {format!("layer:{}", i-1)},
+                        "z_order":i,"opacity":1,"bytes":raw.len(),
+                        "wire_bytes":packed.len(),"compression":"lz4",
+                        "sha256":format!("{:x}",Sha256::digest(claim))
+                    })
+                }).collect();
+            let metadata = serde_json::to_vec(&serde_json::json!({
+                "schema":1,"format":"mms_canvas_bgra_layers_v1",
+                "pixel_format":"BGRA8_STRAIGHT","coordinate_origin":"top_left",
+                "width":width,"height":height,"qt_canvas_rasterized_on_cpu":true,
+                "production_export_changed":false,"native_gpu_alpha_composition_required":true,
+                "reuse_previous_frame":[false,false,false],"layers":layers
+            })).unwrap();
+            let payload: usize = encoded.iter().map(Vec::len).sum();
+            let mut wire = b"MMSB".to_vec();
+            wire.extend(3u32.to_le_bytes());
+            wire.extend(0u64.to_le_bytes());
+            wire.extend((metadata.len() as u32).to_le_bytes());
+            wire.extend((payload as u64).to_le_bytes());
+            wire.extend(metadata);
+            for block in encoded { wire.extend(block); }
+            wire
+        };
+        for parallel in [false, true] {
+            let wire = make(false);
+            let decoded = read_frame_with_refs::<true>(&mut &wire[..], 0, None, 3, parallel)
+                .unwrap().unwrap();
+            for (layer, original) in decoded.layers.iter().zip([&first, &second, &third]) {
+                assert_eq!(&layer.pixels, original);
+                assert_eq!(layer.validated_sha256, <[u8; 32]>::from(Sha256::digest(original)));
+            }
+            let forged = make(true);
+            assert!(read_frame_with_refs::<true>(&mut &forged[..], 0, None, 3, parallel).is_err());
+            assert!(read_frame_with_refs::<true>(&mut &wire[..wire.len()-1], 0, None, 3, parallel).is_err());
+        }
     }
 
     #[test]
