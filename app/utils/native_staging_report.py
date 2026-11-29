@@ -6,7 +6,8 @@ from pathlib import Path
 import stat
 from tempfile import gettempdir
 
-from app.utils.temp_cleanup import inspect_stale_native_jobs
+from app.utils.temp_cleanup import inspect_stale_native_jobs, NATIVE_TEMP_PREFIXES
+from app.utils.native_staging_owner import native_staging_job_id
 
 
 @dataclass(frozen=True)
@@ -112,3 +113,42 @@ def build_native_staging_report(*, max_age_days: float = 2.0, root: Path | None 
         result["observed_logical_bytes"] += row["logical_bytes"]
         result["observed_size_complete"] &= row["size_complete"]
     return result
+
+
+def manual_review_candidates(report: dict) -> tuple[tuple[Path, str], ...]:
+    """List observed folders for manual inspection, never for automatic removal."""
+    candidates = []
+    if report.get("root_unavailable"):
+        return ()
+    for job in report.get("jobs", ()):
+        job_id = job.get("job_id")
+        if (not job_id or job.get("status") != "no_running_recorded_process_observed"
+                or not job.get("size_complete")):
+            continue
+        members = job.get("members", ())
+        if not members or not all(member.get("stale") and member.get("size_complete")
+                                  for member in members):
+            continue
+        candidates.extend((Path(member["directory"]), job_id) for member in members)
+    return tuple(candidates)
+
+
+def validate_manual_review_directory(report: dict, directory: Path, job_id: str,
+                                     *, root: Path | None = None) -> bool:
+    """Check a freshly observed direct child before opening it in Explorer.
+
+    This is not a deletion authorization or an atomic ownership check.
+    """
+    root = root if root is not None else Path(gettempdir())
+    if (directory.parent != root or not directory.name.startswith(NATIVE_TEMP_PREFIXES)
+            or (directory, job_id) not in manual_review_candidates(report)):
+        return False
+    try:
+        for path in (root, directory):
+            info = path.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return False
+        return native_staging_job_id(directory) == job_id
+    except OSError:
+        return False

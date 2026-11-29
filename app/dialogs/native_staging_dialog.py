@@ -1,15 +1,19 @@
 """Read-only native export recovery inventory, with no destructive actions."""
 from __future__ import annotations
 
+from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QTimer, Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout,
+    QComboBox, QDialog, QDialogButtonBox, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QHBoxLayout,
 )
 
-from app.utils.native_staging_report import build_native_staging_report
+from app.utils.native_staging_report import (
+    build_native_staging_report, manual_review_candidates, validate_manual_review_directory,
+)
 
 
 _STATES = {
@@ -63,6 +67,16 @@ class NativeStagingDialog(QDialog):
         self.details.setReadOnly(True)
         self.details.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         layout.addWidget(self.details, 1)
+        review_row = QHBoxLayout()
+        self.review_choice = QComboBox()
+        self.review_choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.review_choice.setMinimumContentsLength(24)
+        self.review_button = QPushButton("수동 검토…" if korean else "Review folder…")
+        self.review_button.setEnabled(False)
+        self.review_button.clicked.connect(self._request_review)
+        review_row.addWidget(self.review_choice, 1)
+        review_row.addWidget(self.review_button)
+        layout.addLayout(review_row)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         self.refresh_button = QPushButton("새로 검사" if korean else "Refresh")
         buttons.addButton(self.refresh_button, QDialogButtonBox.ButtonRole.ActionRole)
@@ -70,15 +84,41 @@ class NativeStagingDialog(QDialog):
         self.refresh_button.clicked.connect(self.refresh)
         layout.addWidget(buttons)
         self._queue = None
+        self._review_request = None
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._poll)
         self.finished.connect(self._discard_scan)
         self.refresh()
 
+    def _request_review(self):
+        if self._queue is not None:
+            return
+        selection = self.review_choice.currentData()
+        if not selection:
+            return
+        directory, job_id = selection
+        ko = self.korean
+        answer = QMessageBox.question(
+            self, "수동 검토" if ko else "Manual review",
+            ("다른 Music Motion Studio 작업과 관련 프로세스가 모두 종료되었는지 확인하세요. "
+             "재검사 후에도 삭제 안전성이 보장되지는 않습니다. 파일을 삭제하지 않고 폴더만 열까요?"
+             if ko else
+             "Make sure all other Music Motion Studio jobs and related processes have stopped. "
+             "A recheck cannot guarantee deletion safety. Open the folder without deleting anything?")
+            + "\n\n" + directory,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._review_request = (Path(directory), job_id)
+            self.refresh()
+
     def refresh(self):
         if self._queue is not None:
             return
+        self.review_choice.clear()
+        self.review_button.setEnabled(False)
         self.summary.setText("검사 중…" if self.korean else "Scanning…")
         self.details.clear()
         self.refresh_button.setEnabled(False)
@@ -88,6 +128,7 @@ class NativeStagingDialog(QDialog):
             Thread(target=_scan, args=(queue,), name="native-staging-inventory", daemon=True).start()
         except RuntimeError as error:
             self._queue = None
+            self._review_request = None
             self._show_error(str(error))
             return
         self._timer.start()
@@ -97,6 +138,7 @@ class NativeStagingDialog(QDialog):
         # daemon may finish its read-only scan, but cannot update this dialog.
         self._timer.stop()
         self._queue = None
+        self._review_request = None
 
     def _show_error(self, error):
         self.refresh_button.setEnabled(True)
@@ -110,12 +152,20 @@ class NativeStagingDialog(QDialog):
             report, error = self._queue.get_nowait()
         except Empty:
             return
+        review_request = self._review_request
         self._discard_scan()
         self.refresh_button.setEnabled(True)
         if error is not None:
             self._show_error(error)
             return
         self._show_report(report)
+        if review_request is not None:
+            directory, job_id = review_request
+            if not validate_manual_review_directory(report, directory, job_id):
+                self.summary.setText("재검사 결과 검토 조건이 변경되었습니다. 폴더를 열지 않았습니다."
+                                     if self.korean else "Review conditions changed. Folder was not opened.")
+            elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
+                self.summary.setText("폴더를 열 수 없습니다." if self.korean else "Could not open folder.")
 
     def _show_report(self, report):
         ko = self.korean
@@ -156,3 +206,6 @@ class NativeStagingDialog(QDialog):
         if not jobs:
             lines.append("관측된 오래된 후보가 없습니다." if ko else "No old candidates observed.")
         self.details.setPlainText("\n".join(lines))
+        for directory, job_id in manual_review_candidates(report)[:200]:
+            self.review_choice.addItem(str(directory), (str(directory), job_id))
+        self.review_button.setEnabled(self.review_choice.count() > 0)

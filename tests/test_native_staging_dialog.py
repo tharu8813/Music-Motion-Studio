@@ -7,7 +7,7 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 from app.dialogs.native_staging_dialog import NativeStagingDialog
 
 
@@ -85,6 +85,31 @@ class NativeStagingDialogTests(unittest.TestCase):
                 self.assertEqual(dialog.details.toPlainText(), "")
             finally:
                 release.set()
+                dialog.deleteLater()
+
+    def test_manual_review_rechecks_and_never_opens_changed_candidate(self):
+        member = {"directory": "example/staging", "stale": True, "logical_bytes": 10,
+                  "files": 1, "size_complete": True}
+        job = {"job_id": "a" * 32, "status": "no_running_recorded_process_observed",
+               "size_complete": True, "members": [member]}
+        report = {"jobs": [job], "observed_logical_bytes": 10, "observed_size_complete": True}
+        changed = dict(report, jobs=[dict(job, status="running_observed")])
+        with (patch("app.dialogs.native_staging_dialog.build_native_staging_report",
+                    side_effect=[report, changed]) as build,
+              patch("app.dialogs.native_staging_dialog.QMessageBox.question",
+                    return_value=QMessageBox.StandardButton.Yes),
+              patch("app.dialogs.native_staging_dialog.QDesktopServices.openUrl") as open_url):
+            dialog = NativeStagingDialog()
+            try:
+                self.pump_until(dialog.review_button.isEnabled)
+                dialog.review_button.click()
+                self.pump_until(dialog.refresh_button.isEnabled)
+                self.assertEqual(build.call_count, 2)
+                self.assertFalse(dialog.review_button.isEnabled())
+                self.assertIn("Review conditions changed", dialog.summary.text())
+                open_url.assert_not_called()
+            finally:
+                dialog.reject()
                 dialog.deleteLater()
 
     def test_scan_failure_can_be_retried(self):
