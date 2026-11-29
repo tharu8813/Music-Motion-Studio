@@ -489,6 +489,24 @@ mod tests {
     }
 
     #[test]
+    fn direct_state_iteration_matches_reference_for_all_small_ring_states() {
+        let choices = [
+            FrameSlotState::Free,
+            FrameSlotState::Ready { pts: 2 },
+            FrameSlotState::Ready { pts: 1 },
+            FrameSlotState::InFlight { pts: 0 },
+        ];
+        for encoded in 0..256usize {
+            let states = std::array::from_fn::<_, 4, _>(|i| choices[(encoded >> (2 * i)) & 3]);
+            let expected_free = states.iter().position(|state| *state == FrameSlotState::Free);
+            let expected_ready = (0..states.len()).filter(|&i| matches!(states[i], FrameSlotState::Ready { .. }))
+                .min_by_key(|&i| (states[i].pts().unwrap(), i));
+            assert_eq!(first_free(states.iter().copied()), expected_free);
+            assert_eq!(oldest_ready(states.iter().copied()), expected_ready);
+        }
+    }
+
+    #[test]
     fn hardware_pool_preserves_frames_and_backpressure_if_supported() {
         let mut pool = match NativeNv12FramePool::new(64, 48, 2) {
             Ok(pool) => pool,
@@ -517,7 +535,12 @@ mod tests {
         pool.verify_slot(index_first, &first).unwrap();
         pool.verify_slot(index_second, &second).unwrap();
 
-        let acquired = pool.acquire_ready().unwrap();
+        // A mismatched requested slot or PTS must not reserve anything.
+        let before = pool.states();
+        assert!(pool.wait_acquire_gpu_complete_ready(index_second, 101, Duration::from_secs(15)).is_err());
+        assert!(pool.wait_acquire_gpu_complete_ready(index_first, 101, Duration::from_secs(15)).is_err());
+        assert_eq!(pool.states(), before);
+        let acquired = pool.wait_acquire_gpu_complete_ready(index_first, 100, Duration::from_secs(15)).unwrap();
         assert_eq!(acquired.pts, 100);
         assert_eq!(acquired.slot_index, index_first);
         assert!(pool.complete_encode(acquired.slot_index, 101).is_err());
@@ -543,5 +566,6 @@ mod tests {
         assert_eq!(pool.states(), vec![FrameSlotState::Free; 2]);
         assert!(pool.gpu_copy_complete(index_first).is_err());
         assert!(pool.acquire_gpu_complete_ready().unwrap().is_none());
+        assert!(pool.wait_acquire_gpu_complete_ready(index_first, 103, Duration::from_secs(15)).is_err());
     }
 }
