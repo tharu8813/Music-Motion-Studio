@@ -22,6 +22,9 @@ from app.renderer.native_project_support import TimelineValidationError, validat
 from app.renderer.native_project_support import build_native_frame_lookup, resolve_project_frame
 from app.renderer.native_dynamic_layers import build_dynamic_stack
 from app.timeline.compiler import compile_playlist
+from app.utils.native_staging_owner import (
+    current_native_child_scope, native_child_scope, record_scoped_child,
+)
 from tests.test_native_canvas_project_probe import project_fixture
 
 
@@ -191,6 +194,59 @@ class RuntimeContracts(unittest.TestCase):
         self.assertEqual(results, [0, 1])
         self.assertEqual(calls, [self.app.thread()] * 2)
         self.assertEqual(cleanup, [self.app.thread()])
+
+    def test_gui_bridge_restores_worker_scope_only_during_frame_and_cleanup(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            worker_root, gui_root = root / "worker", root / "gui"
+            worker_root.mkdir()
+            gui_root.mkdir()
+            source = GuiProjectFrameSource(project_fixture(), fps=60, scale=.25)
+            observed, results, errors, closed_scopes = [], [], [], []
+            worker_scope = (worker_root, "a" * 32)
+            gui_scope = (gui_root, "b" * 32)
+
+            def producer(*args, **kwargs):
+                try:
+                    observed.append(("frame", current_native_child_scope(), QThread.currentThread()))
+                    record_scoped_child(os.getpid(), "ffmpeg")
+                    yield "frame"
+                finally:
+                    observed.append(("close", current_native_child_scope(), QThread.currentThread()))
+                    record_scoped_child(os.getpid(), "probe")
+
+            def consume():
+                try:
+                    with native_child_scope(*worker_scope):
+                        source.prepare("mock.wav", "mock")
+                    # The render-side scope may now point to a different staging
+                    # directory. The GUI iterator keeps its original association.
+                    results.append(next(source))
+                except Exception as error:
+                    errors.append(error)
+                finally:
+                    source.close()
+
+            source.closed.connect(lambda: closed_scopes.append(current_native_child_scope()))
+            with (patch("app.renderer.native_project_frames.prepare_project_frame_audio"),
+                  patch("app.renderer.native_project_frames.produce_complete_project_frames", side_effect=producer),
+                  patch("app.utils.native_staging_owner._windows_process_identity", return_value=(12345, "running")),
+                  native_child_scope(*gui_scope)):
+                worker = Thread(target=consume)
+                worker.start()
+                self.pump(worker)
+                self.assertEqual(current_native_child_scope(), gui_scope)
+            self.assertEqual(errors, [])
+            self.assertEqual(results, ["frame"])
+            self.assertEqual(observed, [
+                ("frame", worker_scope, self.app.thread()),
+                ("close", worker_scope, self.app.thread()),
+            ])
+            self.assertEqual(closed_scopes, [gui_scope])
+            self.assertEqual(len(list(worker_root.glob(".mms-child-*.json"))), 2)
+            self.assertFalse(list(gui_root.glob(".mms-child-*.json")))
+            self.assertIsNone(current_native_child_scope())
+            self.assertIsNone(source._child_scope)
 
     def test_gui_bridge_uses_resolved_audio_plan_on_worker_and_gui(self):
         from copy import deepcopy

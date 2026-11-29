@@ -41,6 +41,7 @@ from app.renderer.native_text_layers import split_gpu_text_bands
 from app.renderer.native_project_video import NativeVideoSource
 from app.renderer.export_timeline import ExportTimelinePlanner
 from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
+from app.utils.native_staging_owner import current_native_child_scope, use_native_child_scope
 
 def _check_cancel(cancel):
     if cancel.is_set():
@@ -496,6 +497,7 @@ class GuiProjectFrameSource(QObject):
         self._result = None
         self._error = None
         self._closed = False
+        self._child_scope = None
         self.requested.connect(self._produce, Qt.ConnectionType.QueuedConnection)
         self.close_requested.connect(self._close_gui, Qt.ConnectionType.QueuedConnection)
 
@@ -510,6 +512,7 @@ class GuiProjectFrameSource(QObject):
             self.project = deepcopy(resolved_project)
         self._compiled_plan = compiled_plan
         self._audio, self._ffmpeg = Path(prepared_audio), str(ffmpeg)
+        self._child_scope = current_native_child_scope()
         try:
             tracks = [t for t in self.project.playlist if t.enabled and t.duration_seconds > 0]
             self._track_tempos = prepare_track_tempos(
@@ -570,20 +573,22 @@ class GuiProjectFrameSource(QObject):
                 return
             if self._audio is None:
                 raise RenderError("Prepare native frame source audio before consumption.")
-            if self._iterator is None:
-                self._iterator = produce_complete_project_frames(
-                    self.project, fps=self.fps, scale=self.scale,
-                    prepared_audio=self._audio, ffmpeg=self._ffmpeg,
-                    cancel_event=self.cancel_event,
-                    analysis=self._analysis,
-                    instrumental_by_track=self._instrumental_by_track,
-                    track_tempos=self._track_tempos,
-                    raster_counters=self.raster_counters,
-                    optimizations=self.optimizations,
-                    video_sources=self.video_sources,
-                    **({"compiled_plan": self._compiled_plan} if self._compiled_plan is not None else {}),
-                )
-            self._result = next(self._iterator)
+            # Qt queued signals do not transport the render worker's ContextVar.
+            with use_native_child_scope(self._child_scope):
+                if self._iterator is None:
+                    self._iterator = produce_complete_project_frames(
+                        self.project, fps=self.fps, scale=self.scale,
+                        prepared_audio=self._audio, ffmpeg=self._ffmpeg,
+                        cancel_event=self.cancel_event,
+                        analysis=self._analysis,
+                        instrumental_by_track=self._instrumental_by_track,
+                        track_tempos=self._track_tempos,
+                        raster_counters=self.raster_counters,
+                        optimizations=self.optimizations,
+                        video_sources=self.video_sources,
+                        **({"compiled_plan": self._compiled_plan} if self._compiled_plan is not None else {}),
+                    )
+                self._result = next(self._iterator)
         except StopIteration:
             self._close_gui()
         except Exception as error:
@@ -606,8 +611,10 @@ class GuiProjectFrameSource(QObject):
         self._closed = True
         try:
             if self._iterator is not None:
-                self._iterator.close()
+                with use_native_child_scope(self._child_scope):
+                    self._iterator.close()
         finally:
+            self._child_scope = None
             self._iterator = None
             self._result = None
             self._analysis = None
