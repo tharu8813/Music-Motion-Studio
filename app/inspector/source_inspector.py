@@ -208,6 +208,18 @@ class SourceInspector(QScrollArea):
         self._lyrics_locked_fields = set()
         layout.addWidget(self.lyrics_mode_note)
 
+        self.property_search = QLineEdit()
+        self.property_search.setObjectName("inspectorPropertySearch")
+        self.property_search.setClearButtonEnabled(True)
+        self.property_search_results = QComboBox()
+        self.property_search_results.setObjectName("inspectorPropertySearchResults")
+        self.property_search_results.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.property_search_results.hide()
+        layout.addWidget(self.property_search)
+        layout.addWidget(self.property_search_results)
+
         self.category_selector = QComboBox()
         self.category_selector.setObjectName("inspectorCategorySelector")
         self.category_selector.hide()
@@ -650,6 +662,9 @@ class SourceInspector(QScrollArea):
                     QSizePolicy.Policy.Expanding,
                     widget.sizePolicy().verticalPolicy(),
                 )
+        self.property_search.textChanged.connect(self._refresh_property_search)
+        self.property_search.returnPressed.connect(self._open_first_property_result)
+        self.property_search_results.activated.connect(self._open_property_search_result)
         self._connect_fields()
         self._set_enabled(False)
         self._update_source_specific_fields(None)
@@ -959,6 +974,54 @@ class SourceInspector(QScrollArea):
                     self.property_tabs.setCurrentIndex(index)
                     break
         self._update_property_navigation()
+        self._refresh_property_search()
+
+    def _refresh_property_search(self, _text: str = "") -> None:
+        """Find available property rows without changing field visibility or values."""
+        query = self.property_search.text().casefold().replace("_", " ").split()
+        results = self.property_search_results
+        results.clear()
+        results.setVisible(bool(query))
+        if not query:
+            return
+        korean = self.translator.is_korean
+        for key, label in self._form_labels.items():
+            category = self._field_categories.get(key)
+            if category is None or not self._source_ids or not self._field_visibility.get(key, False):
+                continue
+            category_name = CATEGORY_LABELS[category][0 if korean else 1]
+            haystack = f"{label.text()} {key.replace('_', ' ')} {category_name}".casefold()
+            if all(word in haystack for word in query):
+                results.addItem(f"{category_name} · {label.text()}", key)
+        count = results.count()
+        results.insertItem(0, (
+            f"검색 결과 {count}개 · 속성 선택" if korean else f"{count} matches · Choose property"
+        ) if count else ("검색 결과 없음" if korean else "No matching properties"))
+        results.setCurrentIndex(0)
+        results.setEnabled(bool(count))
+
+    def _open_first_property_result(self) -> None:
+        if self.property_search_results.count() > 1:
+            self._open_property_search_result(1)
+
+    def _open_property_search_result(self, index: int) -> None:
+        """Navigate to an existing editor, preserving its enabled/locked state."""
+        key = self.property_search_results.itemData(index)
+        if not isinstance(key, str) or not self._field_visibility.get(key, False):
+            return
+        category = self._field_categories.get(key)
+        if category is None or not self._source_ids:
+            return
+        tab = self._tab_indices[category]
+        if not self.property_tabs.isTabVisible(tab):
+            return
+        self.property_tabs.setCurrentIndex(tab)
+        section = self._field_sections.get(key)
+        if section is not None:
+            self._sections[section].header.setChecked(True)
+        scroll = self._category_scrolls[category]
+        scroll.widget().layout().activate()
+        scroll.ensureWidgetVisible(self._field_hosts[key], 0, 12)
 
     def _choose_property_category(self, index: int) -> None:
         tab = self.category_selector.itemData(index)
@@ -1783,6 +1846,15 @@ class SourceInspector(QScrollArea):
         self._update_property_navigation()
 
     def retranslate(self) -> None:
+        self.property_search.setPlaceholderText(
+            "속성 검색…" if self.translator.is_korean else "Search properties…"
+        )
+        self.property_search.setAccessibleName(
+            "속성 검색" if self.translator.is_korean else "Search properties"
+        )
+        self.property_search_results.setAccessibleName(
+            "속성 검색 결과" if self.translator.is_korean else "Property search results"
+        )
         self.lyrics_translation_style_button.setText(
             "번역문 표시·스타일 설정…" if self.translator.is_korean else "Translation visibility && style…")
         self.category_selector.setAccessibleName(

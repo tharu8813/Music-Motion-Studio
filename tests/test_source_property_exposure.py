@@ -102,6 +102,44 @@ class SourcePropertyExposureTests(unittest.TestCase):
         self.assertEqual(inspector.visible_check.checkState(), Qt.CheckState.Checked)
         self.assertEqual([source.to_dict() for source in (first, second)], before)
 
+    def test_property_search_navigates_existing_rows_without_editing_models(self) -> None:
+        inspector = self.inspector
+        first = Source(SourceType.TEXT, "First", shadow=Shadow(enabled=False))
+        second = Source(SourceType.SHAPE, "Second")
+        self.store.replace([first, second])
+        self.store.select(first.id)
+        before = [source.to_dict() for source in (first, second)]
+        results = inspector.property_search_results
+
+        def keys():
+            return [results.itemData(i) for i in range(1, results.count())]
+
+        inspector.property_search.setText("font size")
+        self.assertIn("font_size", keys())
+        category = inspector._field_categories["font_size"]
+        section = inspector._field_sections.get("font_size")
+        if section is not None:
+            inspector._sections[section].header.setChecked(False)
+        inspector._open_property_search_result(results.findData("font_size"))
+        self.assertEqual(inspector.property_tabs.currentIndex(), inspector._tab_indices[category])
+        if section is not None:
+            self.assertTrue(inspector._sections[section].header.isChecked())
+
+        inspector.property_search.setText(inspector._form_labels["font_size"].text())
+        self.assertIn("font_size", keys())
+        inspector.property_search.setText("text shadow glyph")
+        self.assertNotIn("text_shadow_glyph", keys())
+        self.assertFalse(results.isEnabled())
+
+        inspector.property_search.setText("font size")
+        self.store.select_many([first.id, second.id], first.id)
+        self.assertNotIn("font_size", keys())
+        inspector.property_search.setText("width")
+        self.assertIn("width", keys())
+        inspector.property_search.clear()
+        self.assertTrue(results.isHidden())
+        self.assertEqual([source.to_dict() for source in (first, second)], before)
+
     def test_nontext_shadow_artwork_color_is_editable(self) -> None:
         image = Source(SourceType.IMAGE, "Image", shadow=Shadow(enabled=True))
         self.store.add(image)
