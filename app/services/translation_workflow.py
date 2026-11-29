@@ -183,9 +183,12 @@ class TranslationWorkflow(QObject):
         review._set_review_busy(False)
         services._settings_panel.setEnabled(True)
         save_error = ""
-        if (self.operation in {"models", "connection", "local_llm_models"}
-                and worker.error and not stale_connection and not worker.cancel.is_set()):
-            services.record_connection(False)
+        if not stale_connection:
+            if self.operation == "local_llm_models" and (worker.error or worker.cancel.is_set()):
+                services.invalidate_local_llm_models(failed=bool(worker.error) and not worker.cancel.is_set())
+            elif (self.operation in {"models", "connection"}
+                  and worker.error and not worker.cancel.is_set()):
+                services.record_connection(False)
         if stale_connection:
             # The user may have changed the endpoint, API key or provider while
             # this request ran. Neither a success nor a failure belongs to the

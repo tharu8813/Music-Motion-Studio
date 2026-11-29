@@ -420,6 +420,8 @@ class TranslationSetupUITests(unittest.TestCase):
         self.app.processEvents()
         self.assertIsNone(services.connection)
         self.assertIsNone(services.verified_connection())
+        self.assertEqual(services.model_combo.count(), 0)
+        self.assertNotIn("ollama", services._installed_llms)
 
     def test_manager_cancelled_refresh_discards_previous_connection_proof(self):
         self.settings.setValue("translation/provider", "ollama")
@@ -449,6 +451,8 @@ class TranslationSetupUITests(unittest.TestCase):
         manager.close()
         self.app.processEvents()
         self.assertIsNone(services.connection)
+        self.assertEqual(services.model_combo.count(), 0)
+        self.assertNotIn("ollama", services._installed_llms)
 
     def test_manager_failed_model_operation_invalidates_previous_listing(self):
         self.settings.setValue("translation/provider", "ollama")

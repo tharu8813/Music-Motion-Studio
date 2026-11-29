@@ -411,13 +411,21 @@ class TranslationServiceDialog(QDialog):
         signature = self.connection_signature()
         if self._local_llm_list_signature == signature:
             return
-        self._local_llm_pending_model = self._preferred_local_llm_model()
-        self._installed_llms.pop(self._provider, None)
-        self.connection = None
-        self._populate_llm_models([], self._local_llm_pending_model)
+        self.invalidate_local_llm_models()
         self.status_label.setText(self.tr_text(
             "연결 설정이 변경되었습니다. 설치 모델을 다시 확인하세요.",
             "Connection settings changed. Refresh installed models."))
+
+    def invalidate_local_llm_models(self, *, failed=False):
+        """Discard unverified choices while retaining the intended model ID."""
+        if self._provider not in LOCAL_LLM_PROVIDERS:
+            return
+        preferred = self._preferred_local_llm_model()
+        self._installed_llms.pop(self._provider, None)
+        self.connection = None
+        self._populate_llm_models([], preferred)
+        if failed:
+            self.record_connection(False)
 
     def _remember_local_llm_models(self, models):
         # At most one list per provider, tied to the endpoint and credential
@@ -443,7 +451,9 @@ class TranslationServiceDialog(QDialog):
             try:
                 service = self._llm_service()
             except TranslationError as error:
+                self.invalidate_local_llm_models(failed=True)
                 self.status_label.setText(str(error))
+                self.changed.emit()
                 return
             self._start("local_llm_models", lambda cancel, _progress: service.discover(cancel))
         elif self._provider == "chatgpt":
@@ -468,7 +478,7 @@ class TranslationServiceDialog(QDialog):
         if previous:
             previous.deleteLater()
         self.manager = LocalLLMManagerDialog(self.translator, self.parentWidget(), service=service,
-                                             preferred_model=self._model_value())
+                                             preferred_model=self._preferred_local_llm_model())
         dialog = self.manager
         provider = self._provider
         signature = self.connection_signature()
@@ -487,9 +497,9 @@ class TranslationServiceDialog(QDialog):
                     self.record_connection(True, [model["id"] for model in dialog.models],
                                            signature=signature, checked_at=dialog.models_verified_at)
                 else:
-                    # Failed and cancelled refreshes make connection unknown,
-                    # not "connected" merely because a prior lookup succeeded.
-                    self.connection = None
+                    # A failed/cancelled manager refresh also invalidates the
+                    # parent model choices, not just its connection badge.
+                    self.invalidate_local_llm_models()
                 try:
                     self._save_settings()
                 except TranslationError as error:
