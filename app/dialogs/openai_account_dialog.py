@@ -87,10 +87,13 @@ class OpenAIAccountDialog(QDialog):
         allowed = "chatgpt.tokens.use.direct" in profile.get("scope", "").split()
         self.permission.setText(self.tr_text("승인됨 · 계정의 사용 한도 적용", "Granted · account usage limits apply") if allowed
             else self.tr_text("로그인 후 구독 사용 승인 필요", "Sign in and authorize plan usage"))
-        self.session.setText(self.tr_text("암호화 저장 · 로그아웃할 때 삭제", "Encrypted · removed when you sign out") if profile.get("remember")
+        pending = self.auth.credentials.clear_pending("chatgpt")
+        self.session.setText(self.tr_text("저장 정보 삭제 미확인 · 로그아웃을 다시 시도하세요", "Saved credential deletion unconfirmed · retry sign out") if pending
+            else self.tr_text("암호화 저장 · 로그아웃할 때 삭제", "Encrypted · removed when you sign out") if profile.get("remember")
             else self.tr_text("연결된 로그인 정보 없음", "No saved session"))
-        self.verify.setEnabled(connected and self.worker is None)
-        self.sign_out.setEnabled(bool(profile) and self.worker is None)
+        self.sign_in.setEnabled(not pending and self.worker is None)
+        self.verify.setEnabled(connected and not pending and self.worker is None)
+        self.sign_out.setEnabled((bool(profile) or pending) and self.worker is None)
 
     def _start(self, operation, work):
         if self.worker:

@@ -170,18 +170,28 @@ class ChatGPTAuthService:
         return profile
 
     def sign_out(self, cancel: Event | None = None) -> None:
-        profile = self.credentials.load("chatgpt")
-        try:
-            if profile.get("refresh_token"):
-                check_cancel(cancel)
-                discovery = self.request(ISSUER + "/.well-known/openid-configuration", cancel=cancel)
-                endpoint = discovery.get("revocation_endpoint", "")
-                if urlsplit(endpoint).netloc != "auth.openai.com" or not endpoint.startswith("https://"):
-                    raise TranslationError("ChatGPT 연결 해제 주소를 확인할 수 없습니다. / Invalid revocation endpoint.")
-                self.request(endpoint, {"token": profile["refresh_token"], "token_type_hint": "refresh_token",
-                    "client_id": profile["client_id"]}, form=True, cancel=cancel)
-        except Exception:
-            raise TranslationError("이 기기의 연결은 해제했습니다. 원격 해제를 확인하지 못했으므로 ChatGPT 설정에서도 앱 연결을 해제하세요. / Disconnected locally; remote revocation could not be confirmed. Disconnect the app in ChatGPT settings.") from None
-        finally:
-            self.credentials.clear("chatgpt")
-            self.settings.remove("translation/chatgpt_client_id")
+        # Serialize with access_token refresh so a rotating refresh token
+        # cannot be saved after this logout has cleared the local session.
+        with _REFRESH_LOCK:
+            profile = self.credentials.load("chatgpt")
+            remote_unconfirmed = self.credentials.clear_pending("chatgpt")
+            try:
+                if profile.get("refresh_token"):
+                    check_cancel(cancel)
+                    discovery = self.request(ISSUER + "/.well-known/openid-configuration", cancel=cancel)
+                    endpoint = discovery.get("revocation_endpoint", "")
+                    if urlsplit(endpoint).netloc != "auth.openai.com" or not endpoint.startswith("https://"):
+                        raise TranslationError("ChatGPT 연결 해제 주소를 확인할 수 없습니다. / Invalid revocation endpoint.")
+                    self.request(endpoint, {"token": profile["refresh_token"], "token_type_hint": "refresh_token",
+                        "client_id": profile["client_id"]}, form=True, cancel=cancel)
+            except Exception:
+                remote_unconfirmed = True
+            finally:
+                self.settings.remove("translation/chatgpt_client_id")
+                try:
+                    self.credentials.clear("chatgpt")
+                except TranslationError as error:
+                    raise TranslationError(str(error) +
+                        " ChatGPT 설정에서도 앱 연결을 해제하세요. / Disconnect the app in ChatGPT settings.") from None
+            if remote_unconfirmed:
+                raise TranslationError("이 기기의 연결은 해제했습니다. 원격 해제를 확인하지 못했으므로 ChatGPT 설정에서도 앱 연결을 해제하세요. / Disconnected locally; remote revocation could not be confirmed. Disconnect the app in ChatGPT settings.")

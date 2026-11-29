@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import urlopen
 
@@ -119,6 +119,55 @@ class ChatGPTAuthTests(unittest.TestCase):
         with self.assertRaisesRegex(TranslationError, "Disconnected locally"):
             auth.sign_out()
         self.assertEqual(self.credentials.load("chatgpt"), {})
+
+    def test_failed_persistent_clear_blocks_reload_until_verified_retry(self):
+        self.credentials.save("chatgpt", {"access_token": "fixture-access"})
+        key = "translation/secrets/chatgpt"
+        self.settings.setValue(key, "opaque-protected-fixture")
+        self.settings.sync()
+        failing_settings = Mock(wraps=self.settings)
+        failing_settings.remove.return_value = None
+        failing_settings.status.return_value = QSettings.Status.AccessError
+        failing = TranslationCredentials(failing_settings)
+        try:
+            with self.assertRaisesRegex(TranslationError, "Cannot confirm saved credential deletion"):
+                failing.clear("chatgpt")
+            self.assertTrue(self.settings.contains(key))
+            self.assertTrue(self.credentials.clear_pending("chatgpt"))
+            self.assertEqual(self.credentials.load("chatgpt"), {})
+            self.assertEqual(TranslationCredentials(self.settings).load("chatgpt"), {})
+        finally:
+            self.credentials.clear("chatgpt")
+        self.assertFalse(self.settings.contains(key))
+        self.assertFalse(self.credentials.clear_pending("chatgpt"))
+
+    def test_signout_does_not_claim_local_deletion_when_settings_write_fails(self):
+        self.credentials.save("chatgpt", {"client_id": "oaiapp_test", "refresh_token": "fixture-refresh"})
+        key = "translation/secrets/chatgpt"
+        self.settings.setValue(key, "opaque-protected-fixture")
+        self.settings.sync()
+        failing_settings = Mock(wraps=self.settings)
+        failing_settings.remove.return_value = None
+        failing_settings.status.return_value = QSettings.Status.AccessError
+        failing = TranslationCredentials(failing_settings)
+        auth = ChatGPTAuthService(failing, self.settings, self.transport)
+        try:
+            with self.assertRaisesRegex(TranslationError, "Cannot confirm saved credential deletion") as error:
+                auth.sign_out()
+            self.assertNotIn("fixture-refresh", str(error.exception))
+            self.assertNotIn("Disconnected locally", str(error.exception))
+            self.assertTrue(failing.clear_pending("chatgpt"))
+            self.assertEqual(self.credentials.load("chatgpt"), {})
+            self.assertTrue(self.settings.contains(key))
+            self.assertTrue(any(url.endswith("/revoke") for url, _ in self.requests))
+            # Retry clears storage but does not claim previously uncertain
+            # remote revocation was confirmed from a now-empty profile.
+            with self.assertRaisesRegex(TranslationError, "Disconnected locally"):
+                self.auth().sign_out()
+            self.assertFalse(self.settings.contains(key))
+            self.assertFalse(self.credentials.clear_pending("chatgpt"))
+        finally:
+            self.credentials.clear("chatgpt")
 
     def test_cancelled_refresh_or_model_load_does_not_request(self):
         self.credentials.save("chatgpt", {"client_id": "oaiapp_test", "access_token": "old",
