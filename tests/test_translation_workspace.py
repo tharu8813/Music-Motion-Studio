@@ -269,6 +269,62 @@ class TranslationWorkspaceTests(unittest.TestCase):
         self.assertEqual(services._model_value(), "local-model")
         self.assertEqual(services.verified_connection(), (True, frozenset({"local-model"})))
 
+    def test_failed_local_llm_refresh_clears_choices_and_restores_only_preferred_model(self):
+        self.settings.setValue("translation/provider", "ollama")
+        self.settings.setValue("translation/config/ollama/model", "preferred:3b")
+        local = Mock(provider="ollama", base="http://localhost:11434")
+        local.discover.return_value = [{"id": "preferred:3b"}, {"id": "other:3b"}]
+        dialog = self.dialog(local_llm_factory=lambda *args: local)
+        self.until(lambda: dialog.worker is None and local.discover.called)
+        services = dialog.service_dialog
+        self.assertEqual(services._model_value(), "preferred:3b")
+        local.discover.side_effect = TranslationError("server disconnected")
+        services._load_models()
+        self.until(lambda: dialog.worker is None)
+        self.assertEqual(services.model_combo.count(), 0)
+        self.assertEqual(services._model_value(), "")
+        self.assertNotIn("ollama", services._installed_llms)
+        self.assertEqual(services.verified_connection(), (False, frozenset()))
+        self.assertIn("연결 실패", services.connection_hint.text())
+        local.discover.side_effect = None
+        local.discover.return_value = [{"id": "other:3b"}]
+        services._load_models()
+        self.until(lambda: dialog.worker is None)
+        self.assertEqual(services.model_combo.currentIndex(), -1)
+        local.discover.return_value = [{"id": "other:3b"}, {"id": "preferred:3b"}]
+        services._load_models()
+        self.until(lambda: dialog.worker is None)
+        self.assertEqual(services._model_value(), "preferred:3b")
+
+    def test_cancelled_local_llm_refresh_clears_old_verification_and_choices(self):
+        self.settings.setValue("translation/provider", "ollama")
+        local = Mock(provider="ollama", base="http://localhost:11434")
+        local.discover.return_value = [{"id": "old:3b"}]
+        dialog = self.dialog(local_llm_factory=lambda *args: local)
+        self.until(lambda: dialog.worker is None and local.discover.called)
+        services = dialog.service_dialog
+        self.assertEqual(services._model_value(), "old:3b")
+        entered, release = Event(), Event()
+
+        def work(cancel, progress):
+            entered.set()
+            release.wait(3)
+            return [{"id": "late:3b"}]
+
+        dialog.workflow.start("local_llm_models", work)
+        self.until(entered.is_set)
+        dialog.workflow.cancel()
+        release.set()
+        self.until(lambda: dialog.worker is None)
+        self.assertIsNone(services.verified_connection())
+        self.assertEqual(services.model_combo.count(), 0)
+        self.assertNotIn("ollama", services._installed_llms)
+        self.assertEqual(services._preferred_local_llm_model(), "old:3b")
+        local.discover.return_value = [{"id": "old:3b"}]
+        services._load_models()
+        self.until(lambda: dialog.worker is None)
+        self.assertEqual(services._model_value(), "old:3b")
+
     def test_service_readiness_matches_editor_during_model_management(self):
         dialog = self.dialog()
         services = dialog.service_dialog

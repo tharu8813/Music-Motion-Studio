@@ -307,6 +307,11 @@ class LyricsTranslationDialog(QDialog):
         except TranslationError as error:
             verified = s.verified_connection() if config.provider in LOCAL_LLM_PROVIDERS else None
             if (config.provider in LOCAL_LLM_PROVIDERS and not config.same_language
+                    and verified is not None and not verified[0]):
+                message = self.tr_text(
+                    "연결 실패 · 서버 주소, 로그인 또는 API 키를 확인한 뒤 다시 시도하세요.",
+                    "Connection failed · check the server address, sign-in or API key, then retry.")
+            elif (config.provider in LOCAL_LLM_PROVIDERS and not config.same_language
                     and not config.model and verified is not None and verified[0] and not verified[1]):
                 message = self.tr_text(
                     "모델 미설치 · 로컬 서버에는 사용할 모델이 없습니다. 모델 관리·설치에서 준비하세요.",
