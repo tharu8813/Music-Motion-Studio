@@ -9,7 +9,11 @@ import time
 import unittest
 from unittest.mock import patch
 
-from app.utils.native_staging_report import build_native_staging_report, measure_staging_usage
+from app.utils.native_staging_report import (
+    build_native_staging_report, measure_staging_usage, manual_review_candidates,
+    validate_manual_review_directory,
+)
+from app.utils.native_staging_owner import OWNER_FILE, record_native_staging_process
 from tools.native_staging_inventory import main
 
 
@@ -68,6 +72,37 @@ class NativeStagingReportTests(unittest.TestCase):
             self.assertEqual((usage.files, usage.logical_bytes), (1, 3))
             self.assertFalse(usage.complete)
             self.assertEqual((outside / "keep").read_bytes(), b"x" * 100)
+
+    def test_manual_review_requires_fresh_complete_job_and_direct_regular_path(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            directory = root / "mms-native-audio-old"
+            directory.mkdir()
+            job_id = "a" * 32
+            old = time.time() - 3 * 86400
+            with patch("app.utils.native_staging_owner._windows_process_identity",
+                       return_value=(12345, "exited")):
+                record_native_staging_process(directory, job_id=job_id)
+                for path in (directory / OWNER_FILE, directory):
+                    os.utime(path, (old, old))
+                report = build_native_staging_report(root=root)
+                self.assertEqual(manual_review_candidates(report), ((directory, job_id),))
+                self.assertTrue(validate_manual_review_directory(report, directory, job_id, root=root))
+                self.assertFalse(validate_manual_review_directory(report, root, job_id, root=root))
+                self.assertFalse(validate_manual_review_directory(report, directory, "b" * 32, root=root))
+                (directory / OWNER_FILE).unlink()
+                self.assertFalse(validate_manual_review_directory(report, directory, job_id, root=root))
+            self.assertTrue(directory.exists())
+
+    def test_manual_review_rejects_uncertain_and_partial_jobs(self):
+        member = {"directory": "unused", "stale": True, "size_complete": True}
+        job = {"job_id": "a" * 32, "status": "no_running_recorded_process_observed",
+               "size_complete": True, "members": [member]}
+        for status in ("running_observed", "recent_or_uninspected", "incomplete"):
+            self.assertEqual(manual_review_candidates({"jobs": [dict(job, status=status)]}), ())
+        self.assertEqual(manual_review_candidates({"jobs": [dict(job, size_complete=False)]}), ())
+        self.assertEqual(manual_review_candidates({"jobs": [dict(job, members=[dict(member, stale=False)])]}), ())
+        self.assertEqual(manual_review_candidates({"jobs": [dict(job, job_id=None)]}), ())
 
     def test_cli_prints_read_only_json(self):
         out = io.StringIO()
