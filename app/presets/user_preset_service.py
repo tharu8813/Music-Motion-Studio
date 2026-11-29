@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
+from math import isfinite
 import os
 import re
 import uuid
@@ -39,8 +41,16 @@ def _slug(text: str) -> str:
 
 def _definition_from_payload(identifier: str, payload: dict) -> PresetDefinition:
     name = (str(payload.get("name") or "").strip() or "Untitled preset")
-    width = float(payload.get("source_width") or 1280.0) or 1280.0
-    height = float(payload.get("source_height") or 720.0) or 720.0
+    version = payload.get("version", 1)
+    if type(version) is not int or version != 1:
+        raise UserPresetError("This preset version is not supported.")
+    try:
+        width = float(payload.get("source_width") or 1280.0) or 1280.0
+        height = float(payload.get("source_height") or 720.0) or 720.0
+    except (TypeError, ValueError, OverflowError) as error:
+        raise UserPresetError("Preset canvas dimensions are invalid.") from error
+    if not all(isfinite(value) and value > 0 for value in (width, height)):
+        raise UserPresetError("Preset canvas dimensions must be finite and positive.")
     raw_sources = payload.get("sources")
     if not isinstance(raw_sources, list) or not raw_sources:
         raise UserPresetError("Preset file contains no canvas sources.")
@@ -48,12 +58,15 @@ def _definition_from_payload(identifier: str, payload: dict) -> PresetDefinition
     for entry in raw_sources:
         if not isinstance(entry, dict):
             raise UserPresetError("Preset source entries must be objects.")
-        Source.from_dict(dict(entry))
+        try:
+            Source.from_dict(deepcopy(entry))
+        except (TypeError, ValueError, KeyError, OverflowError) as error:
+            raise UserPresetError(f"Invalid preset source: {error}") from error
 
     def builder(entries: list = raw_sources) -> list[Source]:
         sources: list[Source] = []
         for entry in entries:
-            data = dict(entry)
+            data = deepcopy(entry)
             data.pop("id", None)  # fresh ids so repeated applies do not collide
             sources.append(Source.from_dict(data))
         return sources
@@ -114,10 +127,11 @@ class UserPresetService:
             "created": datetime.now(timezone.utc).isoformat(),
             "sources": [source.to_dict() for source in source_list],
         }
+        definition = _definition_from_payload(_ID_PREFIX + stem, payload)
         (directory / f"{stem}{PRESET_SUFFIX}").write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), "utf-8",
         )
-        return _definition_from_payload(_ID_PREFIX + stem, payload)
+        return definition
 
     @classmethod
     def delete(cls, identifier: str) -> bool:
@@ -144,15 +158,8 @@ class UserPresetService:
             raise UserPresetError("This is not a Music Motion Studio preset file.")
         name = (str(payload.get("name") or "").strip()
                 or Path(source_path).stem or "Imported preset")
-        raw_sources = payload.get("sources")
-        if not isinstance(raw_sources, list) or not raw_sources:
-            raise UserPresetError("Preset file contains no canvas sources.")
-        sources = [Source.from_dict(dict(entry)) for entry in raw_sources]
-        return cls.save(
-            name, sources,
-            float(payload.get("source_width") or 1280.0),
-            float(payload.get("source_height") or 720.0),
-        )
+        definition = _definition_from_payload(_ID_PREFIX + "import", payload)
+        return cls.save(name, definition.builder(), definition.source_width, definition.source_height)
 
     @classmethod
     def _path_for(cls, identifier: str) -> Path | None:
