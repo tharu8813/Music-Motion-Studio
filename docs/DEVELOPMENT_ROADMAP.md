@@ -393,7 +393,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
   - 최종 HEAD `fd409f3` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46289245502) 9/9. Copilot quota 부족.
 - [x] [#354](https://github.com/tharu8813/Music-Motion-Studio/pull/354) CI 9/9, main `7826319`: LRC timing warnings: LRC 저장 정밀도(0.01초) 중복 및 직전 기록 줄보다 빠른 시간의 행에 경고 아이콘/tooltip 및 요약 표시. 편집/검토 단계에서 안내, 저장 정렬/중복 유지 및 TTML 보호 계약 유지. 재생 tick에서 전체 검사하지 않음. 수정 후 경고 해제 회귀 추가. 실제 화면 검증 필요.
   - 최종 HEAD `8ffc0b7` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46290110430) 9/9. Copilot quota 부족.
-- [ ] Recent/recovery status: 단일 확인창과 다중 복구 목록에서 snapshot 제목/시각/편집 상태/원본 경로 및 원본 누락·접근 불가 안내 공유. 최근 프로젝트 metadata 읽기 실패를 표시하되 기존 열기/부분 복구 경로 유지. 무확인 startup/update 복구, snapshot 소유권·base revision·파일 삭제 정책 변경 없음. 회귀 추가. Windows CI 및 실제 화면 검증 필요.
+- [x] [#355](https://github.com/tharu8813/Music-Motion-Studio/pull/355) CI 9/9, main `b91f108`: Recent/recovery status: 단일 확인창과 다중 복구 목록에서 snapshot 제목/시각/편집 상태/원본 경로 및 원본 누락·접근 불가 안내 공유. 최근 프로젝트 metadata 읽기 실패를 표시하되 기존 열기/부분 복구 경로 유지. 무확인 startup/update 복구, snapshot 소유권·base revision·파일 삭제 정책 변경 없음. 회귀 추가. 실제 화면 검증 필요.
+  - 최종 HEAD `f2edbd0` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46291094873) 9/9. Copilot quota 부족.
+- [ ] Lyrics keyboard focus safety: LRC 편집기 단축키와 keyPress fallback에 동일 editor ancestry 판정 적용, 숫자/콤보/텍스트 입력 보호, slider focus 방향키 유지, preview 및 timing 단계 외 Undo fallback 차단. 기존 timeline 기록/재생 단축키 유지. 회귀 추가. Windows CI 및 실제 키보드 조작 검증 필요.
 
 - [ ] 기존 기능과 실제 화면을 먼저 확인하여 중복 구현을 피한다.
 - [ ] 속성 검색·최근 설정·기본값 복원·다중 소스 편집, 가사 타이밍 경고·중첩 표시·원본/번역 비교·구간 반복 재생의 필요성을 검토한다.
