@@ -114,14 +114,19 @@ class LocalLLMService:
                                 reason = "디스크 공간이 부족합니다. / Insufficient disk space."
                             else:
                                 reason = "서버에서 다운로드 오류를 반환했습니다. / The server reported a download error."
-                            raise TranslationError(f"{reason} ({detail})")
+                            # Retain the actionable classification, not the
+                            # server's arbitrary error body or reflected headers.
+                            raise TranslationError(reason)
                         try:
                             total = max(0, int(row.get("total") or 0))
                             done = max(0, int(row.get("completed") or 0))
                         except (TypeError, ValueError):
                             total, done = 0, 0
                         if status:
-                            status({"phase": "download", "status": str(row.get("status", ""))[:120],
+                            phase = str(row.get("status", ""))
+                            if self.key:
+                                phase = phase.replace(self.key, "[REDACTED]")
+                            status({"phase": "download", "status": phase[:120],
                                     "completed": done, "total": total})
                         if progress and total > 0:
                             progress(min(100, max(0, round(done / total * 100))), 100)
@@ -258,7 +263,10 @@ class LocalLLMService:
                 data = self._request("/api/v1/models/download/status/" + quote(data["job_id"], safe=""), cancel=cancel)
                 total, done = data.get("total_size_bytes", 0), data.get("downloaded_bytes", 0)
                 if status:
-                    status({"phase": "download", "status": str(data.get("status", ""))[:120],
+                    phase = str(data.get("status", ""))
+                    if self.key:
+                        phase = phase.replace(self.key, "[REDACTED]")
+                    status({"phase": "download", "status": phase[:120],
                             "completed": done, "total": total})
                 if progress and total:
                     progress(min(100, round(done / total * 100)), 100)

@@ -706,8 +706,9 @@ class LyricsTranslationService:
                 raise LLMGenerationLimitError(
                     "로컬 LLM의 생성 토큰 한도에 도달했습니다. / Local LLM generation token budget exhausted.")
             if finish not in {None, "stop"}:
-                raise TranslationError(f"로컬 LLM이 생성 중 종료되었습니다(done_reason={finish!s}). / "
-                                       f"Generation ended unexpectedly (done_reason={finish!s}).")
+                # Server-controlled termination reasons are not safe to show
+                # verbatim: they may contain reflected headers or secrets.
+                raise TranslationError("로컬 LLM이 생성 중 비정상 종료되었습니다. / Generation ended unexpectedly.")
             if not isinstance(raw, str):
                 raise TranslationError("Ollama 응답 본문이 문자열이 아닙니다. / Invalid Ollama response.")
             if not raw.strip():
@@ -732,8 +733,7 @@ class LyricsTranslationService:
                     "LLM generation token budget exhausted (finish_reason=length).")
             if finish != "stop":
                 raise TranslationError(
-                    f"LLM 생성이 정상 종료되지 않았습니다(finish_reason={finish!s}). / "
-                    f"Generation stopped unexpectedly (finish_reason={finish!s}).")
+                    "LLM 생성이 정상 종료되지 않았습니다. / Generation stopped unexpectedly.")
         if not isinstance(raw, str):
             raise TranslationError("LLM 응답이 문자열이 아닙니다. / LLM response content is not text.")
         return raw
@@ -808,6 +808,12 @@ class LyricsTranslationService:
                     return
                 # Volatile diagnostics only: no prompts, API keys or persistent log files.
                 response = raw if isinstance(raw, str) else ""
+                # Redact before truncation so a key crossing the display
+                # boundary cannot leave a visible prefix. This protects the
+                # configured literal key, not arbitrary unknown secrets.
+                if c.key:
+                    response = response.replace(c.key, "[REDACTED]")
+                    reason = reason.replace(c.key, "[REDACTED]")
                 limit = 128 * 1024
                 activity({"stage": "diagnostic", "provider": c.provider, "model": c.model,
                     "rows": [index for index, _text in rows], "raw": response[:limit],

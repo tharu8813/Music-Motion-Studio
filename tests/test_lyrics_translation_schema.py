@@ -119,6 +119,39 @@ class StructuredLyricOutputTests(unittest.TestCase):
         self.assertEqual([(e["row"], e["text"]) for e in events if e["stage"] == "complete"], [(1, "잘 가")])
         self.assertEqual(next(e for e in events if e["stage"] == "failure")["rows"], [0])
 
+    def test_raw_diagnostic_redacts_configured_key_before_display_truncation(self):
+        key = "private-fixture-token-123456"
+        config = TranslationConfig("ollama", source="en", target="ko", model="test-model",
+                                   endpoint="http://localhost:11434/v1", key=key)
+        events = []
+        def transport(url, body=None, headers=None, **kwargs):
+            payload = json.loads(body["messages"][1]["content"])
+            if payload.get("stage") == "song_analysis":
+                return self.native(json.dumps({"plan": PLAN}))
+            return self.native(key + " " + "x" * (128 * 1024 - 20) + key)
+        with self.assertRaises(TranslationError):
+            LyricsTranslationService(transport).translate(
+                [{"text": "Hello"}], config, activity=events.append)
+        diagnostics = [event for event in events if event["stage"] == "diagnostic"]
+        self.assertTrue(diagnostics)
+        self.assertTrue(all(key not in event["raw"] for event in diagnostics))
+        self.assertTrue(all("[REDACTED]" in event["raw"] for event in diagnostics))
+
+    def test_unknown_provider_finish_reason_is_not_echoed_into_error(self):
+        secret = "private-fixture-token-123456"
+        for provider in ("ollama", "lmstudio"):
+            with self.subTest(provider=provider):
+                config = TranslationConfig(provider, source="en", target="ko", model="test-model",
+                    endpoint="http://localhost:11434/v1", key=secret)
+                def transport(*args, **kwargs):
+                    if provider == "ollama":
+                        return {"done": True, "done_reason": secret, "message": {"content": ""}}
+                    return {"choices": [{"finish_reason": secret, "message": {"content": ""}}]}
+                with self.assertRaises(TranslationError) as error:
+                    LyricsTranslationService(transport)._llm_completion(config, None, "Translate", "{}")
+                self.assertNotIn(secret, str(error.exception))
+                self.assertIn("unexpectedly", str(error.exception))
+
     def test_format_error_never_retries_indefinitely(self):
         calls = []
         def transport(url, body=None, headers=None, **kwargs):
