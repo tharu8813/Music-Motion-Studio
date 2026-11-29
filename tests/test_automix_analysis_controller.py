@@ -228,6 +228,43 @@ class AutoMixAnalysisControllerTests(unittest.TestCase):
         controller._forget(worker)
         self.assertIsNone(controller._worker)
 
+    def test_cancelled_worker_completion_does_not_emit_another_stop(self) -> None:
+        controller = AutoMixAnalysisController()
+        running: list[bool] = []
+        controller.running_changed.connect(running.append)
+        with patch.object(_AutoMixAnalysisWorker, "start"):
+            controller.start([_track("old.mp3")], None)
+            old_worker = controller._worker
+            controller.cancel()
+            self.assertEqual(running, [True, False])
+            controller._forget(old_worker)
+        self.assertIsNone(controller._worker)
+        self.assertEqual(running, [True, False])
+
+    def test_pending_replacement_has_no_stale_stop_notification(self) -> None:
+        controller = AutoMixAnalysisController()
+        running: list[bool] = []
+        controller.running_changed.connect(running.append)
+        replacement = _track("new.mp3")
+        with patch.object(_AutoMixAnalysisWorker, "start"):
+            controller.start([_track("old.mp3")], None)
+            old_worker = controller._worker
+            controller.start([replacement], None, provider_id="auto", enable_structure_analysis=True)
+            self.assertEqual(running, [True, False])
+            self.assertIs(controller._worker, old_worker)
+            controller._forget(old_worker)
+            new_worker = controller._worker
+            self.assertIsNotNone(new_worker)
+            self.assertIsNot(new_worker, old_worker)
+            self.assertEqual(new_worker._tracks, [replacement])
+            self.assertEqual(new_worker._provider_id, "auto")
+            self.assertTrue(new_worker._enable_structure_analysis)
+            self.assertIsNone(controller._pending)
+            self.assertEqual(running, [True, False, True])
+            controller._forget(new_worker)
+        self.assertIsNone(controller._worker)
+        self.assertEqual(running, [True, False, True, False])
+
     def test_cancel_survives_an_already_deleted_qt_object(self) -> None:
         """isRunning() on a destroyed QThread raises RuntimeError in PySide6;
         cancel() must treat that the same as "nothing to cancel", not crash."""
