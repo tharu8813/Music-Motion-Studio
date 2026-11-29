@@ -305,7 +305,9 @@ class PerformanceMonitor(QFrame):
         unavailable = self.tr('— GPU 미사용', '— GPU inactive')
         values = {}
         values['backend'] = p.preview_mode_label.text()
-        values['fps'] = f'{p._actual_preview_fps:.1f} / {p.presentation_fps}'
+        sample = p.preview_fps_sample
+        fps_text = '--' if sample is None else f'{sample:.1f}'
+        values['fps'] = f'{fps_text} / {p.presentation_fps}'
         values['scale'] = p.performance_scale_label.text()
         values['frame_budget'] = f'{1000/max(1,p.presentation_fps):.2f} ms'
         quality = p._adaptive_quality
@@ -313,7 +315,12 @@ class PerformanceMonitor(QFrame):
         values['render_path'] = p._preview_render_path
         values['canvas_render_ms'] = f'{p._canvas_render_last_ms:.1f} ms'
         values['layers'] = str(len(p.source_store.sources())) if p.source_store is not None else '—'
-        values['playback'] = self.tr('재생 중', 'Playing') if p._playing else self.tr('일시정지', 'Paused')
+        if getattr(p, '_gapless_preview_pending', False):
+            values['playback'] = self.tr('오디오 준비 중', 'Preparing audio')
+        elif p._scrubbing:
+            values['playback'] = self.tr('탐색 중', 'Seeking')
+        else:
+            values['playback'] = self.tr('재생 중', 'Playing') if p._playing else self.tr('일시정지', 'Paused')
         index = p._highlighted_track_index
         values['track'] = f'{index+1}/{len(p.tracks)} · {p.tracks[index].title}' if 0 <= index < len(p.tracks) else '—'
         values['position'] = f'{p._playhead_seconds:.2f} s'
@@ -380,7 +387,7 @@ class PerformanceMonitor(QFrame):
         values['refresh'] = f'{p._refresh_queued} / {p._gpu_refresh_deferred}'
         for key, value in values.items():
             self.fields[key][2].setText(value)
-        for key, value in (('fps_graph', p._actual_preview_fps if p._playing else None),
+        for key, value in (('fps_graph', sample),
             ('latency_graph', health.last_latency_ms if p.gpu_preview_enabled and p._playing else None),
             ('memory_graph', gpu.allocated_bytes/1048576 if gpu is not None else None)):
             graph = self.fields[key][2]
