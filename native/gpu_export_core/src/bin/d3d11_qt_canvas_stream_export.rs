@@ -440,13 +440,10 @@ mod windows_export {
     ) -> Result<(), String> {
         let &(slot, expected_pts) = pending.front().ok_or("No queued native video frame")?;
         let waiting = Instant::now();
-        pool.wait_for_gpu_copy(slot, Duration::from_secs(15))?;
+        let ready = pool.wait_acquire_gpu_complete_ready(
+            slot, expected_pts, Duration::from_secs(15),
+        )?;
         timings.gpu_wait += waiting.elapsed().as_secs_f64();
-        let ready = pool.acquire_gpu_complete_ready()?
-            .ok_or("Native D3D11 frame was not ready for NVENC")?;
-        if ready.slot_index != slot || ready.pts != expected_pts {
-            return Err("Native D3D11 completion order or slot mismatch".into());
-        }
         let encoding = Instant::now();
         let actual_pts = encoder.encode_gpu_complete_frame_into(&ready, packet)?;
         timings.nvenc += encoding.elapsed().as_secs_f64();
