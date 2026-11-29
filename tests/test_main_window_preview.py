@@ -1543,7 +1543,7 @@ class MainWindowPreviewTests(MainWindowTestCase):
         self.window.project_settings = replace(self.window.project_settings, transition_mode="automix")
         controller = self.window.automix_analysis_controller
         with (
-            patch.object(self.window.preview_controller, "_prepare_blended_preview_audio",
+            patch.object(self.window.preview_controller.mix, "prepare",
                          return_value=(None, None, None)),
             patch.object(controller, "cancel") as cancel,
         ):
@@ -1611,7 +1611,7 @@ class MainWindowPreviewTests(MainWindowTestCase):
             fake_ffmpeg.touch()
             self.window.settings_service.save(replace(self.window.settings_service.current, ffmpeg_path=str(fake_ffmpeg)))
             with (
-                patch.object(self.window.preview_controller, "_prepare_blended_preview_audio", fake_prepare),
+                patch.object(self.window.preview_controller.mix, "prepare", fake_prepare),
                 patch.object(PreviewAudioController, "start") as fallback_start,
             ):
                 self.window.preview_controller.show_export_preview(tracks)
@@ -2327,7 +2327,7 @@ class MainWindowPreviewTests(MainWindowTestCase):
         self.window.playlist_service.replace(tracks)
         self.window.project_settings = replace(self.window.project_settings, transition_mode="none")
         with patch.object(
-            self.window.preview_controller, "_prepare_blended_preview_audio",
+            self.window.preview_controller.mix, "prepare",
         ) as prepare:
             self.window.preview_controller.show_export_preview(tracks)
         prepare.assert_not_called()
@@ -2435,6 +2435,35 @@ class MainWindowPreviewTests(MainWindowTestCase):
                 self.assertNotIn("preview_mix", activity.active_keys)
             finally:
                 self.window._finish_inline_preview()
+
+    def test_closed_mix_callbacks_cannot_revive_or_finish_a_new_preview_activity(self) -> None:
+        coordinator = self.window.preview_controller.mix
+        activity = self.window.activity_progress
+        old = MagicMock(last_progress=None, progress_steps=None, fallback_message=None)
+        new = MagicMock(last_progress=None, progress_steps=None, fallback_message=None)
+        try:
+            coordinator.track_progress(SimpleNamespace(_blended_audio_controller=old))
+            old_progress = old.progress.connect.call_args.args[0]
+            old_ready = old.audio_ready.connect.call_args.args[0]
+            old_failed = old.audio_failed.connect.call_args.args[0]
+            old_progress("Mix", 0.4, "old mix")
+            self.assertEqual(activity.progress_bar.value(), 400)
+            coordinator.finish_activity()
+            old_progress("Mix", 0.8, "stale")
+            self.assertNotIn("preview_mix", activity.active_keys)
+            coordinator.track_progress(SimpleNamespace(_blended_audio_controller=new))
+            new_progress = new.progress.connect.call_args.args[0]
+            new_progress("Mix", 0.3, "new mix")
+            old_progress("Mix", 0.8, "stale")
+            old_ready()
+            old_failed()
+            self.assertIn("preview_mix", activity.active_keys)
+            self.assertEqual(activity.progress_bar.value(), 300)
+            self.assertIn("new mix", activity.details_text())
+            new.audio_ready.connect.call_args.args[0]()
+            self.assertNotIn("preview_mix", activity.active_keys)
+        finally:
+            coordinator.finish_activity()
 
     def test_partial_mixes_and_progress_reach_the_open_preview_and_status_bar(self) -> None:
         """Preview is already open when the first AutoMix partial lands: it swaps

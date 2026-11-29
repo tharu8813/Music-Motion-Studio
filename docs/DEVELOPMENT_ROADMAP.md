@@ -340,7 +340,9 @@ warm index cache 기준 CPU packing만 측정. 홀수 Y 중앙값 약 0.4% 증�
 - [x] [#339](https://github.com/tharu8813/Music-Motion-Studio/pull/339) CI 9/9, main `cf0209e`: Background AutoMix UI coordinator: MainWindow의 500ms playlist debounce, 600ms delayed activity, analysis start policy, 진행률 표시 및 preview pause/resume/shutdown을 window-owned QObject controller로 이동. 기존 analysis worker/cache, manual track analysis, FFmpeg fallback/provider/structure 정책 유지. 기존 preview/status 회귀 참조 변경 및 timer ownership/preview/shutdown 회귀 1개 추가. 실제 playback 검증 필요.
   - 최종 HEAD `f14131e` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46273660076) 9/9. Copilot quota 부족.
 - [x] [#340](https://github.com/tharu8813/Music-Motion-Studio/pull/340) CI 9/9, main `9873813`: 취소된 AutoMix worker의 중복 종료 신호 차단 및 교체 요청의 진행 상태 보호. 회귀 2개 추가. [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46274212479) 9/9. Copilot quota 부족. 실제 playback 검증 필요.
-- [ ] Manual track analysis coordinator: 곡 분석 요청·독립 worker 소유권·진행률/오류/완료 표시·TrackDetailsDialog 연결 및 shutdown을 window-owned QObject로 이동. 기존 캐시 공유·FFmpeg fallback·수동 분석 정책 유지. 기존 상세창 회귀 갱신 및 교체/진행/오류 회귀 1개 추가. Windows CI 및 실제 playback 검증 필요.
+- [x] [#341](https://github.com/tharu8813/Music-Motion-Studio/pull/341) CI 9/9, main `49c57d3`: Manual track analysis coordinator: 곡 분석 요청·독립 worker 소유권·진행률/오류/완료 표시·TrackDetailsDialog 연결 및 shutdown을 window-owned QObject로 이동. 기존 캐시 공유·FFmpeg fallback·수동 분석 정책 유지. 기존 상세창 회귀 갱신 및 교체/진행/오류 회귀 1개 추가. 실제 playback 검증 필요.
+  - 최종 HEAD `80431b1` [Windows CI](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/46275099596) 9/9. Copilot quota 부족.
+- [ ] Preview mix coordinator: PreviewController의 non-blocking audio preparation·worker/temp directory handoff·status activity를 별도 coordinator로 이동. 기존 progressive/final mix, gapless, playhead hot-swap 및 fallback 정책 유지. 종료/재진입 시 이전 mix의 늦은 콜백을 무효화하고 회귀 1개 추가. Windows CI 및 실제 playback 검증 필요.
 - [ ] 기존 controller/service 경계를 활용해 미리보기 오디오 준비·작업자 관리·프로젝트/UI adapter·내보내기 세션을 작은 단위로 분리한다.
 - [ ] 시간축·가사 상태·animation 계산 등 순수 도메인 책임을 UI와 분리한다. 저장 스키마·공개 계약·동작을 유지한다.
 - [ ] Qt 객체/스레드 소유권, signal 연결·해제, 작업 취소 및 오류 처리의 중복을 줄인다.

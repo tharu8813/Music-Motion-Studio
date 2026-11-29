@@ -17,14 +17,13 @@ audit -- out of scope for this mechanical MainWindow decomposition.
 from __future__ import annotations
 
 from collections.abc import Callable
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMessageBox, QWidget
 
+from app.controllers.preview_mix_coordinator import PreviewMixCoordinator
 from app.dialogs.export_preview_dialog import ExportPreviewDialog, TIMELINE_SCALE
 from app.dialogs.preview_loading_dialog import PreviewLoadingDialog
 from app.models.audio_effects import has_audio_effects
@@ -34,7 +33,6 @@ if TYPE_CHECKING:
     from app.ui.main_window import MainWindow
 
 PREVIEW_TAB_INDEX = 2
-PREVIEW_MIX_ACTIVITY = "preview_mix"
 INITIAL_LOAD_LIMIT_MS = 4000
 """The loading popup never waits longer than this for AutoMix's saved analyses."""
 
@@ -45,6 +43,7 @@ class PreviewController:
     def __init__(self, window: "MainWindow") -> None:
         self.window = window
         self._action_prompt_open = False
+        self.mix = PreviewMixCoordinator(window)
 
     def connect_guarded_action(self, action: QAction, callback: Callable[[], object]) -> None:
         """Use the same preview-exit gate for menu clicks and action shortcuts."""
@@ -220,7 +219,7 @@ class PreviewController:
         blended_audio_temp_dir = None
         if needs_mix:
             preloaded_blended_audio, blended_audio_controller, blended_audio_temp_dir = (
-                self._prepare_blended_preview_audio(
+                self.mix.prepare(
                     tracks, executable, transition_mode, crossfade_seconds, automix_settings,
                     audio_effects=audio_effects,
                 )
@@ -274,7 +273,7 @@ class PreviewController:
             if window.translator.is_korean else
             "Playing the full preview on the Canvas · Editing is locked."
         )
-        self._track_background_mix_progress(preview)
+        self.mix.track_progress(preview)
         preview.show()
         preview.setFocus(Qt.FocusReason.OtherFocusReason)
         preview.finished.connect(loading.finish)
@@ -306,144 +305,6 @@ class PreviewController:
             if self._loading is not None:
                 self._loading.finish()
             raise
-
-    def _prepare_blended_preview_audio(
-        self, tracks: list, executable, transition_mode: str, crossfade_seconds: float,
-        automix_settings=None, *, audio_effects=None,
-    ) -> tuple[tuple[Path, object] | None, object | None, TemporaryDirectory | None]:
-        """Start rendering blended preview audio and hand it to Preview without waiting.
-
-        Preview opens at once on per-track audio; the render's progress shows in
-        the status-bar activity (_track_background_mix_progress) and Preview
-        hot-swaps to the mix -- AutoMix: to each partial mix -- as it lands.
-        Returns ``(preloaded, controller, temp_dir)``:
-
-        - ``preloaded`` is ``(path, plan)`` when the render finished during
-          ``start()`` itself, so Preview opens already on the final plan.
-        - ``controller`` is otherwise the still-running controller, for
-          ExportPreviewDialog to adopt (same worker, no duplicate render).
-        - ``temp_dir`` backs whichever of the above is not None, and must
-          stay alive (owned by ExportPreviewDialog from here on) for as long
-          as the rendered file might still be read.
-
-        When the render fails during ``start()``, returns ``(None, None,
-        None)``: ExportPreviewDialog falls back to its normal best-effort
-        background render, exactly as when a render fails mid-preview.
-        """
-        from app.controllers.preview_audio_controller import PreviewAudioController
-        from app.renderer.ffmpeg_renderer import FFmpegRenderer
-
-        window = self.window
-        temp_dir = TemporaryDirectory(prefix="playlist-preview-audio-", ignore_cleanup_errors=True)
-        if transition_mode == "automix":
-            # Analysis lands per track; once Preview is open it plays AutoMix
-            # as far as it is analyzed, then the unchanged export mix.
-            from app.controllers.progressive_automix_controller import ProgressiveAutoMixController
-
-            controller = ProgressiveAutoMixController(
-                FFmpegRenderer(executable), window,
-                korean=window.translator.is_korean,
-            )
-        else:
-            controller = PreviewAudioController(FFmpegRenderer(executable), window)
-        result: dict[str, object] = {}
-
-        def on_ready(path_str: str, plan: object) -> None:
-            result["preloaded"] = (Path(path_str), plan)
-
-        def on_failed(_message: str) -> None:
-            result["failed"] = True
-
-        controller.audio_ready.connect(on_ready)
-        controller.audio_failed.connect(on_failed)
-        controller.start(tracks, Path(temp_dir.name), transition_mode, crossfade_seconds,
-                         automix_settings=automix_settings, audio_effects=audio_effects)
-        if getattr(controller, "progressive_ready", None) is not None:
-            # Attach as a paused listener at 0 so partial mixes render right away.
-            controller.report_playhead(0.0, False)
-        controller.audio_ready.disconnect(on_ready)
-        controller.audio_failed.disconnect(on_failed)
-
-        if "preloaded" in result:
-            # The render already finished and forgot its own worker; nothing
-            # further to adopt, so release the empty controller shell.
-            controller.deleteLater()
-            return result["preloaded"], None, temp_dir
-        if "failed" in result:
-            # Nothing to hand off: ExportPreviewDialog tries its own normal
-            # background render from scratch.
-            controller.shutdown()
-            temp_dir.cleanup()
-            return None, None, None
-        # Hand the running controller to Preview: analysis and rendering continue.
-        return None, controller, temp_dir
-
-    def _track_background_mix_progress(self, preview) -> None:
-        """Mirror a still-running blended-audio render in the status bar progress.
-
-        Preview plays the per-track audio meanwhile and hot-swaps to the mix
-        when it lands (ExportPreviewDialog._on_blended_audio_ready); this only
-        makes that background work visible until it finishes or Preview closes.
-        """
-        controller = getattr(preview, "_blended_audio_controller", None)
-        if controller is None:
-            return
-        window = self.window
-        korean = window.translator.is_korean
-        gapless_pending = getattr(preview, "_gapless_preview_pending", False)
-        window.activity_progress.begin(
-            PREVIEW_MIX_ACTIVITY,
-            "미리보기 믹스 준비" if korean else "Preparing preview mix",
-            0.0,
-            detail=(
-                ("무간격 오디오 준비가 끝나면 재생할 수 있습니다." if korean else
-                 "Playback will be available when gapless audio is ready.") if gapless_pending else
-                ("준비되는 동안 개별 곡 오디오로 재생하고, 완료되면 믹스로 전환합니다." if korean else
-                 "Playing per-track audio meanwhile; switches to the mix when ready.")
-            ),
-        )
-
-        settled = False  # ready or failed: a late (coalesced) update must not revive the task
-
-        def on_progress(_stage: str, fraction: float, message: str) -> None:
-            if settled:
-                return
-            # The live state ("Analyzing 3 / 12 ...", "AutoMix ready through track 4")
-            # is the detail line of the status-bar popup; the title stays the task's name.
-            # AutoMix also lists its stages (analysis, preview mix, final mix) with their own progress.
-            window.activity_progress.update(
-                PREVIEW_MIX_ACTIVITY, fraction, detail=message or None,
-                steps=getattr(controller, "progress_steps", None) or None,
-            )
-
-        def on_ready(*_args: object) -> None:
-            nonlocal settled
-            settled = True
-            window.activity_progress.finish(PREVIEW_MIX_ACTIVITY)
-            window.statusBar().showMessage(
-                getattr(controller, "fallback_message", None) or (
-                    ("무간격 오디오 준비 완료" if korean else "Gapless audio ready") if gapless_pending else
-                    ("미리보기 믹스가 준비되어 재생 중인 위치에서 전환했습니다." if korean else
-                     "Preview mix ready; switched over at the current position.")),
-                4000,
-            )
-
-        def on_failed(*_args: object) -> None:
-            nonlocal settled
-            settled = True
-            window.activity_progress.finish(PREVIEW_MIX_ACTIVITY)
-            window.statusBar().showMessage(
-                "미리보기 믹스를 준비하지 못해 개별 곡 오디오로 계속 재생합니다." if korean else
-                "Could not prepare the preview mix; continuing with per-track audio.",
-                6000,
-            )
-
-        controller.progress.connect(on_progress)
-        controller.audio_ready.connect(on_ready)
-        controller.audio_failed.connect(on_failed)
-        last = getattr(controller, "last_progress", None)
-        if last is not None:
-            on_progress(*last)  # continue from where the preparation popup was
 
     def lock_editor_for_inline_preview(self) -> None:
         """Lock project mutation while keeping bottom mode tabs interactive."""
@@ -527,6 +388,7 @@ class PreviewController:
         window._inline_preview = None
         window._inline_preview_controls = None
         window._inline_preview_track_panel = None
+        self.mix.finish_activity()
         preview._stop_preview()
         window.canvas_stack.setCurrentWidget(window.canvas)
         window.canvas_workspace_header.show()
@@ -541,7 +403,6 @@ class PreviewController:
         self.unlock_editor_after_inline_preview()
         if window.bottom_tabs.currentIndex() == PREVIEW_TAB_INDEX:
             self.select_edit_bottom_tab()
-        window.activity_progress.finish(PREVIEW_MIX_ACTIVITY)  # render cancelled with Preview
         window.statusBar().showMessage(
             "미리보기를 종료하고 캔버스 편집으로 돌아왔습니다."
             if window.translator.is_korean else
