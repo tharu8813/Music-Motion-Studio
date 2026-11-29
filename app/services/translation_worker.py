@@ -17,7 +17,9 @@ class TranslationWorker(QThread):
         try:
             self.value = self.work(self.cancel, self.progress.emit)
         except TranslationCancelled:
-            pass
+            # Cancellation may originate in the provider, not just the UI.
+            # Give every consumer the same terminal cancellation state.
+            self.cancel.set()
         except TranslationError as error:
             self.error = str(error)
         except Exception:
