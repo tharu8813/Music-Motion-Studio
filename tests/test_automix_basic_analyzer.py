@@ -81,6 +81,34 @@ class NormalizeTempoOctaveTests(unittest.TestCase):
 
 
 class BasicAnalysisProviderTests(unittest.TestCase):
+    def test_native_pcm_reuse_is_scoped_and_cleared_on_failure(self):
+        provider = BasicAnalysisProvider(None)
+        cancel = threading.Event()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "source.m4a"
+            path.touch()
+            with patch("app.automix.analysis.basic.read_pcm",
+                       return_value=np.zeros((8, 1), dtype=np.float32)) as decode:
+                provider._decode_mono_pcm(path, cancel)
+                self.assertNotIn("full_pcm_cache", decode.call_args.kwargs)
+                with self.assertRaisesRegex(RuntimeError, "analysis failed"):
+                    with provider.scoped_pcm_reuse():
+                        provider._decode_mono_pcm(path, cancel)
+                        cache = decode.call_args.kwargs["full_pcm_cache"]
+                        # Nested independent analysis restores the outer context.
+                        with provider.scoped_pcm_reuse():
+                            provider._decode_mono_pcm(path, cancel)
+                            self.assertIsNot(decode.call_args.kwargs["full_pcm_cache"], cache)
+                        provider._decode_mono_pcm(path, cancel, start=1.0, duration=0.1)
+                        self.assertIs(decode.call_args.kwargs["full_pcm_cache"], cache)
+                        # Keep the actual cache object available for cleanup verification.
+                        cache._remember(("test",), 1, 1, 1, bytes(4), lambda: None)
+                        self.assertIsNotNone(cache._entry)
+                        raise RuntimeError("analysis failed")
+                self.assertIsNone(cache._entry)
+                provider._decode_mono_pcm(path, cancel)
+                self.assertNotIn("full_pcm_cache", decode.call_args.kwargs)
+
     """Exercises the rhythm-analysis logic directly, bypassing real FFmpeg decode."""
 
     def _analyze_signal(self, provider: BasicAnalysisProvider, signal: np.ndarray, duration: float):
