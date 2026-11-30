@@ -1411,6 +1411,100 @@ class WindowsAudioDecodeTests(TestCase):
                             "mode": mode, "windows": windows,
                         }, sort_keys=True), flush=True)
 
+    def test_identical_aac_packets_across_native_container_paths(self):
+        """Isolate container/reader effects without changing AAC payloads."""
+        from scipy.signal import chirp
+        from app.services.m4a_priming import no_edit_copy
+        from music_motion_native import decode_windows_audio
+
+        ffmpeg = fixture_ffmpeg()
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rate in (24000, 32000, 44100):
+                count = rate * 2
+                t = np.arange(count) / rate
+                signal = np.column_stack((0.15 * chirp(t, 100, 2, 2200),
+                                          0.2 * chirp(t, 2000, 2, 250)))
+                wav = root / f"{rate}.wav"
+                soundfile.write(wav, signal, rate, subtype="PCM_16")
+                for mode, options in (("default", []), ("no-pns", ["-aac_pns", "0"])):
+                    with self.subTest(rate=rate, mode=mode):
+                        source = root / f"{rate}-{mode}.m4a"
+                        adts = source.with_suffix(".aac")
+                        subprocess.run([
+                            ffmpeg, "-v", "error", "-i", str(wav), "-c:a", "aac",
+                            "-profile:a", "aac_low", "-b:a", "128k", *options, str(source),
+                        ], check=True, capture_output=True, timeout=30)
+                        before = source.read_bytes()
+                        subprocess.run([
+                            ffmpeg, "-v", "error", "-ignore_editlist", "1", "-i", str(source),
+                            "-map", "0:a:0", "-c:a", "copy", "-f", "adts", str(adts),
+                        ], check=True, capture_output=True, timeout=30)
+
+                        def packet_digest(path, is_adts=False):
+                            input_opts = [] if is_adts else ["-ignore_editlist", "1"]
+                            filter_opts = ["-bsf:a", "aac_adtstoasc"] if is_adts else []
+                            digest = subprocess.check_output([
+                                ffmpeg, "-v", "error", *input_opts, "-i", str(path),
+                                "-map", "0:a:0", "-c:a", "copy", *filter_opts,
+                                "-f", "hash", "-hash", "sha256", "-",
+                            ], timeout=30).strip()
+                            self.assertRegex(digest, rb"^SHA256=[0-9a-f]{64}$")
+                            return digest
+
+                        def reference(path, is_adts=False):
+                            input_opts = [] if is_adts else ["-ignore_editlist", "1"]
+                            return np.frombuffer(subprocess.check_output([
+                                ffmpeg, "-v", "error", *input_opts, "-i", str(path),
+                                "-f", "f32le", "-",
+                            ], timeout=30), dtype="<f4").reshape(-1, 2)
+
+                        # ADTS framing is removed before hashing. No hashes or
+                        # encoded payloads are emitted to CI diagnostics.
+                        digest = packet_digest(source)
+                        self.assertEqual(packet_digest(adts, True), digest)
+                        adts_reference = reference(adts, True)
+                        with no_edit_copy(source, cancel) as (candidate, offset, length):
+                            self.assertEqual(round(offset * rate), 1024)
+                            self.assertEqual(round(length * rate), count)
+                            self.assertEqual(packet_digest(candidate), digest)
+                            m4a_reference = reference(candidate)
+                            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                                outputs = []
+                                for path in (candidate, adts):
+                                    nr, nc, _, raw = decode_windows_audio(
+                                        path.resolve(), 0.0, (count+1024)/rate,
+                                        cancel.is_set, from_origin=True)
+                                    self.assertEqual((nr, nc), (rate, 2))
+                                    outputs.append(np.frombuffer(raw, dtype="<f4").reshape(-1, 2))
+                        self.assertFalse(candidate.exists())
+                        self.assertEqual(source.read_bytes(), before)
+                        arrays = (*outputs, m4a_reference, adts_reference)
+                        self.assertTrue(all(len(x) >= count+1024 and np.isfinite(x).all()
+                                            for x in arrays))
+                        # Remove the known edit offset from all four decodes,
+                        # not a correlation-derived or decoder-specific shift.
+                        windows = []
+                        for first, stop in ((0, 100), (0, 1024), (1024, 3072),
+                                            (count-100, count)):
+                            a, b, c, d = (x[1024+first:1024+stop].astype(np.float64)
+                                          for x in arrays)
+                            def mae(left, right):
+                                return np.abs(left-right).mean(axis=0).tolist()
+                            windows.append({
+                                "first_frame": first, "stop_frame": stop,
+                                "native_container_mae": mae(a, b),
+                                "reference_container_mae": mae(c, d),
+                                "m4a_reference_mae": mae(a, c),
+                                "adts_reference_mae": mae(b, d),
+                            })
+                        print("AAC_PACKET_CONTAINER_DIAGNOSTIC " + json.dumps({
+                            "sample_rate": rate, "mode": mode,
+                            "presentation_frames": count, "packet_payload_equal": True,
+                            "windows": windows,
+                        }, sort_keys=True, allow_nan=False), flush=True)
+
     def test_stereo_tail_padding_and_encoder_pns_isolation(self):
         """Measure terminal decoder disagreement against the same original suffix."""
         from scipy.signal import chirp
