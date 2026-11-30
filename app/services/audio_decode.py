@@ -32,6 +32,10 @@ _AAC_RECOVERY_FORMATS = frozenset({
 })
 
 
+# Explicit local qualification only; never part of the default decoder policy.
+_AAC_EXPERIMENTAL_STEREO_FORMATS = frozenset({(24_000, 2), (32_000, 2)})
+
+
 class AudioDecodeError(RuntimeError):
     """The in-process decoder could not read the requested audio."""
 
@@ -232,7 +236,7 @@ def _recovery_tail_matches(actual, expected):
 
 
 def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decoder, cancel,
-                         snapshot, *, recovery_report=None):
+                         snapshot, *, recovery_report=None, experimental_stereo=False):
     """Replace only the affected presentation frames; preserve the original tail."""
     cache_hit = False
 
@@ -243,7 +247,9 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
 
     block = _AAC_STARTUP_FRAMES
     # Limit production recovery to the measured sample rates and channels.
-    if (rate, channels) not in _AAC_RECOVERY_FORMATS:
+    if ((rate, channels) not in _AAC_RECOVERY_FORMATS
+            and not (experimental_stereo is True
+                     and (rate, channels) in _AAC_EXPERIMENTAL_STEREO_FORMATS)):
         return finish("unsupported-format")
     if (length is None or round(length * rate) < _AAC_PROBE_FRAMES
             or abs(offset * rate - block) > 1e-6):
@@ -354,7 +360,7 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
 
 
 def _decode_windows(path: Path, start: float, duration: float | None, cancel: Event | None = None,
-                    *, recovery_report=None, full_pcm_cache=None):
+                    *, recovery_report=None, full_pcm_cache=None, experimental_stereo=False):
     if recovery_report is not None:
         recovery_report.update(status="not-attempted", replaced_frames=0, cache_hit=False)
     try:
@@ -402,9 +408,10 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
         if length is not None:
             frames = round(length * rate)
             if is_m4a:
+                kwargs = {"experimental_stereo": True} if experimental_stereo is True else {}
                 pcm = _restore_m4a_startup(path, start, length, _media_offset,
                                            rate, channels, pcm, decode_windows_audio, cancel, snapshot,
-                                           recovery_report=recovery_report)
+                                           recovery_report=recovery_report, **kwargs)
         elif is_m4a and frames is not None:
             pcm = pcm[:max(0, frames - round(start * rate)) * channels * 4]
         if cache_key is not None and full_request:
