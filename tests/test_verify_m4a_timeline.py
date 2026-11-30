@@ -160,6 +160,72 @@ class M4ATimelineVerifierTests(unittest.TestCase):
                 self.assertEqual(json.loads(output.getvalue()),
                                  {"schema": 1, "status": "error", "error_type": "RuntimeError"})
 
+    def test_localized_channel_metrics_detect_errors_hidden_by_aggregate_mae(self):
+        rate, channels, count = 48000, 2, 65536 + 1024 + 100
+        reference = np.zeros((count, channels), dtype="<f4")
+        for phase in ("unsampled-block", "partial-final-block", "window-only"):
+            with self.subTest(phase=phase), TemporaryDirectory() as folder:
+                source = Path(folder) / "private-song.m4a"
+                source.write_bytes(b"source")
+                native = reference.copy()
+                if phase == "unsampled-block":
+                    native[4096:5120, 1] = 0.003
+                elif phase == "partial-final-block":
+                    native[-100:, 1] = 0.003
+
+                def decode(_path, start, duration, _cancel, *, recovery_report=None):
+                    if duration == 0:
+                        return rate, channels, count, b""
+                    first = round(start * rate)
+                    stop = min(count, round((start + duration) * rate))
+                    part = native[first:stop].copy()
+                    if phase == "window-only" and first == 0 and stop == 100:
+                        part[:, 1] = 0.003
+                    return rate, channels, count, part.tobytes()
+
+                def make_reference(command, **kwargs):
+                    Path(command[-1]).write_bytes(reference.tobytes())
+
+                with (
+                    patch.object(verifier.sys, "platform", "win32"),
+                    patch.object(verifier, "m4a_audio_edit", return_value=(1024 / rate, count / rate)),
+                    patch.object(verifier, "_decode_windows", side_effect=decode),
+                    patch.object(verifier.subprocess, "run", side_effect=make_reference),
+                ):
+                    report = verifier.verify(source, "ffmpeg")
+
+                # The existing aggregate pass gate deliberately stays stable.
+                self.assertTrue(report["passed"])
+                self.assertFalse(report["localized_reference_passed"])
+                self.assertEqual(report["full_reference_channel_mae"][0], 0.0)
+                self.assertEqual(report["full_reference_max_block_mae"][0], 0.0)
+                if phase == "window-only":
+                    self.assertEqual(report["full_reference_max_block_mae"][1], 0.0)
+                    self.assertFalse(report["localized_timeline_passed"])
+                    self.assertEqual(report["localized_timeline_failed_windows"], [0])
+                    self.assertEqual(report["localized_reference_failed_windows"], [0])
+                    row = report["windows"][0]
+                    self.assertAlmostEqual(row["full_channel_mae"][1], 0.003)
+                    self.assertAlmostEqual(row["reference_max_block_mae"][1], 0.003)
+                else:
+                    self.assertTrue(report["localized_timeline_passed"])
+                    self.assertAlmostEqual(report["full_reference_max_block_mae"][1], 0.003)
+                    affected = 1024 if phase == "unsampled-block" else 100
+                    self.assertAlmostEqual(report["full_reference_channel_mae"][1],
+                                           0.003 * affected / count, places=10)
+                    self.assertEqual(report["localized_reference_failed_windows"],
+                                     [] if phase == "unsampled-block" else [6])
+                json.dumps(report, allow_nan=False)
+
+    def test_channel_metrics_mono_and_partial_block(self):
+        reference = np.zeros((1025, 1), dtype="<f4")
+        actual = reference.copy()
+        actual[-1, 0] = 0.25
+        aggregate, channel, block = verifier._channel_metrics(actual, reference)
+        self.assertAlmostEqual(aggregate, 0.25 / 1025)
+        np.testing.assert_allclose(channel, [0.25 / 1025])
+        np.testing.assert_array_equal(block, [0.25])
+
     def test_classification_preserves_strict_pass_gate(self):
         windows = [
             {"first_frame": first, "stop_frame": stop,
