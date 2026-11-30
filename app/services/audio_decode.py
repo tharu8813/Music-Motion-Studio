@@ -137,7 +137,7 @@ def _recovery_tail_matches(actual, expected):
 
 
 def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decoder, cancel,
-                         snapshot=None, *, recovery_report=None):
+                         snapshot, *, recovery_report=None):
     """Replace only the affected presentation frames; preserve the original tail."""
     cache_hit = False
 
@@ -163,20 +163,24 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
     if len(raw) % frame_bytes:
         return finish("invalid-baseline")
     event = cancel if cancel is not None else Event()
-    key = None if snapshot is None else (snapshot, rate, channels, offset, length, decoder)
+    # Recovery combines independent decodes. Without the pre-decode source
+    # identity, even a stable candidate copy cannot establish consistency.
+    if event.is_set():
+        raise CancelledError()
+    if snapshot is None:
+        return finish("source-unavailable")
+    key = (snapshot, rate, channels, offset, length, decoder)
     token = None
     try:
-        if event.is_set():
-            raise CancelledError()
-        if snapshot is not None and _source_snapshot(path) != snapshot:
+        if _source_snapshot(path) != snapshot:
             return finish("source-changed")
         recovered, token = _claim_startup(key, event)
         cache_hit = recovered is not None
         if event.is_set():
             raise CancelledError()
-        if snapshot is not None and _source_snapshot(path) != snapshot:
+        if _source_snapshot(path) != snapshot:
             return finish("source-changed")
-        if recovered is None and key is not None and token is None:
+        if recovered is None and token is None:
             return finish("busy")  # Another request still owns this candidate.
         if recovered is None:
             with no_edit_copy(path, event) as (candidate, candidate_offset, candidate_length):
@@ -221,7 +225,7 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
             return finish("tail-mismatch")
         if event.is_set():
             raise CancelledError()
-        if snapshot is not None and _source_snapshot(path) != snapshot:
+        if _source_snapshot(path) != snapshot:
             _discard_startup(key, recovered)
             return finish("source-changed")
         if cache_hit:
