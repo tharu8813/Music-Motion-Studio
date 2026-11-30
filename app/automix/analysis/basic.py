@@ -36,6 +36,8 @@ import logging
 import subprocess
 import threading
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable
@@ -52,7 +54,7 @@ from app.automix.models import TrackAnalysis
 from app.automix.music import analyze_music
 from app.automix.structure.timbre import band_power_curve, timbre_curves
 from app.models.playlist import PlaylistTrack
-from app.services.audio_decode import AudioDecodeError, read_pcm
+from app.services.audio_decode import AudioDecodeError, M4aFullPcmCache, read_pcm
 from app.utils.subprocess_utils import hidden_process_kwargs
 
 LOGGER = logging.getLogger(__name__)
@@ -161,6 +163,18 @@ class BasicAnalysisProvider:
 
     def __init__(self, ffmpeg_executable: Path | None) -> None:
         self.ffmpeg_executable = Path(ffmpeg_executable) if ffmpeg_executable is not None else None
+        self._pcm_cache_scope = ContextVar("automix_pcm_cache", default=None)
+
+    @contextmanager
+    def scoped_pcm_reuse(self):
+        """Retain at most one native baseline during this synchronous analysis."""
+        cache = M4aFullPcmCache()
+        token = self._pcm_cache_scope.set(cache)
+        try:
+            yield
+        finally:
+            cache.clear()
+            self._pcm_cache_scope.reset(token)
 
     @timed("automix.basic_seconds")
     def analyze(
@@ -280,9 +294,11 @@ class BasicAnalysisProvider:
         if not path.is_file():
             raise RuntimeError(f"Audio file is missing: {path}")
         try:
+            cache = self._pcm_cache_scope.get()
+            kwargs = {"full_pcm_cache": cache} if cache is not None else {}
             return read_pcm(
                 path, cancel_event, sample_rate=sample_rate, channels=channels,
-                start=start, duration=duration,
+                start=start, duration=duration, **kwargs,
             ).reshape(-1)
         except CancelledError as error:
             raise AnalysisCancelled("AutoMix analysis cancelled during decode") from error
