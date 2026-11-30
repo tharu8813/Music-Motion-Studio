@@ -86,9 +86,10 @@ class AudioAnalysisWorker(QThread):
             if not len(pcm):
                 pcm = np.zeros((1, channels), dtype=np.float32)
             # Preserve the sample range and resolution of the FFmpeg s16le preview path.
+            # Clamp finite out-of-range samples before scaling to avoid overflow.
+            np.clip(pcm, -1.0, 32767.0 / 32768.0, out=pcm)
             pcm *= 32768.0
             np.rint(pcm, out=pcm)
-            np.clip(pcm, -32768.0, 32767.0, out=pcm)
             pcm /= 32768.0
         stereo = pcm if needs_meter else None
         samples = pcm.mean(axis=1, dtype=np.float32) if needs_meter else pcm[:, 0]
