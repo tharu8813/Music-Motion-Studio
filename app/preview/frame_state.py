@@ -372,6 +372,23 @@ def lyrics_display_groups(track: PlaylistTrack, state: LyricsCueState, *, transl
     return groups, groups.anchor
 
 
+def resolve_lyrics_prefetch_progress(
+    track: PlaylistTrack, source: Source, display_cues: Sequence,
+    cue_index: int, elapsed_seconds: float,
+) -> float:
+    """Shared audio-clock progress for the next staged lyric entrance."""
+    def cue_start(index: int) -> float:
+        cue = display_cues[index]
+        originals = cue.get("display_cue_indices")
+        return (min(float(track.lyrics[position]["start"]) for position in originals)
+                if originals else float(cue["start"]))
+
+    start, following_start = cue_start(cue_index), cue_start(cue_index + 1)
+    duration = min(source.subtitle_animation_duration, max(.05, (following_start - start) / 2))
+    clock = elapsed_seconds + track.lyrics_timing_offset_seconds + source.subtitle_timing_offset
+    return lyric_progress(source, max(0.0, min(1.0, (clock - following_start + duration) / duration)))
+
+
 def resolve_lyrics_word_reveal(
     track: PlaylistTrack, source: Source, elapsed: float,
     cue_state: LyricsCueState, intro_state: LyricsIntroState | None,
