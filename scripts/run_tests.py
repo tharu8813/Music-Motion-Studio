@@ -125,11 +125,35 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             or not all(value is None or finite_number(value) for value in edit)
         ):
             continue
+        candidates = []
+        raw_candidates = data.get("priming_candidates")
+        if isinstance(raw_candidates, list):
+            for candidate in raw_candidates[:2]:
+                if not isinstance(candidate, dict):
+                    continue
+                container = candidate.get("container")
+                status = candidate.get("status")
+                if container not in ("no-edit-m4a", "adts") or status not in (
+                    "measured", "format-mismatch", "candidate-error"
+                ):
+                    continue
+                clean = {"container": container, "status": status}
+                for key in ("offset_frames", "native_frames", "reference_frames",
+                            "reference_first_mae", "reference_tail_mae",
+                            "native_first_mae", "native_tail_mae"):
+                    value = candidate.get(key)
+                    if finite_number(value):
+                        clean[key] = value
+                for key in ("comparable", "recovered"):
+                    if type(candidate.get(key)) is bool:
+                        clean[key] = candidate[key]
+                candidates.append(clean)
         records.append({
             "kind": "aac_startup", "sample_rate": rate, "fixture": fixture,
             "edit": edit, "native_frames": native_frames,
             "reference_frames": reference_frames,
             "blocks": [{key: block[key] for key in sorted(block_keys)} for block in blocks],
+            **({"priming_candidates": candidates} if candidates else {}),
         })
     return records
 

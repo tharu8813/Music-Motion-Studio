@@ -43,7 +43,83 @@ def startup_waveform_metrics(source, native, reference, block_size=1024):
     return rows
 
 
+def priming_candidate_metrics(reference, native, remux_reference, offset):
+    """Evaluate the known media offset, never search for a favorable alignment."""
+    count = len(reference)
+    row = {"offset_frames": offset, "native_frames": len(native),
+           "reference_frames": len(remux_reference), "comparable": False}
+    if (offset < 0 or count <= 1024
+            or len(native) < offset + count or len(remux_reference) < offset + count):
+        return row
+    expected = remux_reference[offset:offset + count]
+    actual = native[offset:offset + count]
+    if (actual.shape != reference.shape or expected.shape != reference.shape
+            or not all(np.isfinite(data).all() for data in (reference, actual, expected))):
+        return row
+    error = lambda a, b: float(np.mean(np.abs(a - b)))
+    row.update(
+        reference_first_mae=error(expected[:1024], reference[:1024]),
+        reference_tail_mae=error(expected[1024:], reference[1024:]),
+        native_first_mae=error(actual[:1024], reference[:1024]),
+        native_tail_mae=error(actual[1024:], reference[1024:]),
+    )
+    row["comparable"] = max(row["reference_first_mae"], row["reference_tail_mae"]) < 0.002
+    row["recovered"] = row["comparable"] and max(
+        row["native_first_mae"], row["native_tail_mae"]) < 0.002
+    return row
+
+
+def diagnose_priming_remux(ffmpeg, source, reference, rate, offset):
+    """Test-only stream copies; the original source and production decoder stay unchanged."""
+    from music_motion_native import decode_windows_audio
+    rows = []
+    for kind, suffix, format_args in (
+        ("no-edit-m4a", ".m4a", ["-use_editlist", "0"]),
+        ("adts", ".aac", ["-f", "adts"]),
+    ):
+        candidate = source.with_name(source.stem + "-" + kind + suffix)
+        row = {"container": kind}
+        try:
+            subprocess.run([
+                ffmpeg, "-v", "error", "-ignore_editlist", "1", "-i", str(source),
+                "-map", "0:a:0", "-c:a", "copy", *format_args, str(candidate),
+            ], check=True, capture_output=True, timeout=30)
+            remux_reference = np.frombuffer(subprocess.check_output([
+                ffmpeg, "-v", "error", "-i", str(candidate), "-f", "f32le", "-",
+            ], timeout=30), dtype="<f4").reshape(-1, 2)
+            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                native_rate, channels, _, raw = decode_windows_audio(
+                    candidate.resolve(), 0.0, None, None)
+            if (native_rate, channels) != (rate, 2):
+                row["status"] = "format-mismatch"
+            else:
+                native = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                row.update(priming_candidate_metrics(reference, native, remux_reference, offset))
+                row["status"] = "measured"
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            # Candidate failure is diagnostic, not a passing recovery. Do not
+            # capture arbitrary paths or exception payloads in structured data.
+            row["status"] = "candidate-error"
+            row["error_type"] = type(exc).__name__
+        rows.append(row)
+    return rows
+
+
 class AudioDecodeTests(TestCase):
+    def test_priming_candidate_uses_exact_offset_and_checks_reference(self):
+        reference = np.tile(np.array([[0.2, -0.1]], dtype=np.float32), (4096, 1))
+        priming = np.zeros((1024, 2), dtype=np.float32)
+        padded = np.concatenate((priming, reference))
+        row = priming_candidate_metrics(reference, padded, padded, 1024)
+        self.assertTrue(row["comparable"])
+        self.assertTrue(row["recovered"])
+        lost = padded.copy()
+        lost[1024:2048] = 0
+        self.assertFalse(priming_candidate_metrics(reference, lost, padded, 1024)["recovered"])
+        self.assertFalse(priming_candidate_metrics(reference, padded, lost, 1024)["comparable"])
+        self.assertFalse(priming_candidate_metrics(reference, padded[:-1], padded, 1024)["comparable"])
+
+
     def test_startup_metrics_distinguish_silent_native_from_reference(self):
         source = np.full((4096, 2), 0.25, dtype=np.float32)
         native = source.copy()
@@ -172,10 +248,21 @@ class WindowsAudioDecodeTests(TestCase):
                         # presentation length and do not shift either decoder.
                         self.assertGreaterEqual(len(reference), len(original))
                         rows = startup_waveform_metrics(original, native, reference[:len(original)])
+                        edit = m4a_audio_edit(source)
+                        # Use only the actual simple edit offset, not an inferred
+                        # cross-correlation shift. Stream-copy both alternatives.
+                        self.assertEqual(round(edit[0] * rate), 1024)
+                        original_bytes = source.read_bytes()
+                        priming = diagnose_priming_remux(
+                            ffmpeg, source, reference[:len(original)], rate,
+                            round(edit[0] * rate),
+                        )
+                        self.assertEqual(source.read_bytes(), original_bytes)
                         print("AAC_STARTUP_DIAGNOSTIC " + json.dumps({
                             "sample_rate": rate, "fixture": kind,
-                            "edit": m4a_audio_edit(source), "native_frames": len(native),
+                            "edit": edit, "native_frames": len(native),
                             "reference_frames": len(reference), "blocks": rows,
+                            "priming_candidates": priming,
                         }, sort_keys=True), flush=True)
                         # Existing cross-decoder startup policy excludes at most
                         # two AAC units. Do not relax the steady-state threshold.

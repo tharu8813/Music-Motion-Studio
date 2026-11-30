@@ -81,6 +81,13 @@ class TestModulePartitionTests(unittest.TestCase):
             "sample_rate": 44100, "fixture": "immediate",
             "native_frames": 88200, "reference_frames": 89088,
             "edit": [0.023, 2.0], "blocks": [block] * 4,
+            "priming_candidates": [
+                {"container": "no-edit-m4a", "status": "measured", "offset_frames": 1024,
+                 "native_first_mae": 0.00001, "comparable": True, "recovered": True,
+                 "unrelated": "do not retain"},
+                {"container": "adts", "status": "candidate-error", "error_type": "private"},
+                {"container": "adts", "status": "measured"},
+            ],
             "unrelated": "do not retain",
         }
         line = "AAC_STARTUP_DIAGNOSTIC " + json.dumps(data)
@@ -91,6 +98,11 @@ class TestModulePartitionTests(unittest.TestCase):
         self.assertEqual(rows[0]["blocks"][0]["native_reference_mae"], 0.01)
         self.assertNotIn("unrelated", rows[0])
         self.assertNotIn("unrelated", rows[0]["blocks"][0])
+        self.assertEqual(rows[0]["priming_candidates"], [
+            {"container": "no-edit-m4a", "status": "measured", "offset_frames": 1024,
+             "native_first_mae": 0.00001, "comparable": True, "recovered": True},
+            {"container": "adts", "status": "candidate-error"},
+        ])
         self.assertEqual(collect_test_diagnostics("tests.test_other", output), [])
 
     def test_malformed_aac_diagnostics_are_not_retained(self) -> None:
