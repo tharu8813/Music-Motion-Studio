@@ -258,6 +258,57 @@ class AudioDecodeTests(TestCase):
                 self.assertEqual(decoder.call_args.args[:3],
                                  (source.resolve(), 0.0, 3072 / rate))
 
+    def test_short_startup_window_validates_its_own_tail_as_well_as_probe(self):
+        rate, offset = 48000, 1024 / 48000
+        baseline = np.zeros((3072, 2), dtype="<f4")
+        baseline[1024:] = 0.125
+        recovered = baseline.copy()
+        recovered[:1024] = 0.25
+        with TemporaryDirectory() as folder, patch.object(
+                audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()), patch.object(
+                audio_decode, "_AAC_INFLIGHT", {}):
+            source = Path(folder) / "original.m4a"
+            source.write_bytes(b"test")
+            candidate = Path(folder) / "candidate.m4a"
+            snapshot = audio_decode._source_snapshot(source)
+
+            def decode(path, *_):
+                pcm = baseline if path == source.resolve() else recovered
+                return rate, 2, None, pcm.tobytes()
+
+            decoder = Mock(side_effect=decode)
+            for first, stop, corrupt_start in ((0, 1025, 1024),
+                                               (512, 1500, 1024),
+                                               (1023, 2100, 2048)):
+                with self.subTest(first=first, stop=stop), patch.object(
+                        audio_decode, "no_edit_copy",
+                        return_value=nullcontext((candidate, offset, 2.0))) as copy:
+                    report = {}
+                    original = baseline[first:stop].copy()
+                    bad = original.copy()
+                    bad[corrupt_start-first:, 1] += 0.003
+
+                    def restore(pcm):
+                        return _restore_m4a_startup(
+                            source, first / rate, 2.0, offset, rate, 2, pcm.tobytes(),
+                            decoder, Event(), snapshot, recovery_report=report)
+
+                    # Even a valid independent full probe must not authorize
+                    # a splice into an inconsistent short-window tail.
+                    self.assertEqual(restore(bad), bad.tobytes())
+                    self.assertEqual(report["status"], "tail-mismatch")
+                    self.assertEqual(report["replaced_frames"], 0)
+                    self.assertFalse(audio_decode._AAC_CACHE)
+                    self.assertEqual(restore(original), recovered[first:stop].tobytes())
+                    self.assertEqual(report["status"], "applied")
+                    self.assertEqual(report["replaced_frames"], 1024-first)
+                    self.assertEqual(restore(bad), bad.tobytes())
+                    self.assertEqual(report, {"status": "tail-mismatch", "replaced_frames": 0,
+                                              "cache_hit": True})
+                    self.assertFalse(audio_decode._AAC_CACHE)
+                    self.assertFalse(audio_decode._AAC_INFLIGHT)
+                    self.assertEqual(copy.call_count, 2)
+
     def test_short_startup_recovery_rejects_invalid_tail_probe(self):
         rate = 24_000
         source = Path("original.m4a")
