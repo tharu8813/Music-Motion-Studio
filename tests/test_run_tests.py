@@ -131,6 +131,86 @@ class TestModulePartitionTests(unittest.TestCase):
         line = "AAC_LOCALIZED_MATRIX " + json.dumps(valid)
         self.assertEqual(len(collect_test_diagnostics("tests.test_audio_decode", line)), 1)
 
+    def test_localized_aac_window_evidence_is_validated_and_redacted(self):
+        from copy import deepcopy
+
+        formats = ((24000, 1), (32000, 1), (44100, 1), (48000, 1),
+                   (44100, 2), (24000, 2), (32000, 2))
+        rows = []
+        for rate, channels in formats:
+            count = rate * 2
+            bounds = ((0, 100), (0, 1024), (512, 1536), (1024, 3072),
+                      (rate, rate + 1024), (count - 1024, count), (count - 100, count))
+            windows = []
+            for index, (first, stop) in enumerate(bounds):
+                reference = [0.0001] * channels
+                if index == 6:
+                    reference[0] = 0.0021
+                windows.append({
+                    "first_frame": first, "stop_frame": stop,
+                    "full_channel_mae": [0.0] * channels,
+                    "full_max_block_mae": [0.0] * channels,
+                    "reference_channel_mae": reference,
+                    "reference_max_block_mae": reference.copy(),
+                    "private": "private-song.m4a",
+                })
+            rows.append({
+                "sample_rate": rate, "channels": channels,
+                "production_enabled": channels == 1 or rate == 44100,
+                "passed": channels == 2, "localized_timeline_passed": True,
+                "localized_reference_passed": False,
+                "full_reference_channel_mae": [0.0001] * channels,
+                "full_reference_max_block_mae": [0.0017] * channels,
+                "timeline_failed_windows": [], "reference_failed_windows": [6],
+                "windows": windows,
+            })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_LOCALIZED_MATRIX " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 7)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual["windows"], [
+                {key: value for key, value in window.items() if key != "private"}
+                for window in expected["windows"]
+            ])
+
+        valid = rows[4]
+        for field, value in (
+            ("first_frame", True), ("first_frame", 1), ("stop_frame", 101),
+            ("full_channel_mae", [0.1, 0.0]),
+            ("full_max_block_mae", [0.002, 0.0]),
+            ("reference_channel_mae", [0.0001]),
+            ("reference_max_block_mae", [True, 0.0]),
+            ("reference_max_block_mae", [float("nan"), 0.0]),
+            ("reference_max_block_mae", [float("inf"), 0.0]),
+            ("reference_max_block_mae", [10**400, 0.0]),
+            ("reference_max_block_mae", [-0.1, 0.0]),
+            ("reference_max_block_mae", [0.0002, 0.0001]),
+        ):
+            with self.subTest(field=field, value=value):
+                invalid = deepcopy(valid)
+                invalid["windows"][0][field] = value
+                self.assertEqual(collect(invalid), [])
+        for windows in (None, [], valid["windows"][:-1], valid["windows"][::-1]):
+            self.assertEqual(collect({**valid, "windows": windows}), [])
+        invalid = deepcopy(valid)
+        invalid["windows"][6]["reference_channel_mae"] = [0.0001, 0.0001]
+        invalid["windows"][6]["reference_max_block_mae"] = [0.0001, 0.0001]
+        self.assertEqual(collect(invalid), [])
+        invalid = deepcopy(valid)
+        invalid["windows"][3]["full_channel_mae"] = [0.001, 0.0]
+        invalid["windows"][3]["full_max_block_mae"] = [0.002, 0.0]
+        self.assertEqual(collect(invalid), [])
+        invalid["timeline_failed_windows"] = [3]
+        invalid["localized_timeline_passed"] = False
+        self.assertEqual(len(collect(invalid)), 1)
+        # Invalid rows cannot consume the format's deduplication slot.
+        self.assertEqual(len(collect({**valid, "windows": None}, valid)), 1)
+
     def test_successful_aac_metrics_are_allowlisted_and_bounded(self) -> None:
         block = {
             "first_frame": 0, "stop_frame": 1024,

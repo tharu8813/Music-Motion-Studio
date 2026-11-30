@@ -164,6 +164,51 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             if (row.get("localized_timeline_passed") is not timeline_passed
                     or row.get("localized_reference_passed") is not reference_passed):
                 continue
+            # Older summary rows remain readable. New matrix fixtures also
+            # supply all seven exact windows with independent channel metrics.
+            window_fields = {}
+            if "windows" in row:
+                windows = row["windows"]
+                count = rate * 2
+                bounds = ((0, 100), (0, 1024), (512, 1536), (1024, 3072),
+                          (rate, rate + 1024), (count - 1024, count),
+                          (count - 100, count))
+                if not isinstance(windows, list) or len(windows) != len(bounds):
+                    continue
+                clean = []
+                failures = {"full": [], "reference": []}
+                for index, (window, (first, stop)) in enumerate(zip(windows, bounds)):
+                    if (not isinstance(window, dict)
+                            or type(window.get("first_frame")) is not int
+                            or type(window.get("stop_frame")) is not int
+                            or (window["first_frame"], window["stop_frame"]) != (first, stop)):
+                        break
+                    item = {"first_frame": first, "stop_frame": stop}
+                    for comparison in ("full", "reference"):
+                        mean_key = comparison + "_channel_mae"
+                        peak_key = comparison + "_max_block_mae"
+                        averages, peaks = window.get(mean_key), window.get(peak_key)
+                        if not all(isinstance(values, list) and len(values) == channels
+                                   and all(type(value) in (int, float) and 0 <= value <= 4
+                                           and isfinite(value) for value in values)
+                                   for values in (averages, peaks)):
+                            break
+                        if any(a > b + 1e-12 for a, b in zip(averages, peaks)):
+                            break
+                        if stop - first <= 1024 and any(
+                                abs(a - b) > 1e-12 for a, b in zip(averages, peaks)):
+                            break
+                        item.update({mean_key: averages, peak_key: peaks})
+                        if max(peaks) >= 0.002:
+                            failures[comparison].append(index)
+                    else:
+                        clean.append(item)
+                        continue
+                    break
+                if (len(clean) != len(bounds) or failures["full"] != timeline
+                        or failures["reference"] != reference):
+                    continue
+                window_fields["windows"] = clean
             seen_localized.add(key)
             localized_measurements.append({
                 "kind": "aac_localized_matrix", "sample_rate": rate, "channels": channels,
@@ -172,6 +217,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                 "localized_timeline_passed": timeline_passed,
                 "localized_reference_passed": reference_passed,
                 "timeline_failed_windows": timeline, "reference_failed_windows": reference,
+                **window_fields,
             })
             continue
         if line.startswith(coding_prefix):
