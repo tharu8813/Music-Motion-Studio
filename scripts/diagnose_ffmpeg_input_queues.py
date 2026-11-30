@@ -1,0 +1,137 @@
+"""Compare actual FFmpeg input-queue acceptance without changing production.
+
+The candidate job collects failures as evidence; it is not a compatibility gate.
+The existing pinned 9.0 deployment baseline remains mandatory.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from app.ffmpeg.managed_installer import ManagedFFmpegInstaller
+from scripts.setup_ci_ffmpeg import ci_release
+
+TESTS = (
+    "tests.test_canvas_process_stream.CanvasProcessStreamTests."
+    "test_live_three_input_low_fps_ffmpeg_eof_and_exact_final_frame_count",
+    "tests.test_visualizer_streaming.VisualizerStreamingIntegrationTests."
+    "test_cancel_while_encoder_reads_keeps_existing_output",
+)
+
+
+def queue_options(help_text: str) -> list[str]:
+    """Only probe advertised queue-like option names, plus the existing option."""
+    names = {"-thread_queue_size"}
+    for line in help_text.splitlines():
+        match = re.match(r"\s*(-[a-zA-Z0-9_]+)\s", line)
+        if match:
+            name = match[1]
+            if "queue" in name and any(word in name for word in ("input", "demux", "thread")):
+                names.add(name)
+    return sorted(names)
+
+
+def run_logged(command: list[str], log: Path, *, timeout: int, env=None) -> dict:
+    """Preserve output even when a real test times out; never hide the command."""
+    with log.open("wb") as output:
+        try:
+            process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT,
+                                     timeout=timeout, env=env, check=False)
+            return {"command": command, "returncode": process.returncode,
+                    "timeout": False, "log": log.name}
+        except subprocess.TimeoutExpired:
+            return {"command": command, "returncode": None, "timeout": True, "log": log.name}
+
+
+def test_passed(result: dict, output: str) -> bool:
+    # A skipped test is not a successful actual Windows pipe experiment.
+    return (result["returncode"] == 0 and not result["timeout"]
+            and re.search(r"(?m)^Ran 1 test\b", output) is not None
+            and re.search(r"(?m)^OK\s*$", output) is not None)
+
+
+def run_diagnostic(series: str, output: Path, install_root: Path) -> bool:
+    output.mkdir(parents=True, exist_ok=False)
+    installer = ManagedFFmpegInstaller(install_root)
+    if series == "9.0":
+        release = ci_release()
+    else:
+        release = next((entry for entry in installer.available_releases()
+                        if entry.series == series), None)
+        if release is None:
+            raise RuntimeError(f"No verified FFmpeg {series} candidate in the current catalog")
+    installation = installer.install_release(release)
+    exe = str(installation.executable)
+    report = {"series": series, "release": asdict(release),
+              "installed_version": installation.version,
+              "executable": exe, "option_probes": [], "tests": []}
+    version = run_logged([exe, "-version"], output / "version.txt", timeout=20)
+    help_result = run_logged([exe, "-hide_banner", "-h", "full"], output / "help.txt", timeout=30)
+    report.update(version=version, help=help_result)
+    if version["returncode"] != 0 or help_result["returncode"] != 0:
+        (output / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        raise RuntimeError("Could not inspect installed FFmpeg")
+    help_text = (output / "help.txt").read_text(encoding="utf-8", errors="replace")
+    with TemporaryDirectory(prefix="ffmpeg-queue-probe-") as raw:
+        # Finite raw frames isolate option parsing from named-pipe scheduling.
+        # The production three-input test below still exercises live EOF.
+        fixture = Path(raw) / "frames.raw"
+        fixture.write_bytes(bytes([0, 0, 255, 0]) * (16 * 16 * 3))
+        for index, option in enumerate([None, *queue_options(help_text)]):
+            log = output / f"option-{index}.txt"
+            args = [] if option is None else [option, "4"]
+            result = run_logged(
+                [exe, "-nostdin", "-hide_banner", "-loglevel", "error", *args,
+                 "-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo",
+                 "-pix_fmt", "bgr0", "-video_size", "16x16", "-framerate", "30",
+                 "-i", str(fixture), "-frames:v", "3", "-f", "framemd5", "-"],
+                log, timeout=15,
+            )
+            frame_lines = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+                           if re.match(r"^\s*0,\s*\d+,", line)]
+            result.update(option=option, frame_count=len(frame_lines),
+                          accepted=result["returncode"] == 0 and len(frame_lines) == 3)
+            report["option_probes"].append(result)
+    env = {**os.environ, "PLAYLIST_CANVAS_TEST_FFMPEG": exe, "QT_QPA_PLATFORM": "offscreen",
+           "QT_FFMPEG_DECODING_HW_DEVICE_TYPES": ","}
+    for index, test in enumerate(TESTS):
+        log = output / f"test-{index}.txt"
+        result = run_logged([sys.executable, "-m", "unittest", "-v", test], log,
+                            timeout=100, env=env)
+        result.update(test=test, passed=test_passed(
+            result, log.read_text(encoding="utf-8", errors="replace")))
+        report["tests"].append(result)
+    report["compatibility_passed"] = (
+        all(test["passed"] for test in report["tests"])
+        and any(probe["option"] == "-thread_queue_size" and probe["accepted"]
+                for probe in report["option_probes"])
+    )
+    (output / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"FFmpeg {series}: compatibility_passed={report['compatibility_passed']}", flush=True)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(summary).open("a", encoding="utf-8") as handle:
+            handle.write(f"### FFmpeg {series} queue diagnostic\n\n"
+                         f"Actual compatibility: **{report['compatibility_passed']}**. "
+                         "A successful diagnostic collection is not a compatibility pass.\n\n")
+    return report["compatibility_passed"]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--series", required=True, choices=("9.0", "9.1"))
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--install-root", required=True, type=Path)
+    args = parser.parse_args()
+    passed = run_diagnostic(args.series, args.output, args.install_root)
+    return 0 if passed or args.series == "9.1" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
