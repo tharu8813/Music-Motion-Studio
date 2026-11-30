@@ -94,6 +94,7 @@ fn decode(
     duration: Option<f64>,
     cancelled: Option<&Py<PyAny>>,
     pcm16_only: bool,
+    from_origin: bool,
 ) -> PyResult<AudioData> {
     check_cancel(cancelled)?;
     // Resolve the optional Windows media APIs lazily so the extension also loads on Windows N.
@@ -184,7 +185,13 @@ fn decode(
             adts,
             start,
             duration,
-            seek_preroll_seconds(initial.rate, initial_frames, start, m4a),
+            if from_origin {
+                // Explicit caller opt-in: discard decoded prefix frames,
+                // keeping only the requested PCM. No seek is issued.
+                start
+            } else {
+                seek_preroll_seconds(initial.rate, initial_frames, start, m4a)
+            },
             cancelled,
         )?;
         if pcm16_only && !format.pcm16 {
@@ -404,7 +411,7 @@ fn read_samples(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, start=0.0, duration=None, cancelled=None, *, pcm16_only=false))]
+#[pyo3(signature = (path, start=0.0, duration=None, cancelled=None, *, pcm16_only=false, from_origin=false))]
 pub(super) fn decode_windows_audio<'py>(
     py: Python<'py>,
     path: PathBuf,
@@ -412,6 +419,7 @@ pub(super) fn decode_windows_audio<'py>(
     duration: Option<f64>,
     cancelled: Option<Py<PyAny>>,
     pcm16_only: bool,
+    from_origin: bool,
 ) -> PyResult<(u32, u32, Option<u64>, Bound<'py, PyBytes>)> {
     if !path.is_absolute()
         || !path.is_file()
@@ -424,7 +432,7 @@ pub(super) fn decode_windows_audio<'py>(
         ));
     }
     let (rate, channels, frames, pcm) =
-        py.detach(|| decode(path, start, duration, cancelled.as_ref(), pcm16_only))?;
+        py.detach(|| decode(path, start, duration, cancelled.as_ref(), pcm16_only, from_origin))?;
     Ok((rate, channels, frames, PyBytes::new(py, &pcm)))
 }
 
