@@ -234,6 +234,40 @@ class TestModulePartitionTests(unittest.TestCase):
         self.assertNotIn("native_rate", rows[0]["native_probes"][0])
         self.assertNotIn("tail_mae", rows[0]["native_probes"][1])
 
+    def test_aac_long_diagnostics_validate_exact_windows_and_metrics(self) -> None:
+        count, rate = 14400000, 48000
+        bounds = ((0, 100), (0, 1024), (512, 1536),
+                  (rate * 60 + 1, rate * 60 + 1025),
+                  (rate * 150 + 17, rate * 150 + 1041),
+                  (count - 4096, count - 3072), (count - 100, count))
+        row = {"fixture": "five-minute-aac", "source_bytes": 7200000,
+               "sample_rate": rate, "channels": 2, "presentation_frames": count,
+               "full_ms": 3400.0, "full_mae": 0.00001, "copy_count": 1,
+               "windows": [{"first_frame": first, "stop_frame": stop,
+                            "full_mae": 0.00001, "reference_mae": 0.00002,
+                            "elapsed_ms": 30.0, "private": "discard"}
+                           for first, stop in bounds]}
+        def collect():
+            line = "AAC_LONG_DIAGNOSTIC " + json.dumps(row)
+            return collect_test_diagnostics("tests.test_audio_decode", line + "\n" + line)
+
+        result = collect()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["kind"], "aac_long")
+        self.assertTrue(result[0]["passed"])
+        self.assertEqual(len(result[0]["windows"]), 7)
+        self.assertNotIn("private", result[0]["windows"][0])
+        row["windows"][0]["reference_mae"] = 0.002
+        self.assertFalse(collect()[0]["passed"])
+        row["windows"][0]["reference_mae"] = float("nan")
+        self.assertEqual(collect(), [])
+        row["windows"][0]["reference_mae"] = 0.00002
+        row["windows"][0]["stop_frame"] = 101
+        self.assertEqual(collect(), [])
+        row["windows"][0]["stop_frame"] = 100
+        row["copy_count"] = 2
+        self.assertEqual(collect(), [])
+
     def test_aac_cache_diagnostics_validate_counts_and_bound_metrics(self) -> None:
         size = 65 * 1024 * 1024
         row = {"fixture": "large-padded-m4a", "source_bytes": size,
