@@ -110,19 +110,31 @@ def _discard_startup(key):
 
 
 def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decoder, cancel,
-                         snapshot=None):
+                         snapshot=None, *, recovery_report=None):
     """Replace only the affected presentation frames; preserve the original tail."""
+    cache_hit = False
+
+    def finish(status, pcm=raw, replaced=0):
+        if recovery_report is not None:
+            recovery_report.update(status=status, replaced_frames=replaced, cache_hit=cache_hit)
+        return pcm
+
     block = _AAC_STARTUP_FRAMES
     # Limit production recovery to the measured sample rates and channels.
-    if ((rate, channels) not in _AAC_RECOVERY_FORMATS or length is None
-            or round(length * rate) < _AAC_PROBE_FRAMES
-            or abs(offset * rate - block) > 1e-6 or not raw):
-        return raw
+    if (rate, channels) not in _AAC_RECOVERY_FORMATS:
+        return finish("unsupported-format")
+    if (length is None or round(length * rate) < _AAC_PROBE_FRAMES
+            or abs(offset * rate - block) > 1e-6):
+        return finish("unsupported-edit")
+    if not raw:
+        return finish("empty")
     first = round(start * rate)
     frame_bytes = channels * 4
     count = min(len(raw) // frame_bytes, block - first)
-    if count <= 0 or len(raw) % frame_bytes:
-        return raw
+    if count <= 0:
+        return finish("outside-startup")
+    if len(raw) % frame_bytes:
+        return finish("invalid-baseline")
     event = cancel if cancel is not None else Event()
     key = None if snapshot is None else (snapshot, rate, channels, offset, length, decoder)
     token = None
@@ -130,29 +142,30 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
         if event.is_set():
             raise CancelledError()
         if snapshot is not None and _source_snapshot(path) != snapshot:
-            return raw
+            return finish("source-changed")
         recovered, token = _claim_startup(key, event)
+        cache_hit = recovered is not None
         if event.is_set():
             raise CancelledError()
         if snapshot is not None and _source_snapshot(path) != snapshot:
-            return raw
+            return finish("source-changed")
         if recovered is None and key is not None and token is None:
-            return raw  # Another request still owns this candidate.
+            return finish("busy")  # Another request still owns this candidate.
         if recovered is None:
             with no_edit_copy(path, event) as (candidate, candidate_offset, candidate_length):
                 if candidate_offset != offset or candidate_length != length:
-                    return raw
+                    return finish("candidate-edit-mismatch")
                 candidate_rate, candidate_channels, _, recovered = decoder(
                     candidate.resolve(), offset, _AAC_PROBE_FRAMES / rate, event.is_set)
                 if (candidate_rate, candidate_channels) != (rate, channels):
-                    return raw
+                    return finish("candidate-format-mismatch")
         if len(recovered) != _AAC_PROBE_FRAMES * frame_bytes:
             _discard_startup(key)
-            return raw
+            return finish("invalid-candidate")
         samples = np.frombuffer(recovered, dtype="<f4").reshape(-1, channels)
         if not np.isfinite(samples).all():
             _discard_startup(key)
-            return raw
+            return finish("invalid-candidate")
         # Revalidate the full known-good tail even on cache hits. Only the
         # candidate copy and decode are avoided, not the timeline guard.
         tail_count = _AAC_PROBE_FRAMES - block
@@ -165,19 +178,20 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
             if ((baseline_rate, baseline_channels) != (rate, channels)
                     or len(probe) != _AAC_PROBE_FRAMES * frame_bytes):
                 _discard_startup(key)
-                return raw
+                return finish("invalid-baseline")
             tail = np.frombuffer(probe, dtype="<f4").reshape(-1, channels)[block:]
         error = float(np.mean(np.abs(tail - samples[block:])))
         if not math.isfinite(error) or error >= 0.002:
             _discard_startup(key)
-            return raw
+            return finish("tail-mismatch")
         if event.is_set():
             raise CancelledError()
         if snapshot is not None and _source_snapshot(path) != snapshot:
             _discard_startup(key)
-            return raw
+            return finish("source-changed")
         _store_startup(key, bytes(recovered))
-        return recovered[first * frame_bytes:(first + count) * frame_bytes] + raw[count * frame_bytes:]
+        return finish("applied", recovered[first * frame_bytes:(first + count) * frame_bytes]
+                      + raw[count * frame_bytes:], count)
     except InterruptedError as error:
         raise CancelledError() from error
     except (OSError, RuntimeError, ValueError, struct.error):
@@ -186,12 +200,15 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
         # Unsupported containers or unavailable temporary storage must not
         # prevent the existing decoder from reading otherwise playable audio.
         _LOG.debug("M4A startup recovery unavailable; retaining native PCM")
-        return raw
+        return finish("unavailable")
     finally:
         _release_startup(key, token)
 
 
-def _decode_windows(path: Path, start: float, duration: float | None, cancel: Event | None = None):
+def _decode_windows(path: Path, start: float, duration: float | None, cancel: Event | None = None,
+                    *, recovery_report=None):
+    if recovery_report is not None:
+        recovery_report.update(status="not-attempted", replaced_frames=0, cache_hit=False)
     try:
         from music_motion_native import decode_windows_audio
 
@@ -215,7 +232,8 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
             frames = round(length * rate)
             if is_m4a:
                 pcm = _restore_m4a_startup(path, start, length, _media_offset,
-                                           rate, channels, pcm, decode_windows_audio, cancel, snapshot)
+                                           rate, channels, pcm, decode_windows_audio, cancel, snapshot,
+                                           recovery_report=recovery_report)
         elif is_m4a and frames is not None:
             pcm = pcm[:max(0, frames - round(start * rate)) * channels * 4]
         return rate, channels, frames, pcm
