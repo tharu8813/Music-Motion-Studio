@@ -1531,6 +1531,25 @@ class WindowsAudioDecodeTests(TestCase):
                 cache.clear()
                 _decode_windows(source, (count-100)/rate, 100/rate, cancel, full_pcm_cache=cache)
                 self.assertEqual(native.call_count, calls + 1)
+                # Exercise the actual AutoMix provider's full rhythm read
+                # and later vocal-style stereo read through public read_pcm.
+                from app.automix.analysis.basic import BasicAnalysisProvider
+
+                provider = BasicAnalysisProvider(None)
+                with provider.scoped_pcm_reuse():
+                    mono = provider._decode_mono_pcm(source, cancel, sample_rate=rate)
+                    self.assertEqual(mono.shape, (count,))
+                    calls = native.call_count
+                    stereo = provider._decode_mono_pcm(
+                        source, cancel, sample_rate=rate, channels=2,
+                        start=(count-100)/rate, duration=100/rate)
+                    expected = np.frombuffer(raw[-800:], dtype="<f4")
+                    np.testing.assert_array_equal(stereo, expected)
+                    self.assertEqual(native.call_count, calls)
+                    del mono
+                provider._decode_mono_pcm(source, cancel, sample_rate=rate, channels=2,
+                                          start=(count-100)/rate, duration=100/rate)
+                self.assertEqual(native.call_count, calls + 1)
                 self.assertFalse(audio_decode._AAC_INFLIGHT)
             self.assertEqual(source.read_bytes(), before)
 
