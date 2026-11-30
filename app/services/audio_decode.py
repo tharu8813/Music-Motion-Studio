@@ -410,6 +410,7 @@ def _convert_channels(pcm: np.ndarray, channels: int) -> np.ndarray:
 def read_pcm(
     path: Path, cancel_event: Event, *, sample_rate: int, channels: int,
     start: float = 0.0, duration: float | None = None,
+    full_pcm_cache: M4aFullPcmCache | None = None,
 ) -> np.ndarray:
     """Read mono or stereo PCM, with an optional window in source seconds."""
     if sample_rate <= 0 or channels not in (1, 2):
@@ -459,7 +460,8 @@ def read_pcm(
                 blocks.append(block)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         if _windows_audio(path):
-            return _read_windows_pcm(path, cancel_event, sample_rate, channels, start, duration)
+            kwargs = {} if full_pcm_cache is None else {"full_pcm_cache": full_pcm_cache}
+            return _read_windows_pcm(path, cancel_event, sample_rate, channels, start, duration, **kwargs)
         if isinstance(error, AudioDecodeError):
             raise
         raise AudioDecodeError(f"Could not read audio: {error}") from error
@@ -470,9 +472,10 @@ def read_pcm(
 
 def _read_windows_pcm(
     path: Path, cancel: Event, sample_rate: int, channels: int,
-    start: float, duration: float | None,
+    start: float, duration: float | None, *, full_pcm_cache=None,
 ) -> np.ndarray:
-    rate, source_channels, _frames, raw = _decode_windows(path, start, duration, cancel)
+    kwargs = {} if full_pcm_cache is None else {"full_pcm_cache": full_pcm_cache}
+    rate, source_channels, _frames, raw = _decode_windows(path, start, duration, cancel, **kwargs)
     pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, source_channels)
     if not np.isfinite(pcm).all():
         raise AudioDecodeError("The audio file contains invalid samples.")
