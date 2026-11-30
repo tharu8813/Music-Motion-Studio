@@ -5,6 +5,16 @@ on:
     branches: [main]
     paths:
       - 'scripts/diagnose_ffmpeg_input_queues.py'
+      - 'scripts/run_ffmpeg_default_queue_test.py'
+      - 'app/ffmpeg/input_queue.py'
+      - 'app/renderer/ffmpeg_renderer.py'
+      - 'app/renderer/canvas_pipe.py'
+      - 'app/preview/canvas_process_stream.py'
+      - 'app/renderer/python_visualizer.py'
+      - 'tests/test_ffmpeg_input_queue.py'
+      - 'tests/test_canvas_process_stream.py'
+      - 'tests/test_canvas_pipe.py'
+      - 'tests/test_visualizer_streaming.py'
       - 'tests/test_ffmpeg_queue_diagnostic.py'
       - '.github/workflows/ffmpeg-queue-diagnostic.yml'
   workflow_dispatch:
@@ -30,13 +40,13 @@ jobs:
           cache-dependency-path: requirements-lock.txt
       - name: Install locked dependencies
         run: python -m pip install -r requirements-lock.txt
-      - name: Test diagnostic helpers
-        run: python -m unittest -v tests.test_ffmpeg_queue_diagnostic
-      - name: Collect real CLI and pipe evidence (candidate failures are recorded)
+      - name: Test diagnostic and production queue helpers
+        run: python -m unittest -v tests.test_ffmpeg_queue_diagnostic tests.test_ffmpeg_input_queue
+      - name: Verify production pipe compatibility and collect CLI evidence
         shell: pwsh
         run: |
           python -m scripts.diagnose_ffmpeg_input_queues --series "${{ matrix.series }}" --output queue-report --install-root (Join-Path $env:RUNNER_TEMP "ffmpeg-queue-${{ matrix.series }}")
-          if ($LASTEXITCODE -ne 0) { throw 'Queue diagnostic collection or pinned baseline failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Queue diagnostic collection or production compatibility failed' }
       - name: Upload diagnostic logs and JSON
         if: always()
         uses: actions/upload-artifact@v6
