@@ -234,6 +234,34 @@ class TestModulePartitionTests(unittest.TestCase):
         self.assertNotIn("native_rate", rows[0]["native_probes"][0])
         self.assertNotIn("tail_mae", rows[0]["native_probes"][1])
 
+    def test_aac_cache_diagnostics_validate_counts_and_bound_metrics(self) -> None:
+        size = 65 * 1024 * 1024
+        row = {"fixture": "large-padded-m4a", "source_bytes": size,
+               "sample_rate": 48000, "channels": 2, "request_frames": 100,
+               "cold": {"copy_count": 3, "elapsed_ms": [12.0, 13.0, 14.0]},
+               "warm": {"copy_count": 1, "elapsed_ms": [12.0, 2.0, 1.0],
+                        "logical_copy_bytes": 0, "private": "discard"}}
+        def collect():
+            line = "AAC_CACHE_DIAGNOSTIC " + json.dumps(row)
+            return collect_test_diagnostics("tests.test_audio_decode", line + "\n" + line)
+        result = collect()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["kind"], "aac_cache")
+        self.assertEqual(result[0]["cold"]["logical_copy_bytes"], size * 3)
+        self.assertEqual(result[0]["warm"]["logical_copy_bytes"], size)
+        self.assertEqual(result[0]["cold"]["total_ms"], 39.0)
+        self.assertEqual(result[0]["warm"]["total_ms"], 15.0)
+        self.assertNotIn("private", result[0]["warm"])
+        row["warm"]["copy_count"] = 2
+        self.assertEqual(collect(), [])
+        row["warm"]["copy_count"] = 1
+        for invalid in (float("nan"), -1, 300001, True):
+            row["warm"]["elapsed_ms"] = [12.0, invalid, 1.0]
+            self.assertEqual(collect(), [])
+        row["warm"]["elapsed_ms"] = [12.0, 2.0, 1.0]
+        row["source_bytes"] = 256 * 1024 * 1024 + 1
+        self.assertEqual(collect(), [])
+
     def test_aac_pcm16_diagnostic_retains_only_valid_metrics(self) -> None:
         row = {"sample_rate": 24000, "channels": 2, "status": "measured",
                "offset_frames": 1024, "presentation_frames": 48000,
