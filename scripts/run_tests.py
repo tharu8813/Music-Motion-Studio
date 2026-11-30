@@ -82,6 +82,9 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         return []
     prefix = "AAC_STARTUP_DIAGNOSTIC "
     records = []
+    formats = []
+    seen_formats = set()
+    format_prefix = "AAC_FORMAT_DIAGNOSTIC "
     block_keys = {
         "first_frame", "stop_frame", "native_reference_mae", "native_source_mae",
         "reference_source_mae", "source_rms", "native_rms", "reference_rms",
@@ -93,9 +96,43 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         return type(value) in (int, float) and isfinite(value)
 
     for line in stdout.splitlines():
-        if len(records) >= 4:
-            break
-        if not line.startswith(prefix) or len(line) > 16384:
+        if line.startswith(format_prefix) and len(line) <= 2048:
+            try:
+                row = json.loads(line[len(format_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, channels = row.get("sample_rate"), row.get("channels")
+            if type(rate) is not int or type(channels) is not int:
+                continue
+            key = (rate, channels)
+            if key not in ((24000, 1), (24000, 2), (32000, 1), (32000, 2),
+                           (44100, 1), (48000, 1)) or key in seen_formats:
+                continue
+            status = row.get("status")
+            if status not in ("candidate-error", "edit-mismatch", "format-mismatch",
+                              "length-mismatch", "invalid-pcm", "measured"):
+                continue
+            clean = {"kind": "aac_format", "sample_rate": rate,
+                     "channels": channels, "status": status}
+            for name in ("offset_frames", "presentation_frames"):
+                value = row.get(name)
+                if type(value) is int and 0 <= value <= rate * 4:
+                    clean[name] = value
+            if status == "measured":
+                first, tail = row.get("first_mae"), row.get("tail_mae")
+                if (not finite_number(first) or not finite_number(tail)
+                        or first < 0 or tail < 0
+                        or clean.get("offset_frames") != 1024
+                        or clean.get("presentation_frames") != rate * 2):
+                    continue
+                clean.update(first_mae=first, tail_mae=tail,
+                             recovered=max(first, tail) < 0.002)
+            seen_formats.add(key)
+            formats.append(clean)
+            continue
+        if len(records) >= 4 or not line.startswith(prefix) or len(line) > 16384:
             continue
         try:
             data = json.loads(line[len(prefix):])
@@ -155,7 +192,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             "blocks": [{key: block[key] for key in sorted(block_keys)} for block in blocks],
             **({"priming_candidates": candidates} if candidates else {}),
         })
-    return records
+    return records + formats
 
 
 def main() -> int:

@@ -109,6 +109,25 @@ class TestModulePartitionTests(unittest.TestCase):
         ])
         self.assertEqual(collect_test_diagnostics("tests.test_other", output), [])
 
+    def test_additional_aac_format_metrics_are_validated_and_deduplicated(self) -> None:
+        data = {"sample_rate": 32000, "channels": 1, "status": "measured",
+                "offset_frames": 1024, "presentation_frames": 64000,
+                "first_mae": 0.003, "tail_mae": 0.0001, "recovered": True,
+                "private": "do not retain"}
+        rows = [data, data, {**data, "channels": 2, "first_mae": float("nan")},
+                {**data, "sample_rate": 96000},
+                {"sample_rate": 48000, "channels": 1, "status": "candidate-error",
+                 "recovered": True, "private": "do not retain"}]
+        output = "\n".join("AAC_FORMAT_DIAGNOSTIC " + json.dumps(row) for row in rows)
+        self.assertEqual(collect_test_diagnostics("tests.test_audio_decode", output), [
+            {"kind": "aac_format", "sample_rate": 32000, "channels": 1,
+             "status": "measured", "offset_frames": 1024, "presentation_frames": 64000,
+             "first_mae": 0.003, "tail_mae": 0.0001, "recovered": False},
+            {"kind": "aac_format", "sample_rate": 48000, "channels": 1,
+             "status": "candidate-error"},
+        ])
+        self.assertEqual(collect_test_diagnostics("tests.test_other", output), [])
+
     def test_malformed_aac_diagnostics_are_not_retained(self) -> None:
         for value in ("{", "null", "[]", '{"sample_rate": 48000, "fixture": "immediate"}',
                       " " * 17000):
