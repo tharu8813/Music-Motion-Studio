@@ -34,7 +34,7 @@ class LyricsCueTable(QTableWidget):
                 self.setItem(row, 0, check)
             for column, key in enumerate(("start", "end", "text"), offset):
                 value = (LyricsService.decode_line_breaks(cue.get(key, "")) if key == "text" else
-                         LyricsService.lrc_timestamp(float(cue[key])) if key in cue else "—")
+                         LyricsService.lrc_timestamp(float(cue[key]), millisecond_precision=True) if key in cue else "—")
                 item = QTableWidgetItem(value)
                 item.setToolTip(value)
                 self.setItem(row, column, item)
