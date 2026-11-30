@@ -1,4 +1,4 @@
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import nullcontext
 import json
 from pathlib import Path
@@ -234,6 +234,128 @@ class AudioDecodeTests(TestCase):
                 self.assertEqual(restore(baseline.tobytes(), audio_decode._source_snapshot(source)),
                                  recovered.tobytes())
                 self.assertEqual(copy.call_count, 3)
+
+    def test_concurrent_startup_recovery_shares_one_copy(self):
+        rate = 48_000
+        offset = 1024 / rate
+        baseline = np.zeros((3072, 2), dtype="<f4")
+        baseline[1024:] = 0.125
+        recovered = baseline.copy()
+        recovered[:1024] = 0.25
+        entered, release, waiting = Event(), Event(), Event()
+        real_wait = audio_decode._wait_startup
+
+        def observe_wait(token, timeout):
+            waiting.set()
+            return real_wait(token, timeout)
+
+        def decode(*args):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test did not release owner")
+            return rate, 2, None, recovered.tobytes()
+
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+            patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+            patch.object(audio_decode, "_wait_startup", side_effect=observe_wait),
+        ):
+            source = Path(folder) / "source.m4a"
+            source.write_bytes(b"source")
+            candidate = Path(folder) / "candidate.m4a"
+            snapshot = audio_decode._source_snapshot(source)
+            decoder = Mock(side_effect=decode)
+
+            def restore(cancel, raw):
+                return _restore_m4a_startup(
+                    source, 0.0, 2.0, offset, rate, 2, raw, decoder, cancel, snapshot)
+
+            with (
+                patch.object(audio_decode, "no_edit_copy",
+                             return_value=nullcontext((candidate, offset, 2.0))) as copy,
+                ThreadPoolExecutor(max_workers=3) as pool,
+            ):
+                owner = pool.submit(restore, Event(), baseline.tobytes())
+                try:
+                    self.assertTrue(entered.wait(3))
+                    cancelled = Event()
+                    waiter = pool.submit(restore, cancelled, baseline.tobytes())
+                    self.assertTrue(waiting.wait(3))
+                    cancelled.set()
+                    with self.assertRaises(CancelledError):
+                        waiter.result(timeout=3)
+                    waiting.clear()
+                    follower = pool.submit(restore, Event(), baseline.tobytes())
+                    self.assertTrue(waiting.wait(3))
+                finally:
+                    release.set()
+                self.assertEqual(owner.result(timeout=3), recovered.tobytes())
+                self.assertEqual(follower.result(timeout=3), recovered.tobytes())
+                # Every caller validates its own tail, even after coalescing.
+                different_tail = baseline.copy()
+                different_tail[1024:] = 0.5
+                self.assertEqual(restore(Event(), different_tail.tobytes()),
+                                 different_tail.tobytes())
+                self.assertEqual(copy.call_count, 1)
+                self.assertEqual(decoder.call_count, 1)
+                self.assertFalse(audio_decode._AAC_INFLIGHT)
+
+    def test_startup_owner_failure_releases_claim_and_timeout_preserves_owner(self):
+        with (
+            patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+            patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+            patch.object(audio_decode, "_AAC_WAIT_SECONDS", 0.0),
+        ):
+            value, token = audio_decode._claim_startup("a", Event())
+            self.assertIsNone(value)
+            self.assertIsNotNone(token)
+            self.assertEqual(audio_decode._claim_startup("a", Event()), (None, None))
+            self.assertIs(audio_decode._AAC_INFLIGHT["a"], token)
+            # Failure must release ownership without publishing an entry.
+            audio_decode._release_startup("a", token)
+            self.assertTrue(token.is_set())
+            value, retry = audio_decode._claim_startup("a", Event())
+            self.assertIsNone(value)
+            self.assertIsNotNone(retry)
+            self.assertIsNot(retry, token)
+            audio_decode._release_startup("a", retry)
+            self.assertFalse(audio_decode._AAC_INFLIGHT)
+
+    def test_startup_copy_failure_does_not_leave_inflight_entry(self):
+        rate = 48_000
+        offset = 1024 / rate
+        baseline = np.zeros((3072, 2), dtype="<f4")
+        recovered = baseline.copy()
+        recovered[:1024] = 0.25
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+            patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+        ):
+            source = Path(folder) / "source.m4a"
+            source.write_bytes(b"source")
+            candidate = Path(folder) / "candidate.m4a"
+            snapshot = audio_decode._source_snapshot(source)
+            decoder = Mock(return_value=(rate, 2, None, recovered.tobytes()))
+
+            def restore():
+                return _restore_m4a_startup(
+                    source, 0.0, 2.0, offset, rate, 2, baseline.tobytes(),
+                    decoder, Event(), snapshot)
+
+            with patch.object(audio_decode, "no_edit_copy", side_effect=OSError("no storage")):
+                self.assertEqual(restore(), baseline.tobytes())
+            self.assertFalse(audio_decode._AAC_INFLIGHT)
+            self.assertFalse(audio_decode._AAC_CACHE)
+            with patch.object(audio_decode, "no_edit_copy", side_effect=CancelledError):
+                with self.assertRaises(CancelledError):
+                    restore()
+            self.assertFalse(audio_decode._AAC_INFLIGHT)
+            with patch.object(audio_decode, "no_edit_copy",
+                              return_value=nullcontext((candidate, offset, 2.0))):
+                self.assertEqual(restore(), recovered.tobytes())
+            self.assertFalse(audio_decode._AAC_INFLIGHT)
 
     def test_startup_cache_is_bounded_lru(self):
         with (
