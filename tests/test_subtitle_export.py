@@ -168,6 +168,30 @@ class SubtitleTimingTests(unittest.TestCase):
             parsed = LyricsService._parse_lrc(leading_gap)
             self.assertEqual(parsed[LyricsService.display_cue_index(parsed, 0)]["text"], "")
 
+    def test_lrc_export_preserves_millisecond_cues_and_silence(self):
+        cues = [
+            SubtitleCue(1.001, 1.004, "first"),
+            SubtitleCue(1.004, 1.008, "second"),
+            SubtitleCue(1.011, 1.014, "third"),
+            SubtitleCue(59.999, 60.001, "minute boundary"),
+        ]
+        serialized = SubtitleExportService.format_lrc(cues)
+        parsed = LyricsService.parse(serialized, ".lrc")
+        for elapsed, text in (
+            (1.0, ""), (1.002, "first"), (1.004, "second"), (1.007, "second"),
+            (1.009, ""), (1.012, "third"), (1.015, ""),
+            (59.998, ""), (59.999, "minute boundary"), (60.0, "minute boundary"),
+            (60.001, ""), (1.002, "first"),
+        ):
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(LyricsService.current_text(parsed, elapsed), text)
+        for cue in cues:
+            restored = next(row for row in parsed if row["text"] == cue.text)
+            self.assertAlmostEqual(restored["start"], cue.start, places=9)
+            self.assertAlmostEqual(restored["end"], cue.end, places=9)
+        self.assertIn("[00:01.004]second", serialized)
+        self.assertIn("[01:00.001]", serialized)
+
     def test_save_failure_preserves_existing_subtitle(self):
         tracks, plan = overlapping_tracks()
         with TemporaryDirectory() as directory:
