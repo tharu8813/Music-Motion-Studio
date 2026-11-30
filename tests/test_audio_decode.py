@@ -1,4 +1,5 @@
 from concurrent.futures import CancelledError
+import json
 from pathlib import Path
 import os
 import shutil
@@ -16,7 +17,47 @@ import soundfile
 from app.services.audio_decode import AudioDecodeError, _decode_windows, read_pcm
 
 
+def startup_waveform_metrics(source, native, reference, block_size=1024):
+    """Compare aligned frames, not a shifted or trimmed startup reference."""
+    if (source.shape != native.shape or source.shape != reference.shape
+            or len(source) < block_size * 3
+            or not all(np.isfinite(data).all() for data in (source, native, reference))):
+        raise ValueError("Startup diagnostic needs equal finite PCM arrays")
+    rows = []
+    for first, stop in ((0, block_size), (block_size, 2 * block_size),
+                        (2 * block_size, 3 * block_size), (3 * block_size, len(source))):
+        if stop <= first:
+            continue
+        a, b, c = (data[first:stop] for data in (source, native, reference))
+        rows.append({
+            "first_frame": first, "stop_frame": stop,
+            "native_reference_mae": float(np.mean(np.abs(b - c))),
+            "native_source_mae": float(np.mean(np.abs(b - a))),
+            "reference_source_mae": float(np.mean(np.abs(c - a))),
+            "source_rms": float(np.sqrt(np.mean(a * a))),
+            "native_rms": float(np.sqrt(np.mean(b * b))),
+            "reference_rms": float(np.sqrt(np.mean(c * c))),
+            "native_peak_error": float(np.max(np.abs(b - a))),
+            "reference_peak_error": float(np.max(np.abs(c - a))),
+        })
+    return rows
+
+
 class AudioDecodeTests(TestCase):
+    def test_startup_metrics_distinguish_silent_native_from_reference(self):
+        source = np.full((4096, 2), 0.25, dtype=np.float32)
+        native = source.copy()
+        native[:1024] = 0
+        reference = source.copy()
+        rows = startup_waveform_metrics(source, native, reference)
+        self.assertEqual(rows[0]["native_rms"], 0)
+        self.assertEqual(rows[0]["reference_rms"], 0.25)
+        self.assertEqual(rows[0]["native_source_mae"], 0.25)
+        self.assertEqual(rows[0]["reference_source_mae"], 0)
+        self.assertTrue(all(row["native_reference_mae"] == 0 for row in rows[1:]))
+        with self.assertRaises(ValueError):
+            startup_waveform_metrics(source, native[:-1], reference)
+
     def test_m4a_edit_duration_caps_presentation_window_without_second_offset(self):
         rate = 44_100
         decoder = Mock(return_value=(rate, 2, 133_120, b""))
@@ -80,6 +121,67 @@ def fixture_ffmpeg():
 @skipUnless(sys.platform == "win32" and fixture_ffmpeg(),
             "Requires Windows audio decoding and FFmpeg for test fixture generation.")
 class WindowsAudioDecodeTests(TestCase):
+    def test_m4a_aac_lc_startup_waveform_against_original_pcm(self):
+        from scipy.signal import chirp
+        from app.video.duration_probe import m4a_audio_edit
+
+        ffmpeg = fixture_ffmpeg()
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rate in (44_100, 48_000):
+                for kind in ("immediate", "silence-then-tone"):
+                    with self.subTest(rate=rate, kind=kind):
+                        seconds = np.arange(rate * 2) / rate
+                        signal = np.column_stack((
+                            0.15 * chirp(seconds, 100, 2, 2200),
+                            0.2 * chirp(seconds, 2000, 2, 250),
+                        )).astype(np.float32)
+                        if kind == "silence-then-tone":
+                            signal[:1024] = 0
+                        wav = root / f"{rate}-{kind}.wav"
+                        source = wav.with_suffix(".m4a")
+                        soundfile.write(wav, signal, rate, subtype="PCM_16")
+                        original, original_rate = soundfile.read(
+                            wav, dtype="float32", always_2d=True,
+                        )
+                        self.assertEqual(original_rate, rate)
+                        subprocess.run([
+                            ffmpeg, "-v", "error", "-i", str(wav), "-c:a", "aac",
+                            "-profile:a", "aac_low", "-b:a", "192k", str(source),
+                        ], check=True, capture_output=True, timeout=30)
+                        reference = np.frombuffer(subprocess.check_output([
+                            ffmpeg, "-v", "error", "-i", str(source), "-f", "f32le", "-",
+                        ], timeout=30), dtype="<f4").reshape(-1, 2)
+                        with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                            # Call the Windows wrapper explicitly so this test cannot
+                            # silently switch to a future libsndfile AAC decoder.
+                            native_rate, channels, frames, raw = _decode_windows(
+                                source, 0.0, None, cancel,
+                            )
+                            self.assertEqual((native_rate, channels, frames), (rate, 2, len(original)))
+                            native = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                            self.assertEqual(native.shape, original.shape)
+                            for first, stop in ((0, 1024), (1024, 2048), (2048, 3072),
+                                                (rate // 2 + 1, rate // 2 + 1025)):
+                                actual = read_pcm(source, cancel, sample_rate=rate, channels=2,
+                                                  start=first / rate, duration=(stop-first) / rate)
+                                self.assertEqual(actual.shape, (stop-first, 2))
+                                self.assertLess(float(np.mean(np.abs(actual-native[first:stop]))), 0.002)
+                        # FFmpeg may retain encoder padding; keep the original
+                        # presentation length and do not shift either decoder.
+                        self.assertGreaterEqual(len(reference), len(original))
+                        rows = startup_waveform_metrics(original, native, reference[:len(original)])
+                        print("AAC_STARTUP_DIAGNOSTIC " + json.dumps({
+                            "sample_rate": rate, "fixture": kind,
+                            "edit": m4a_audio_edit(source), "native_frames": len(native),
+                            "reference_frames": len(reference), "blocks": rows,
+                        }, sort_keys=True), flush=True)
+                        # Existing cross-decoder startup policy excludes at most
+                        # two AAC units. Do not relax the steady-state threshold.
+                        for row in rows[2:]:
+                            self.assertLess(row["native_reference_mae"], 0.002)
+
     def test_aac_and_m4a_keep_the_timeline_through_local_analysis_and_eq(self):
         from scipy.signal import chirp
 
