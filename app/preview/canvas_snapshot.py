@@ -41,7 +41,7 @@ from app.preview.album_art import (
 from app.preview.frame_state import (
     MixJunction, resolve_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state,
     resolve_lyrics_word_reveal, resolve_lyrics_overlapping_word_ranges, resolve_lyrics_timed_words,
-    lyrics_display_groups,
+    lyrics_display_groups, resolve_lyrics_prefetch_progress,
     resolve_now_playing_exit_state, resolve_timeline_window_phase,
 )
 from app.preview.text_template import (
@@ -1238,20 +1238,13 @@ class CanvasSnapshot:
                     # so seeking and export follow the same path as playback.
                     if (not strip and last > visible_last and cue_index + 1 < len(display_cues)
                             and source.subtitle_animation != "none" and not cue_state.before_first):
-                        def cue_start(index):
-                            cue = display_cues[index]
-                            originals = cue.get("display_cue_indices")
-                            return min(float(track.lyrics[position]["start"]) for position in originals) if originals else float(cue["start"])
-                        start, following_start = cue_start(cue_index), cue_start(cue_index + 1)
                         _, following_context = _effective_lyric_context(graphics_item, display_cues, cue_index + 1)
                         following_last = min(len(display_cues), cue_index + following_context + 2)
                         prepared_last = min(last, following_last)
                         graphics_item._subtitle_prefetch_entry_line_count = sum(
                             block_line_counts[visible_last - first:prepared_last - first])
-                        duration = min(source.subtitle_animation_duration, max(.05, (following_start - start) / 2))
-                        clock = elapsed_seconds + track.lyrics_timing_offset_seconds + source.subtitle_timing_offset
-                        graphics_item._subtitle_prefetch_progress = lyric_progress(
-                            source, max(0.0, min(1.0, (clock - following_start + duration) / duration)))
+                        graphics_item._subtitle_prefetch_progress = resolve_lyrics_prefetch_progress(
+                            track, source, display_cues, cue_index, elapsed_seconds)
                     restored_rows = set()
                     if cue_state.blur_restore_cue_indices:
                         row_offset = 0

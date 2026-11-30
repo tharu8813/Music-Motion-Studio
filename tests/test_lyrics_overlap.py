@@ -128,6 +128,42 @@ class LyricsOverlapTests(unittest.TestCase):
                 self.assertEqual(state.transition_progress, 1)
                 self.assertFalse(state.transitioning)
 
+    def test_horizontal_prefetch_keeps_moving_export_frames_but_coalesces_static_ones(self):
+        for direction, next_lines in (("left", 1), ("right", -1), ("left", 0), ("up", 1)):
+            with self.subTest(direction=direction, next_lines=next_lines):
+                scene, item, track = self.scene(direction)
+                source = item.source
+                source.subtitle_animation = "cascade"
+                source.subtitle_animation_duration = .5
+                source.subtitle_next_lines = next_lines
+                source.subtitle_karaoke_enabled = False
+                track.lyrics = [
+                    {"start": 1, "end": 3, "text": "First"},
+                    {"start": 3, "end": 5, "text": "Next"},
+                    {"start": 5, "end": 7, "text": "Staged"},
+                ]
+                capturer = ExportCanvasCapturer(scene, [track], 18, set(), [(None, None)],
+                                               lambda *args: None, lambda: None, lambda *args: None)
+                capturer.stage_frame = lambda image, duration, key: RenderFrame(image, duration)
+
+                def samples(times):
+                    return [ExportFrameSample(track, 1, 0, .05, time, time) for time in times]
+
+                static = samples((2.0, 2.1, 2.2))
+                moving = samples((2.6, 2.7, 2.8))
+                self.assertEqual(len(capturer.coalesce_samples(static, "base")), 1)
+                expected = 3 if direction in {"left", "right"} and next_lines != 0 else 1
+                retained = capturer.coalesce_samples(moving, "base")
+                self.assertEqual(len(retained), expected)
+                self.assertAlmostEqual(sum(sample.duration_seconds for sample in retained), .15)
+                for sample in moving + moving[:1]:
+                    preview = CanvasSnapshot.capture_track(
+                        scene, track, 1, 1, 0, elapsed_seconds=sample.elapsed_seconds,
+                        playlist_duration_seconds=18, playlist_tracks=[track],
+                        timeline_seconds=sample.timeline_seconds)
+                    self.assertFalse(preview.isNull())
+                    self.assertEqual(preview, capturer.capture(sample).image)
+
     def test_gap_keeps_the_actual_last_finished_line_without_blur(self):
         _, _, track = self.scene()
         state = self.state(track, 11)
