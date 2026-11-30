@@ -164,6 +164,108 @@ class AudioOptimizationTests(unittest.TestCase):
             launch.assert_not_called()
 
 
+    def test_layer_encoder_drains_large_stderr_before_reading_frames(self):
+        renderer = PythonVisualizerRenderer(Path("unused"))
+        actual_popen = subprocess.Popen
+        overlay = VisualizerOverlay(0, 0, 256, 256, "bars", "white")
+        payload = bytes(range(256)) * 1024
+        frame = SimpleNamespace(constBits=lambda: payload)
+        cancel = threading.Event()
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "captured.bin"
+            command = [
+                sys.executable, "-c",
+                "import sys; from pathlib import Path; "
+                "sys.stderr.buffer.write(b'x'*200000); sys.stderr.flush(); "
+                "Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())",
+                str(target),
+            ]
+            watchdog = threading.Timer(10, cancel.set)
+            watchdog.start()
+            try:
+                with (
+                    patch("app.renderer.python_visualizer.subprocess.Popen",
+                          side_effect=lambda _, **kwargs: actual_popen(command, **kwargs)),
+                    patch.object(renderer, "_layer_frames", return_value=iter((frame, frame))),
+                ):
+                    renderer._encode_layer(target, overlay, np.zeros((2, 4)), 30, cancel, None)
+                self.assertEqual(target.read_bytes(), payload * 2)
+            finally:
+                watchdog.cancel()
+                watchdog.join()
+
+    def test_layer_encoder_cancel_interrupts_blocked_frame_write(self):
+        renderer = PythonVisualizerRenderer(Path("unused"))
+        actual_popen = subprocess.Popen
+        overlay = VisualizerOverlay(0, 0, 1024, 1024, "bars", "white")
+        frame = SimpleNamespace(constBits=lambda: bytes(4 * 1024 * 1024))
+        cancel = threading.Event()
+        children = []
+        timers = []
+
+        def launch(_, **kwargs):
+            process = actual_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+            children.append(process)
+            timer = threading.Timer(0.2, cancel.set)
+            timers.append(timer)
+            timer.start()
+            return process
+
+        try:
+            with (
+                patch("app.renderer.python_visualizer.subprocess.Popen", side_effect=launch),
+                patch.object(renderer, "_layer_frames", return_value=iter((frame,))),
+            ):
+                with self.assertRaisesRegex(PythonVisualizerError, "cancelled"):
+                    renderer._encode_layer(Path("unused.mov"), overlay, np.zeros((1, 4)),
+                                           30, cancel, None)
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].poll())
+            self.assertTrue(children[0].stdin.closed)
+            self.assertTrue(children[0].stderr.closed)
+        finally:
+            for timer in timers:
+                timer.cancel()
+                timer.join()
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
+    def test_layer_encoder_pre_cancel_and_nonzero_exit(self):
+        renderer = PythonVisualizerRenderer(Path("unused"))
+        overlay = VisualizerOverlay(0, 0, 16, 16, "bars", "white")
+        cancel = threading.Event()
+        cancel.set()
+        with patch("app.renderer.python_visualizer.subprocess.Popen") as launch:
+            with self.assertRaisesRegex(PythonVisualizerError, "cancelled"):
+                renderer._encode_layer(Path("unused.mov"), overlay, np.zeros((1, 4)),
+                                       30, cancel, None)
+            launch.assert_not_called()
+        cancel.clear()
+        process = SimpleNamespace(stdin=io.BytesIO(), stderr=io.BytesIO(b"x"*70000+b"encoder error"),
+                                  poll=lambda: 1, wait=lambda: 1)
+        with (
+            patch("app.renderer.python_visualizer.subprocess.Popen", return_value=process),
+            patch.object(renderer, "_layer_frames", return_value=iter(())),
+        ):
+            with self.assertRaisesRegex(PythonVisualizerError, "encoder error") as raised:
+                renderer._encode_layer(Path("unused.mov"), overlay, np.zeros((1, 4)),
+                                       30, cancel, None)
+        self.assertLessEqual(len(str(raised.exception)), 65536)
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(process.stderr.closed)
+
+    def test_stop_process_tolerates_exit_between_poll_and_terminate(self):
+        from unittest.mock import Mock
+
+        process = SimpleNamespace(poll=Mock(side_effect=[None, 0]),
+                                  terminate=Mock(side_effect=ProcessLookupError()),
+                                  wait=Mock(return_value=0))
+        PythonVisualizerRenderer._stop_process(process)
+        process.wait.assert_called_once_with(timeout=3)
+
+
 
 class HistoryOptimizationTests(unittest.TestCase):
     def test_shared_history_branches_do_not_escape_or_follow_live_edits(self):
