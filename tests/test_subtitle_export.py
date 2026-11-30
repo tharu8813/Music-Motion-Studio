@@ -68,6 +68,72 @@ class SubtitleTimingTests(unittest.TestCase):
                 SubtitleExportService.export_track_lyrics(cues, ttml)
             self.assertFalse(ttml.exists())
 
+    def test_plain_track_lrc_preserves_explicit_ends_and_overlaps(self):
+        from copy import deepcopy
+
+        # Deliberately unordered, including a clipped start, two coincident
+        # endings, a gap, an explicit blank and an expired source cue.
+        lyrics = [
+            {"start": 4.011, "end": 4.014, "text": "Last"},
+            {"start": 2, "end": 3, "text": "Harmony"},
+            {"start": 0.5, "end": 4, "text": "Main"},
+            {"start": 2, "end": 3, "text": "Echo"},
+            {"start": 4.005, "end": 4.009, "text": ""},
+            {"start": 0, "end": 0.5, "text": "Expired"},
+        ]
+        before = deepcopy(lyrics)
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "lines.lrc"
+            SubtitleExportService.export_track_lyrics(lyrics, target, timing_offset=1.0,
+                                                      title="Track", artist="Artist")
+            parsed = LyricsService.load(target)
+            self.assertIn("[ti:Track]", target.read_text(encoding="utf-8"))
+            self.assertIn("[ar:Artist]", target.read_text(encoding="utf-8"))
+            self.assertEqual([(c["start"], c["end"], c["text"]) for c in parsed if c["text"]], [
+                (0, 1, "Main"),
+                (1, 2, "- Main\n- Harmony\n- Echo"),
+                (2, 3, "Main"),
+                (3.011, 3.014, "Last"),
+            ])
+            for elapsed, expected in (
+                (0, "Main"), (1, "- Main\n- Harmony\n- Echo"),
+                (2, "Main"), (3, ""), (3.010, ""), (3.012, "Last"),
+                (3.014, ""), (5, ""), (1.5, "- Main\n- Harmony\n- Echo"),
+            ):
+                with self.subTest(elapsed=elapsed):
+                    self.assertEqual(LyricsService.current_text(parsed, elapsed), expected)
+        self.assertEqual(lyrics, before)
+
+    def test_plain_track_lrc_preserves_escaped_multiline_text(self):
+        lyrics = [{"start": 1, "end": 2, "text": "First\n\n[Translation]\n  Second"}]
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "multiline.lrc"
+            SubtitleExportService.export_track_lyrics(lyrics, target)
+            self.assertIn(r"First\n\n[Translation]\n  Second", target.read_text(encoding="utf-8"))
+            parsed = LyricsService.load(target)
+            self.assertEqual(LyricsService.current_text(parsed, 1.5), lyrics[0]["text"])
+            self.assertEqual(LyricsService.current_text(parsed, 2), "")
+
+    def test_plain_track_lrc_rejects_only_expired_or_submillisecond_cues(self):
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "existing.lrc"
+            target.write_text("original", encoding="utf-8")
+            for lyrics, offset in (
+                ([{"start": 0, "end": 1, "text": "Expired"}], 2),
+                ([{"start": 1.0001, "end": 1.0002, "text": "Too short"}], 0),
+            ):
+                with self.subTest(offset=offset), self.assertRaises(LyricsError):
+                    SubtitleExportService.export_track_lyrics(lyrics, target, timing_offset=offset)
+                self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+    def test_track_enhanced_lrc_retains_existing_word_marker_conversion(self):
+        lyrics = LyricsService.parse(
+            "[00:01.001]<00:01.001>A<00:01.005>B<00:01.009>\n[00:02.00]Next", ".lrc")
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "words.lrc"
+            SubtitleExportService.export_track_lyrics(lyrics, target)
+            self.assertEqual(LyricsService.load(target), lyrics)
+
     def test_overlapping_lyrics_within_a_track_remain_visible_until_each_end(self):
         track = PlaylistTrack("song.wav", "Song", duration_seconds=10, lyrics=[
             {"start": 0, "end": 10, "text": "First"},
