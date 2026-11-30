@@ -211,6 +211,54 @@ class TestModulePartitionTests(unittest.TestCase):
         # Invalid rows cannot consume the format's deduplication slot.
         self.assertEqual(len(collect({**valid, "windows": None}, valid)), 1)
 
+    def test_aac_vocal_reuse_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        row = {
+            "sample_rate": 44100, "seconds": 180, "private": "private.m4a",
+            "observations": [{
+                "cache": cache, "private": "private",
+                "windows": [{
+                    "first_frame": first, "stop_frame": stop,
+                    "native_calls": 0 if cache else 1, "decode_ms": 20.0,
+                    "private": "private.wav",
+                } for first, stop in ((0, 1984500), (5953500, 7938000))],
+            } for cache in (False, True)],
+        }
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_VOCAL_REUSE_DIAGNOSTIC " + json.dumps(record) for record in records))
+
+        retained, = collect(row, row)
+        self.assertNotIn("private", json.dumps(retained))
+        self.assertEqual(retained, {
+            "kind": "aac_vocal_reuse", "sample_rate": 44100, "seconds": 180,
+            "observations": [{
+                "cache": obs["cache"],
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in obs["windows"]],
+            } for obs in row["observations"]],
+        })
+        for change in (
+            {"sample_rate": 48000}, {"seconds": 180.0}, {"observations": []},
+            {"observations": row["observations"][::-1]}, {"private": "x" * 4096},
+        ):
+            self.assertEqual(collect({**row, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1), ("native_calls", True),
+            ("native_calls", 0), ("decode_ms", -1), ("decode_ms", 600001),
+            ("decode_ms", float("nan")), ("decode_ms", float("inf")),
+            ("decode_ms", 10**400),
+        ):
+            invalid = deepcopy(row)
+            invalid["observations"][0]["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        invalid = deepcopy(row)
+        invalid["observations"][1]["cache"] = 1
+        self.assertEqual(collect(invalid), [])
+        self.assertEqual(len(collect(invalid, row)), 1)
+
     def test_aac_origin_cost_diagnostics_are_bounded_and_consistent(self):
         from copy import deepcopy
 
