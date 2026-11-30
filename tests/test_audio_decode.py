@@ -1268,13 +1268,77 @@ class WindowsAudioDecodeTests(TestCase):
                                 "presentation_frames": count, "reference_extra_frames": extra_frames,
                                 "windows": windows,
                             }, sort_keys=True, allow_nan=False), flush=True)
-                            if (rate, length_mode, mode) == (32000, "aligned", "default"):
-                                # Previously both last-200 and last-100 short
-                                # seeks exceeded 0.002 per channel. Keep the
-                                # cross-decoder comparison diagnostic only.
-                                for window in windows:
-                                    self.assertLess(max(window["window_full_mae"]), 0.002,
-                                                    (rate, count, window))
+                            # All 48 sampled windows passed #421. Keep this
+                            # native timeline criterion for every fixture;
+                            # cross-decoder differences remain diagnostic.
+                            for window in windows:
+                                self.assertLess(max(window["window_full_mae"]), 0.002,
+                                                (rate, count, mode, window))
+
+    def test_long_stereo_tail_seek_history_isolation(self):
+        """Compare the same encoded suffix using different native seek histories."""
+        from scipy.signal import chirp
+
+        ffmpeg = fixture_ffmpeg()
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rate in (32000, 44100):
+                count = rate * 6
+                t = np.arange(count) / rate
+                signal = np.column_stack((0.15 * chirp(t, 100, 6, 2200),
+                                          0.2 * chirp(t, 2000, 6, 250)))
+                wav = root / f"{rate}.wav"
+                soundfile.write(wav, signal, rate, subtype="PCM_16")
+                for mode, options in (("default", []), ("no-pns", ["-aac_pns", "0"])):
+                    with self.subTest(rate=rate, mode=mode):
+                        source = root / f"{rate}-{mode}.m4a"
+                        subprocess.run([
+                            ffmpeg, "-v", "error", "-i", str(wav), "-c:a", "aac",
+                            "-profile:a", "aac_low", "-b:a", "128k", *options, str(source),
+                        ], check=True, capture_output=True, timeout=30)
+                        reference = np.frombuffer(subprocess.check_output([
+                            ffmpeg, "-v", "error", "-i", str(source), "-f", "f32le", "-",
+                        ], timeout=30), dtype="<f4").reshape(-1, 2)
+                        self.assertGreaterEqual(len(reference), count)
+                        before = source.read_bytes()
+                        windows = []
+                        with (
+                            patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+                            patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+                            patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")),
+                        ):
+                            nr, nc, frames, raw = _decode_windows(source, 0.0, None, cancel)
+                            self.assertEqual((nr, nc, frames), (rate, 2, count))
+                            full = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                            self.assertEqual(full.shape, (count, 2))
+                            self.assertTrue(np.isfinite(full).all() and np.isfinite(reference).all())
+                            for first, stop in ((count-200, count-100), (count-100, count)):
+                                a = full[first:stop].astype(np.float64)
+                                b = reference[first:stop].astype(np.float64)
+                                for prefix in (0, rate, 3*rate):
+                                    request = first - prefix
+                                    nr, nc, frames, raw = _decode_windows(
+                                        source, request/rate, (stop-request)/rate, cancel)
+                                    self.assertEqual((nr, nc, frames), (rate, 2, count))
+                                    part = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                                    self.assertEqual(part.shape, (stop-request, 2))
+                                    self.assertTrue(np.isfinite(part).all())
+                                    c = part[prefix:].astype(np.float64)
+                                    self.assertEqual(c.shape, a.shape)
+                                    windows.append({
+                                        "first_frame": first, "stop_frame": stop,
+                                        "request_first_frame": request,
+                                        "full_reference_mae": np.abs(a-b).mean(axis=0).tolist(),
+                                        "window_full_mae": np.abs(c-a).mean(axis=0).tolist(),
+                                        "window_reference_mae": np.abs(c-b).mean(axis=0).tolist(),
+                                    })
+                            self.assertFalse(audio_decode._AAC_INFLIGHT)
+                        self.assertEqual(source.read_bytes(), before)
+                        print("AAC_SEEK_HISTORY_DIAGNOSTIC " + json.dumps({
+                            "sample_rate": rate, "mode": mode,
+                            "presentation_frames": count, "windows": windows,
+                        }, sort_keys=True, allow_nan=False), flush=True)
 
     def test_held_back_stereo_recovery_against_original_pcm(self):
         """Distinguish decoder disagreement from loss of the original signal."""
