@@ -361,7 +361,55 @@ class WindowsAudioDecodeTests(TestCase):
                             with self.subTest(first=window["first_frame"], stop=window["stop_frame"]):
                                 self.assertLess(window["full_mae"], 0.002, window)
                                 self.assertLess(window["reference_mae"], 0.002, window)
+                    elif (rate, channels) == (44100, 1):
+                        # Keep production recovery disabled until this new CI
+                        # verifies the end-of-stream fix. Require the previously
+                        # failing final window under the experimental override.
+                        tail = row["windows"][-1]
+                        self.assertLess(tail["full_mae"], 0.002, tail)
+                        self.assertLess(tail["reference_mae"], 0.002, tail)
 
+
+    def test_m4a_longer_tail_seek_preserves_native_timeline(self):
+        """Exercise a seek that still starts after zero with the longer preroll."""
+        from scipy.signal import chirp
+        from music_motion_native import decode_windows_audio
+
+        rate = 44_100
+        count = rate * 6
+        t = np.arange(count) / rate
+        signal = 0.15 * chirp(t, 100, 6, 2200)
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            wav = Path(directory) / "source.wav"
+            source = wav.with_suffix(".m4a")
+            soundfile.write(wav, signal, rate, subtype="PCM_16")
+            subprocess.run([fixture_ffmpeg(), "-v", "error", "-i", str(wav),
+                            "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "96k",
+                            str(source)], check=True, capture_output=True, timeout=30)
+            before = source.read_bytes()
+            reference = np.frombuffer(subprocess.check_output([
+                fixture_ffmpeg(), "-v", "error", "-i", str(source), "-f", "f32le", "-",
+            ], timeout=30), dtype="<f4")
+            self.assertGreaterEqual(len(reference), count)
+            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                full_rate, full_channels, _, raw = decode_windows_audio(
+                    source.resolve(), 0.0, 6.0, cancel.is_set)
+                self.assertEqual((full_rate, full_channels), (rate, 1))
+                full = np.frombuffer(raw, dtype="<f4")
+                self.assertEqual(len(full), count)
+                for first, stop in ((count - 4096, count - 3072), (count - 100, count)):
+                    with self.subTest(first=first, stop=stop):
+                        part_rate, part_channels, _, raw = decode_windows_audio(
+                            source.resolve(), first / rate, (stop-first) / rate, cancel.is_set)
+                        self.assertEqual((part_rate, part_channels), (rate, 1))
+                        part = np.frombuffer(raw, dtype="<f4")
+                        self.assertEqual(len(part), stop-first)
+                        self.assertTrue(np.isfinite(part).all())
+                        errors = (float(np.mean(np.abs(part - full[first:stop]))),
+                                  float(np.mean(np.abs(part - reference[first:stop]))))
+                        self.assertLess(max(errors), 0.002, (first, stop, errors))
+            self.assertEqual(source.read_bytes(), before)
 
     def test_m4a_aac_lc_startup_waveform_against_original_pcm(self):
         from scipy.signal import chirp
