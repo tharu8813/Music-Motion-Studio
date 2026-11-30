@@ -46,11 +46,26 @@ def _read_reference(stream, first, stop, channels):
     return _pcm(stream.read((stop - first) * channels * 4), stop - first, channels)
 
 
-def _mae(left, right):
+def _absolute_error(left, right):
     if (left.shape != right.shape or not left.size
             or not np.isfinite(left).all() or not np.isfinite(right).all()):
         raise ValueError("Invalid PCM")
-    return float(np.mean(np.abs(np.subtract(left, right, dtype=np.float64)), dtype=np.float64))
+    return np.abs(np.subtract(left, right, dtype=np.float64))
+
+
+def _mae(left, right):
+    return float(np.mean(_absolute_error(left, right), dtype=np.float64))
+
+
+def _channel_metrics(left, right):
+    """Bounded channel statistics; blocks start at the compared slice's origin."""
+    error = _absolute_error(left, right)
+    starts = np.arange(0, len(error), 1024)
+    counts = np.diff(np.append(starts, len(error)))
+    blocks = np.add.reduceat(error, starts, axis=0) / counts[:, None]
+    return (float(np.mean(error, dtype=np.float64)),
+            np.mean(error, axis=0, dtype=np.float64),
+            np.max(blocks, axis=0))
 
 
 def _digest(source):
@@ -172,11 +187,18 @@ def _verify_stable(source, ffmpeg, size, check_source):
         full = _pcm(raw, count, channels)
         windows = []
         total = 0.0
+        channel_total = np.zeros(channels, dtype=np.float64)
+        block_max = np.zeros(channels, dtype=np.float64)
         with reference.open("rb") as stream:
+            # 65536 is a multiple of 1024: block boundaries stay aligned
+            # across chunks, including the final partial block.
             for first in range(0, count, 65536):
                 stop = min(count, first + 65536)
-                error = _mae(full[first:stop], _read_reference(stream, first, stop, channels))
+                error, channel_error, block_error = _channel_metrics(
+                    full[first:stop], _read_reference(stream, first, stop, channels))
                 total += error * (stop - first)
+                channel_total += channel_error * (stop - first)
+                np.maximum(block_max, block_error, out=block_max)
             for first, stop in window_bounds(count):
                 start = perf_counter()
                 window_recovery = {}
@@ -190,19 +212,42 @@ def _verify_stable(source, ffmpeg, size, check_source):
                 if (nr, nc, frames) != (rate, channels, count):
                     raise ValueError("Native window format changed")
                 part = _pcm(part_raw, stop-first, channels)
+                native_error, native_channels, native_blocks = _channel_metrics(part, full[first:stop])
+                ref_error, ref_channels, ref_blocks = _channel_metrics(
+                    part, _read_reference(stream, first, stop, channels))
                 windows.append({
                     "first_frame": first, "stop_frame": stop,
-                    "full_mae": _mae(part, full[first:stop]),
-                    "reference_mae": _mae(part, _read_reference(stream, first, stop, channels)),
+                    "full_mae": native_error,
+                    "reference_mae": ref_error,
+                    "full_channel_mae": native_channels.tolist(),
+                    "reference_channel_mae": ref_channels.tolist(),
+                    "full_max_block_mae": native_blocks.tolist(),
+                    "reference_max_block_mae": ref_blocks.tolist(),
                     "elapsed_ms": elapsed,
                     "recovery": window_recovery,
                 })
         full_mae = total / count
+        # These diagnostics are additive. Keep the existing acceptance gate
+        # unchanged until the stronger criterion has been qualified.
+        localized_timeline_failures = [
+            index for index, row in enumerate(windows)
+            if max(row["full_max_block_mae"]) >= MAE_LIMIT
+        ]
+        localized_reference_failures = [
+            index for index, row in enumerate(windows)
+            if max(row["reference_max_block_mae"]) >= MAE_LIMIT
+        ]
     return {
         "schema": 1, "sample_rate": rate, "channels": channels,
         "presentation_frames": count, "source_bytes": size,
         "startup_recovery_enabled": (rate, channels) in _AAC_RECOVERY_FORMATS,
         "full_ms": full_ms, "full_mae": full_mae, "windows": windows,
+        "full_reference_channel_mae": (channel_total / count).tolist(),
+        "full_reference_max_block_mae": block_max.tolist(),
+        "localized_timeline_failed_windows": localized_timeline_failures,
+        "localized_reference_failed_windows": localized_reference_failures,
+        "localized_reference_passed": bool(np.all(block_max < MAE_LIMIT)) and not localized_reference_failures,
+        "localized_timeline_passed": not localized_timeline_failures,
         "recovery": recovery,
         "source_unchanged": True,
         **_classify(full_mae, windows, True),
