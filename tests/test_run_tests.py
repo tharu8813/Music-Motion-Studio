@@ -211,6 +211,73 @@ class TestModulePartitionTests(unittest.TestCase):
         # Invalid rows cannot consume the format's deduplication slot.
         self.assertEqual(len(collect({**valid, "windows": None}, valid)), 1)
 
+    def test_aac_seek_history_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        rows = []
+        for rate in (32000, 44100):
+            count = rate * 6
+            for mode in ("default", "no-pns"):
+                rows.append({
+                    "sample_rate": rate, "mode": mode,
+                    "presentation_frames": count, "private": "private.m4a",
+                    "windows": [{
+                        "first_frame": first, "stop_frame": stop,
+                        "request_first_frame": first-prefix,
+                        "full_reference_mae": [0.003, 0.001],
+                        "window_full_mae": [0.002, 0.0001],
+                        "window_reference_mae": [0.001, 0.001],
+                        "private": "private.wav",
+                    } for first, stop in ((count-200, count-100), (count-100, count))
+                        for prefix in (0, rate, 3*rate)],
+                })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_SEEK_HISTORY_DIAGNOSTIC " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 4)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual, {
+                "kind": "aac_seek_history", "sample_rate": expected["sample_rate"],
+                "mode": expected["mode"], "presentation_frames": expected["presentation_frames"],
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in expected["windows"]],
+                "localized_timeline_passed": False,
+            })
+        valid = rows[-1]
+        for change in (
+            {"sample_rate": 48000}, {"sample_rate": True}, {"mode": "other"},
+            {"presentation_frames": 192000}, {"windows": []}, {"windows": None},
+            {"windows": valid["windows"][::-1]}, {"private": "x" * 4096},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(collect({**valid, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1), ("request_first_frame", 1),
+            ("full_reference_mae", [0.003]),
+            ("window_full_mae", [True, 0.001]),
+            ("window_full_mae", [float("nan"), 0.0]),
+            ("window_reference_mae", [float("inf"), 0.0]),
+            ("window_reference_mae", [10**400, 0.0]),
+            ("window_full_mae", [-0.1, 0.0]),
+            ("window_reference_mae", [0.01, 0.001]),
+        ):
+            invalid = deepcopy(valid)
+            invalid["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        inconsistent = deepcopy(valid)
+        inconsistent["windows"][1]["full_reference_mae"] = [0.0029, 0.001]
+        self.assertEqual(collect(inconsistent), [])
+        changed = deepcopy(valid)
+        for window in changed["windows"]:
+            window["window_full_mae"] = [0.001, 0.0001]
+            window["window_reference_mae"] = [0.002, 0.001]
+        self.assertTrue(collect(changed)[0]["localized_timeline_passed"])
+        self.assertEqual(len(collect(inconsistent, valid)), 1)
+
     def test_aac_tail_diagnostics_are_bounded_and_consistent(self):
         from copy import deepcopy
 
