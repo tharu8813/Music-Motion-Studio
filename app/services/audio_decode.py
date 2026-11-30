@@ -17,9 +17,11 @@ from app.services.m4a_priming import no_edit_copy
 _LOG = logging.getLogger(__name__)
 _AAC_STARTUP_FRAMES = 1024
 _AAC_PROBE_FRAMES = 3072
-# Measured native AAC-LC recovery formats; 24 kHz remains unverified.
-_AAC_RECOVERY_FORMATS = frozenset((rate, channels) for rate in (32_000, 44_100, 48_000)
-                                 for channels in (1, 2))
+# Only formats passing both full and partial PCM verification.
+# 32 kHz stereo and 44.1 kHz mono remain experimental after #377.
+_AAC_RECOVERY_FORMATS = frozenset({
+    (32_000, 1), (44_100, 2), (48_000, 1), (48_000, 2),
+})
 
 
 class AudioDecodeError(RuntimeError):
