@@ -131,9 +131,64 @@ class AudioDecodeTests(TestCase):
                 self.assertEqual(actual, recovered[first:stop].tobytes())
                 self.assertEqual(copy.call_count, int(first < 1024))
 
+    def test_short_startup_recovery_checks_complete_original_tail(self):
+        rate = 24_000
+        offset = 1024 / rate
+        source = Path("original.m4a")
+        candidate = Path("candidate.m4a")
+        baseline = np.zeros((3072, 1), dtype="<f4")
+        baseline[1024:] = 0.125
+        restored = baseline.copy()
+        restored[:1024] = 0.25
+        for mismatch in (False, True):
+            with self.subTest(mismatch=mismatch):
+                candidate_pcm = restored.copy()
+                if mismatch:
+                    # The requested prefix contains no evidence of this mismatch.
+                    candidate_pcm[1024:] = 0.5
+                decoder = Mock(side_effect=[
+                    (rate, 1, None, candidate_pcm.tobytes()),
+                    (rate, 1, None, baseline.tobytes()),
+                ])
+                with patch("app.services.audio_decode.no_edit_copy",
+                           return_value=nullcontext((candidate, offset, 2.0))):
+                    result = _restore_m4a_startup(
+                        source, 0.0, 2.0, offset, rate, 1,
+                        baseline[:100].tobytes(), decoder, Event())
+                self.assertEqual(result, (baseline if mismatch else restored)[:100].tobytes())
+                self.assertEqual(decoder.call_count, 2)
+                self.assertEqual(decoder.call_args.args[:3],
+                                 (source.resolve(), 0.0, 3072 / rate))
+
+    def test_short_startup_recovery_rejects_invalid_tail_probe(self):
+        rate = 24_000
+        source = Path("original.m4a")
+        candidate = Path("candidate.m4a")
+        offset = 1024 / rate
+        raw = bytes(100 * 4)
+        recovered = np.full((3072, 1), 0.125, dtype="<f4").tobytes()
+        for probe in (
+            (48_000, 1, None, recovered),
+            (rate, 2, None, recovered),
+            (rate, 1, None, recovered[:-4]),
+            (rate, 1, None, np.full((3072, 1), np.nan, dtype="<f4").tobytes()),
+        ):
+            with self.subTest(probe_format=probe[:3]), patch(
+                "app.services.audio_decode.no_edit_copy",
+                return_value=nullcontext((candidate, offset, 2.0)),
+            ):
+                decoder = Mock(side_effect=[(rate, 1, None, recovered), probe])
+                self.assertEqual(_restore_m4a_startup(
+                    source, 0.0, 2.0, offset, rate, 1, raw, decoder, Event()), raw)
+        with patch("app.services.audio_decode.no_edit_copy",
+                   return_value=nullcontext((candidate, offset, 2.0))):
+            decoder = Mock(side_effect=[(rate, 1, None, recovered), InterruptedError()])
+            with self.assertRaises(CancelledError):
+                _restore_m4a_startup(source, 0.0, 2.0, offset, rate, 1, raw, decoder, Event())
+
     def test_startup_recovery_keeps_unverified_formats_disabled(self):
         with patch("app.services.audio_decode.no_edit_copy") as copy:
-            for rate, channels in ((24000, 1), (24000, 2), (32000, 2), (96000, 2), (48000, 6)):
+            for rate, channels in ((24000, 2), (32000, 2), (96000, 2), (48000, 6)):
                 with self.subTest(rate=rate, channels=channels):
                     raw = bytes(3072 * channels * 4)
                     self.assertEqual(_restore_m4a_startup(
