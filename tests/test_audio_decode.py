@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import soundfile
 
+from app.services import audio_decode
 from app.services.audio_decode import (
     AudioDecodeError, _AAC_RECOVERY_FORMATS, _decode_windows, _restore_m4a_startup, read_pcm,
 )
@@ -185,6 +186,64 @@ class AudioDecodeTests(TestCase):
             decoder = Mock(side_effect=[(rate, 1, None, recovered), InterruptedError()])
             with self.assertRaises(CancelledError):
                 _restore_m4a_startup(source, 0.0, 2.0, offset, rate, 1, raw, decoder, Event())
+
+    def test_startup_cache_reuses_candidate_but_revalidates_current_tail(self):
+        rate = 48_000
+        offset = 1024 / rate
+        baseline = np.zeros((3072, 2), dtype="<f4")
+        baseline[1024:] = 0.125
+        recovered = baseline.copy()
+        recovered[:1024] = 0.25
+        with TemporaryDirectory() as folder, patch.object(
+                audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()):
+            source = Path(folder) / "original.m4a"
+            candidate = Path(folder) / "candidate.m4a"
+            source.write_bytes(b"first generation")
+            snapshot = audio_decode._source_snapshot(source)
+            decoder = Mock(return_value=(rate, 2, None, recovered.tobytes()))
+            with patch("app.services.audio_decode.no_edit_copy",
+                       return_value=nullcontext((candidate, offset, 2.0))) as copy:
+                def restore(raw, current_snapshot=snapshot, event=None):
+                    return _restore_m4a_startup(
+                        source, 0.0, 2.0, offset, rate, 2, raw, decoder,
+                        event if event is not None else Event(), current_snapshot)
+                self.assertEqual(restore(baseline.tobytes()), recovered.tobytes())
+                self.assertEqual(restore(baseline.tobytes()), recovered.tobytes())
+                self.assertEqual(copy.call_count, 1)
+                self.assertEqual(decoder.call_count, 1)
+                # Short cache hit still probes the original known-good tail.
+                decoder.return_value = (rate, 2, None, baseline.tobytes())
+                self.assertEqual(restore(baseline[:100].tobytes()),
+                                 recovered[:100].tobytes())
+                self.assertEqual(copy.call_count, 1)
+                self.assertEqual(decoder.call_count, 2)
+                changed_tail = baseline.copy()
+                changed_tail[1024:] = 0.5
+                self.assertEqual(restore(changed_tail.tobytes()), changed_tail.tobytes())
+                self.assertFalse(audio_decode._AAC_CACHE)
+                decoder.return_value = (rate, 2, None, recovered.tobytes())
+                self.assertEqual(restore(baseline.tobytes()), recovered.tobytes())
+                self.assertEqual(copy.call_count, 2)
+                cancelled = Event()
+                cancelled.set()
+                with self.assertRaises(CancelledError):
+                    restore(baseline.tobytes(), event=cancelled)
+                source.write_bytes(b"a different sized generation")
+                self.assertEqual(restore(baseline.tobytes()), baseline.tobytes())
+                self.assertEqual(copy.call_count, 2)
+                self.assertEqual(restore(baseline.tobytes(), audio_decode._source_snapshot(source)),
+                                 recovered.tobytes())
+                self.assertEqual(copy.call_count, 3)
+
+    def test_startup_cache_is_bounded_lru(self):
+        with patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()), \\
+                patch.object(audio_decode, "_AAC_CACHE_ENTRIES", 2):
+            audio_decode._store_startup("a", b"a")
+            audio_decode._store_startup("b", b"b")
+            self.assertEqual(audio_decode._cached_startup("a"), b"a")
+            audio_decode._store_startup("c", b"c")
+            self.assertIsNone(audio_decode._cached_startup("b"))
+            self.assertEqual(list(audio_decode._AAC_CACHE), ["a", "c"])
 
     def test_startup_recovery_keeps_unverified_formats_disabled(self):
         with patch("app.services.audio_decode.no_edit_copy") as copy:
