@@ -1043,6 +1043,10 @@ class FFmpegRenderer:
                     progress_callback, "Finalizing export", 0.995,
                     "Moving the completed video to the selected location",
                 )
+                # Progress callbacks may request cancellation synchronously.
+                # Recheck at the last reversible point before publishing.
+                if cancel_event.is_set():
+                    raise RenderCancelledError("Rendering was cancelled.")
                 try:
                     self._publish_output(temporary_video, target)
                 except OSError as error:
