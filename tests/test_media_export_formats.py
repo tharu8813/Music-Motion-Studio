@@ -270,6 +270,70 @@ class AudioExportSafetyTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("PLAYLIST_CANVAS_TEST_FFMPEG"), "Set PLAYLIST_CANVAS_TEST_FFMPEG for real encoding")
 class MediaFormatIntegrationTests(unittest.TestCase):
+    def test_audio_staged_probe_cancellation_preserves_destination(self):
+        from concurrent.futures import CancelledError
+        from app.services.export_validation_service import validate_audio_export_output
+
+        executable = Path(os.environ["PLAYLIST_CANVAS_TEST_FFMPEG"])
+        with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as directory:
+            root = Path(directory)
+            source = root / "source.wav"
+            subprocess.run([str(executable), "-v", "error", "-f", "lavfi", "-i",
+                            "sine=frequency=440:duration=1", "-y", str(source)], check=True,
+                           **hidden_process_kwargs())
+            tracks = [PlaylistTrack(str(source), "Track", duration_seconds=1)]
+            for outcome in ("pass", "callback_cancel", "probe_cancel", "late_cancel"):
+                with self.subTest(outcome=outcome):
+                    target = root / "mix.flac"
+                    target.write_bytes(b"original")
+                    cancel = threading.Event()
+                    renderer = FFmpegRenderer(executable)
+                    stages = []
+                    probed = []
+
+                    def progress(stage, fraction, message):
+                        stages.append(stage)
+                        if outcome == "callback_cancel" and message == "Checking the exported file":
+                            cancel.set()
+
+                    def validate(path, duration, ffmpeg, *, cancel_event):
+                        self.assertIs(cancel_event, cancel)
+                        self.assertNotEqual(path, target)
+                        self.assertEqual(path.parent, target.parent)
+                        self.assertGreater(path.stat().st_size, 0)
+                        self.assertEqual(target.read_bytes(), b"original")
+                        probed.append(path)
+                        if outcome == "probe_cancel":
+                            cancel.set()
+                            raise CancelledError()
+                        result = validate_audio_export_output(path, duration, ffmpeg,
+                                                              cancel_event=cancel_event)
+                        if outcome == "late_cancel":
+                            cancel.set()
+                        return result
+
+                    with (
+                        patch("app.renderer.ffmpeg_renderer.validate_audio_export_output", side_effect=validate),
+                        patch.object(renderer, "_publish_output", wraps=renderer._publish_output) as publish,
+                    ):
+                        if outcome == "pass":
+                            result = renderer.render(QImage(), tracks, target, RenderSettings(),
+                                                     cancel_event=cancel, progress_callback=progress)
+                            self.assertTrue(result.validation.passed, result.validation)
+                            publish.assert_called_once_with(probed[0], target)
+                            self.assertNotEqual(target.read_bytes(), b"original")
+                            self.assertIn("Complete", stages)
+                        else:
+                            with self.assertRaises(RenderCancelledError):
+                                renderer.render(QImage(), tracks, target, RenderSettings(),
+                                                cancel_event=cancel, progress_callback=progress)
+                            publish.assert_not_called()
+                            self.assertEqual(target.read_bytes(), b"original")
+                            self.assertNotIn("Complete", stages)
+                    self.assertEqual(len(probed), 0 if outcome == "callback_cancel" else 1)
+                    self.assertTrue(all(not path.exists() for path in probed))
+                    self.assertEqual(list(root.glob("*.rendering.flac")), [])
+
     def test_audio_crossfade_uses_the_resolved_mix_duration(self):
         executable = Path(os.environ["PLAYLIST_CANVAS_TEST_FFMPEG"])
         with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as directory:

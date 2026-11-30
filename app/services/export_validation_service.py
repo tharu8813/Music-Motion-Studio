@@ -171,19 +171,22 @@ def validate_export_output(
 
 def validate_audio_export_output(
     output_path: str | Path, expected_duration_seconds: float,
-    ffmpeg_executable: str | Path | None = None,
+    ffmpeg_executable: str | Path | None = None, *, cancel_event: Event | None = None,
 ) -> ExportValidationResult:
     """Check that an audio export has sound, no video, and the resolved mix duration."""
     probe = _find_ffprobe(ffmpeg_executable)
     if probe is None:
         return ExportValidationResult(False, error="FFprobe was not found.", audio_only=True)
     try:
-        completed = subprocess.run(
-            [str(probe), "-v", "error", "-show_entries", "stream=codec_type,codec_name",
-             "-show_entries", "format=duration", "-of", "json", str(output_path)],
-            capture_output=True, text=True, check=False, timeout=15,
-            **hidden_process_kwargs(),
-        )
+        arguments = [str(probe), "-v", "error", "-show_entries", "stream=codec_type,codec_name",
+                     "-show_entries", "format=duration", "-of", "json", str(output_path)]
+        if cancel_event is None:
+            completed = subprocess.run(arguments, capture_output=True, text=True,
+                                       check=False, timeout=15, **hidden_process_kwargs())
+        else:
+            completed = run_probe(arguments, cancel_event=cancel_event, timeout=15)
+            completed.stdout = completed.stdout.decode("utf-8", "replace")
+            completed.stderr = completed.stderr.decode("utf-8", "replace")
         if completed.returncode:
             return ExportValidationResult(
                 False, error=(completed.stderr or "FFprobe failed").strip(), audio_only=True,

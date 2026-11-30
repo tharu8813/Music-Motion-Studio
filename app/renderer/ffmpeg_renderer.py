@@ -1406,14 +1406,23 @@ class FFmpegRenderer:
                           progress_parser=progress, cancel_event=cancel_event)
                 if cancel_event.is_set():
                     raise RenderCancelledError("Rendering was cancelled.")
+                self._report(progress_callback, "Finalizing export", 0.995, "Checking the exported file")
+                if cancel_event.is_set():
+                    raise RenderCancelledError("Rendering was cancelled.")
+                try:
+                    validation = validate_audio_export_output(
+                        staging, duration, self.executable, cancel_event=cancel_event,
+                    )
+                except CancelledError as error:
+                    raise RenderCancelledError("Rendering was cancelled.") from error
+                if cancel_event.is_set():
+                    raise RenderCancelledError("Rendering was cancelled.")
                 try:
                     self._publish_output(staging, target)
                 except OSError as error:
                     raise RenderError(f"Could not replace '{target.name}'. Check the destination folder.") from error
             finally:
                 staging.unlink(missing_ok=True)
-        self._report(progress_callback, "Finalizing export", 0.995, "Checking the exported file")
-        validation = validate_audio_export_output(target, duration, self.executable)
         self._report(progress_callback, "Complete", 1.0, "Export completed")
         return RenderResult(target, len(active_tracks), validation)
 
