@@ -330,9 +330,17 @@ class PythonVisualizerRenderer:
             return
         try:
             process.terminate()
+        except OSError:
+            if process.poll() is None:
+                raise
+        try:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            process.kill()
+            try:
+                process.kill()
+            except OSError:
+                if process.poll() is None:
+                    raise
             process.wait(timeout=3)
 
     @timed("audio.rms_seconds")
@@ -606,6 +614,8 @@ class PythonVisualizerRenderer:
         track_windows: Sequence[tuple[float, ...]] = (),
     ) -> None:
         """Stream local RGBA frames into an alpha-capable MOV file."""
+        if cancel_event.is_set():
+            raise PythonVisualizerError("Rendering was cancelled.")
         width = max(8, int(getattr(overlay, "width")))
         height = max(8, int(getattr(overlay, "height")))
         command = [
@@ -620,33 +630,87 @@ class PythonVisualizerRenderer:
             )
         except OSError as error:
             raise PythonVisualizerError(f"Could not start Python visualizer encoding: {error}") from error
-        record_scoped_process(process, "ffmpeg")
-        assert process.stdin is not None
-        try:
-            for image in self._layer_frames(
-                overlay, all_levels, fps, cancel_event, progress_callback,
-                stereo_levels, track_windows,
-            ):
-                process.stdin.write(image.constBits())
-            process.stdin.close()
-            stderr = process.stderr.read().decode("utf-8", "replace") if process.stderr else ""
-            return_code = process.wait()
-            if return_code != 0:
-                raise PythonVisualizerError(stderr.strip() or "Could not encode the Python visualizer layer.")
-        except (BrokenPipeError, OSError) as error:
-            self._stop_process(process)
-            stderr = process.stderr.read().decode("utf-8", "replace") if process.stderr else ""
-            raise PythonVisualizerError(
-                stderr.strip() or f"Visualizer encoder stopped unexpectedly: {error}"
-            ) from error
-        finally:
-            self._stop_process(process)
-            for stream in (process.stdin, process.stderr):
-                if stream is not None and not stream.closed:
+        diagnostics = bytearray()
+        reader_errors: list[Exception] = []
+        reader_failed = threading.Event()
+        finished = threading.Event()
+        stop_errors: list[Exception] = []
+
+        def drain_stderr():
+            try:
+                if process.stderr is not None:
+                    while chunk := process.stderr.read1(16 * 1024):
+                        diagnostics.extend(chunk)
+                        if len(diagnostics) > 65536:
+                            del diagnostics[:-65536]
+            except Exception as error:
+                reader_errors.append(error)
+                reader_failed.set()
+
+        def watch_cancel():
+            # Frame production stays on the caller's thread. A separate
+            # watcher can stop FFmpeg even while its stdin write is blocked.
+            while not finished.wait(0.05):
+                if cancel_event.is_set() or reader_failed.is_set():
                     try:
-                        stream.close()
-                    except OSError:
-                        pass
+                        self._stop_process(process)
+                    except Exception as error:
+                        stop_errors.append(error)
+                    return
+
+        reader = threading.Thread(target=drain_stderr, daemon=True)
+        watcher = threading.Thread(target=watch_cancel, daemon=True)
+        started = []
+        write_error = None
+        return_code = None
+        try:
+            record_scoped_process(process, "ffmpeg")
+            assert process.stdin is not None
+            for thread in (reader, watcher):
+                thread.start()
+                started.append(thread)
+            try:
+                for image in self._layer_frames(
+                    overlay, all_levels, fps, cancel_event, progress_callback,
+                    stereo_levels, track_windows,
+                ):
+                    if cancel_event.is_set():
+                        raise PythonVisualizerError("Rendering was cancelled.")
+                    if reader_failed.is_set():
+                        raise PythonVisualizerError("Could not read visualizer encoder output.")
+                    process.stdin.write(image.constBits())
+                process.stdin.close()
+                return_code = process.wait()
+            except OSError as error:
+                write_error = error
+        finally:
+            finished.set()
+            if watcher in started:
+                watcher.join()
+            try:
+                self._stop_process(process)
+            finally:
+                if reader in started:
+                    reader.join()
+                for stream in (process.stdin, process.stderr):
+                    if stream is not None and not stream.closed:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+        if cancel_event.is_set():
+            raise PythonVisualizerError("Rendering was cancelled.")
+        if stop_errors:
+            raise PythonVisualizerError("Could not stop visualizer encoder.") from stop_errors[0]
+        if reader_errors:
+            raise PythonVisualizerError("Could not read visualizer encoder output.") from reader_errors[0]
+        stderr = diagnostics.decode("utf-8", "replace").strip()
+        if write_error is not None:
+            raise PythonVisualizerError(
+                stderr or f"Visualizer encoder stopped unexpectedly: {write_error}"
+            ) from write_error
+        if return_code != 0:
+            raise PythonVisualizerError(stderr or "Could not encode the Python visualizer layer.")
 
     def _layer_frames(
         self, overlay: object, all_levels: np.ndarray, fps: int,
