@@ -240,12 +240,41 @@ def _verify_stable(source, ffmpeg, size, check_source, *, experimental_stereo=Fa
         if (nr, nc, frames) != (rate, channels, count):
             raise ValueError("Native format changed")
         full = _pcm(raw, count, channels)
+        baseline_comparison = None
+        if experimental_stereo:
+            # Only one extra bounded prefix read, not a second complete track.
+            # This is the ordinary native policy, independently decoded.
+            baseline_report = {}
+            nr, nc, frames, baseline_raw = _decode_windows(
+                source, 0.0, 3072 / rate, cancel, recovery_report=baseline_report)
+            check_source()
+            if baseline_report.get("status") == "source-changed":
+                raise _SourceChanged()
+            if (nr, nc, frames) != (rate, channels, count):
+                raise ValueError("Native baseline format changed")
+            baseline = _pcm(baseline_raw, 3072, channels)
+            if (baseline_report.get("status") != "unsupported-format"
+                    or baseline_report.get("replaced_frames") != 0):
+                raise ValueError("Unexpected baseline recovery policy")
         windows = []
         total = 0.0
         channel_total = np.zeros(channels, dtype=np.float64)
         block_max = np.zeros(channels, dtype=np.float64)
         reference_regions = _ReferenceRegions(count, channels)
         with reference.open("rb") as stream:
+            if experimental_stereo:
+                baseline_comparison = []
+                for first, stop in ((0, 100), (0, 1024), (1024, 2048), (2048, 3072)):
+                    expected = _read_reference(stream, first, stop, channels)
+                    _, before, _ = _channel_metrics(baseline[first:stop], expected)
+                    _, after, _ = _channel_metrics(full[first:stop], expected)
+                    _, changed, _ = _channel_metrics(baseline[first:stop], full[first:stop])
+                    baseline_comparison.append({
+                        "first_frame": first, "stop_frame": stop,
+                        "baseline_reference_channel_mae": before.tolist(),
+                        "experimental_reference_channel_mae": after.tolist(),
+                        "baseline_experimental_channel_mae": changed.tolist(),
+                    })
             # 65536 is a multiple of 1024: block boundaries stay aligned
             # across chunks, including the final partial block.
             for first in range(0, count, 65536):
@@ -322,10 +351,19 @@ def _verify_stable(source, ffmpeg, size, check_source, *, experimental_stereo=Fa
                     and w["recovery"].get("replaced_frames") == min(w["stop_frame"], 1024)-w["first_frame"]
                     for w in windows if w["first_frame"] < 1024)
         )
+        # Check both post-startup blocks independently. The baseline is an
+        # independently decoded prefix, so parity is a timeline observation,
+        # not proof that the entire rest of the track is byte-identical.
+        baseline_tail_passed = all(
+            max(row["baseline_experimental_channel_mae"]) < MAE_LIMIT
+            for row in baseline_comparison if row["first_frame"] >= 1024)
         report.update(
             recovery_policy="experimental-stereo",
             experimental_recovery_applied=recovery_applied,
+            experimental_baseline_comparison=baseline_comparison,
+            experimental_baseline_tail_passed=baseline_tail_passed,
             qualification_passed=(report["passed"] and recovery_applied
+                                  and baseline_tail_passed
                                   and report["localized_timeline_passed"]
                                   and report["localized_reference_passed"]
                                   and not report["full_reference_failed_regions"]),

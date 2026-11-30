@@ -313,7 +313,8 @@ class M4ATimelineVerifierTests(unittest.TestCase):
     def test_experimental_stereo_requires_applied_recovery_and_localized_parity(self):
         rate, channels, count = 24000, 2, 48000
         reference = np.zeros((count, channels), dtype="<f4")
-        for phase in ("good", "declined", "partial-declined", "hidden-error", "source-changed"):
+        for phase in ("good", "declined", "partial-declined", "hidden-error", "source-changed",
+                      "baseline-tail-error", "baseline-source-changed", "baseline-policy-error"):
             with self.subTest(phase=phase), TemporaryDirectory() as folder:
                 source = Path(folder) / "private-song.m4a"
                 source.write_bytes(b"source")
@@ -329,6 +330,19 @@ class M4ATimelineVerifierTests(unittest.TestCase):
                         return rate, channels, count, b""
                     first = round(start * rate)
                     stop = min(count, round((start + duration) * rate))
+                    if not experimental_stereo:
+                        self.assertEqual((first, stop), (0, 3072))
+                        baseline = native[:3072].copy()
+                        baseline[:1024, 0] = 0.1
+                        if phase == "baseline-tail-error":
+                            baseline[2048:3072, 1] = 0.003
+                        if phase == "baseline-source-changed":
+                            source.write_bytes(b"changed source")
+                        recovery_report.update(
+                            status="applied" if phase == "baseline-policy-error" else "unsupported-format",
+                            replaced_frames=1024 if phase == "baseline-policy-error" else 0,
+                            cache_hit=False)
+                        return rate, channels, count, baseline.tobytes()
                     replaced = max(0, min(stop, 1024)-first)
                     status = "applied" if replaced else "outside-startup"
                     if phase == "declined" or (phase == "partial-declined" and stop == 100):
@@ -347,20 +361,33 @@ class M4ATimelineVerifierTests(unittest.TestCase):
                     patch.object(verifier, "_decode_windows", side_effect=decode),
                     patch.object(verifier.subprocess, "run", side_effect=make_reference),
                 ):
+                    if phase == "baseline-policy-error":
+                        with self.assertRaisesRegex(ValueError, "baseline recovery policy"):
+                            verifier.verify(source, "ffmpeg", experimental_stereo=True)
+                        continue
                     report = verifier.verify(source, "ffmpeg", experimental_stereo=True)
-                self.assertFalse(calls[0])
-                self.assertTrue(all(calls[1:]))
-                if phase == "source-changed":
+                self.assertEqual(calls[:3], [False, True, False])
+                self.assertTrue(all(calls[3:]))
+                if phase in ("source-changed", "baseline-source-changed"):
                     self.assertEqual(report, {"schema": 1, "status": "source-changed",
                                               "source_unchanged": False, "passed": False})
                     continue
-                self.assertEqual(len(calls), 9)
+                self.assertEqual(len(calls), 10)
                 self.assertTrue(report["passed"])
                 self.assertFalse(report["startup_recovery_enabled"])
                 self.assertEqual(report["recovery_policy"], "experimental-stereo")
                 self.assertEqual(report["experimental_recovery_applied"],
                                  phase not in ("declined", "partial-declined"))
                 self.assertEqual(report["qualification_passed"], phase == "good")
+                self.assertEqual(report["experimental_baseline_tail_passed"], phase != "baseline-tail-error")
+                comparison = report["experimental_baseline_comparison"]
+                self.assertEqual([(w["first_frame"], w["stop_frame"]) for w in comparison],
+                                 [(0, 100), (0, 1024), (1024, 2048), (2048, 3072)])
+                np.testing.assert_allclose(comparison[0]["baseline_reference_channel_mae"], [0.1, 0])
+                self.assertEqual(comparison[0]["experimental_reference_channel_mae"], [0, 0])
+                np.testing.assert_allclose(comparison[0]["baseline_experimental_channel_mae"], [0.1, 0])
+                np.testing.assert_allclose(comparison[-1]["baseline_experimental_channel_mae"],
+                                           [0, 0.003 if phase == "baseline-tail-error" else 0])
                 self.assertNotIn("private-song", json.dumps(report, allow_nan=False))
                 self.assertEqual(source.read_bytes(), b"source")
 

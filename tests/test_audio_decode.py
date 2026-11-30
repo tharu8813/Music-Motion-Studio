@@ -1979,6 +1979,28 @@ class WindowsAudioDecodeTests(TestCase):
                                 self.assertEqual(copy.call_count, 1)
                                 self.assertFalse(audio_decode._AAC_INFLIGHT)
                             self.assertNotIn((rate, 2), audio_decode._AAC_RECOVERY_FORMATS)
+                            # Run the real local verifier on one immediate-onset
+                            # fixture per rate. Its extra prefix must be the
+                            # default policy, not a cached restored prefix.
+                            if bitrate == 192 and fixture_kind == "immediate":
+                                from scripts.verify_m4a_timeline import verify
+                                verification = verify(source, ffmpeg, experimental_stereo=True)
+                                self.assertTrue(verification["experimental_recovery_applied"])
+                                self.assertTrue(verification["experimental_baseline_tail_passed"])
+                                self.assertFalse(verification["startup_recovery_enabled"])
+                                for row in verification["experimental_baseline_comparison"]:
+                                    first, stop = row["first_frame"], row["stop_frame"]
+                                    expected = reference[first:stop]
+                                    for key, left, right in (
+                                        ("baseline_reference_channel_mae", native[first:stop], expected),
+                                        ("experimental_reference_channel_mae", restored[first:stop], expected),
+                                        ("baseline_experimental_channel_mae", native[first:stop], restored[first:stop]),
+                                    ):
+                                        np.testing.assert_allclose(
+                                            row[key],
+                                            np.abs(np.subtract(left, right, dtype=np.float64)).mean(axis=0),
+                                            rtol=0, atol=1e-8)
+                                self.assertFalse(verification["qualification_passed"])
                             self.assertEqual(source.read_bytes(), before)
                             print("AAC_HELD_BACK_QUALIFICATION " + json.dumps({
                                 "sample_rate": rate, "bitrate_kbps": bitrate,
