@@ -90,6 +90,9 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     stereo_prefix = "AAC_STEREO_DIAGNOSTIC "
     stereo_measurements = []
     seen_stereo = set()
+    tail_prefix = "AAC_TAIL_DIAGNOSTIC "
+    tail_measurements = []
+    seen_tail = set()
     coding_prefix = "AAC_CODING_TOOL_DIAGNOSTIC "
     coding_measurements = []
     seen_coding = set()
@@ -219,6 +222,70 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                 "timeline_failed_windows": timeline, "reference_failed_windows": reference,
                 **window_fields,
             })
+            continue
+        if line.startswith(tail_prefix):
+            if len(tail_measurements) >= 12 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(tail_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, length_mode, mode = (row.get("sample_rate"), row.get("length_mode"),
+                                       row.get("mode"))
+            if (type(rate) is not int or rate not in (24000, 32000, 44100)
+                    or length_mode not in ("two-seconds", "aligned")
+                    or mode not in ("default", "no-pns")):
+                continue
+            key = (rate, length_mode, mode)
+            if key in seen_tail:
+                continue
+            count = rate * 2
+            if length_mode == "aligned":
+                count += (-count) % 1024
+            extra = row.get("reference_extra_frames")
+            if (type(row.get("presentation_frames")) is not int
+                    or row["presentation_frames"] != count
+                    or type(extra) is not int or not 0 <= extra <= 2048):
+                continue
+            bounds = ((count // 2, count // 2 + 1024), (count - 1024, count),
+                      (count - 200, count - 100), (count - 100, count))
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            metrics = ("native_source_mae", "reference_source_mae",
+                       "native_reference_mae", "window_full_mae")
+            checked = []
+            for window, (first, stop) in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or type(window.get("first_frame")) is not int
+                        or type(window.get("stop_frame")) is not int
+                        or (window["first_frame"], window["stop_frame"]) != (first, stop)):
+                    break
+                if not all(isinstance(window.get(metric), list)
+                           and len(window[metric]) == 2
+                           and all(type(v) in (int, float) and 0 <= v <= 4 and isfinite(v)
+                                   for v in window[metric]) for metric in metrics):
+                    break
+                # All three comparisons use the same aligned source samples.
+                if any(max(a, b, c) > a + b + c - max(a, b, c) + 1e-12
+                       for a, b, c in zip(*(window[k] for k in metrics[:3]))):
+                    break
+                checked.append({"first_frame": first, "stop_frame": stop,
+                                **{k: window[k] for k in metrics}})
+            if len(checked) == len(bounds):
+                seen_tail.add(key)
+                tail_measurements.append({
+                    "kind": "aac_tail", "sample_rate": rate,
+                    "length_mode": length_mode, "mode": mode,
+                    "presentation_frames": count, "reference_extra_frames": extra,
+                    "windows": checked,
+                    "localized_timeline_passed": all(max(w["window_full_mae"]) < 0.002
+                                                     for w in checked),
+                    "sampled_reference_passed": all(max(w["native_reference_mae"]) < 0.002
+                                                    for w in checked),
+                })
             continue
         if line.startswith(coding_prefix):
             if len(coding_measurements) >= 12 or len(line) > 4096:
@@ -572,7 +639,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             **({"priming_candidates": candidates} if candidates else {}),
         })
     return (records + formats + cache_measurements + long_measurements + stereo_measurements
-            + coding_measurements + localized_measurements)
+            + coding_measurements + localized_measurements + tail_measurements)
 
 
 def main() -> int:

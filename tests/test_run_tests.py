@@ -211,6 +211,82 @@ class TestModulePartitionTests(unittest.TestCase):
         # Invalid rows cannot consume the format's deduplication slot.
         self.assertEqual(len(collect({**valid, "windows": None}, valid)), 1)
 
+    def test_aac_tail_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        rows = []
+        for rate in (24000, 32000, 44100):
+            for length in ("two-seconds", "aligned"):
+                count = rate * 2
+                if length == "aligned":
+                    count += (-count) % 1024
+                for mode in ("default", "no-pns"):
+                    rows.append({
+                        "sample_rate": rate, "length_mode": length, "mode": mode,
+                        "presentation_frames": count, "reference_extra_frames": 0,
+                        "private": "private.m4a",
+                        "windows": [{
+                            "first_frame": first, "stop_frame": stop,
+                            "native_source_mae": [0.003, 0.001],
+                            "reference_source_mae": [0.001, 0.001],
+                            "native_reference_mae": [0.002, 0.0001],
+                            "window_full_mae": [0.0, 0.0],
+                            "private": "private.wav",
+                        } for first, stop in (
+                            (count // 2, count // 2 + 1024), (count - 1024, count),
+                            (count - 200, count - 100), (count - 100, count))],
+                    })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_TAIL_DIAGNOSTIC " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 12)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual, {
+                "kind": "aac_tail", "sample_rate": expected["sample_rate"],
+                "length_mode": expected["length_mode"], "mode": expected["mode"],
+                "presentation_frames": expected["presentation_frames"],
+                "reference_extra_frames": 0,
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in expected["windows"]],
+                "localized_timeline_passed": True, "sampled_reference_passed": False,
+            })
+
+        valid = rows[-1]
+        for change in (
+            {"sample_rate": 48000}, {"sample_rate": True}, {"mode": "other"},
+            {"length_mode": "other"}, {"presentation_frames": 88200},
+            {"reference_extra_frames": -1}, {"reference_extra_frames": True},
+            {"reference_extra_frames": 2049}, {"windows": []}, {"windows": None},
+            {"windows": valid["windows"][::-1]}, {"private": "x" * 4096},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(collect({**valid, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1),
+            ("native_source_mae", [0.003]), ("reference_source_mae", [True, 0.001]),
+            ("native_reference_mae", [float("nan"), 0.0]),
+            ("native_reference_mae", [float("inf"), 0.0]),
+            ("native_reference_mae", [10**400, 0.0]),
+            ("window_full_mae", [-0.1, 0.0]),
+            ("native_reference_mae", [0.01, 0.0001]),
+        ):
+            invalid = deepcopy(valid)
+            invalid["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        changed = deepcopy(valid)
+        for window in changed["windows"]:
+            window["native_source_mae"] = [0.001, 0.001]
+            window["native_reference_mae"] = [0.0001, 0.0001]
+        changed["windows"][-1]["window_full_mae"] = [0.002, 0.0]
+        row, = collect(changed)
+        self.assertTrue(row["sampled_reference_passed"])
+        self.assertFalse(row["localized_timeline_passed"])
+        self.assertEqual(len(collect({"windows": None}, valid)), 1)
+
     def test_successful_aac_metrics_are_allowlisted_and_bounded(self) -> None:
         block = {
             "first_frame": 0, "stop_frame": 1024,
