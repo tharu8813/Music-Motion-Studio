@@ -50,6 +50,34 @@ class TtmlEditWorkflowTests(unittest.TestCase):
                 self.assertEqual(choose_ttml_edit_mode(cues(), '', self.translator(), None), mode)
                 box_type.return_value.setDefaultButton.assert_called_once_with(buttons[1])
 
+    def test_read_only_lyric_tables_distinguish_millisecond_boundaries_without_mutation(self):
+        from app.widgets.lyrics_cue_table import LyricsCueTable
+
+        original = [
+            {"start": 1.001, "end": 1.004, "text": "First", "format": "ttml"},
+            {"start": 1.004, "end": 1.009, "text": "Second", "format": "ttml"},
+        ]
+        before = deepcopy(original)
+        dialog = TtmlRowsDialog(original, self.translator())
+        self.addCleanup(dialog.deleteLater)
+        for row, expected in enumerate((("00:01.001", "00:01.004"),
+                                        ("00:01.004", "00:01.009"))):
+            self.assertEqual(tuple(dialog.table.item(row, col).text() for col in (0, 1)),
+                             expected)
+        self.assertEqual(dialog.timed_cues(), before)
+        for selectable in (False, True):
+            table = LyricsCueTable(selectable=selectable)
+            self.addCleanup(table.deleteLater)
+            table.set_cues(original, korean=False)
+            for row, expected in enumerate((("00:01.001", "00:01.004"),
+                                            ("00:01.004", "00:01.009"))):
+                for col, value in enumerate(expected, int(selectable)):
+                    item = table.item(row, col)
+                    self.assertEqual(item.text(), value)
+                    self.assertEqual(item.toolTip(), value)
+            self.assertEqual(table.selected_cues(), before)
+        self.assertEqual(original, before)
+
     def test_delete_only_preserves_every_field_and_allows_undo_and_empty_result(self):
         original = cues()
         dialog = TtmlRowsDialog(original, self.translator())
