@@ -1081,6 +1081,122 @@ class WindowsAudioDecodeTests(TestCase):
                         for row in rows:
                             self.assertLess(row["native_reference_mae"], 0.002)
 
+    def test_recovered_m4a_pcm_reaches_analysis_lyrics_and_eq_consumers(self):
+        """Compare real consumer outputs with an independently decoded WAV."""
+        from scipy.signal import chirp
+
+        from app.automix.analysis.basic import BasicAnalysisProvider
+        from app.models.playlist import PlaylistTrack
+        from app.preview.audio_analysis_worker import AudioAnalysisWorker
+        from app.renderer.python_visualizer import PythonVisualizerRenderer
+        from app.services.eq_preview import EqPreviewAudio
+        from app.services.lyrics_alignment_service import _extract_recognition_audio
+
+        rate, seconds = 48_000, 2
+        count = rate * seconds
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            wav, source = root / "original.wav", root / "음원.m4a"
+            t = np.arange(count) / rate
+            signal = np.column_stack((0.15 * chirp(t, 100, seconds, 2200),
+                                      0.2 * chirp(t, 2000, seconds, 250)))
+            soundfile.write(wav, signal, rate, subtype="PCM_16")
+            ffmpeg = fixture_ffmpeg()
+            subprocess.run([ffmpeg, "-v", "error", "-i", str(wav), "-c:a", "aac",
+                            "-profile:a", "aac_low", "-b:a", "192k", str(source)],
+                           check=True, capture_output=True, timeout=30)
+            reference = np.frombuffer(subprocess.check_output([
+                ffmpeg, "-v", "error", "-i", str(source), "-f", "f32le", "-",
+            ], timeout=30), dtype="<f4").reshape(-1, 2)
+            self.assertGreaterEqual(len(reference), count)
+            reference = reference[:count]
+            reference_wav = root / "reference.wav"
+            soundfile.write(reference_wav, reference, rate, subtype="FLOAT")
+            before = source.read_bytes()
+
+            def compare(actual, expected):
+                self.assertEqual(actual.shape, expected.shape)
+                self.assertTrue(np.isfinite(actual).all())
+                self.assertTrue(np.isfinite(expected).all())
+                error = float(np.mean(np.abs(actual - expected)))
+                self.assertLess(error, 0.002)
+                return error
+
+            with (
+                patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+                patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+                patch.object(audio_decode, "no_edit_copy", wraps=audio_decode.no_edit_copy) as copy,
+                patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")),
+            ):
+                nr, nc, frames, raw = _decode_windows(source, 0.0, None, cancel)
+                self.assertEqual((nr, nc, frames), (rate, 2, count))
+                native = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                self.assertEqual(native.shape, reference.shape)
+                for first, stop in ((0, 1024), (1024, 3072), (3072, count)):
+                    with self.subTest(block=(first, stop)):
+                        compare(native[first:stop], reference[first:stop])
+                # Exercise the AutoMix native-rate path and its real default
+                # resampling path, including the restored presentation start.
+                automix = BasicAnalysisProvider(None)
+                mono = automix._decode_mono_pcm(source, cancel, sample_rate=rate)
+                self.assertEqual(mono.shape, (count,))
+                compare(mono[:1024], reference[:1024].mean(axis=1))
+                compare(mono, reference.mean(axis=1))
+                actual_mono = automix._decode_mono_pcm(source, cancel, start=0.0, duration=0.15)
+                expected_mono = automix._decode_mono_pcm(reference_wav, cancel, start=0.0, duration=0.15)
+                self.assertGreater(len(actual_mono), 0)
+                compare(actual_mono, expected_mono)
+
+                # Real visualizer worker, including its resampling and PCM16
+                # quantization contract. Check signed waveform at frame zero.
+                renderer = PythonVisualizerRenderer(None)
+                def analyze(path):
+                    return AudioAnalysisWorker(
+                        renderer, PlaylistTrack(str(path), "Tone", duration_seconds=seconds),
+                        24, fps=30, needs_waveform=True,
+                    )._analyze_audio()
+
+                actual, expected = analyze(source), analyze(reference_wav)
+                self.assertEqual(actual["waveform"].shape, (60, 32))
+                self.assertEqual(actual["levels"].shape, (60, 24))
+                compare(actual["waveform"][:1], expected["waveform"][:1])
+                compare(actual["waveform"], expected["waveform"])
+                compare(actual["levels"], expected["levels"])
+
+                # Compare extracted recognition WAV at frame zero and a later
+                # position. PCM16 quantization is included in both paths.
+                for start in (0.0, 0.75):
+                    with self.subTest(lyrics_start=start):
+                        actual_path, expected_path = root / "actual.wav", root / "expected.wav"
+                        _extract_recognition_audio(source, actual_path, start, 0.15, None, cancel)
+                        _extract_recognition_audio(reference_wav, expected_path, start, 0.15, None, cancel)
+                        actual_pcm, ar = soundfile.read(actual_path, dtype="float32")
+                        expected_pcm, er = soundfile.read(expected_path, dtype="float32")
+                        self.assertEqual((ar, er, len(actual_pcm)), (16000, 16000, 2400))
+                        compare(actual_pcm, expected_pcm)
+
+                # Compare real EQ renders, reusing each dialog's unfiltered
+                # PCM cache for the second filter. Preserve the intentional
+                # limiter lookahead delay rather than trimming or shifting it.
+                actual_eq, expected_eq = EqPreviewAudio(), EqPreviewAudio()
+                for audio_filter in ("volume=-3.00dB", "equalizer=f=1000:t=o:w=2:g=3,volume=-6.00dB"):
+                    with self.subTest(audio_filter=audio_filter):
+                        actual_path, expected_path = root / "actual.flac", root / "expected.flac"
+                        actual_eq.render(source, actual_path, audio_filter, 0.0, 0.15, cancel)
+                        expected_eq.render(reference_wav, expected_path, audio_filter, 0.0, 0.15, cancel)
+                        actual_pcm, ar = soundfile.read(actual_path, dtype="float32", always_2d=True)
+                        expected_pcm, er = soundfile.read(expected_path, dtype="float32", always_2d=True)
+                        self.assertEqual((ar, er, len(actual_pcm)), (rate, rate, 7200))
+                        delay = rate // 200 - 1
+                        self.assertTrue(np.all(actual_pcm[:delay] == 0))
+                        compare(actual_pcm[delay:delay + 1024], expected_pcm[delay:delay + 1024])
+                        compare(actual_pcm, expected_pcm)
+                        if audio_filter == "volume=-3.00dB":
+                            compare(actual_pcm[delay:], native[:len(actual_pcm)-delay] * 10 ** (-3 / 20))
+                self.assertEqual(copy.call_count, 1)
+            self.assertEqual(source.read_bytes(), before)
+
     def test_aac_and_m4a_keep_the_timeline_through_local_analysis_and_eq(self):
         from scipy.signal import chirp
 
