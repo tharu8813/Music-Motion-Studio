@@ -4,19 +4,23 @@ import logging
 import math
 import struct
 import sys
+from collections import OrderedDict
 from concurrent.futures import CancelledError
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 
 import numpy as np
 
 from app.video.duration_probe import m4a_audio_edit
-from app.services.m4a_priming import no_edit_copy
+from app.services.m4a_priming import _stat_signature, no_edit_copy
 
 
 _LOG = logging.getLogger(__name__)
 _AAC_STARTUP_FRAMES = 1024
 _AAC_PROBE_FRAMES = 3072
+_AAC_CACHE_ENTRIES = 32
+_AAC_CACHE = OrderedDict()
+_AAC_CACHE_LOCK = Lock()
 # Only formats passing both full and partial PCM verification.
 # 24/32 kHz stereo remain experimental after #382.
 _AAC_RECOVERY_FORMATS = frozenset({
@@ -32,7 +36,41 @@ def _windows_audio(path: Path) -> bool:
     return sys.platform == "win32" and path.suffix.lower() in {".aac", ".m4a"}
 
 
-def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decoder, cancel):
+def _source_snapshot(path):
+    try:
+        return path.resolve(), _stat_signature(path.stat())
+    except OSError:
+        return None
+
+
+def _cached_startup(key):
+    if key is None:
+        return None
+    with _AAC_CACHE_LOCK:
+        value = _AAC_CACHE.get(key)
+        if value is not None:
+            _AAC_CACHE.move_to_end(key)
+        return value
+
+
+def _store_startup(key, recovered):
+    if key is None:
+        return
+    with _AAC_CACHE_LOCK:
+        _AAC_CACHE[key] = recovered
+        _AAC_CACHE.move_to_end(key)
+        while len(_AAC_CACHE) > _AAC_CACHE_ENTRIES:
+            _AAC_CACHE.popitem(last=False)
+
+
+def _discard_startup(key):
+    if key is not None:
+        with _AAC_CACHE_LOCK:
+            _AAC_CACHE.pop(key, None)
+
+
+def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decoder, cancel,
+                         snapshot=None):
     """Replace only the affected presentation frames; preserve the original tail."""
     block = _AAC_STARTUP_FRAMES
     # Limit production recovery to the measured sample rates and channels.
@@ -46,39 +84,53 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
     if count <= 0 or len(raw) % frame_bytes:
         return raw
     event = cancel if cancel is not None else Event()
+    key = None if snapshot is None else (snapshot, rate, channels, offset, length, decoder)
     try:
-        with no_edit_copy(path, event) as (candidate, candidate_offset, candidate_length):
-            if candidate_offset != offset or candidate_length != length:
-                return raw
-            candidate_rate, candidate_channels, _, recovered = decoder(
-                candidate.resolve(), offset, _AAC_PROBE_FRAMES / rate, event.is_set)
-            if (candidate_rate, candidate_channels) != (rate, channels):
-                return raw
-            if len(recovered) != _AAC_PROBE_FRAMES * frame_bytes:
-                return raw
-            samples = np.frombuffer(recovered, dtype="<f4").reshape(-1, channels)
-            if not np.isfinite(samples).all():
-                return raw
-            # Use the same complete known-good tail for every recovery,
-            # including requests that end before the first 1024 frames.
-            tail_count = _AAC_PROBE_FRAMES - block
-            baseline = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
-            if len(baseline) - count >= tail_count:
-                tail = baseline[count:count + tail_count]
-            else:
-                baseline_rate, baseline_channels, _, probe = decoder(
-                    path.resolve(), 0.0, _AAC_PROBE_FRAMES / rate, event.is_set)
-                if ((baseline_rate, baseline_channels) != (rate, channels)
-                        or len(probe) != _AAC_PROBE_FRAMES * frame_bytes):
-                    return raw
-                tail = np.frombuffer(probe, dtype="<f4").reshape(-1, channels)[block:]
-            error = float(np.mean(np.abs(tail - samples[block:])))
-            if not math.isfinite(error) or error >= 0.002:
-                return raw
-            result = recovered[first * frame_bytes:(first + count) * frame_bytes] + raw[count * frame_bytes:]
         if event.is_set():
             raise CancelledError()
-        return result
+        if snapshot is not None and _source_snapshot(path) != snapshot:
+            return raw
+        recovered = _cached_startup(key)
+        if recovered is None:
+            with no_edit_copy(path, event) as (candidate, candidate_offset, candidate_length):
+                if candidate_offset != offset or candidate_length != length:
+                    return raw
+                candidate_rate, candidate_channels, _, recovered = decoder(
+                    candidate.resolve(), offset, _AAC_PROBE_FRAMES / rate, event.is_set)
+                if (candidate_rate, candidate_channels) != (rate, channels):
+                    return raw
+        if len(recovered) != _AAC_PROBE_FRAMES * frame_bytes:
+            _discard_startup(key)
+            return raw
+        samples = np.frombuffer(recovered, dtype="<f4").reshape(-1, channels)
+        if not np.isfinite(samples).all():
+            _discard_startup(key)
+            return raw
+        # Revalidate the full known-good tail even on cache hits. Only the
+        # candidate copy and decode are avoided, not the timeline guard.
+        tail_count = _AAC_PROBE_FRAMES - block
+        baseline = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
+        if len(baseline) - count >= tail_count:
+            tail = baseline[count:count + tail_count]
+        else:
+            baseline_rate, baseline_channels, _, probe = decoder(
+                path.resolve(), 0.0, _AAC_PROBE_FRAMES / rate, event.is_set)
+            if ((baseline_rate, baseline_channels) != (rate, channels)
+                    or len(probe) != _AAC_PROBE_FRAMES * frame_bytes):
+                _discard_startup(key)
+                return raw
+            tail = np.frombuffer(probe, dtype="<f4").reshape(-1, channels)[block:]
+        error = float(np.mean(np.abs(tail - samples[block:])))
+        if not math.isfinite(error) or error >= 0.002:
+            _discard_startup(key)
+            return raw
+        if event.is_set():
+            raise CancelledError()
+        if snapshot is not None and _source_snapshot(path) != snapshot:
+            _discard_startup(key)
+            return raw
+        _store_startup(key, bytes(recovered))
+        return recovered[first * frame_bytes:(first + count) * frame_bytes] + raw[count * frame_bytes:]
     except InterruptedError as error:
         raise CancelledError() from error
     except (OSError, RuntimeError, ValueError, struct.error):
@@ -95,6 +147,10 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
         from music_motion_native import decode_windows_audio
 
         is_m4a = path.suffix.lower() == ".m4a"
+        # Capture before the original decode; a changed source must not reuse
+        # cached recovery from another generation of the file.
+        snapshot = (_source_snapshot(path) if is_m4a and start < 0.05 and duration != 0.0
+                    else None)
         # Media Foundation's MP4 source exposes the presentation timeline.
         # The edit's media offset is not an additional presentation-time seek:
         # adding it again can discard AAC priming twice and shorten the track.
@@ -110,7 +166,7 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
             frames = round(length * rate)
             if is_m4a:
                 pcm = _restore_m4a_startup(path, start, length, _media_offset,
-                                           rate, channels, pcm, decode_windows_audio, cancel)
+                                           rate, channels, pcm, decode_windows_audio, cancel, snapshot)
         elif is_m4a and frames is not None:
             pcm = pcm[:max(0, frames - round(start * rate)) * channels * 4]
         return rate, channels, frames, pcm
