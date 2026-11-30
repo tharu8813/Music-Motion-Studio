@@ -100,6 +100,34 @@ class LyricsOverlapTests(unittest.TestCase):
         finally:
             scene.clear()
 
+    def test_overlap_collapse_does_not_reintroduce_entrance_in_preview_or_export(self):
+        scene, item, track = self.scene()
+        item.source.subtitle_animation = "cascade"
+        item.source.subtitle_animation_duration = .81
+        item.source.subtitle_next_lines = 2
+        item.source.subtitle_context_lines = 1
+        track.lyrics = [timed("First", 1, 1.5), timed("Short", 1.1, 1.2),
+                        timed("Next", 2, 3)]
+        capturer = ExportCanvasCapturer(scene, [track], 18, set(), [(None, None)],
+                                       lambda *args: None, lambda: None, lambda *args: None)
+        capturer.stage_frame = lambda image, duration, key: RenderFrame(image, duration)
+        images = {}
+        for time in (1.15, 1.201, 1.25, 1.6, 2.1, 1.201):
+            sample = ExportFrameSample(track, 1, 0, .01, time, time)
+            preview = CanvasSnapshot.capture_track(
+                scene, track, 1, 1, 0, elapsed_seconds=time,
+                playlist_duration_seconds=18, playlist_tracks=[track], timeline_seconds=time)
+            self.assertFalse(preview.isNull())
+            self.assertEqual(preview, capturer.capture(sample).image)
+            if time in images:
+                self.assertEqual(preview, images[time])
+            images[time] = preview
+            if 1.2 < time < 1.5:
+                state = resolve_lyrics_cue_state(track, time, 0, 0, "cascade", .81, whole_lines=True)
+                self.assertEqual(state.active_cue_indices, (0,))
+                self.assertEqual(state.transition_progress, 1)
+                self.assertFalse(state.transitioning)
+
     def test_gap_keeps_the_actual_last_finished_line_without_blur(self):
         _, _, track = self.scene()
         state = self.state(track, 11)

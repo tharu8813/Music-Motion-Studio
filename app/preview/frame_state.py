@@ -194,6 +194,23 @@ def resolve_lyrics_cue_state(
         and len(active_indices) <= 1
     )
     duration = max(0.05, subtitle_animation_duration)
+    if transitioning and realtime_ttml and len(active_indices) == 1:
+        entry = float(lyric_cue["start"])
+        # During a grouped overlap the entrance motion is suppressed.
+        # When one line ends, the surviving line must not jump backwards
+        # into that suppressed motion. Derive this from intervals rather
+        # than frame history, so reverse seeks and export agree.
+        if lyric_elapsed < entry + duration:
+            end = float(lyric_cue["end"])
+            for index in range(latest_started + 1):
+                if index == cue_index:
+                    continue
+                other = track.lyrics[index]
+                other_start = float(other["start"])
+                other_end = float(other.get("end", other_start + 8.0))
+                if max(entry, other_start) < min(end, other_end):
+                    transitioning = False
+                    break
     motion_duration = duration
     if subtitle_animation == "cascade" and lyric_cue is not None and cue_index is not None:
         start = float(lyric_cue.get("start", lyric_elapsed))

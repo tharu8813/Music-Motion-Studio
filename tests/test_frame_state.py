@@ -97,6 +97,56 @@ class FrameStateTests(unittest.TestCase):
         self.assertEqual(state(2.3).cue_index, 2)
         self.assertAlmostEqual(state(2.3).transition_progress, 0)
 
+    def test_ttml_overlap_survivor_does_not_replay_entrance_motion(self) -> None:
+        for intervals, survivor in (
+            (((1.0, 1.5), (1.1, 1.2)), 0),
+            (((1.0, 1.2), (1.1, 1.5)), 1),
+            (((1.0, 1.2), (1.0, 1.5)), 1),
+            (((1.0, 1.5), (1.0, 1.2)), 0),
+        ):
+            track = _track([
+                {"start": start, "end": end, "text": str(index), "format": "ttml"}
+                for index, (start, end) in enumerate(intervals)
+            ])
+            for animation in ("cascade", "glow", "rise", "crossfade", "slide", "zoom", "bounce"):
+                for offset in (0.0, .25, -.25):
+                    with self.subTest(intervals=intervals, animation=animation, offset=offset):
+                        def state(clock):
+                            return resolve_lyrics_cue_state(track, clock-offset, offset, 0,
+                                                           animation, .81, whole_lines=True)
+
+                        overlap = state(1.15)
+                        self.assertEqual(overlap.active_cue_indices, (0, 1))
+                        self.assertFalse(overlap.transitioning)
+                        after = state(1.201)
+                        self.assertEqual(after.active_cue_indices, (survivor,))
+                        self.assertFalse(after.transitioning)
+                        self.assertEqual(after.transition_progress, 1)
+                        self.assertIsNone(after.release_progress)
+                        state(1.6)
+                        self.assertEqual(state(1.201), after)
+                        self.assertEqual(state(1.15), overlap)
+
+    def test_ttml_nonoverlapping_entrance_and_future_overlap_keep_normal_motion(self) -> None:
+        track = _track([
+            {"start": 0.0, "end": 1.0, "text": "Previous", "format": "ttml"},
+            {"start": 1.0, "end": 2.0, "text": "First", "format": "ttml"},
+            {"start": 1.3, "end": 1.4, "text": "Overlap", "format": "ttml"},
+            {"start": 2.0, "end": 3.0, "text": "Next", "format": "ttml"},
+        ])
+        def state(clock):
+            return resolve_lyrics_cue_state(track, clock, 0, 0, "glow", .81, whole_lines=True)
+
+        self.assertTrue(state(1.1).transitioning)
+        self.assertAlmostEqual(state(1.1).transition_progress, .1/.81)
+        self.assertFalse(state(1.35).transitioning)
+        self.assertFalse(state(1.45).transitioning)
+        self.assertTrue(state(2.1).transitioning)
+        self.assertAlmostEqual(state(2.1).transition_progress, .1/.81)
+        # A zero-duration row never contributes a real overlap.
+        track.lyrics[2]["end"] = track.lyrics[2]["start"]
+        self.assertTrue(state(1.45).transitioning)
+
     def test_animation_none_never_transitions(self) -> None:
         track = _track([{"start": 0.0, "text": "line"}])
         state = resolve_lyrics_cue_state(track, 0.0, 0.0, 0.0, "none", 0.5)
