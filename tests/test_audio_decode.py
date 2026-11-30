@@ -15,7 +15,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 import soundfile
 
-from app.services.audio_decode import AudioDecodeError, _decode_windows, _restore_m4a_startup, read_pcm
+from app.services.audio_decode import (
+    AudioDecodeError, _AAC_RECOVERY_FORMATS, _decode_windows, _restore_m4a_startup, read_pcm,
+)
 
 
 def startup_waveform_metrics(source, native, reference, block_size=1024):
@@ -131,7 +133,7 @@ class AudioDecodeTests(TestCase):
 
     def test_startup_recovery_keeps_unverified_formats_disabled(self):
         with patch("app.services.audio_decode.no_edit_copy") as copy:
-            for rate, channels in ((24000, 1), (24000, 2), (96000, 2), (48000, 6)):
+            for rate, channels in ((24000, 1), (24000, 2), (32000, 2), (44100, 1), (96000, 2), (48000, 6)):
                 with self.subTest(rate=rate, channels=channels):
                     raw = bytes(3072 * channels * 4)
                     self.assertEqual(_restore_m4a_startup(
@@ -259,7 +261,7 @@ def fixture_ffmpeg():
             "Requires Windows audio decoding and FFmpeg for test fixture generation.")
 class WindowsAudioDecodeTests(TestCase):
     def test_m4a_priming_additional_format_matrix(self):
-        """Require measured formats in production; retain 24 kHz diagnostic only."""
+        """Require verified formats in production; measure held-back formats separately."""
         from scipy.signal import chirp
         from app.services.m4a_priming import no_edit_copy
         from music_motion_native import decode_windows_audio
@@ -319,11 +321,17 @@ class WindowsAudioDecodeTests(TestCase):
                     if candidate is not None:
                         self.assertFalse(candidate.exists())
                     self.assertEqual(source.read_bytes(), before)
-                    print("AAC_FORMAT_DIAGNOSTIC " + json.dumps(row, sort_keys=True), flush=True)
                     if rate != 24000:
-                        # Candidate success alone is not a production regression pass.
                         self.assertTrue(row.get("recovered"), row)
-                        with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                        enabled = (rate, channels) in _AAC_RECOVERY_FORMATS
+                        row["production_enabled"] = enabled
+                        row["windows"] = []
+                        # Exercise experimental pairs only under a test-local
+                        # allowlist override. Never report them as production-ready.
+                        scope = (nullcontext() if enabled else patch(
+                            "app.services.audio_decode._AAC_RECOVERY_FORMATS",
+                            _AAC_RECOVERY_FORMATS | {(rate, channels)}))
+                        with scope, patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
                             actual_rate, actual_channels, frames, raw = _decode_windows(
                                 source, 0.0, None, cancel)
                             self.assertEqual((actual_rate, actual_channels, frames),
@@ -333,16 +341,27 @@ class WindowsAudioDecodeTests(TestCase):
                             self.assertTrue(np.isfinite(full).all())
                             for first, stop in ((0, 1024), (1024, 3072), (3072, rate * 2)):
                                 error = float(np.mean(np.abs(full[first:stop] - reference[first:stop])))
-                                self.assertLess(error, 0.002, f"production block {first}:{stop}")
+                                self.assertLess(error, 0.002, f"full block {first}:{stop}")
                             for first, stop in ((0, 100), (512, 1536), (1024, 2048),
                                                 (rate // 2 + 1, rate // 2 + 1025),
                                                 (rate * 2 - 100, rate * 2)):
                                 part = read_pcm(source, cancel, sample_rate=rate, channels=channels,
                                                 start=first / rate, duration=(stop-first) / rate)
                                 self.assertEqual(part.shape, (stop-first, channels))
-                                self.assertLess(float(np.mean(np.abs(part - full[first:stop]))), 0.002)
-                                self.assertLess(float(np.mean(np.abs(part - reference[first:stop]))), 0.002)
+                                self.assertTrue(np.isfinite(part).all())
+                                row["windows"].append({
+                                    "first_frame": first, "stop_frame": stop,
+                                    "full_mae": float(np.mean(np.abs(part - full[first:stop]))),
+                                    "reference_mae": float(np.mean(np.abs(part - reference[first:stop]))),
+                                })
                         self.assertEqual(source.read_bytes(), before)
+                    print("AAC_FORMAT_DIAGNOSTIC " + json.dumps(row, sort_keys=True), flush=True)
+                    if row.get("production_enabled"):
+                        for window in row["windows"]:
+                            with self.subTest(first=window["first_frame"], stop=window["stop_frame"]):
+                                self.assertLess(window["full_mae"], 0.002, window)
+                                self.assertLess(window["reference_mae"], 0.002, window)
+
 
     def test_m4a_aac_lc_startup_waveform_against_original_pcm(self):
         from scipy.signal import chirp
