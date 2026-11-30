@@ -205,6 +205,55 @@ class VisualizerStreamingTests(unittest.TestCase):
         self.assertEqual([bytes(value) for value in received], expected)
         self.assertEqual(_threads(), set())
 
+    def test_producer_failure_stops_unconnected_sibling_without_user_cancel(self):
+        for sibling_frames in (1, 15):
+            with self.subTest(sibling_frames=sibling_frames):
+                cancel = threading.Event()
+                fail = threading.Event()
+                sibling_started = threading.Event()
+                image = QImage(16, 16, QImage.Format.Format_RGBA8888)
+                image.fill(QColor("blue"))
+                broken = replace(self.overlay, kind="waveform")
+                root_error = PythonVisualizerError("original drawing failure")
+
+                def frames(overlay, *_args, **_kwargs):
+                    yield image
+                    if overlay.kind == "waveform":
+                        if not fail.wait(3):
+                            raise AssertionError("test did not release failing producer")
+                        raise root_error
+                    sibling_started.set()
+                    for _ in range(sibling_frames - 1):
+                        yield image
+
+                watchdog = threading.Timer(5, cancel.set)
+                watchdog.start()
+                try:
+                    with (
+                        TemporaryDirectory() as raw,
+                        patch.object(self.renderer, "_audio_levels",
+                                     return_value=(self.levels, self.levels, None)),
+                        patch.object(self.renderer, "_layer_frames", side_effect=frames),
+                    ):
+                        with self.assertRaisesRegex(PythonVisualizerError, "original drawing failure") as raised:
+                            with self.renderer.stream_layers(
+                                Path("unused"), [broken, self.overlay], 10, Path(raw), cancel,
+                            ):
+                                # No encoder connects. The sibling is either
+                                # finishing or waiting for bounded queue space.
+                                try:
+                                    self.assertTrue(sibling_started.wait(3))
+                                finally:
+                                    fail.set()
+                        self.assertIs(raised.exception.__cause__, root_error)
+                        self.assertEqual(list(Path(raw).iterdir()), [])
+                    self.assertFalse(cancel.is_set())
+                    self.assertEqual(_threads(), set())
+                finally:
+                    fail.set()
+                    watchdog.cancel()
+                    watchdog.join()
+
     def test_abandoned_encoder_stops_blocked_writers(self):
         started = monotonic()
         with TemporaryDirectory() as raw, patch.object(

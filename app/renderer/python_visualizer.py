@@ -219,26 +219,51 @@ class PythonVisualizerRenderer:
         pipes: list[PipedCanvasStream] = []
         workers: list[threading.Thread] = []
         errors: list[Exception] = []
+        failure_lock = threading.Lock()
+        stream_stop = threading.Event()
+
+        class StreamCancellation:
+            def is_set(self) -> bool:
+                return cancel_event.is_set() or stream_stop.is_set()
+
+        stream_cancel = StreamCancellation()
+
+        def check_streams() -> None:
+            if cancel_event.is_set():
+                raise PythonVisualizerError("Rendering was cancelled.")
+            with failure_lock:
+                failure = errors[0] if errors else None
+            if failure is not None:
+                raise PythonVisualizerError(str(failure)) from failure
 
         def produce(pipe: PipedCanvasStream, frames: Iterator[QImage]) -> None:
             try:
                 for image in frames:
+                    if stream_cancel.is_set():
+                        return
                     pipe.submit(image, 1.0 / fps)
-                pipe.finish()
+                if not stream_cancel.is_set():
+                    pipe.finish()
             except Exception as error:
-                errors.append(error)
-                pipe.cancel()
+                with failure_lock:
+                    if not stream_cancel.is_set():
+                        errors.append(error)
+                        stream_stop.set()
+            finally:
+                if stream_cancel.is_set():
+                    pipe.cancel()
 
         try:
             for index, overlay in enumerate(overlays):
+                check_streams()
                 source_levels = waveform if getattr(overlay, "kind", "") == "waveform" else levels
                 frames = self._layer_frames(
                     overlay, source_levels if source_levels is not None else levels,
-                    fps, cancel_event, None, stereo, track_windows,
+                    fps, stream_cancel, None, stereo, track_windows,
                 )
                 pipe = PipedCanvasStream(
                     directory, f"visualizer:{index}", fps, preserve_alpha=True,
-                    queue_capacity=2, producer_cancel_event=cancel_event,
+                    queue_capacity=2, producer_cancel_event=stream_cancel,
                 )
                 pipes.append(pipe)
                 pipe.submit(next(frames), 1.0 / fps)
@@ -250,18 +275,24 @@ class PythonVisualizerRenderer:
                 )
                 worker.start()
                 workers.append(worker)
+            check_streams()
             yield [pipe.input_arguments() for pipe in pipes]
             for worker in workers:
                 worker.join()
-            if errors:
-                raise PythonVisualizerError(str(errors[0])) from errors[0]
-        except CanvasPipeError as error:
+            check_streams()
+        except (CanvasPipeError, PythonVisualizerError) as error:
+            check_streams()
+            if isinstance(error, PythonVisualizerError):
+                raise
             raise PythonVisualizerError(str(error)) from error
         finally:
-            for pipe in pipes:
-                pipe.cancel()
+            # Signal first, so writers blocked on connect, queue or write can
+            # release without racing a second cancel from the owning thread.
+            stream_stop.set()
             for worker in workers:
                 worker.join()
+            for pipe in pipes:
+                pipe.cancel()
 
     @staticmethod
     def _report(
