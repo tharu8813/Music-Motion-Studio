@@ -165,9 +165,31 @@ fn decode(
         let pcm = if duration == Some(0.0) {
             Vec::new()
         } else {
-            read_samples(&reader, rate, channels, adts, start, duration, cancelled)?
+            read_samples(
+                &reader,
+                rate,
+                channels,
+                adts,
+                start,
+                duration,
+                seek_preroll_seconds(rate, total_frames, start),
+                cancelled,
+            )?
         };
         Ok((rate, channels, total_frames, pcm))
+    }
+}
+
+// A longer bounded preroll near EOF lets the decoder reconstruct its
+// history before returning a short final window. Ordinary seeks stay unchanged.
+fn seek_preroll_seconds(rate: u32, total_frames: Option<u64>, start: f64) -> f64 {
+    if total_frames.is_some_and(|frames| {
+        let end = frames as f64 / f64::from(rate);
+        start <= end && end - start <= 0.25
+    }) {
+        2.0
+    } else {
+        0.5
     }
 }
 
@@ -178,20 +200,21 @@ fn read_samples(
     adts: bool,
     start: f64,
     duration: Option<f64>,
+    preroll: f64,
     cancelled: Option<&Py<PyAny>>,
 ) -> PyResult<Vec<u8>> {
     let first = (start * f64::from(rate)).round() as i64;
     let stop = duration.map_or(i64::MAX, |seconds| {
         ((start + seconds) * f64::from(rate)).round() as i64
     });
-    if !adts && start > 0.5 {
+    if !adts && start > preroll {
         // Begin before the requested sample to allow decoder preroll.
         let position = PROPVARIANT {
             Anonymous: PROPVARIANT_0 {
                 Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                     vt: VT_I8,
                     Anonymous: PROPVARIANT_0_0_0 {
-                        hVal: ((start - 0.5) * TICKS_PER_SECOND).round() as i64,
+                        hVal: ((start - preroll) * TICKS_PER_SECOND).round() as i64,
                     },
                     ..Default::default()
                 }),
@@ -300,4 +323,19 @@ pub(super) fn decode_windows_audio<'py>(
     let (rate, channels, frames, pcm) =
         py.detach(|| decode(path, start, duration, cancelled.as_ref()))?;
     Ok((rate, channels, frames, PyBytes::new(py, &pcm)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seek_preroll_seconds;
+
+    #[test]
+    fn only_near_end_seeks_get_longer_preroll() {
+        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 1.99), 2.0);
+        assert_eq!(seek_preroll_seconds(44_100, Some(441_000), 9.8), 2.0);
+        assert_eq!(seek_preroll_seconds(44_100, Some(441_000), 9.0), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 0.0), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, None, 1.99), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 3.0), 0.5);
+    }
 }
