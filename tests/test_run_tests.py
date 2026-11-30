@@ -212,6 +212,28 @@ class TestModulePartitionTests(unittest.TestCase):
         self.assertNotIn("native_stage", rows[0])
         self.assertNotIn("native_stage", rows[0]["native_probes"][1])
 
+    def test_aac_effective_native_format_metrics_are_bounded(self) -> None:
+        data = {"sample_rate": 24000, "channels": 1, "status": "candidate-error",
+                "native_stage": "initial-format",
+                "native_probes": [
+                    {"probe": "metadata", "status": "measured",
+                     "native_rate": 24000, "native_channels": 1, "native_frames": 48000},
+                    {"probe": "original-window", "status": "measured",
+                     "native_rate": 24000, "native_channels": 1,
+                     "native_frames": 48000, "tail_mae": 0.00001},
+                ]}
+        rows = collect_test_diagnostics("tests.test_audio_decode",
+                                        "AAC_FORMAT_DIAGNOSTIC " + json.dumps(data))
+        self.assertEqual(rows[0]["native_stage"], "initial-format")
+        self.assertEqual(rows[0]["native_probes"][0]["native_rate"], 24000)
+        self.assertEqual(rows[0]["native_probes"][1]["tail_mae"], 0.00001)
+        data["native_probes"][0]["native_rate"] = 999999
+        data["native_probes"][1]["tail_mae"] = float("nan")
+        rows = collect_test_diagnostics("tests.test_audio_decode",
+                                        "AAC_FORMAT_DIAGNOSTIC " + json.dumps(data))
+        self.assertNotIn("native_rate", rows[0]["native_probes"][0])
+        self.assertNotIn("tail_mae", rows[0]["native_probes"][1])
+
     def test_malformed_aac_diagnostics_are_not_retained(self) -> None:
         for value in ("{", "null", "[]", '{"sample_rate": 48000, "fixture": "immediate"}',
                       " " * 17000):
