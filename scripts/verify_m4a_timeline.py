@@ -1,0 +1,147 @@
+"""Local-only M4A timeline acceptance check; run from the repository root.
+
+python -m scripts.verify_m4a_timeline "C:/Music/song.m4a" --ffmpeg ffmpeg
+FFmpeg is a reference generator, never a fallback for the native decoder.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import perf_counter
+
+import numpy as np
+
+from app.services.audio_decode import _AAC_RECOVERY_FORMATS, _decode_windows
+from app.services.m4a_priming import MAX_COPY_BYTES
+from app.video.duration_probe import m4a_audio_edit
+
+MAX_SECONDS = 600
+MAE_LIMIT = 0.002
+
+
+def window_bounds(count: int):
+    if count < 3072:
+        raise ValueError("Track too short")
+    middle = count // 2
+    return ((0, 100), (0, 1024), (512, 1536), (1024, 3072),
+            (middle, middle + 1024), (count - 1024, count),
+            (count - 100, count))
+
+
+def _pcm(raw, frames, channels):
+    if len(raw) != frames * channels * 4:
+        raise ValueError("Unexpected PCM length")
+    return np.frombuffer(raw, dtype="<f4").reshape(frames, channels)
+
+
+def _read_reference(stream, first, stop, channels):
+    stream.seek(first * channels * 4)
+    return _pcm(stream.read((stop - first) * channels * 4), stop - first, channels)
+
+
+def _mae(left, right):
+    if (left.shape != right.shape or not left.size
+            or not np.isfinite(left).all() or not np.isfinite(right).all()):
+        raise ValueError("Invalid PCM")
+    return float(np.mean(np.abs(left - right), dtype=np.float64))
+
+
+def _digest(source):
+    with source.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def verify(source: Path, ffmpeg: str) -> dict:
+    """Compare the actual production native full and window paths with FFmpeg."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows native decoder required")
+    if source.suffix.lower() != ".m4a" or not 0 < source.stat().st_size <= MAX_COPY_BYTES:
+        raise ValueError("Unsupported source")
+    size = source.stat().st_size
+    offset, duration = m4a_audio_edit(source)
+    if duration is None or not math.isfinite(duration) or not 0 < duration <= MAX_SECONDS:
+        raise ValueError("A bounded presentation edit is required")
+    before = _digest(source)
+    cancel = Event()
+    rate, channels, count, raw = _decode_windows(source, 0.0, 0.0, cancel)
+    if (rate not in (24000, 32000, 44100, 48000) or channels not in (1, 2)
+            or count != round(duration * rate) or count < 3072 or raw
+            or not math.isfinite(offset) or abs(offset * rate - 1024) > 1e-6):
+        raise ValueError("Unsupported presentation format")
+    with TemporaryDirectory(prefix="mms-timeline-check-") as folder:
+        reference = Path(folder) / "reference.f32"
+        # Bound reference output to the declared presentation + two AAC units.
+        # Allow encoder padding, but never shift the reference indices.
+        subprocess.run([
+            ffmpeg, "-nostdin", "-v", "error", "-i", str(source),
+            "-map", "0:a:0", "-vn", "-sn", "-dn", "-t",
+            str((count + 2048) / rate), "-f", "f32le", str(reference),
+        ], check=True, capture_output=True, timeout=120)
+        reference_size = reference.stat().st_size
+        if (reference_size % (channels * 4)
+                or not count * channels * 4 <= reference_size <= (count + 2048) * channels * 4):
+            raise ValueError("Unexpected reference length")
+        start = perf_counter()
+        nr, nc, frames, raw = _decode_windows(source, 0.0, duration, cancel)
+        full_ms = (perf_counter() - start) * 1000
+        if (nr, nc, frames) != (rate, channels, count):
+            raise ValueError("Native format changed")
+        full = _pcm(raw, count, channels)
+        windows = []
+        total = 0.0
+        with reference.open("rb") as stream:
+            for first in range(0, count, 65536):
+                stop = min(count, first + 65536)
+                error = _mae(full[first:stop], _read_reference(stream, first, stop, channels))
+                total += error * (stop - first)
+            for first, stop in window_bounds(count):
+                start = perf_counter()
+                nr, nc, frames, part_raw = _decode_windows(
+                    source, first / rate, (stop-first) / rate, cancel)
+                elapsed = (perf_counter() - start) * 1000
+                if (nr, nc, frames) != (rate, channels, count):
+                    raise ValueError("Native window format changed")
+                part = _pcm(part_raw, stop-first, channels)
+                windows.append({
+                    "first_frame": first, "stop_frame": stop,
+                    "full_mae": _mae(part, full[first:stop]),
+                    "reference_mae": _mae(part, _read_reference(stream, first, stop, channels)),
+                    "elapsed_ms": elapsed,
+                })
+        full_mae = total / count
+    unchanged = _digest(source) == before
+    return {
+        "schema": 1, "sample_rate": rate, "channels": channels,
+        "presentation_frames": count, "source_bytes": size,
+        "startup_recovery_enabled": (rate, channels) in _AAC_RECOVERY_FORMATS,
+        "full_ms": full_ms, "full_mae": full_mae, "windows": windows,
+        "source_unchanged": unchanged,
+        "passed": unchanged and full_mae < MAE_LIMIT and all(
+            max(w["full_mae"], w["reference_mae"]) < MAE_LIMIT for w in windows),
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--ffmpeg", default="ffmpeg")
+    args = parser.parse_args(argv)
+    try:
+        report = verify(args.source, args.ffmpeg)
+    except (OSError, RuntimeError, ValueError, ImportError, subprocess.SubprocessError) as exc:
+        # No source filename, audio, raw error or FFmpeg stderr in the report.
+        print(json.dumps({"schema": 1, "status": "error", "error_type": type(exc).__name__}))
+        return 2
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
