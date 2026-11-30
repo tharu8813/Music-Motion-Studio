@@ -180,8 +180,19 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
                 _discard_startup(key)
                 return finish("invalid-baseline")
             tail = np.frombuffer(probe, dtype="<f4").reshape(-1, channels)[block:]
-        error = float(np.mean(np.abs(tail - samples[block:])))
-        if not math.isfinite(error) or error >= 0.002:
+        # An average over both channels and both access units can hide a
+        # mismatched channel or block. Require each independently to meet
+        # the existing tolerance, without changing the presentation indices.
+        expected_tail = samples[block:]
+        if tail.shape != expected_tail.shape or not np.isfinite(tail).all():
+            _discard_startup(key)
+            return finish("tail-mismatch")
+        errors = np.mean(
+            np.abs(np.subtract(tail, expected_tail, dtype=np.float64))
+            .reshape(-1, block, channels),
+            axis=1,
+        )
+        if not np.isfinite(errors).all() or np.any(errors >= 0.002):
             _discard_startup(key)
             return finish("tail-mismatch")
         if event.is_set():
