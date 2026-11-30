@@ -252,10 +252,13 @@ class PythonVisualizerRenderer:
 
     def _decode_pcm(self, audio_path: Path, channels: int,
                     cancel_event: threading.Event) -> np.ndarray:
-        """Stream compact PCM without an uncancellable full-output subprocess call."""
+        """Drain binary PCM and bounded diagnostics concurrently; reap on exit."""
+        if cancel_event.is_set():
+            raise PythonVisualizerError("Rendering was cancelled.")
         command = [
-            str(self.ffmpeg_executable), "-hide_banner", "-loglevel", "error", "-i", str(audio_path),
-            "-vn", "-ac", str(channels), "-ar", str(self.sample_rate), "-f", "s16le", "-",
+            str(self.ffmpeg_executable), "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-i", str(audio_path), "-vn", "-ac", str(channels),
+            "-ar", str(self.sample_rate), "-f", "s16le", "-",
         ]
         try:
             process = subprocess.Popen(
@@ -264,32 +267,58 @@ class PythonVisualizerRenderer:
             )
         except OSError as error:
             raise PythonVisualizerError(f"Could not start FFmpeg audio decoding: {error}") from error
-        record_scoped_process(process, "ffmpeg")
-        raw = bytearray()
-        assert process.stdout is not None
-        while True:
-            if cancel_event.is_set():
+        raw, diagnostics = bytearray(), bytearray()
+        reader_errors: list[Exception] = []
+        reader_failed = threading.Event()
+
+        def drain(stream, sink, limit=None):
+            try:
+                if stream is None:
+                    return
+                while chunk := stream.read1(16 * 1024):
+                    sink.extend(chunk)
+                    if limit is not None and len(sink) > limit:
+                        del sink[:-limit]
+            except Exception as error:
+                reader_errors.append(error)
+                reader_failed.set()
+
+        readers = [
+            threading.Thread(target=drain, args=(process.stdout, raw), daemon=True),
+            threading.Thread(target=drain, args=(process.stderr, diagnostics, 65536), daemon=True),
+        ]
+        started = []
+        try:
+            record_scoped_process(process, "ffmpeg")
+            for reader in readers:
+                reader.start()
+                started.append(reader)
+            # A blocked stdout read must not block cancellation or stderr.
+            while process.poll() is None:
+                if cancel_event.is_set() or reader_failed.is_set():
+                    break
+                cancel_event.wait(0.05)
+        finally:
+            try:
                 self._stop_process(process)
-                process.stdout.close()
-                if process.stderr is not None:
-                    process.stderr.close()
-                raise PythonVisualizerError("Rendering was cancelled.")
-            # ``read`` may wait for the full requested byte count on Windows.
-            # ``read1`` returns currently available pipe data, keeping preview
-            # cancellation responsive even for long mono tracks.
-            block = process.stdout.read1(1024 * 16)
-            if not block:
-                break
-            raw.extend(block)
-        stderr = process.stderr.read().decode("utf-8", "replace") if process.stderr else ""
-        return_code = process.wait()
-        process.stdout.close()
-        if process.stderr is not None:
-            process.stderr.close()
+                return_code = process.wait()
+            finally:
+                for reader in started:
+                    reader.join()
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close()
+        if cancel_event.is_set():
+            raise PythonVisualizerError("Rendering was cancelled.")
+        if reader_errors:
+            raise PythonVisualizerError("Could not read FFmpeg audio output.") from reader_errors[0]
         if return_code != 0:
-            raise PythonVisualizerError(stderr.strip() or "Could not decode audio for the visualizer.")
-        if not raw:
-            return np.zeros(0, dtype=np.float32)
+            raise PythonVisualizerError(
+                diagnostics.decode("utf-8", "replace").strip()
+                or "Could not decode audio for the visualizer."
+            )
+        if len(raw) % (channels * 2):
+            raise PythonVisualizerError("FFmpeg returned an incomplete PCM frame.")
         samples = np.frombuffer(raw, dtype="<i2").astype(np.float32)
         samples /= 32768.0
         return samples
