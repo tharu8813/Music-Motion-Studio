@@ -1376,6 +1376,14 @@ class WindowsAudioDecodeTests(TestCase):
                         "full_reference_max_block_mae": report["full_reference_max_block_mae"],
                         "timeline_failed_windows": timeline_failures,
                         "reference_failed_windows": reference_failures,
+                        "windows": [
+                            {key: row[key] for key in (
+                                "first_frame", "stop_frame", "full_channel_mae",
+                                "full_max_block_mae", "reference_channel_mae",
+                                "reference_max_block_mae",
+                            )}
+                            for row in report["windows"]
+                        ],
                     }, sort_keys=True, allow_nan=False), flush=True)
 
     def test_m4a_priming_additional_format_matrix(self):
