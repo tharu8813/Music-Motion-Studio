@@ -85,6 +85,8 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     formats = []
     cache_measurements = []
     cache_prefix = "AAC_CACHE_DIAGNOSTIC "
+    long_measurements = []
+    long_prefix = "AAC_LONG_DIAGNOSTIC "
     seen_formats = set()
     format_prefix = "AAC_FORMAT_DIAGNOSTIC "
     block_keys = {
@@ -112,6 +114,55 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         return result
 
     for line in stdout.splitlines():
+        if line.startswith(long_prefix):
+            if long_measurements or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(long_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, count = 48000, 14400000
+            size = row.get("source_bytes")
+            full_ms, full_mae = row.get("full_ms"), row.get("full_mae")
+            if (row.get("fixture") != "five-minute-aac"
+                    or type(size) is not int or not 0 < size <= 256 * 1024 * 1024
+                    or any(type(row.get(key)) is not int or row[key] != expected
+                           for key, expected in (("sample_rate", rate), ("channels", 2),
+                                                 ("presentation_frames", count), ("copy_count", 1)))
+                    or not finite_number(full_ms) or not 0 <= full_ms <= 300000
+                    or not finite_number(full_mae) or full_mae < 0):
+                continue
+            expected_windows = ((0, 100), (0, 1024), (512, 1536),
+                                (rate * 60 + 1, rate * 60 + 1025),
+                                (rate * 150 + 17, rate * 150 + 1041),
+                                (count - 4096, count - 3072), (count - 100, count))
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != len(expected_windows):
+                continue
+            checked = []
+            for window, (first, stop) in zip(windows, expected_windows):
+                if (not isinstance(window, dict)
+                        or type(window.get("first_frame")) is not int or window["first_frame"] != first
+                        or type(window.get("stop_frame")) is not int or window["stop_frame"] != stop):
+                    break
+                keys = ("full_mae", "reference_mae", "elapsed_ms")
+                if (not all(finite_number(window.get(key)) and window[key] >= 0 for key in keys)
+                        or window["elapsed_ms"] > 300000):
+                    break
+                checked.append({"first_frame": first, "stop_frame": stop,
+                                **{key: window[key] for key in keys}})
+            if len(checked) == len(expected_windows):
+                long_measurements.append({
+                    "kind": "aac_long", "fixture": "five-minute-aac",
+                    "sample_rate": rate, "channels": 2, "presentation_frames": count,
+                    "source_bytes": size, "copy_count": 1, "full_ms": full_ms,
+                    "full_mae": full_mae, "windows": checked,
+                    "passed": full_mae < 0.002 and all(
+                        max(w["full_mae"], w["reference_mae"]) < 0.002 for w in checked),
+                })
+            continue
         if line.startswith(cache_prefix):
             if cache_measurements or len(line) > 2048:
                 continue
@@ -332,7 +383,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             "blocks": [{key: block[key] for key in sorted(block_keys)} for block in blocks],
             **({"priming_candidates": candidates} if candidates else {}),
         })
-    return records + formats + cache_measurements
+    return records + formats + cache_measurements + long_measurements
 
 
 def main() -> int:
