@@ -268,10 +268,18 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
         from music_motion_native import decode_windows_audio
 
         is_m4a = path.suffix.lower() == ".m4a"
-        # Capture before the original decode; a changed source must not reuse
-        # cached recovery from another generation of the file.
-        snapshot = (_source_snapshot(path) if is_m4a and start < 0.05 and duration != 0.0
-                    else None)
+        # The edit duration and native PCM must describe the same source,
+        # including metadata-only and non-startup requests.
+        snapshot = _source_snapshot(path) if is_m4a else None
+
+        def check_source():
+            changed = snapshot is not None and _source_snapshot(path) != snapshot
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+            if changed:
+                if recovery_report is not None:
+                    recovery_report.update(status="source-changed", replaced_frames=0, cache_hit=False)
+                raise AudioDecodeError("The M4A source changed while reading its timeline. Try again.")
         # Media Foundation's MP4 source exposes the presentation timeline.
         # The edit's media offset is not an additional presentation-time seek:
         # adding it again can discard AAC priming twice and shorten the track.
@@ -280,13 +288,11 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
         if length is not None:
             remaining = max(0.0, length - start)
             duration = remaining if duration is None else min(duration, remaining)
-        if cancel is not None and cancel.is_set():
-            raise CancelledError()
+        check_source()
         rate, channels, frames, pcm = decode_windows_audio(
             path.resolve(), start, duration, cancel.is_set if cancel is not None else None,
         )
-        if cancel is not None and cancel.is_set():
-            raise CancelledError()
+        check_source()
         if length is not None:
             frames = round(length * rate)
             if is_m4a:
