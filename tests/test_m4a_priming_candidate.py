@@ -4,6 +4,8 @@ import struct
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from scripts.m4a_priming_candidate import no_edit_copy
 
@@ -35,6 +37,58 @@ class M4APrimingCandidateTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), original.replace(b"edts", b"free", 1))
                 self.assertEqual(source.read_bytes(), original)
             self.assertFalse(target.exists())
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_accepts_stable_but_different_path_and_handle_identity(self):
+        # Simulate Windows path stat returning different identity metadata
+        # from fstat, even though both refer to an unchanged source.
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "original.m4a"
+            original = fixture()
+            source.write_bytes(original)
+            real_stat = Path.stat
+
+            def path_stat(path, *args, **kwargs):
+                info = real_stat(path, *args, **kwargs)
+                if path != source:
+                    return info
+                return SimpleNamespace(
+                    st_dev=info.st_dev + 100, st_ino=info.st_ino + 100,
+                    st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                    st_ctime_ns=info.st_ctime_ns,
+                )
+
+            with patch.object(Path, "stat", path_stat):
+                with no_edit_copy(source, Event()) as (target, _, _):
+                    self.assertEqual(target.read_bytes(), original.replace(b"edts", b"free", 1))
+                self.assertFalse(target.exists())
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_rejects_path_identity_change_during_copy(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "original.m4a"
+            original = fixture()
+            source.write_bytes(original)
+            real_stat = Path.stat
+            calls = 0
+
+            def path_stat(path, *args, **kwargs):
+                nonlocal calls
+                info = real_stat(path, *args, **kwargs)
+                if path != source:
+                    return info
+                calls += 1
+                return SimpleNamespace(
+                    st_dev=info.st_dev, st_ino=info.st_ino + int(calls >= 3),
+                    st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                    st_ctime_ns=info.st_ctime_ns,
+                )
+
+            with patch.object(Path, "stat", path_stat):
+                with self.assertRaisesRegex(ValueError, "Source changed while copying"):
+                    with no_edit_copy(source, Event()):
+                        self.fail("changed source must not yield a candidate")
+            self.assertGreaterEqual(calls, 3)
             self.assertEqual(source.read_bytes(), original)
 
     def test_rejects_limit_and_cancellation_without_modification(self):
