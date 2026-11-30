@@ -132,6 +132,48 @@ class AudioDecodeTests(TestCase):
                 self.assertEqual(actual, recovered[first:stop].tobytes())
                 self.assertEqual(copy.call_count, int(first < 1024))
 
+    def test_recovery_report_does_not_change_pcm_or_cache_validation(self):
+        rate, offset = 48000, 1024 / 48000
+        baseline = np.zeros((3072, 2), dtype="<f4")
+        baseline[1024:] = 0.125
+        recovered = baseline.copy()
+        recovered[:1024] = 0.25
+        with TemporaryDirectory() as folder, patch.object(
+                audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()), patch.object(
+                audio_decode, "_AAC_INFLIGHT", {}):
+            source = Path(folder) / "original.m4a"
+            source.write_bytes(b"test")
+            candidate = Path(folder) / "candidate.m4a"
+            snapshot = audio_decode._source_snapshot(source)
+            decoder = Mock(return_value=(rate, 2, None, recovered.tobytes()))
+            report = {}
+
+            def restore(raw, start=0.0, sample_rate=rate):
+                return _restore_m4a_startup(
+                    source, start, 2.0, offset, sample_rate, 2, raw, decoder, Event(),
+                    snapshot, recovery_report=report)
+
+            with patch("app.services.audio_decode.no_edit_copy",
+                       return_value=nullcontext((candidate, offset, 2.0))) as copy:
+                self.assertEqual(restore(baseline.tobytes()), recovered.tobytes())
+                self.assertEqual(report, {"status": "applied", "replaced_frames": 1024, "cache_hit": False})
+                self.assertEqual(restore(baseline.tobytes()), recovered.tobytes())
+                self.assertEqual(report, {"status": "applied", "replaced_frames": 1024, "cache_hit": True})
+                self.assertEqual(copy.call_count, 1)
+                changed_tail = baseline.copy()
+                changed_tail[1024:] = 0.5
+                self.assertEqual(restore(changed_tail.tobytes()), changed_tail.tobytes())
+                self.assertEqual(report, {"status": "tail-mismatch", "replaced_frames": 0, "cache_hit": True})
+                self.assertEqual(restore(baseline[1024:].tobytes(), 1024 / rate), baseline[1024:].tobytes())
+                self.assertEqual(report, {"status": "outside-startup", "replaced_frames": 0, "cache_hit": False})
+                self.assertEqual(restore(baseline.tobytes(), sample_rate=32000), baseline.tobytes())
+                self.assertEqual(report, {"status": "unsupported-format", "replaced_frames": 0, "cache_hit": False})
+                self.assertEqual(copy.call_count, 1)
+            with patch("app.services.audio_decode.no_edit_copy", side_effect=OSError("private path")):
+                self.assertEqual(restore(baseline.tobytes()), baseline.tobytes())
+                self.assertEqual(report, {"status": "unavailable", "replaced_frames": 0, "cache_hit": False})
+            self.assertFalse(audio_decode._AAC_INFLIGHT)
+
     def test_short_startup_recovery_checks_complete_original_tail(self):
         rate = 24_000
         offset = 1024 / rate
@@ -1376,6 +1418,12 @@ class WindowsAudioDecodeTests(TestCase):
             self.assertEqual(passing["presentation_frames"], count)
             self.assertEqual(len(passing["windows"]), 7)
             self.assertTrue(passing["source_unchanged"])
+            self.assertEqual(passing["recovery"]["status"], "applied")
+            self.assertEqual(passing["recovery"]["replaced_frames"], 1024)
+            self.assertEqual(passing["windows"][0]["recovery"]["status"], "applied")
+            self.assertEqual(passing["windows"][0]["recovery"]["replaced_frames"], 100)
+            self.assertTrue(passing["windows"][0]["recovery"]["cache_hit"])
+            self.assertEqual(passing["windows"][3]["recovery"]["status"], "outside-startup")
 
     def test_aac_and_m4a_keep_the_timeline_through_local_analysis_and_eq(self):
         from scipy.signal import chirp

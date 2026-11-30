@@ -34,11 +34,14 @@ class M4ATimelineVerifierTests(unittest.TestCase):
             source = Path(folder) / "private-song.m4a"
             source.write_bytes(b"synthetic source")
 
-            def decode(_path, start, duration, _cancel):
+            def decode(_path, start, duration, _cancel, *, recovery_report=None):
                 if duration == 0:
                     return rate, channels, count, b""
                 first = round(start * rate)
                 stop = min(count, round((start + duration) * rate))
+                if recovery_report is not None:
+                    recovery_report.update(status="applied" if first < 1024 else "outside-startup",
+                                           replaced_frames=max(0, min(stop, 1024) - first), cache_hit=False)
                 return rate, channels, count, native[first:stop].tobytes()
 
             def make_reference(command, **kwargs):
@@ -60,6 +63,9 @@ class M4ATimelineVerifierTests(unittest.TestCase):
                 self.assertTrue(report["source_unchanged"])
                 self.assertEqual(report["windows"][0]["reference_mae"], 0.125)
                 self.assertEqual(report["windows"][0]["full_mae"], 0)
+                self.assertEqual(report["recovery"], {"status": "applied", "replaced_frames": 1024, "cache_hit": False})
+                self.assertEqual(report["windows"][0]["recovery"]["replaced_frames"], 100)
+                self.assertEqual(report["windows"][3]["recovery"]["status"], "outside-startup")
                 self.assertNotIn("private-song", json.dumps(report))
                 native[:] = reference
                 good = verifier.verify(source, "ffmpeg")
