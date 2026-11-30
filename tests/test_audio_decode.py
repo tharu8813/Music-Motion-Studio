@@ -416,7 +416,11 @@ class WindowsAudioDecodeTests(TestCase):
                             alternatives.append(result)
                         row["startup_alternatives"] = alternatives
                         self.assertEqual(source.read_bytes(), before)
-                    if rate != 24000:
+                    # All six candidates now decode correctly. Measure 24 kHz
+                    # through the real recovery path under the same test-local
+                    # override as 32 kHz stereo until the short-window evidence
+                    # justifies enabling either pair.
+                    if row.get("recovered") or rate != 24000:
                         self.assertTrue(row.get("recovered"), row)
                         enabled = (rate, channels) in _AAC_RECOVERY_FORMATS
                         row["production_enabled"] = enabled
@@ -457,10 +461,14 @@ class WindowsAudioDecodeTests(TestCase):
                                 self.assertEqual(probe["status"], "measured", probe)
                                 self.assertEqual((probe["native_rate"], probe["native_channels"]),
                                                  (rate, channels))
+                                self.assertEqual(probe.get("native_frames"), rate * 2, probe)
                                 if probe["probe"] == "original-window":
                                     self.assertLess(probe["tail_mae"], 0.002, probe)
-                        # Recovery is still experimental; the original decode
-                        # must work before enabling any new recovery format.
+                        self.assertTrue(row.get("recovered"), row)
+                        self.assertEqual(len(row["windows"]), 5)
+                        # Keep the candidate-only result distinct from readiness
+                        # for production: the diagnostic parser derives
+                        # windows_passed independently at the same 0.002 limit.
                     if row.get("production_enabled"):
                         for window in row["windows"]:
                             with self.subTest(first=window["first_frame"], stop=window["stop_frame"]):
