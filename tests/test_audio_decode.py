@@ -189,6 +189,124 @@ class AudioDecodeTests(TestCase):
                 self.assertEqual(decoder.call_count, 4)
                 self.assertEqual(restore.call_count, 7)
 
+    def test_full_pcm_cache_aggregate_budget_is_atomic_and_reusable(self):
+        from threading import Barrier
+        from weakref import ref
+        import gc
+
+        budget = audio_decode._FullPcmBudget(max_bytes=32)
+        with patch.object(audio_decode, "_FULL_PCM_BUDGET", budget):
+            caches = [audio_decode.M4aFullPcmCache(max_bytes=32) for _ in range(3)]
+            barrier = Barrier(3)
+
+            def store(cache):
+                # Synchronize the final validation check, before publication.
+                checks = 0
+
+                def check():
+                    nonlocal checks
+                    checks += 1
+                    if checks == 2:
+                        barrier.wait(timeout=5)
+
+                cache._remember(("test",), 24000, 2, 2, bytes(16), check)
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = [pool.submit(store, cache) for cache in caches]
+                for future in futures:
+                    future.result(timeout=10)
+            self.assertEqual(sum(budget.entries.values()), 32)
+            admitted = [cache for cache in caches if cache._entry is not None]
+            denied = [cache for cache in caches if cache._entry is None]
+            self.assertEqual((len(admitted), len(denied)), (2, 1))
+            # Replacement counts only the new entry. A larger replacement
+            # that cannot fit releases the old one instead of waiting.
+            admitted[0]._remember(("replacement",), 24000, 2, 2, bytes(16), lambda: None)
+            self.assertEqual(sum(budget.entries.values()), 32)
+            admitted[0]._remember(("oversized-total",), 24000, 2, 3, bytes(24), lambda: None)
+            self.assertIsNone(admitted[0]._entry)
+            self.assertEqual(sum(budget.entries.values()), 16)
+            denied[0]._remember(("retry",), 24000, 2, 2, bytes(16), lambda: None)
+            self.assertIsNotNone(denied[0]._entry)
+            self.assertEqual(sum(budget.entries.values()), 32)
+            for cache in caches:
+                cache.clear()
+                cache.clear()
+            self.assertEqual(sum(budget.entries.values()), 0)
+
+            dropped = audio_decode.M4aFullPcmCache()
+            dropped._remember(("temporary",), 24000, 2, 2, bytes(16), lambda: None)
+            weak = ref(dropped)
+            self.assertEqual(sum(budget.entries.values()), 16)
+            del dropped
+            gc.collect()
+            self.assertIsNone(weak())
+            self.assertEqual(sum(budget.entries.values()), 0)
+
+    def test_full_pcm_cache_budget_denial_preserves_normal_decode(self):
+        rate, count = 24000, 48000
+        raw = bytes(count * 8)
+        budget = audio_decode._FullPcmBudget(max_bytes=len(raw))
+        cancel = Event()
+        with TemporaryDirectory() as folder, patch.object(audio_decode, "_FULL_PCM_BUDGET", budget):
+            first = Path(folder) / "first.m4a"
+            second = Path(folder) / "second.m4a"
+            first.touch()
+            second.touch()
+            cache_a = audio_decode.M4aFullPcmCache()
+            cache_b = audio_decode.M4aFullPcmCache()
+            decoder = Mock(return_value=(rate, 2, count, raw))
+            with (
+                patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decoder)}),
+                patch.object(audio_decode, "m4a_audio_edit", return_value=(1024 / rate, 2.0)),
+            ):
+                for path, cache in ((first, cache_a), (second, cache_b)):
+                    self.assertEqual(_decode_windows(path, 0, None, cancel, full_pcm_cache=cache),
+                                     (rate, 2, count, raw))
+                self.assertEqual(decoder.call_count, 2)
+                self.assertIsNotNone(cache_a._entry)
+                self.assertIsNone(cache_b._entry)
+                self.assertEqual(sum(budget.entries.values()), len(raw))
+                decoder.return_value = (rate, 2, count, bytes(800))
+                self.assertEqual(_decode_windows(second, 0.5, 100/rate, cancel, full_pcm_cache=cache_b),
+                                 (rate, 2, count, bytes(800)))
+                self.assertEqual(decoder.call_count, 3)
+                cache_a.clear()
+                decoder.return_value = (rate, 2, count, raw)
+                _decode_windows(second, 0, None, cancel, full_pcm_cache=cache_b)
+                self.assertEqual(decoder.call_count, 4)
+                self.assertIsNotNone(cache_b._entry)
+                self.assertEqual(_decode_windows(second, 0.5, 100/rate, cancel, full_pcm_cache=cache_b),
+                                 (rate, 2, count, bytes(800)))
+                self.assertEqual(decoder.call_count, 4)
+                cache_b.clear()
+                self.assertEqual(sum(budget.entries.values()), 0)
+
+    def test_full_pcm_cache_clear_during_validation_prevents_republication(self):
+        budget = audio_decode._FullPcmBudget(max_bytes=32)
+        with patch.object(audio_decode, "_FULL_PCM_BUDGET", budget):
+            cache = audio_decode.M4aFullPcmCache()
+            entered, resume = Event(), Event()
+
+            def check():
+                entered.set()
+                if not resume.wait(5):
+                    raise RuntimeError("validation did not resume")
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(cache._remember, ("test",), 24000, 2, 2, bytes(16), check)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    cache.clear()
+                finally:
+                    resume.set()
+                future.result(timeout=10)
+            self.assertIsNone(cache._entry)
+            self.assertEqual(sum(budget.entries.values()), 0)
+            cache._remember(("fresh",), 24000, 2, 2, bytes(16), lambda: None)
+            self.assertEqual(sum(budget.entries.values()), 16)
+            cache.clear()
+
     def test_full_pcm_cache_rejects_invalid_payloads_and_honors_capacity(self):
         cache = audio_decode.M4aFullPcmCache(max_bytes=16)
         check = Mock()
