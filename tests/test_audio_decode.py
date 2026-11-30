@@ -839,6 +839,104 @@ class WindowsAudioDecodeTests(TestCase):
             with source.open("rb") as stream:
                 self.assertEqual(hashlib.file_digest(stream, "sha256").digest(), before)
 
+    def test_m4a_long_stream_full_and_seek_windows(self):
+        """Decode an actual five-minute AAC stream, not a padded short clip."""
+        import hashlib
+        from time import perf_counter
+        from app.video.duration_probe import m4a_audio_edit
+
+        rate, seconds, channels = 48_000, 300, 2
+        count = rate * seconds
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "long.m4a"
+            ffmpeg = fixture_ffmpeg()
+            # Continuous time-varying tones in both channels, with deterministic
+            # amplitude/frequency modulation to expose shifted seek windows.
+            subprocess.run([
+                ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+                "aevalsrc=0.15*sin(2*PI*(440*t+0.025*t*t))|"
+                "0.12*sin(2*PI*(880*t+0.035*t*t)):s=48000:d=300",
+                "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "192k",
+                str(source),
+            ], check=True, capture_output=True, timeout=90)
+            offset, duration = m4a_audio_edit(source)
+            self.assertAlmostEqual(offset * rate, 1024)
+            self.assertEqual(round(duration * rate), count)
+            with source.open("rb") as stream:
+                before = hashlib.file_digest(stream, "sha256").digest()
+            reference_path = source.with_suffix(".f32")
+            subprocess.run([ffmpeg, "-v", "error", "-i", str(source),
+                            "-f", "f32le", str(reference_path)],
+                           check=True, capture_output=True, timeout=90)
+            self.assertGreaterEqual(reference_path.stat().st_size, count * channels * 4)
+            # Keep the reference file-backed; do not load the entire second
+            # decoded stream into a Python bytes object.
+            reference = np.memmap(reference_path, dtype="<f4", mode="r",
+                                  shape=(count, channels))
+            try:
+                with (
+                    patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+                    patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+                    patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")),
+                    patch.object(audio_decode, "no_edit_copy", wraps=audio_decode.no_edit_copy) as copy,
+                ):
+                    started = perf_counter()
+                    nr, nc, frames, raw = _decode_windows(source, 0.0, None, cancel)
+                    full_ms = (perf_counter() - started) * 1000
+                    self.assertEqual((nr, nc, frames), (rate, channels, count))
+                    self.assertEqual(len(raw), count * channels * 4)
+                    full = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
+                    self.assertEqual(copy.call_count, 1)
+                    # Bound scratch memory while validating the whole stream.
+                    total_error = 0.0
+                    for first in range(0, count, 65536):
+                        stop = min(count, first + 65536)
+                        actual = full[first:stop]
+                        expected = reference[first:stop]
+                        self.assertTrue(np.isfinite(actual).all())
+                        self.assertTrue(np.isfinite(expected).all())
+                        total_error += float(np.sum(np.abs(actual - expected), dtype=np.float64))
+                    del expected
+                    full_mae = total_error / (count * channels)
+                    self.assertLess(full_mae, 0.002)
+                    windows = []
+                    for first, stop in (
+                        (0, 100), (0, 1024), (512, 1536),
+                        (rate * 60 + 1, rate * 60 + 1025),
+                        (rate * 150 + 17, rate * 150 + 1041),
+                        (count - 4096, count - 3072), (count - 100, count),
+                    ):
+                        with self.subTest(first=first, stop=stop):
+                            started = perf_counter()
+                            part = read_pcm(source, cancel, sample_rate=rate, channels=channels,
+                                            start=first / rate, duration=(stop-first) / rate)
+                            elapsed_ms = (perf_counter() - started) * 1000
+                            self.assertEqual(part.shape, (stop-first, channels))
+                            self.assertTrue(np.isfinite(part).all())
+                            row = {
+                                "first_frame": first, "stop_frame": stop,
+                                "full_mae": float(np.mean(np.abs(part - full[first:stop]))),
+                                "reference_mae": float(np.mean(np.abs(part - reference[first:stop]))),
+                                "elapsed_ms": elapsed_ms,
+                            }
+                            windows.append(row)
+                            self.assertLess(max(row["full_mae"], row["reference_mae"]), 0.002, row)
+                    self.assertEqual(copy.call_count, 1)
+                print("AAC_LONG_DIAGNOSTIC " + json.dumps({
+                    "fixture": "five-minute-aac", "sample_rate": rate,
+                    "channels": channels, "presentation_frames": count,
+                    "source_bytes": source.stat().st_size, "full_ms": full_ms,
+                    "full_mae": full_mae, "copy_count": copy.call_count,
+                    "windows": windows,
+                }, sort_keys=True), flush=True)
+            finally:
+                # Windows requires closing the mmap before the temp directory
+                # can remove the backing file.
+                del reference
+            with source.open("rb") as stream:
+                self.assertEqual(hashlib.file_digest(stream, "sha256").digest(), before)
+
     def test_m4a_longer_tail_seek_preserves_native_timeline(self):
         """Exercise a seek that still starts after zero with the longer preroll."""
         from scipy.signal import chirp
