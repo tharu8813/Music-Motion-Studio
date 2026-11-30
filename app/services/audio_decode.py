@@ -8,6 +8,7 @@ from collections import OrderedDict
 from concurrent.futures import CancelledError
 from pathlib import Path
 from threading import Event, Lock
+from time import monotonic
 
 import numpy as np
 
@@ -21,6 +22,8 @@ _AAC_PROBE_FRAMES = 3072
 _AAC_CACHE_ENTRIES = 32
 _AAC_CACHE = OrderedDict()
 _AAC_CACHE_LOCK = Lock()
+_AAC_INFLIGHT = {}
+_AAC_WAIT_SECONDS = 5.0
 # Only formats passing both full and partial PCM verification.
 # 24/32 kHz stereo remain experimental after #382.
 _AAC_RECOVERY_FORMATS = frozenset({
@@ -51,6 +54,43 @@ def _cached_startup(key):
         if value is not None:
             _AAC_CACHE.move_to_end(key)
         return value
+
+
+def _wait_startup(token, timeout):
+    return token.wait(timeout)
+
+
+def _claim_startup(key, cancel):
+    """Return cached PCM or exclusive ownership of a missing candidate."""
+    if key is None:
+        return None, None
+    deadline = monotonic() + _AAC_WAIT_SECONDS
+    while True:
+        if cancel.is_set():
+            raise CancelledError()
+        with _AAC_CACHE_LOCK:
+            value = _AAC_CACHE.get(key)
+            if value is not None:
+                _AAC_CACHE.move_to_end(key)
+                return value, None
+            token = _AAC_INFLIGHT.get(key)
+            if token is None:
+                token = Event()
+                _AAC_INFLIGHT[key] = token
+                return None, token
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            # A blocked decoder must not stall other requests indefinitely.
+            return None, None
+        _wait_startup(token, min(remaining, 0.05))
+
+
+def _release_startup(key, token):
+    if token is not None:
+        with _AAC_CACHE_LOCK:
+            if _AAC_INFLIGHT.get(key) is token:
+                del _AAC_INFLIGHT[key]
+            token.set()
 
 
 def _store_startup(key, recovered):
@@ -85,12 +125,19 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
         return raw
     event = cancel if cancel is not None else Event()
     key = None if snapshot is None else (snapshot, rate, channels, offset, length, decoder)
+    token = None
     try:
         if event.is_set():
             raise CancelledError()
         if snapshot is not None and _source_snapshot(path) != snapshot:
             return raw
-        recovered = _cached_startup(key)
+        recovered, token = _claim_startup(key, event)
+        if event.is_set():
+            raise CancelledError()
+        if snapshot is not None and _source_snapshot(path) != snapshot:
+            return raw
+        if recovered is None and key is not None and token is None:
+            return raw  # Another request still owns this candidate.
         if recovered is None:
             with no_edit_copy(path, event) as (candidate, candidate_offset, candidate_length):
                 if candidate_offset != offset or candidate_length != length:
@@ -140,6 +187,8 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
         # prevent the existing decoder from reading otherwise playable audio.
         _LOG.debug("M4A startup recovery unavailable; retaining native PCM")
         return raw
+    finally:
+        _release_startup(key, token)
 
 
 def _decode_windows(path: Path, start: float, duration: float | None, cancel: Event | None = None):
