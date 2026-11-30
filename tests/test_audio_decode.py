@@ -1914,6 +1914,70 @@ class WindowsAudioDecodeTests(TestCase):
                             # This experiment records disagreement rather than
                             # relaxing the existing production qualification.
                             self.assertNotIn((rate, 2), _AAC_RECOVERY_FORMATS)
+                            # Qualify the real production wrapper under a test-local
+                            # allowlist override. Never enable a held-back format
+                            # based solely on a candidate's isolated error.
+                            with (
+                                patch.object(audio_decode, "_AAC_RECOVERY_FORMATS",
+                                             _AAC_RECOVERY_FORMATS | {(rate, 2)}),
+                                patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+                                patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+                                patch.object(audio_decode, "no_edit_copy",
+                                             wraps=audio_decode.no_edit_copy) as copy,
+                                patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")),
+                            ):
+                                report = {}
+                                nr, nc, frames, raw = _decode_windows(
+                                    source, 0.0, None, cancel, recovery_report=report)
+                                self.assertEqual((nr, nc, frames), (rate, 2, rate * 2))
+                                full = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                                self.assertEqual(full.shape, original.shape)
+                                self.assertTrue(np.isfinite(full).all())
+                                self.assertEqual(report["status"], "applied")
+                                self.assertEqual(report["replaced_frames"], 1024)
+                                self.assertFalse(report["cache_hit"])
+                                np.testing.assert_array_equal(full[:1024], restored[:1024])
+                                np.testing.assert_array_equal(full[1024:3072], native[1024:3072])
+                                qualified = []
+                                count = len(full)
+                                for first, stop in ((0, 100), (0, 1024), (512, 1536),
+                                                    (1024, 3072), (count-100, count)):
+                                    part_report = {}
+                                    nr, nc, frames, part_raw = _decode_windows(
+                                        source, first / rate, (stop-first) / rate, cancel,
+                                        recovery_report=part_report)
+                                    self.assertEqual((nr, nc, frames), (rate, 2, count))
+                                    part = np.frombuffer(part_raw, dtype="<f4").reshape(-1, 2)
+                                    self.assertEqual(part.shape, (stop-first, 2))
+                                    self.assertTrue(np.isfinite(part).all())
+                                    expected_status = "applied" if first < 1024 else "outside-startup"
+                                    self.assertEqual(part_report["status"], expected_status)
+                                    if first < 1024:
+                                        self.assertTrue(part_report["cache_hit"])
+                                        self.assertEqual(part_report["replaced_frames"],
+                                                         min(stop, 1024)-first)
+
+                                    def channel_mae(left, right):
+                                        return np.abs(np.subtract(left, right, dtype=np.float64)).mean(axis=0).tolist()
+
+                                    row = {
+                                        "first_frame": first, "stop_frame": stop,
+                                        "window_full_mae": channel_mae(part, full[first:stop]),
+                                        "window_reference_mae": channel_mae(part, reference[first:stop]),
+                                        "window_source_mae": channel_mae(part, original[first:stop]),
+                                    }
+                                    self.assertLess(max(row["window_full_mae"]), 0.002)
+                                    qualified.append(row)
+                                self.assertEqual(copy.call_count, 1)
+                                self.assertFalse(audio_decode._AAC_INFLIGHT)
+                            self.assertNotIn((rate, 2), audio_decode._AAC_RECOVERY_FORMATS)
+                            self.assertEqual(source.read_bytes(), before)
+                            print("AAC_HELD_BACK_QUALIFICATION " + json.dumps({
+                                "sample_rate": rate, "bitrate_kbps": bitrate,
+                                "fixture": fixture_kind, "recovery_applied": True,
+                                "copy_count": 1,
+                                "windows": qualified,
+                            }, sort_keys=True, allow_nan=False), flush=True)
                             print("AAC_STEREO_DIAGNOSTIC " + json.dumps({
                                 "sample_rate": rate, "bitrate_kbps": bitrate,
                                 "fixture": fixture_kind, "windows": windows,
