@@ -156,6 +156,39 @@ class AudioDecodeTests(TestCase):
                 cache.clear()
                 self.assertIsNone(cache._entry)
 
+    def test_full_pcm_cache_head_requires_complete_startup_validation(self):
+        rate, count = 48000, 96000
+        raw = np.arange(count * 2, dtype="<f4").tobytes()
+        cache = audio_decode.M4aFullPcmCache()
+        cancel = Event()
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "source.m4a"
+            source.write_bytes(b"original")
+            decoder = Mock(return_value=(rate, 2, count, raw))
+            # Intercept the recovery policy, not the cached PCM lookup.
+            def recover(path, start, length, offset, sr, channels, pcm, *args, **kwargs):
+                return pcm
+
+            with (
+                patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decoder)}),
+                patch.object(audio_decode, "m4a_audio_edit", return_value=(1024 / rate, 2.0)),
+                patch.object(audio_decode, "_restore_m4a_startup", side_effect=recover) as restore,
+            ):
+                _decode_windows(source, 0, None, cancel, full_pcm_cache=cache)
+                self.assertEqual(decoder.call_count, 1)
+                for stop in (3072, 4096, count):
+                    result = _decode_windows(source, 0, stop/rate, cancel, full_pcm_cache=cache)
+                    self.assertEqual(result, (rate, 2, count, raw[:stop*8]))
+                    self.assertEqual(restore.call_args.args[6], raw[:stop*8])
+                self.assertEqual(decoder.call_count, 1)
+                self.assertEqual(restore.call_count, 4)
+                for first, stop in ((0, 3071), (1, 4096), (512, 4096)):
+                    decoder.return_value = (rate, 2, count, raw[first*8:stop*8])
+                    _decode_windows(source, first/rate, (stop-first)/rate, cancel,
+                                    full_pcm_cache=cache)
+                self.assertEqual(decoder.call_count, 4)
+                self.assertEqual(restore.call_count, 7)
+
     def test_full_pcm_cache_rejects_invalid_payloads_and_honors_capacity(self):
         cache = audio_decode.M4aFullPcmCache(max_bytes=16)
         check = Mock()
@@ -1550,6 +1583,50 @@ class WindowsAudioDecodeTests(TestCase):
                 provider._decode_mono_pcm(source, cancel, sample_rate=rate, channels=2,
                                           start=(count-100)/rate, duration=100/rate)
                 self.assertEqual(native.call_count, calls + 1)
+                # Exercise the real detector's head/tail scheduling and PCM
+                # consumer while replacing only neural inference with silence.
+                from app.automix.analysis.vocals import OnnxVocalDetector, mix_regions
+                from time import perf_counter
+
+                regions = mix_regions(float(seconds))
+                self.assertEqual(regions, [(0.0, 45.0), (135.0, 45.0)])
+                observations = []
+                for reuse in (False, True):
+                    windows = []
+                    def measured_decode(path, event, **kwargs):
+                        started = perf_counter()
+                        calls_before = native.call_count
+                        result = provider._decode_mono_pcm(path, event, **kwargs)
+                        elapsed = (perf_counter() - started) * 1000
+                        first = round(kwargs["start"] * rate)
+                        stop = round((kwargs["start"] + kwargs["duration"]) * rate)
+                        expected = np.frombuffer(raw[first*8:stop*8], dtype="<f4")
+                        self.assertEqual(result.shape, expected.shape)
+                        self.assertTrue(np.isfinite(result).all())
+                        if reuse:
+                            np.testing.assert_array_equal(result, expected)
+                        windows.append({
+                            "first_frame": first, "stop_frame": stop,
+                            "native_calls": native.call_count - calls_before,
+                            "decode_ms": elapsed,
+                        })
+                        return result
+
+                    detector = OnnxVocalDetector(measured_decode, Path("unused.onnx"))
+                    with (
+                        provider.scoped_pcm_reuse() if reuse else nullcontext(),
+                        patch.object(detector, "_separate_vocals", side_effect=np.zeros_like) as separate,
+                    ):
+                        signal = provider._decode_mono_pcm(source, cancel)
+                        del signal
+                        self.assertEqual(detector.detect(source, float(seconds), cancel), ())
+                        self.assertEqual(separate.call_count, 2)
+                    self.assertEqual(len(windows), 2)
+                    self.assertEqual([w["native_calls"] for w in windows], [0, 0] if reuse else [1, 1])
+                    observations.append({"cache": reuse, "windows": windows})
+                print("AAC_VOCAL_REUSE_DIAGNOSTIC " + json.dumps({
+                    "sample_rate": rate, "seconds": seconds, "observations": observations,
+                }, sort_keys=True, allow_nan=False), flush=True)
                 self.assertFalse(audio_decode._AAC_INFLIGHT)
             self.assertEqual(source.read_bytes(), before)
 
