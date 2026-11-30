@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from threading import Event
 from time import monotonic
 
 from app.ffmpeg.input_queue import adapt_rawvideo_input_queues
@@ -60,6 +60,18 @@ def validate_media(payload: dict, width: int, height: int, frames: int, fps: int
             raise RuntimeError("Unexpected stream duration")
 
 
+def feed_stream(stream, images, rate: int, seconds: int, cancelled: Event):
+    """Each synthetic stream supplies its own timeline and EOF independently."""
+    for index in range(1, seconds * rate):
+        if cancelled.is_set():
+            raise RuntimeError("Synthetic producer cancelled")
+        stream.submit(images[(index // rate) % 2], 1 / rate,
+                      target_frame_count=index + 1)
+    if cancelled.is_set():
+        raise RuntimeError("Synthetic producer cancelled")
+    return stream.finish()
+
+
 def run_case(executable: Path, width: int, height: int, seconds: int,
              output: Path, *, timeout: int = 240, peak_limit_mib: int = 3072) -> dict:
     from PySide6.QtGui import QColor, QImage
@@ -67,8 +79,8 @@ def run_case(executable: Path, width: int, height: int, seconds: int,
     fps, step = 60, 5
     count = seconds * fps
     cancelled = Event()
-    lock = Lock()
     encoder = None
+    pool = None
     streams = {}
     samples = []
     started = monotonic()
@@ -78,28 +90,30 @@ def run_case(executable: Path, width: int, height: int, seconds: int,
               "memory_samples": samples, "passed": False}
     deadline = started + timeout
 
-    def pump() -> None:
-        nonlocal last_sample
-        now = monotonic()
-        if now > deadline or cancelled.is_set():
-            cancelled.set()
+    def check_stop() -> None:
+        if cancelled.is_set():
+            raise RuntimeError("Synthetic producer cancelled")
+        if monotonic() > deadline:
             raise RuntimeError("High-resolution pipe deadline exceeded")
+
+    def pump() -> None:
+        # One monitor on the controlling thread; producers never contend for it.
+        nonlocal last_sample
+        check_stop()
+        now = monotonic()
         if encoder is None:
             return
         if encoder.poll() not in (None, 0):
-            cancelled.set()
             raise RuntimeError(f"FFmpeg exited with {encoder.returncode}")
-        with lock:
-            if now - last_sample >= 0.25:
-                memory = read_memory(encoder)
-                if memory is not None:
-                    rss, peak = memory
-                    samples.append({"elapsed_seconds": round(now - started, 3),
-                                    "rss_bytes": rss, "peak_working_set_bytes": peak})
-                    last_sample = now
-                    if peak > peak_limit_mib * 1024 ** 2:
-                        cancelled.set()
-                        raise RuntimeError("FFmpeg exceeded diagnostic peak working-set budget")
+        if now - last_sample >= 0.25:
+            memory = read_memory(encoder)
+            if memory is not None:
+                rss, peak = memory
+                samples.append({"elapsed_seconds": round(now - started, 3),
+                                "rss_bytes": rss, "peak_working_set_bytes": peak})
+                last_sample = now
+                if peak > peak_limit_mib * 1024 ** 2:
+                    raise RuntimeError("FFmpeg exceeded diagnostic peak working-set budget")
 
     # Full-resolution base and two half-size overlays, as in cropped Canvas bands.
     ow, oh = width // 2, height // 2
@@ -114,7 +128,7 @@ def run_case(executable: Path, width: int, height: int, seconds: int,
             ):
                 stream = PipedCanvasStream(root, key, rate, preserve_alpha=key != "base",
                     queue_capacity=3 if key == "base" else 2,
-                    producer_cancel_event=cancelled, producer_wait_callback=pump)
+                    producer_cancel_event=cancelled, producer_wait_callback=check_stop)
                 streams[key] = stream
                 fmt = QImage.Format.Format_RGB32 if key == "base" else QImage.Format.Format_RGBA8888
                 pair = [QImage(*size, fmt) for _ in colors]
@@ -144,22 +158,24 @@ def run_case(executable: Path, width: int, height: int, seconds: int,
             with (output.parent / f"{width}x{height}-ffmpeg.log").open("wb") as log:
                 encoder = subprocess.Popen([str(executable), *adapted],
                     stdout=subprocess.DEVNULL, stderr=log, **hidden_process_kwargs())
-                for index in range(1, count):
+                # FFmpeg may probe inputs sequentially or request the next
+                # low-rate sample while a full-rate queue is blocked.
+                pool = ThreadPoolExecutor(max_workers=len(streams))
+                pending = {
+                    key: pool.submit(feed_stream, stream, images[key], stream.fps,
+                                     seconds, cancelled)
+                    for key, stream in streams.items()
+                }
+                report["streams"] = {}
+                report["phase"] = "feed-and-eof"
+                while pending or encoder.poll() is None:
                     pump()
-                    for key in ("base", "layer:0"):
-                        streams[key].submit(images[key][(index // fps) % 2], 1 / fps,
-                                            target_frame_count=index + 1)
-                    if index % step == 0:
-                        streams["layer:1"].submit(images["layer:1"][(index // fps) % 2],
-                            step / fps, target_frame_count=index // step + 1)
-                # Close all streams concurrently so framesync can receive EOF.
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    futures = {key: pool.submit(stream.finish) for key, stream in streams.items()}
-                    report["streams"] = {key: asdict(future.result())
-                                         for key, future in futures.items()}
-                while encoder.poll() is None:
-                    pump()
+                    for key, future in list(pending.items()):
+                        if future.done():
+                            report["streams"][key] = asdict(future.result())
+                            del pending[key]
                     cancelled.wait(0.05)
+                report["phase"] = "verify-media"
                 if encoder.returncode:
                     raise RuntimeError(f"FFmpeg exited with {encoder.returncode}")
             if not samples:
@@ -184,14 +200,23 @@ def run_case(executable: Path, width: int, height: int, seconds: int,
             report["passed"] = True
         except Exception as exc:
             report["error"] = repr(exc)
+            report["failure_streams"] = {
+                key: stream.diagnostics() for key, stream in streams.items()
+            }
         finally:
+            # Release blocked writes before joining producers.
             cancelled.set()
             if encoder is not None:
                 if encoder.poll() is None:
                     encoder.kill()
                 encoder.wait()
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
             for stream in streams.values():
                 stream.cancel()
+            if samples:
+                report["peak_working_set_bytes"] = max(
+                    sample["peak_working_set_bytes"] for sample in samples)
             report["wall_seconds"] = round(monotonic() - started, 3)
             output.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
