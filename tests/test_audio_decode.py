@@ -248,6 +248,69 @@ def fixture_ffmpeg():
 @skipUnless(sys.platform == "win32" and fixture_ffmpeg(),
             "Requires Windows audio decoding and FFmpeg for test fixture generation.")
 class WindowsAudioDecodeTests(TestCase):
+    def test_m4a_priming_additional_format_matrix(self):
+        """Measure new formats before changing the production allowlist."""
+        from scipy.signal import chirp
+        from app.services.m4a_priming import no_edit_copy
+        from music_motion_native import decode_windows_audio
+
+        ffmpeg = fixture_ffmpeg()
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rate, channels in ((24000, 1), (24000, 2), (32000, 1),
+                                   (32000, 2), (44100, 1), (48000, 1)):
+                with self.subTest(rate=rate, channels=channels):
+                    t = np.arange(rate * 2) / rate
+                    left = 0.15 * chirp(t, 100, 2, 2200)
+                    signal = (left[:, None] if channels == 1 else np.column_stack((
+                        left, 0.2 * chirp(t, 2000, 2, 250))))
+                    wav = root / f"{rate}-{channels}.wav"
+                    source = wav.with_suffix(".m4a")
+                    soundfile.write(wav, signal, rate, subtype="PCM_16")
+                    subprocess.run([ffmpeg, "-v", "error", "-i", str(wav),
+                                    "-c:a", "aac", "-profile:a", "aac_low",
+                                    "-b:a", "96k" if channels == 1 else "128k", str(source)],
+                                   check=True, capture_output=True, timeout=30)
+                    reference = np.frombuffer(subprocess.check_output([
+                        ffmpeg, "-v", "error", "-i", str(source), "-f", "f32le", "-",
+                    ], timeout=30), dtype="<f4").reshape(-1, channels)
+                    self.assertGreaterEqual(len(reference), rate * 2)
+                    self.assertTrue(np.isfinite(reference).all())
+                    before = source.read_bytes()
+                    row = {"sample_rate": rate, "channels": channels, "status": "candidate-error"}
+                    candidate = None
+                    try:
+                        with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                            with no_edit_copy(source, cancel) as (candidate, offset, length):
+                                row["offset_frames"] = round(offset * rate)
+                                row["presentation_frames"] = round(length * rate)
+                                if abs(offset * rate - 1024) > 1e-6 or row["presentation_frames"] != rate * 2:
+                                    row["status"] = "edit-mismatch"
+                                else:
+                                    native_rate, native_channels, _, raw = decode_windows_audio(
+                                        candidate.resolve(), offset, 3072 / rate, cancel.is_set)
+                                    if (native_rate, native_channels) != (rate, channels):
+                                        row["status"] = "format-mismatch"
+                                    elif len(raw) != 3072 * channels * 4:
+                                        row["status"] = "length-mismatch"
+                                    else:
+                                        pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
+                                        if not np.isfinite(pcm).all():
+                                            row["status"] = "invalid-pcm"
+                                        else:
+                                            row["status"] = "measured"
+                                            row["first_mae"] = float(np.mean(np.abs(pcm[:1024] - reference[:1024])))
+                                            row["tail_mae"] = float(np.mean(np.abs(pcm[1024:] - reference[1024:3072])))
+                                            row["recovered"] = max(row["first_mae"], row["tail_mae"]) < 0.002
+                    except (OSError, RuntimeError, ValueError):
+                        # New format failure is evidence, not a successful recovery.
+                        row["status"] = "candidate-error"
+                    if candidate is not None:
+                        self.assertFalse(candidate.exists())
+                    self.assertEqual(source.read_bytes(), before)
+                    print("AAC_FORMAT_DIAGNOSTIC " + json.dumps(row, sort_keys=True), flush=True)
+
     def test_m4a_aac_lc_startup_waveform_against_original_pcm(self):
         from scipy.signal import chirp
         from app.video.duration_probe import m4a_audio_edit
