@@ -50,7 +50,8 @@ class M4aFullPcmCache:
     """Caller-owned single-entry cache of complete native presentation PCM.
 
     Only an already requested full decode may populate this cache. Later
-    frame-aligned, non-startup windows can reuse that immutable baseline.
+    frame-aligned non-startup windows, or sufficiently long origin windows,
+    can reuse that immutable baseline before the normal startup checks.
     The cap covers retained payload, not total process memory.
     """
 
@@ -81,7 +82,12 @@ class M4aFullPcmCache:
         first, stop = round(first_exact), round(stop_exact)
         # Avoid rounding-policy differences at fractional frame boundaries.
         if (abs(first_exact - first) > 1e-6 or abs(stop_exact - stop) > 1e-6
-                or not _AAC_STARTUP_FRAMES <= first < stop <= frames):
+                or not 0 <= first < stop <= frames):
+            return None
+        # A head read may reuse the unmodified baseline only when it starts
+        # at the origin and contains the complete startup validation probe.
+        # _decode_windows still runs _restore_m4a_startup on every hit.
+        if first < _AAC_STARTUP_FRAMES and (first != 0 or stop < _AAC_PROBE_FRAMES):
             return None
         frame_bytes = channels * 4
         return rate, channels, frames, pcm[first * frame_bytes:stop * frame_bytes]
