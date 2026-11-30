@@ -1348,6 +1348,77 @@ class WindowsAudioDecodeTests(TestCase):
                             self.assertLess(max(window["window_full_mae"]), 0.002,
                                             (rate, mode, window))
 
+    def test_m4a_origin_history_cost_on_music_length_streams(self):
+        """Measure an opt-in origin scan without retaining the discarded prefix."""
+        from time import perf_counter
+        from scipy.signal import chirp
+        from music_motion_native import decode_windows_audio
+
+        ffmpeg = fixture_ffmpeg()
+        rate = 44100
+        t = np.arange(rate * 6) / rate
+        motif = np.column_stack((0.15 * chirp(t, 100, 6, 2200),
+                                 0.2 * chirp(t, 2000, 6, 250)))
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for seconds in (30, 180):
+                count = rate * seconds
+                wav = root / f"{seconds}.wav"
+                soundfile.write(wav, np.tile(motif, (seconds // 6, 1)), rate, subtype="PCM_16")
+                for mode, options in (("default", []), ("no-pns", ["-aac_pns", "0"])):
+                    with self.subTest(seconds=seconds, mode=mode):
+                        source = root / f"{seconds}-{mode}.m4a"
+                        subprocess.run([
+                            ffmpeg, "-v", "error", "-i", str(wav), "-c:a", "aac",
+                            "-profile:a", "aac_low", "-b:a", "128k", *options, str(source),
+                        ], check=True, capture_output=True, timeout=60)
+                        before = source.read_bytes()
+                        windows = []
+                        with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                            started = perf_counter()
+                            nr, nc, _, raw = decode_windows_audio(
+                                source.resolve(), 0.0, float(seconds), cancel.is_set)
+                            full_ms = (perf_counter() - started) * 1000
+                            self.assertEqual((nr, nc, len(raw)), (rate, 2, count * 8))
+                            full = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                            self.assertTrue(np.isfinite(full).all())
+                            for first, stop in ((count//2, count//2+100),
+                                                (count-200, count-100), (count-100, count)):
+                                expected = full[first:stop].astype(np.float64)
+                                row = {"first_frame": first, "stop_frame": stop}
+                                for name, origin in (("seek", False), ("origin", True)):
+                                    started = perf_counter()
+                                    nr, nc, _, part = decode_windows_audio(
+                                        source.resolve(), first/rate, (stop-first)/rate,
+                                        cancel.is_set, from_origin=origin)
+                                    row[name + "_ms"] = (perf_counter() - started) * 1000
+                                    self.assertEqual((nr, nc, len(part)), (rate, 2, (stop-first)*8))
+                                    actual = np.frombuffer(part, dtype="<f4").reshape(-1, 2)
+                                    self.assertTrue(np.isfinite(actual).all())
+                                    row[name + "_full_mae"] = np.abs(
+                                        actual.astype(np.float64)-expected).mean(axis=0).tolist()
+                                windows.append(row)
+                            # Cancellation must also interrupt the discarded-prefix scan.
+                            checks = 0
+                            def cancel_during_scan():
+                                nonlocal checks
+                                checks += 1
+                                return checks >= 5
+
+                            with self.assertRaises(InterruptedError):
+                                decode_windows_audio(source.resolve(), (count-100)/rate,
+                                                     100/rate, cancel_during_scan, from_origin=True)
+                            self.assertGreaterEqual(checks, 5)
+                        self.assertEqual(source.read_bytes(), before)
+                        print("AAC_ORIGIN_COST_DIAGNOSTIC " + json.dumps({
+                            "sample_rate": rate, "seconds": seconds, "mode": mode,
+                            "full_ms": full_ms, "windows": windows,
+                        }, sort_keys=True, allow_nan=False), flush=True)
+                        for row in windows:
+                            self.assertLess(max(row["origin_full_mae"]), 0.002, row)
+                        del full, raw
+
     def test_held_back_stereo_recovery_against_original_pcm(self):
         """Distinguish decoder disagreement from loss of the original signal."""
         from scipy.signal import chirp
