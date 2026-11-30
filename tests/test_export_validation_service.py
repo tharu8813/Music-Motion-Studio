@@ -23,6 +23,28 @@ class ExportValidationServiceTests(unittest.TestCase):
                 validate_export_output("video.mp4", expected_width=64, expected_height=64,
                                        expected_fps=30, cancel_event=Event())
 
+    def test_audio_probe_supports_cancellation_and_binary_results(self):
+        cancel = Event()
+        payload = {"streams": [{"codec_type": "audio", "codec_name": "flac"}],
+                   "format": {"duration": "2.0"}}
+        with (
+            patch("app.services.export_validation_service._find_ffprobe", return_value=Path("ffprobe")),
+            patch("app.services.export_validation_service.subprocess.run") as blocking,
+            patch("app.services.export_validation_service.run_probe",
+                  return_value=CompletedProcess([], 0, json.dumps(payload).encode(), b"")) as probe,
+        ):
+            result = validate_audio_export_output("audio.flac", 2, cancel_event=cancel)
+            self.assertTrue(result.passed)
+            self.assertTrue(result.audio_only)
+            self.assertEqual(result.codec, "flac")
+            self.assertEqual(result.duration_seconds, 2.0)
+            self.assertEqual(probe.call_args.kwargs, {"cancel_event": cancel, "timeout": 15})
+            blocking.assert_not_called()
+            probe.side_effect = CancelledError()
+            with self.assertRaises(CancelledError):
+                validate_audio_export_output("audio.flac", 2, cancel_event=cancel)
+            blocking.assert_not_called()
+
     def test_fps_options_are_playlist_friendly(self) -> None:
         self.assertEqual(EXPORT_FPS_OPTIONS, (24, 30, 50, 60))
 
