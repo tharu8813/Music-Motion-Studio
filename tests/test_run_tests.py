@@ -211,6 +211,70 @@ class TestModulePartitionTests(unittest.TestCase):
         # Invalid rows cannot consume the format's deduplication slot.
         self.assertEqual(len(collect({**valid, "windows": None}, valid)), 1)
 
+    def test_aac_origin_cost_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        rows = []
+        for seconds in (30, 180):
+            count = 44100 * seconds
+            for mode in ("default", "no-pns"):
+                rows.append({
+                    "sample_rate": 44100, "seconds": seconds, "mode": mode,
+                    "full_ms": 1200.0, "private": "private.m4a",
+                    "windows": [{
+                        "first_frame": first, "stop_frame": stop,
+                        "seek_ms": 25.0, "origin_ms": 600.0,
+                        "seek_full_mae": [0.002, 0.0], "origin_full_mae": [0.0, 0.0],
+                        "private": "private.wav",
+                    } for first, stop in ((count//2, count//2+100),
+                                          (count-200, count-100), (count-100, count))],
+                })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_ORIGIN_COST_DIAGNOSTIC " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 4)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual, {
+                "kind": "aac_origin_cost", "sample_rate": 44100,
+                "seconds": expected["seconds"], "mode": expected["mode"],
+                "full_ms": 1200.0, "seek_passed": False, "origin_passed": True,
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in expected["windows"]],
+            })
+        valid = rows[-1]
+        for change in (
+            {"sample_rate": 48000}, {"sample_rate": True}, {"seconds": 30.0},
+            {"seconds": 8}, {"mode": "other"}, {"full_ms": -1},
+            {"full_ms": float("inf")}, {"full_ms": True}, {"full_ms": 10**400},
+            {"windows": []}, {"windows": None}, {"windows": valid["windows"][::-1]},
+            {"private": "x" * 4096},
+        ):
+            self.assertEqual(collect({**valid, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1), ("seek_ms", -1),
+            ("origin_ms", float("nan")), ("origin_ms", 600001),
+            ("origin_ms", True), ("origin_ms", 10**400),
+            ("seek_full_mae", [0.0]), ("seek_full_mae", [True, 0.0]),
+            ("origin_full_mae", [float("inf"), 0.0]),
+            ("origin_full_mae", [10**400, 0.0]),
+            ("origin_full_mae", [-0.1, 0.0]),
+        ):
+            invalid = deepcopy(valid)
+            invalid["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        changed = deepcopy(valid)
+        for window in changed["windows"]:
+            window["seek_full_mae"] = [0.001, 0.0]
+        changed["windows"][-1]["origin_full_mae"] = [0.002, 0.0]
+        row, = collect(changed)
+        self.assertTrue(row["seek_passed"])
+        self.assertFalse(row["origin_passed"])
+        self.assertEqual(len(collect({"windows": None}, valid)), 1)
+
     def test_aac_seek_history_diagnostics_are_bounded_and_consistent(self):
         from copy import deepcopy
 
