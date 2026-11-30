@@ -363,6 +363,94 @@ class AudioDecodeTests(TestCase):
                     self.assertEqual(report, {"status": "source-changed", "replaced_frames": 0,
                                               "cache_hit": False})
 
+    def test_m4a_final_integrity_rejects_mutation_and_cancellation_after_recovery(self):
+        rate, count = 48000, 96000
+        raw = bytes(count * 8)
+        for cache_enabled in (False, True):
+            for mode in ("changed", "deleted", "cancelled", "both", "stable"):
+                with self.subTest(cache=cache_enabled, mode=mode), TemporaryDirectory() as folder:
+                    source = Path(folder) / "source.m4a"
+                    source.write_bytes(b"original")
+                    cancel = Event()
+                    report = {}
+                    cache = audio_decode.M4aFullPcmCache() if cache_enabled else None
+                    decoder = Mock(return_value=(rate, 2, count, raw))
+
+                    def restore(*args, **kwargs):
+                        if mode in ("changed", "both"):
+                            source.write_bytes(b"new generation")
+                        elif mode == "deleted":
+                            source.unlink()
+                        if mode in ("cancelled", "both"):
+                            cancel.set()
+                        kwargs["recovery_report"].update(status="applied", replaced_frames=1024)
+                        return args[6]
+
+                    with (
+                        patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decoder)}),
+                        patch.object(audio_decode, "m4a_audio_edit", return_value=(1024/rate, 2.0)),
+                        patch.object(audio_decode, "_restore_m4a_startup", side_effect=restore),
+                    ):
+                        if mode in ("cancelled", "both"):
+                            with self.assertRaises(CancelledError):
+                                _decode_windows(source, 0, None, cancel, recovery_report=report,
+                                                full_pcm_cache=cache)
+                        elif mode in ("changed", "deleted"):
+                            with self.assertRaisesRegex(AudioDecodeError, "source changed"):
+                                _decode_windows(source, 0, None, cancel, recovery_report=report,
+                                                full_pcm_cache=cache)
+                            self.assertEqual(report, {"status": "source-changed", "replaced_frames": 0,
+                                                      "cache_hit": False})
+                        else:
+                            self.assertEqual(_decode_windows(source, 0, None, cancel, recovery_report=report,
+                                                             full_pcm_cache=cache),
+                                             (rate, 2, count, raw))
+                    if cache is not None:
+                        self.assertEqual(cache._entry is not None, mode == "stable")
+                        cache.clear()
+
+    def test_m4a_failed_operation_checks_source_and_cancel_before_reporting_error(self):
+        for phase in ("edit", "native"):
+            for mode in ("changed", "deleted", "cancelled", "both", "stable"):
+                with self.subTest(phase=phase, mode=mode), TemporaryDirectory() as folder:
+                    source = Path(folder) / "source.m4a"
+                    source.write_bytes(b"original")
+                    cancel = Event()
+                    report = {}
+
+                    def fail():
+                        if mode in ("changed", "both"):
+                            source.write_bytes(b"new generation")
+                        elif mode == "deleted":
+                            source.unlink()
+                        if mode in ("cancelled", "both"):
+                            cancel.set()
+                        raise RuntimeError("decoder operation failed")
+
+                    def edit(_):
+                        if phase == "edit":
+                            fail()
+                        return 1024/48000, 2.0
+
+                    def decode(*_):
+                        fail()
+
+                    with (
+                        patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decode)}),
+                        patch.object(audio_decode, "m4a_audio_edit", side_effect=edit),
+                        patch.object(audio_decode, "_restore_m4a_startup") as restore,
+                    ):
+                        if mode in ("cancelled", "both"):
+                            with self.assertRaises(CancelledError):
+                                _decode_windows(source, 0, None, cancel, recovery_report=report)
+                        else:
+                            expected = "decoder operation failed" if mode == "stable" else "source changed"
+                            with self.assertRaisesRegex(AudioDecodeError, expected):
+                                _decode_windows(source, 0, None, cancel, recovery_report=report)
+                            self.assertEqual(report["status"],
+                                             "not-attempted" if mode == "stable" else "source-changed")
+                        restore.assert_not_called()
+
     def test_m4a_timeline_cancellation_wins_over_source_change(self):
         rate = 48000
         for phase in ("edit", "native"):
