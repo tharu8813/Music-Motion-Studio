@@ -174,6 +174,61 @@ class AudioDecodeTests(TestCase):
                 self.assertEqual(report, {"status": "unavailable", "replaced_frames": 0, "cache_hit": False})
             self.assertFalse(audio_decode._AAC_INFLIGHT)
 
+    def test_recovery_tail_guard_rejects_localized_channel_and_block_errors(self):
+        rate, offset = 48000, 1024 / 48000
+        baseline = np.zeros((3072, 2), dtype="<f4")
+        baseline[1024:] = 0.125
+        candidate_pcm = baseline.copy()
+        candidate_pcm[:1024] = 0.25
+        with TemporaryDirectory() as folder, patch.object(
+                audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()), patch.object(
+                audio_decode, "_AAC_INFLIGHT", {}):
+            source = Path(folder) / "original.m4a"
+            candidate = Path(folder) / "candidate.m4a"
+            source.write_bytes(b"test")
+            snapshot = audio_decode._source_snapshot(source)
+            report = {}
+            for first, stop, channel in ((1024, 3072, 1), (1024, 2048, 0), (2048, 3072, 1)):
+                with self.subTest(first=first, stop=stop, channel=channel):
+                    changed = candidate_pcm.copy()
+                    changed[first:stop, channel] += 0.003
+                    # The former aggregate guard would accept every case.
+                    self.assertLess(float(np.mean(np.abs(changed[1024:] - baseline[1024:]))), 0.002)
+                    decoder = Mock(return_value=(rate, 2, None, changed.tobytes()))
+                    with patch("app.services.audio_decode.no_edit_copy",
+                               return_value=nullcontext((candidate, offset, 2.0))) as copy:
+                        result = _restore_m4a_startup(
+                            source, 0.0, 2.0, offset, rate, 2, baseline.tobytes(),
+                            decoder, Event(), snapshot, recovery_report=report)
+                        self.assertEqual(result, baseline.tobytes())
+                        self.assertEqual(report["status"], "tail-mismatch")
+                        self.assertEqual(report["replaced_frames"], 0)
+                        self.assertEqual(copy.call_count, 1)
+                        self.assertFalse(audio_decode._AAC_CACHE)
+                        self.assertFalse(audio_decode._AAC_INFLIGHT)
+            # The complete tail remains within tolerance in every block and channel.
+            accepted = candidate_pcm.copy()
+            accepted[1024:] += 0.0019
+            decoder = Mock(return_value=(rate, 2, None, accepted.tobytes()))
+            with patch("app.services.audio_decode.no_edit_copy",
+                       return_value=nullcontext((candidate, offset, 2.0))) as copy:
+                result = _restore_m4a_startup(
+                    source, 0.0, 2.0, offset, rate, 2, baseline.tobytes(),
+                    decoder, Event(), snapshot, recovery_report=report)
+                expected = candidate_pcm.tobytes()
+                self.assertEqual(result, expected)
+                self.assertEqual(report["status"], "applied")
+                # A localized mismatch on a subsequent cache hit must also fail.
+                changed_baseline = baseline.copy()
+                changed_baseline[2048:, 1] -= 0.001
+                result = _restore_m4a_startup(
+                    source, 0.0, 2.0, offset, rate, 2, changed_baseline.tobytes(),
+                    decoder, Event(), snapshot, recovery_report=report)
+                self.assertEqual(result, changed_baseline.tobytes())
+                self.assertEqual(report, {"status": "tail-mismatch", "replaced_frames": 0, "cache_hit": True})
+                self.assertFalse(audio_decode._AAC_CACHE)
+                self.assertEqual(copy.call_count, 1)
+
     def test_short_startup_recovery_checks_complete_original_tail(self):
         rate = 24_000
         offset = 1024 / rate
