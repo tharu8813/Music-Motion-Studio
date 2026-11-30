@@ -127,7 +127,9 @@ def verify(source: Path, ffmpeg: str) -> dict:
                 or not count * channels * 4 <= reference_size <= (count + 2048) * channels * 4):
             raise ValueError("Unexpected reference length")
         start = perf_counter()
-        nr, nc, frames, raw = _decode_windows(source, 0.0, duration, cancel)
+        recovery = {}
+        nr, nc, frames, raw = _decode_windows(source, 0.0, duration, cancel,
+                                              recovery_report=recovery)
         full_ms = (perf_counter() - start) * 1000
         if (nr, nc, frames) != (rate, channels, count):
             raise ValueError("Native format changed")
@@ -141,8 +143,10 @@ def verify(source: Path, ffmpeg: str) -> dict:
                 total += error * (stop - first)
             for first, stop in window_bounds(count):
                 start = perf_counter()
+                window_recovery = {}
                 nr, nc, frames, part_raw = _decode_windows(
-                    source, first / rate, (stop-first) / rate, cancel)
+                    source, first / rate, (stop-first) / rate, cancel,
+                    recovery_report=window_recovery)
                 elapsed = (perf_counter() - start) * 1000
                 if (nr, nc, frames) != (rate, channels, count):
                     raise ValueError("Native window format changed")
@@ -152,6 +156,7 @@ def verify(source: Path, ffmpeg: str) -> dict:
                     "full_mae": _mae(part, full[first:stop]),
                     "reference_mae": _mae(part, _read_reference(stream, first, stop, channels)),
                     "elapsed_ms": elapsed,
+                    "recovery": window_recovery,
                 })
         full_mae = total / count
     unchanged = _digest(source) == before
@@ -160,6 +165,7 @@ def verify(source: Path, ffmpeg: str) -> dict:
         "presentation_frames": count, "source_bytes": size,
         "startup_recovery_enabled": (rate, channels) in _AAC_RECOVERY_FORMATS,
         "full_ms": full_ms, "full_mae": full_mae, "windows": windows,
+        "recovery": recovery,
         "source_unchanged": unchanged,
         **_classify(full_mae, windows, unchanged),
     }
