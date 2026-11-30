@@ -1268,6 +1268,13 @@ class WindowsAudioDecodeTests(TestCase):
                                 "presentation_frames": count, "reference_extra_frames": extra_frames,
                                 "windows": windows,
                             }, sort_keys=True, allow_nan=False), flush=True)
+                            if (rate, length_mode, mode) == (32000, "aligned", "default"):
+                                # Previously both last-200 and last-100 short
+                                # seeks exceeded 0.002 per channel. Keep the
+                                # cross-decoder comparison diagnostic only.
+                                for window in windows:
+                                    self.assertLess(max(window["window_full_mae"]), 0.002,
+                                                    (rate, count, window))
 
     def test_held_back_stereo_recovery_against_original_pcm(self):
         """Distinguish decoder disagreement from loss of the original signal."""
