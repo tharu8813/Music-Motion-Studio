@@ -1273,6 +1273,14 @@ class WindowsAudioDecodeTests(TestCase):
                             compare(actual_pcm[delay:], native[:len(actual_pcm)-delay] * 10 ** (-3 / 20))
                 self.assertEqual(copy.call_count, 1)
             self.assertEqual(source.read_bytes(), before)
+            # Exercise the same local acceptance tool on a real encoded
+            # fixture; the reference process is allowed only inside verify().
+            from scripts.verify_m4a_timeline import verify
+            report = verify(source, ffmpeg)
+            self.assertTrue(report["passed"], report)
+            self.assertEqual(report["presentation_frames"], count)
+            self.assertEqual(len(report["windows"]), 7)
+            self.assertTrue(report["source_unchanged"])
 
     def test_aac_and_m4a_keep_the_timeline_through_local_analysis_and_eq(self):
         from scipy.signal import chirp
