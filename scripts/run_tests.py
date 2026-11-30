@@ -90,6 +90,8 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     stereo_prefix = "AAC_STEREO_DIAGNOSTIC "
     stereo_measurements = []
     seen_stereo = set()
+    vocal_reuse_prefix = "AAC_VOCAL_REUSE_DIAGNOSTIC "
+    vocal_reuse_measurements = []
     origin_cost_prefix = "AAC_ORIGIN_COST_DIAGNOSTIC "
     origin_cost_measurements = []
     seen_origin_cost = set()
@@ -228,6 +230,50 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                 "timeline_failed_windows": timeline, "reference_failed_windows": reference,
                 **window_fields,
             })
+            continue
+        if line.startswith(vocal_reuse_prefix):
+            if vocal_reuse_measurements or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(vocal_reuse_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if (not isinstance(row, dict) or type(row.get("sample_rate")) is not int
+                    or row["sample_rate"] != 44100 or type(row.get("seconds")) is not int
+                    or row["seconds"] != 180):
+                continue
+            observations = row.get("observations")
+            if not isinstance(observations, list) or len(observations) != 2:
+                continue
+            checked = []
+            for expected_cache, obs in zip((False, True), observations):
+                if not isinstance(obs, dict) or obs.get("cache") is not expected_cache:
+                    break
+                windows = obs.get("windows")
+                if not isinstance(windows, list) or len(windows) != 2:
+                    break
+                clean = []
+                for window, (first, stop) in zip(windows, ((0, 1984500), (5953500, 7938000))):
+                    if (not isinstance(window, dict)
+                            or type(window.get("first_frame")) is not int
+                            or type(window.get("stop_frame")) is not int
+                            or (window["first_frame"], window["stop_frame"]) != (first, stop)
+                            or type(window.get("native_calls")) is not int
+                            or window["native_calls"] != (0 if expected_cache else 1)
+                            or type(window.get("decode_ms")) not in (int, float)
+                            or not 0 <= window["decode_ms"] <= 600000
+                            or not isfinite(window["decode_ms"])):
+                        break
+                    clean.append({k: window[k] for k in (
+                        "first_frame", "stop_frame", "native_calls", "decode_ms")})
+                if len(clean) != 2:
+                    break
+                checked.append({"cache": expected_cache, "windows": clean})
+            if len(checked) == 2:
+                vocal_reuse_measurements.append({
+                    "kind": "aac_vocal_reuse", "sample_rate": 44100, "seconds": 180,
+                    "observations": checked,
+                })
             continue
         if line.startswith(origin_cost_prefix):
             if len(origin_cost_measurements) >= 4 or len(line) > 4096:
@@ -748,7 +794,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         })
     return (records + formats + cache_measurements + long_measurements + stereo_measurements
             + coding_measurements + localized_measurements + tail_measurements
-            + seek_history_measurements + origin_cost_measurements)
+            + seek_history_measurements + origin_cost_measurements + vocal_reuse_measurements)
 
 
 def main() -> int:
