@@ -234,6 +234,38 @@ class TestModulePartitionTests(unittest.TestCase):
         self.assertNotIn("native_rate", rows[0]["native_probes"][0])
         self.assertNotIn("tail_mae", rows[0]["native_probes"][1])
 
+    def test_aac_coding_tool_diagnostics_validate_exact_modes_and_metrics(self) -> None:
+        row = {"sample_rate": 48000, "bitrate_kbps": 192, "mode": "no-pns",
+               "windows": [
+                   {"first_frame": first, "stop_frame": stop,
+                    "reference_source_mae": 0.003, "restored_source_mae": 0.004,
+                    "restored_reference_mae": 0.001, "private": "discard"}
+                   for first, stop in ((0, 100), (0, 1024), (1024, 3072))
+               ]}
+        def collect():
+            line = "AAC_CODING_TOOL_DIAGNOSTIC " + json.dumps(row)
+            return collect_test_diagnostics("tests.test_audio_decode", line + "\n" + line)
+
+        result = collect()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["kind"], "aac_coding_tools")
+        self.assertTrue(result[0]["reference_prefix_passed"])
+        self.assertNotIn("private", result[0]["windows"][0])
+        row["windows"][0]["restored_reference_mae"] = 0.002
+        self.assertFalse(collect()[0]["reference_prefix_passed"])
+        for invalid in (float("nan"), -1, True, 5):
+            row["windows"][0]["restored_reference_mae"] = invalid
+            self.assertEqual(collect(), [])
+        row["windows"][0]["restored_reference_mae"] = 0.001
+        row["windows"][0]["stop_frame"] = 101
+        self.assertEqual(collect(), [])
+        row["windows"][0]["stop_frame"] = 100
+        row["mode"] = "unknown"
+        self.assertEqual(collect(), [])
+        row["mode"] = "default"
+        row["bitrate_kbps"] = 128
+        self.assertEqual(collect(), [])
+
     def test_aac_stereo_source_diagnostics_validate_metrics_and_bounds(self) -> None:
         row = {"sample_rate": 24000, "bitrate_kbps": 96, "fixture": "immediate",
                "windows": [
