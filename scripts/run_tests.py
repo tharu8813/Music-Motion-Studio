@@ -83,6 +83,8 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     prefix = "AAC_STARTUP_DIAGNOSTIC "
     records = []
     formats = []
+    cache_measurements = []
+    cache_prefix = "AAC_CACHE_DIAGNOSTIC "
     seen_formats = set()
     format_prefix = "AAC_FORMAT_DIAGNOSTIC "
     block_keys = {
@@ -110,6 +112,39 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         return result
 
     for line in stdout.splitlines():
+        if line.startswith(cache_prefix):
+            if cache_measurements or len(line) > 2048:
+                continue
+            try:
+                row = json.loads(line[len(cache_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            size = row.get("source_bytes")
+            if (row.get("fixture") != "large-padded-m4a"
+                    or type(size) is not int or not 64 * 1024 * 1024 < size <= 256 * 1024 * 1024
+                    or any(type(row.get(key)) is not int or row[key] != expected
+                           for key, expected in (("sample_rate", 48000), ("channels", 2),
+                                                 ("request_frames", 100)))):
+                continue
+            clean = {"kind": "aac_cache", "fixture": "large-padded-m4a",
+                     "source_bytes": size, "sample_rate": 48000, "channels": 2,
+                     "request_frames": 100}
+            for mode, count in (("cold", 3), ("warm", 1)):
+                item = row.get(mode)
+                if not isinstance(item, dict):
+                    break
+                elapsed = item.get("elapsed_ms")
+                if (type(item.get("copy_count")) is not int or item["copy_count"] != count
+                        or not isinstance(elapsed, list) or len(elapsed) != 3
+                        or not all(finite_number(t) and 0 <= t <= 300000 for t in elapsed)):
+                    break
+                clean[mode] = {"copy_count": count, "logical_copy_bytes": size * count,
+                               "elapsed_ms": elapsed, "total_ms": sum(elapsed)}
+            if "cold" in clean and "warm" in clean:
+                cache_measurements.append(clean)
+            continue
         if line.startswith(format_prefix) and len(line) <= 4096:
             try:
                 row = json.loads(line[len(format_prefix):])
@@ -297,7 +332,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             "blocks": [{key: block[key] for key in sorted(block_keys)} for block in blocks],
             **({"priming_candidates": candidates} if candidates else {}),
         })
-    return records + formats
+    return records + formats + cache_measurements
 
 
 def main() -> int:
