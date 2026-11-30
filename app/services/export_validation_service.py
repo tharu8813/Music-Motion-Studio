@@ -192,18 +192,32 @@ def validate_audio_export_output(
                 False, error=(completed.stderr or "FFprobe failed").strip(), audio_only=True,
             )
         payload = json.loads(completed.stdout or "{}")
-        streams = payload.get("streams") or []
+        if not isinstance(payload, dict):
+            return ExportValidationResult(False, error="FFprobe returned invalid audio metadata.", audio_only=True)
+        streams = payload.get("streams")
+        format_data = payload.get("format")
+        if streams is None:
+            streams = []
+        if format_data is None:
+            format_data = {}
+        if (not isinstance(streams, list) or any(not isinstance(item, dict) for item in streams)
+                or not isinstance(format_data, dict)):
+            return ExportValidationResult(False, error="FFprobe returned invalid audio metadata.", audio_only=True)
         audio = next((item for item in streams if item.get("codec_type") == "audio"), {})
-        duration = float((payload.get("format") or {}).get("duration") or 0.0)
+        raw_duration = format_data.get("duration")
+        duration = None if isinstance(raw_duration, bool) else _stream_duration(raw_duration)
         warnings = []
         if not audio:
             warnings.append("No audio stream was found.")
         if any(item.get("codec_type") == "video" for item in streams):
             warnings.append("An unexpected video stream was found.")
-        if abs(duration - expected_duration_seconds) > 0.15:
+        if duration is None:
+            warnings.append("Container duration is unavailable or invalid.")
+        elif abs(duration - expected_duration_seconds) > 0.15:
             warnings.append(f"duration {duration:.2f}s (expected {expected_duration_seconds:.2f}s)")
         return ExportValidationResult(
-            True, duration_seconds=duration, codec=str(audio.get("codec_name") or ""),
+            True, duration_seconds=duration if duration is not None else 0.0,
+            codec=str(audio.get("codec_name") or ""),
             warnings=tuple(warnings), audio_only=True,
         )
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as error:
