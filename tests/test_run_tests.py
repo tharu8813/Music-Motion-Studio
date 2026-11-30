@@ -211,6 +211,69 @@ class TestModulePartitionTests(unittest.TestCase):
         # Invalid rows cannot consume the format's deduplication slot.
         self.assertEqual(len(collect({**valid, "windows": None}, valid)), 1)
 
+    def test_held_back_qualification_diagnostics_are_bounded_and_strict(self):
+        from copy import deepcopy
+
+        rows = []
+        for rate in (24000, 32000):
+            count = rate * 2
+            for bitrate in (96, 192):
+                for fixture in ("immediate", "silence-then-tone"):
+                    rows.append({
+                        "sample_rate": rate, "bitrate_kbps": bitrate, "fixture": fixture,
+                        "recovery_applied": True, "copy_count": 1, "private": "private.m4a",
+                        "windows": [{
+                            "first_frame": first, "stop_frame": stop,
+                            "window_full_mae": [0.0, 0.0],
+                            "window_reference_mae": [0.002, 0.0],
+                            "window_source_mae": [0.003, 0.0],
+                            "private": "private.wav",
+                        } for first, stop in ((0, 100), (0, 1024), (512, 1536),
+                                              (1024, 3072), (count-100, count))],
+                    })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_HELD_BACK_QUALIFICATION " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 8)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual, {
+                "kind": "aac_held_back_qualification",
+                **{k: expected[k] for k in ("sample_rate", "bitrate_kbps", "fixture",
+                                              "recovery_applied", "copy_count")},
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in expected["windows"]],
+                "timeline_passed": True, "reference_passed": False,
+            })
+        valid = rows[-1]
+        for change in (
+            {"sample_rate": 48000}, {"bitrate_kbps": 128}, {"fixture": "other"},
+            {"recovery_applied": 1}, {"copy_count": True}, {"copy_count": 2},
+            {"windows": []}, {"windows": valid["windows"][::-1]},
+            {"private": "x" * 4096},
+        ):
+            self.assertEqual(collect({**valid, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1), ("window_full_mae", [0.0]),
+            ("window_reference_mae", [True, 0.0]), ("window_source_mae", [10**400, 0.0]),
+            ("window_full_mae", [float("nan"), 0.0]),
+            ("window_reference_mae", [float("inf"), 0.0]),
+            ("window_source_mae", [-1.0, 0.0]),
+        ):
+            invalid = deepcopy(valid)
+            invalid["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        changed = deepcopy(valid)
+        for window in changed["windows"]:
+            window["window_reference_mae"] = [0.001, 0.0]
+        changed["windows"][0]["window_full_mae"] = [0.002, 0.0]
+        result, = collect(changed)
+        self.assertFalse(result["timeline_passed"])
+        self.assertTrue(result["reference_passed"])
+
     def test_aac_packet_container_diagnostics_are_bounded_and_consistent(self):
         from copy import deepcopy
 
