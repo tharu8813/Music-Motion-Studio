@@ -373,6 +373,82 @@ class VisualizerStreamingIntegrationTests(unittest.TestCase):
                 self.assertEqual(list(root.glob("*.rendering.mp4")), [])
                 self.assertEqual(_threads(), set())
 
+    def test_staged_video_validation_precedes_publication(self):
+        from concurrent.futures import CancelledError
+        from app.services.export_policy import ExportPolicy
+        from app.services.export_validation_service import ExportValidationResult
+
+        executable = Path(os.environ["PLAYLIST_CANVAS_TEST_FFMPEG"])
+        original_probe = ExportPolicy.validate_output
+        for outcome in ("pass", "warning", "unavailable", "cancel", "late_cancel"):
+            with self.subTest(outcome=outcome), TemporaryDirectory() as raw:
+                root = Path(raw)
+                audio_path = root / "audio.wav"
+                with wave.open(str(audio_path), "wb") as audio:
+                    audio.setnchannels(2)
+                    audio.setsampwidth(2)
+                    audio.setframerate(48000)
+                    audio.writeframes(b"\0" * 48000 * 4)
+                tracks = [PlaylistTrack(str(audio_path), "Track", duration_seconds=1)]
+                image = QImage(64, 64, QImage.Format.Format_RGB32)
+                image.fill(QColor("blue"))
+                target = root / "existing.mp4"
+                target.write_bytes(b"original")
+                renderer = FFmpegRenderer(executable)
+                cancel = threading.Event()
+                stages = []
+                observed = []
+
+                def validate(path, **kwargs):
+                    staged = Path(path)
+                    self.assertNotEqual(staged, target)
+                    self.assertEqual(staged.parent, target.parent)
+                    self.assertGreater(staged.stat().st_size, 0)
+                    self.assertEqual(target.read_bytes(), b"original")
+                    observed.append(staged)
+                    if outcome == "cancel":
+                        cancel.set()
+                        raise CancelledError()
+                    if outcome == "late_cancel":
+                        cancel.set()
+                    if outcome == "warning":
+                        return ExportValidationResult(True, warnings=("diagnostic warning",))
+                    if outcome == "unavailable":
+                        return ExportValidationResult(False, error="FFprobe was not found.")
+                    if outcome == "late_cancel":
+                        return ExportValidationResult(True)
+                    return original_probe(path, **kwargs)
+
+                def render():
+                    return renderer.render(
+                        image, tracks, target,
+                        RenderSettings(output_width=64, output_height=64, fps=24),
+                        compiled_plan=compile_playlist(tracks), prepared_audio_path=audio_path,
+                        cancel_event=cancel,
+                        progress_callback=lambda stage, *_: stages.append(stage),
+                    )
+
+                with (
+                    patch.object(ExportPolicy, "validate_output", side_effect=validate),
+                    patch.object(renderer, "_publish_output", wraps=renderer._publish_output) as publish,
+                ):
+                    if outcome in ("cancel", "late_cancel"):
+                        with self.assertRaises(RenderCancelledError):
+                            render()
+                        publish.assert_not_called()
+                        self.assertEqual(target.read_bytes(), b"original")
+                        self.assertNotIn("Complete", stages)
+                    else:
+                        result = render()
+                        publish.assert_called_once_with(observed[0], target)
+                        self.assertEqual(result.output_path, target)
+                        self.assertNotEqual(target.read_bytes(), b"original")
+                        self.assertIn("Complete", stages)
+                        self.assertEqual(result.validation.passed, outcome == "pass")
+                self.assertEqual(len(observed), 1)
+                self.assertFalse(observed[0].exists())
+                self.assertEqual(list(root.glob("*.rendering.mp4")), [])
+
     def test_final_video_and_audio_match_movie_path(self):
         executable = Path(os.environ["PLAYLIST_CANVAS_TEST_FFMPEG"])
         with TemporaryDirectory() as raw:
