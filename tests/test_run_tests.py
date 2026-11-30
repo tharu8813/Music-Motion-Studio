@@ -86,6 +86,8 @@ class TestModulePartitionTests(unittest.TestCase):
                  "native_first_mae": 0.00001, "comparable": True, "recovered": True,
                  "unrelated": "do not retain"},
                 {"container": "adts", "status": "candidate-error", "error_type": "private"},
+                {"container": "copy-no-edit", "status": "measured", "recovered": True,
+                 "native_first_mae": 0.001},
                 {"container": "adts", "status": "measured"},
             ],
             "unrelated": "do not retain",
@@ -102,6 +104,8 @@ class TestModulePartitionTests(unittest.TestCase):
             {"container": "no-edit-m4a", "status": "measured", "offset_frames": 1024,
              "native_first_mae": 0.00001, "comparable": True, "recovered": True},
             {"container": "adts", "status": "candidate-error"},
+            {"container": "copy-no-edit", "status": "measured", "recovered": True,
+             "native_first_mae": 0.001},
         ])
         self.assertEqual(collect_test_diagnostics("tests.test_other", output), [])
 
