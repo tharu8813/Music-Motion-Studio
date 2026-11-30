@@ -9,6 +9,7 @@ from concurrent.futures import CancelledError
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
@@ -46,13 +47,27 @@ def _source_snapshot(path):
         return None
 
 
+class _FullPcmBudget:
+    """Account for retained cache entries, not caller-owned or temporary PCM."""
+
+    def __init__(self, max_bytes=128 * 1024 * 1024):
+        self.max_bytes = max_bytes
+        self.lock = Lock()
+        # Weak keys avoid leaking reservations if a caller drops its cache
+        # without explicitly clearing it. Values never refer to the cache.
+        self.entries = WeakKeyDictionary()
+
+
+_FULL_PCM_BUDGET = _FullPcmBudget()
+
+
 class M4aFullPcmCache:
     """Caller-owned single-entry cache of complete native presentation PCM.
 
     Only an already requested full decode may populate this cache. Later
     frame-aligned non-startup windows, or sufficiently long origin windows,
     can reuse that immutable baseline before the normal startup checks.
-    The cap covers retained payload, not total process memory.
+    Per-entry and aggregate caps cover retained payload, not total process memory.
     """
 
     MAX_BYTES = 64 * 1024 * 1024
@@ -62,16 +77,19 @@ class M4aFullPcmCache:
             raise ValueError("Invalid M4A PCM cache capacity")
         self.max_bytes = max_bytes
         self._entry = None
-        self._lock = Lock()
+        self._budget = _FULL_PCM_BUDGET
+        self._generation = 0
 
     def clear(self):
-        with self._lock:
+        with self._budget.lock:
             self._entry = None
+            self._generation += 1
+            self._budget.entries.pop(self, None)
 
     def _lookup(self, key, start, duration):
         if key is None or duration is None or duration <= 0:
             return None
-        with self._lock:
+        with self._budget.lock:
             entry = self._entry
         if entry is None or entry[0] != key:
             return None
@@ -98,6 +116,8 @@ class M4aFullPcmCache:
                 or not isinstance(pcm, bytes)
                 or len(pcm) != frames * channels * 4 or len(pcm) > self.max_bytes):
             return
+        with self._budget.lock:
+            generation = self._generation
         # Bounded validation scratch space; retain the existing immutable
         # byte object instead of making a second complete PCM copy.
         samples = np.frombuffer(pcm, dtype="<f4")
@@ -106,8 +126,19 @@ class M4aFullPcmCache:
             if not np.isfinite(samples[first:first+65536]).all():
                 return
         check_source()
-        with self._lock:
+        with self._budget.lock:
+            if generation != self._generation:
+                return  # A concurrent clear must not be undone by validation.
+            entries = self._budget.entries
+            retained = sum(entries.values()) - entries.get(self, 0)
+            if retained + len(pcm) > self._budget.max_bytes:
+                # Never wait for another analysis to release PCM. Drop the
+                # old entry and leave this request on its normal decode path.
+                self._entry = None
+                entries.pop(self, None)
+                return
             self._entry = (key, rate, channels, frames, pcm)
+            entries[self] = len(pcm)
 
 
 def _cached_startup(key):
