@@ -1039,6 +1039,25 @@ class FFmpegRenderer:
                     raise RenderError(str(error)) from error
                 if cancel_event.is_set():
                     raise RenderCancelledError("Rendering was cancelled.")
+                self._report(progress_callback, "Finalizing export", 0.995, "Checking the exported file")
+                if cancel_event.is_set():
+                    raise RenderCancelledError("Rendering was cancelled.")
+                try:
+                    # Probe the staged bytes before replacing any existing output.
+                    # Metadata warnings remain advisory, including missing ffprobe.
+                    validation = ExportPolicy.validate_output(
+                        temporary_video,
+                        width=selected_settings.output_width,
+                        height=selected_settings.output_height,
+                        fps=selected_settings.fps,
+                        duration_seconds=total_duration,
+                        ffmpeg_executable=self.executable,
+                        cancel_event=cancel_event,
+                    )
+                except CancelledError as error:
+                    raise RenderCancelledError("Rendering was cancelled.") from error
+                if cancel_event.is_set():
+                    raise RenderCancelledError("Rendering was cancelled.")
                 self._report(
                     progress_callback, "Finalizing export", 0.995,
                     "Moving the completed video to the selected location",
@@ -1062,19 +1081,6 @@ class FFmpegRenderer:
                         "Could not remove incomplete output staging file: %s",
                         temporary_video,
                     )
-        self._report(progress_callback, "Finalizing export", 0.995, "Checking the exported file")
-        try:
-            validation = ExportPolicy.validate_output(
-                target,
-                width=selected_settings.output_width,
-                height=selected_settings.output_height,
-                fps=selected_settings.fps,
-                duration_seconds=total_duration,
-                ffmpeg_executable=self.executable,
-                cancel_event=cancel_event,
-            )
-        except CancelledError as error:
-            raise RenderCancelledError("Rendering was cancelled.") from error
         self._report(progress_callback, "Complete", 1.0, "Export completed")
         return RenderResult(target, len(active_tracks), validation)
 
