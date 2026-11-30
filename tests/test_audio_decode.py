@@ -1956,6 +1956,54 @@ class WindowsAudioDecodeTests(TestCase):
             # on this immediate chirp in CI #1320. Do not declare it passing
             # or weaken the verifier. Check its exact classification instead.
             from scripts.verify_m4a_timeline import MAE_LIMIT, verify
+
+            def independent_metrics(actual, expected):
+                self.assertEqual(actual.shape, expected.shape)
+                self.assertTrue(np.isfinite(actual).all())
+                self.assertTrue(np.isfinite(expected).all())
+                error = np.abs(actual.astype(np.float64) - expected.astype(np.float64))
+                # Deliberately use explicit slices, not the verifier's
+                # reduceat/chunk implementation.
+                blocks = [error[first:first + 1024].mean(axis=0)
+                          for first in range(0, len(error), 1024)]
+                return error.mean(axis=0), np.max(blocks, axis=0)
+
+            def check_localized(path, report, full, expected):
+                mean, peak = independent_metrics(full, expected)
+                np.testing.assert_allclose(report["full_reference_channel_mae"], mean,
+                                           rtol=0, atol=1e-8)
+                np.testing.assert_allclose(report["full_reference_max_block_mae"], peak,
+                                           rtol=0, atol=1e-8)
+                timeline_failures, reference_failures = [], []
+                with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                    for index, row in enumerate(report["windows"]):
+                        first, stop = row["first_frame"], row["stop_frame"]
+                        nr, nc, frames, raw = _decode_windows(
+                            path, first / rate, (stop - first) / rate, cancel)
+                        self.assertEqual((nr, nc, frames), (rate, 2, count))
+                        part = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                        for key, target, failures in (
+                            ("full", full[first:stop], timeline_failures),
+                            ("reference", expected[first:stop], reference_failures),
+                        ):
+                            window_mean, window_peak = independent_metrics(part, target)
+                            np.testing.assert_allclose(row[key + "_channel_mae"], window_mean,
+                                                       rtol=0, atol=1e-8)
+                            np.testing.assert_allclose(row[key + "_max_block_mae"], window_peak,
+                                                       rtol=0, atol=1e-8)
+                            if np.any(window_peak >= MAE_LIMIT):
+                                failures.append(index)
+                self.assertEqual(report["localized_timeline_failed_windows"], timeline_failures)
+                self.assertEqual(report["localized_reference_failed_windows"], reference_failures)
+                self.assertEqual(report["localized_timeline_passed"], not timeline_failures)
+                self.assertEqual(report["localized_reference_passed"],
+                                 bool(np.all(peak < MAE_LIMIT)) and not reference_failures)
+                # Native full/window consistency remains required; cross-decoder
+                # localized parity is evidence, not yet a production gate.
+                self.assertTrue(report["localized_timeline_passed"], report)
+                self.assertEqual(report["passed"],
+                                 report["timeline_passed"] and report["reference_passed"])
+
             report = verify(source, ffmpeg)
             self.assertEqual(report["presentation_frames"], count)
             self.assertEqual(len(report["windows"]), 7)
@@ -1974,6 +2022,7 @@ class WindowsAudioDecodeTests(TestCase):
                 float(np.mean(np.abs(native[:100] - reference[:100]), dtype=np.float64)),
                 places=8,
             )
+            check_localized(source, report, native, reference)
             print("Local verifier immediate chirp: " + json.dumps(report, sort_keys=True), flush=True)
 
             # Also require a genuinely passing real native/FFmpeg fixture.
@@ -1998,6 +2047,15 @@ class WindowsAudioDecodeTests(TestCase):
             self.assertEqual(passing["windows"][0]["recovery"]["replaced_frames"], 100)
             self.assertTrue(passing["windows"][0]["recovery"]["cache_hit"])
             self.assertEqual(passing["windows"][3]["recovery"]["status"], "outside-startup")
+            silence_reference = np.frombuffer(subprocess.check_output([
+                ffmpeg, "-v", "error", "-i", str(silence_source), "-f", "f32le", "-",
+            ], timeout=30), dtype="<f4").reshape(-1, 2)[:count]
+            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                nr, nc, frames, raw = _decode_windows(silence_source, 0.0, None, cancel)
+            self.assertEqual((nr, nc, frames), (rate, 2, count))
+            silence_native = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+            check_localized(silence_source, passing, silence_native, silence_reference)
+            print("Local verifier initial silence: " + json.dumps(passing, sort_keys=True), flush=True)
 
     def test_aac_and_m4a_keep_the_timeline_through_local_analysis_and_eq(self):
         from scipy.signal import chirp
