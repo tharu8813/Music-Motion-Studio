@@ -72,6 +72,68 @@ def parse_unittest_slowest_tests(output: str) -> list[dict[str, object]]:
     return rows
 
 
+def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
+    """Retain only explicitly allowlisted, bounded synthetic test metrics.
+
+    Successful modules normally discard stdout. Keep AAC measurements without
+    collecting arbitrary application logs, paths, audio bytes or credentials.
+    """
+    if module != "tests.test_audio_decode":
+        return []
+    prefix = "AAC_STARTUP_DIAGNOSTIC "
+    records = []
+    block_keys = {
+        "first_frame", "stop_frame", "native_reference_mae", "native_source_mae",
+        "reference_source_mae", "source_rms", "native_rms", "reference_rms",
+        "native_peak_error", "reference_peak_error",
+    }
+    from math import isfinite
+
+    def finite_number(value):
+        return type(value) in (int, float) and isfinite(value)
+
+    for line in stdout.splitlines():
+        if len(records) >= 4:
+            break
+        if not line.startswith(prefix) or len(line) > 16384:
+            continue
+        try:
+            data = json.loads(line[len(prefix):])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        rate, fixture = data.get("sample_rate"), data.get("fixture")
+        if type(rate) is not int or rate not in (44100, 48000):
+            continue
+        if fixture not in ("immediate", "silence-then-tone"):
+            continue
+        blocks = data.get("blocks")
+        if not isinstance(blocks, list) or len(blocks) != 4:
+            continue
+        if not all(isinstance(block, dict) and block_keys <= block.keys()
+                   and all(finite_number(block[key]) for key in block_keys)
+                   for block in blocks):
+            continue
+        native_frames, reference_frames = data.get("native_frames"), data.get("reference_frames")
+        if (type(native_frames) is not int or native_frames != rate * 2
+                or type(reference_frames) is not int or reference_frames < native_frames):
+            continue
+        edit = data.get("edit")
+        if edit is not None and (
+            not isinstance(edit, list) or len(edit) != 2
+            or not all(value is None or finite_number(value) for value in edit)
+        ):
+            continue
+        records.append({
+            "kind": "aac_startup", "sample_rate": rate, "fixture": fixture,
+            "edit": edit, "native_frames": native_frames,
+            "reference_frames": reference_frames,
+            "blocks": [{key: block[key] for key in sorted(block_keys)} for block in blocks],
+        })
+    return records
+
+
 def main() -> int:
     # This process prints captured Unicode too, not just the child processes.
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -154,13 +216,17 @@ def main() -> int:
         summary = re.search(r"Ran (\d+) tests?", completed.stderr)
         skipped = re.search(r"\bskipped=(\d+)", completed.stderr)
         slow_tests = parse_unittest_slowest_tests(completed.stderr)
+        diagnostics = collect_test_diagnostics(module, completed.stdout)
         runs.append({
             "module": module, "status": status, "seconds": round(seconds, 2),
             "returncode": completed.returncode,
             "tests": int(summary.group(1)) if summary else 0,
             "skipped": int(skipped.group(1)) if skipped else 0,
             "slowest_tests": slow_tests,
+            **({"diagnostics": diagnostics} if diagnostics else {}),
         })
+        for diagnostic in diagnostics:
+            print("TEST_DIAGNOSTIC " + json.dumps(diagnostic, sort_keys=True), flush=True)
         if completed.returncode:
             print(f"FAIL    {module} ({seconds:.1f}s, exit {completed.returncode})", flush=True)
             output = (completed.stdout + completed.stderr).strip()
