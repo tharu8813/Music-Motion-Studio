@@ -199,22 +199,21 @@ fn decode(
     }
 }
 
-// A longer bounded preroll near EOF lets the decoder reconstruct its
-// history before returning a short final window. Ordinary seeks stay unchanged.
+// For short M4A clips, keep one decoder history from the origin regardless
+// of the requested window. Longer files keep the existing bounded seek policy.
+const M4A_ORIGIN_LIMIT_SECONDS: f64 = 8.0;
+
 fn seek_preroll_seconds(rate: u32, total_frames: Option<u64>, start: f64, m4a: bool) -> f64 {
-    if total_frames.is_some_and(|frames| {
-        let end = frames as f64 / f64::from(rate);
-        start <= end && end - start <= 0.25
-    }) {
-        // A tiny positive seek near the origin can change AAC decoder
-        // state compared with a fresh reader. For short M4A tail requests,
-        // read from the origin instead (at most 0.5s extra preroll).
-        // Long tail seeks and other formats keep their existing policy.
-        if m4a && start <= 2.5 {
-            2.5
-        } else {
-            2.0
-        }
+    let end = total_frames.filter(|frames| *frames != 0)
+        .map(|frames| frames as f64 / f64::from(rate));
+    if m4a && end.is_some_and(|end| end <= M4A_ORIGIN_LIMIT_SECONDS && start <= end) {
+        // read_samples skips SetCurrentPosition when start <= preroll.
+        // This bounds the discarded prefix to eight seconds of audio,
+        // without retaining the prefix PCM in the output buffer.
+        return M4A_ORIGIN_LIMIT_SECONDS;
+    }
+    if end.is_some_and(|end| start <= end && end - start <= 0.25) {
+        2.0
     } else {
         0.5
     }
@@ -481,9 +480,28 @@ mod tests {
             assert!(start <= seek_preroll_seconds(32_000, Some(64_512), start, true));
             assert_eq!(seek_preroll_seconds(32_000, Some(64_512), start, false), 2.0);
         }
-        assert_eq!(seek_preroll_seconds(32_000, Some(88_000), 2.6, true), 2.0);
+        assert_eq!(seek_preroll_seconds(32_000, Some(88_000), 2.6, true), 8.0);
         assert_eq!(seek_preroll_seconds(32_000, Some(320_000), 9.9, true), 2.0);
-        assert_eq!(seek_preroll_seconds(32_000, Some(64_512), 1.0, true), 0.5);
+        assert_eq!(seek_preroll_seconds(32_000, Some(64_512), 1.0, true), 8.0);
         assert_eq!(seek_preroll_seconds(32_000, None, 2.01, true), 0.5);
+    }
+
+    #[test]
+    fn bounded_m4a_origin_history_uses_known_short_duration_only() {
+        for rate in [32_000, 44_100, 48_000] {
+            let six_seconds = u64::from(rate) * 6;
+            for start in [0.0, 0.75, 2.99, 4.99, 5.99, 6.0] {
+                assert_eq!(seek_preroll_seconds(rate, Some(six_seconds), start, true), 8.0);
+            }
+            let limit = u64::from(rate) * 8;
+            assert_eq!(seek_preroll_seconds(rate, Some(limit), 7.99, true), 8.0);
+            assert_eq!(seek_preroll_seconds(rate, Some(limit + 1), 7.99, true), 2.0);
+            assert_eq!(seek_preroll_seconds(rate, Some(limit + 1), 4.0, true), 0.5);
+            assert_eq!(seek_preroll_seconds(rate, Some(limit), 8.1, true), 0.5);
+            assert_eq!(seek_preroll_seconds(rate, Some(limit), 7.99, false), 2.0);
+            assert_eq!(seek_preroll_seconds(rate, Some(limit), 4.0, false), 0.5);
+            assert_eq!(seek_preroll_seconds(rate, None, 4.0, true), 0.5);
+            assert_eq!(seek_preroll_seconds(rate, Some(0), 4.0, true), 0.5);
+        }
     }
 }

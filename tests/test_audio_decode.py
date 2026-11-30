@@ -1339,6 +1339,14 @@ class WindowsAudioDecodeTests(TestCase):
                             "sample_rate": rate, "mode": mode,
                             "presentation_frames": count, "windows": windows,
                         }, sort_keys=True, allow_nan=False), flush=True)
+                        # The short-file origin policy must make the same
+                        # encoded target consistent across all request starts.
+                        # FFmpeg disagreement is still measured, not waived
+                        # or treated as a native timeline failure.
+                        self.assertEqual(len(windows), 6)
+                        for window in windows:
+                            self.assertLess(max(window["window_full_mae"]), 0.002,
+                                            (rate, mode, window))
 
     def test_held_back_stereo_recovery_against_original_pcm(self):
         """Distinguish decoder disagreement from loss of the original signal."""
