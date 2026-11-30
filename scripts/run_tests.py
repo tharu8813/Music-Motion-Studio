@@ -90,6 +90,9 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     stereo_prefix = "AAC_STEREO_DIAGNOSTIC "
     stereo_measurements = []
     seen_stereo = set()
+    seek_history_prefix = "AAC_SEEK_HISTORY_DIAGNOSTIC "
+    seek_history_measurements = []
+    seen_seek_history = set()
     tail_prefix = "AAC_TAIL_DIAGNOSTIC "
     tail_measurements = []
     seen_tail = set()
@@ -222,6 +225,61 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                 "timeline_failed_windows": timeline, "reference_failed_windows": reference,
                 **window_fields,
             })
+            continue
+        if line.startswith(seek_history_prefix):
+            if len(seek_history_measurements) >= 4 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(seek_history_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, mode = row.get("sample_rate"), row.get("mode")
+            if (type(rate) is not int or rate not in (32000, 44100)
+                    or mode not in ("default", "no-pns")):
+                continue
+            key = (rate, mode)
+            count = rate * 6
+            if (key in seen_seek_history
+                    or type(row.get("presentation_frames")) is not int
+                    or row["presentation_frames"] != count):
+                continue
+            bounds = [(first, stop, first-prefix)
+                      for first, stop in ((count-200, count-100), (count-100, count))
+                      for prefix in (0, rate, 3*rate)]
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            metrics = ("full_reference_mae", "window_full_mae", "window_reference_mae")
+            fields = ("first_frame", "stop_frame", "request_first_frame")
+            checked = []
+            for window, bound in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or any(type(window.get(k)) is not int for k in fields)
+                        or tuple(window[k] for k in fields) != bound):
+                    break
+                if not all(isinstance(window.get(k), list) and len(window[k]) == 2
+                           and all(type(v) in (int, float) and 0 <= v <= 4 and isfinite(v)
+                                   for v in window[k]) for k in metrics):
+                    break
+                if any(max(a, b, c) > a + b + c - max(a, b, c) + 1e-12
+                       for a, b, c in zip(*(window[k] for k in metrics))):
+                    break
+                # A fixed target window has the same full/reference baseline
+                # for all three requested histories.
+                if (len(checked) % 3 and window["full_reference_mae"]
+                        != checked[-1]["full_reference_mae"]):
+                    break
+                checked.append({k: window[k] for k in (*fields, *metrics)})
+            if len(checked) == len(bounds):
+                seen_seek_history.add(key)
+                seek_history_measurements.append({
+                    "kind": "aac_seek_history", "sample_rate": rate, "mode": mode,
+                    "presentation_frames": count, "windows": checked,
+                    "localized_timeline_passed": all(max(w["window_full_mae"]) < 0.002
+                                                     for w in checked),
+                })
             continue
         if line.startswith(tail_prefix):
             if len(tail_measurements) >= 12 or len(line) > 4096:
@@ -639,7 +697,8 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             **({"priming_candidates": candidates} if candidates else {}),
         })
     return (records + formats + cache_measurements + long_measurements + stereo_measurements
-            + coding_measurements + localized_measurements + tail_measurements)
+            + coding_measurements + localized_measurements + tail_measurements
+            + seek_history_measurements)
 
 
 def main() -> int:
