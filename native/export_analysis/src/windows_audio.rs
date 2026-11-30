@@ -93,6 +93,7 @@ fn decode(
     start: f64,
     duration: Option<f64>,
     cancelled: Option<&Py<PyAny>>,
+    pcm16_only: bool,
 ) -> PyResult<AudioData> {
     check_cancel(cancelled)?;
     // Resolve the optional Windows media APIs lazily so the extension also loads on Windows N.
@@ -151,7 +152,7 @@ fn decode(
         // Some native decoders reject float output negotiation but accept PCM16.
         // Keep the normal float path; convert PCM16 to the same float32 contract
         // only if the initial negotiation fails.
-        if reader.SetCurrentMediaType(AUDIO, None, &media_type).is_err() {
+        if pcm16_only || reader.SetCurrentMediaType(AUDIO, None, &media_type).is_err() {
             media_type
                 .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
                 .map_err(|error| decode_stage_error("pcm-type", error))?;
@@ -185,6 +186,11 @@ fn decode(
             seek_preroll_seconds(initial.rate, initial_frames, start),
             cancelled,
         )?;
+        if pcm16_only && !format.pcm16 {
+            return Err(PyRuntimeError::new_err(
+                "Windows audio did not retain requested PCM16 output [stage=current-type]",
+            ));
+        }
         let total_frames = duration_ticks
             .map(|ticks| ticks_to_frames(ticks, format.rate))
             .filter(|frames| *frames != 0);
@@ -390,13 +396,14 @@ fn read_samples(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, start=0.0, duration=None, cancelled=None))]
+#[pyo3(signature = (path, start=0.0, duration=None, cancelled=None, *, pcm16_only=false))]
 pub(super) fn decode_windows_audio<'py>(
     py: Python<'py>,
     path: PathBuf,
     start: f64,
     duration: Option<f64>,
     cancelled: Option<Py<PyAny>>,
+    pcm16_only: bool,
 ) -> PyResult<(u32, u32, Option<u64>, Bound<'py, PyBytes>)> {
     if !path.is_absolute()
         || !path.is_file()
@@ -409,7 +416,7 @@ pub(super) fn decode_windows_audio<'py>(
         ));
     }
     let (rate, channels, frames, pcm) =
-        py.detach(|| decode(path, start, duration, cancelled.as_ref()))?;
+        py.detach(|| decode(path, start, duration, cancelled.as_ref(), pcm16_only))?;
     Ok((rate, channels, frames, PyBytes::new(py, &pcm)))
 }
 
