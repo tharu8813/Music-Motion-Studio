@@ -151,6 +151,42 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                     clean["windows"] = checked
                     clean["windows_passed"] = all(
                         max(w["full_mae"], w["reference_mae"]) < 0.002 for w in checked)
+            if status == "candidate-error":
+                if row.get("error_stage") in ("copy", "native-decode"):
+                    clean["error_stage"] = row["error_stage"]
+                if row.get("error_type") in ("OSError", "RuntimeError", "ValueError",
+                                             "PermissionError", "FileNotFoundError"):
+                    clean["error_type"] = row["error_type"]
+                code = row.get("hresult")
+                if isinstance(code, str) and re.fullmatch(r"0X[0-9A-F]{8}", code):
+                    clean["hresult"] = code
+            if key == (32000, 2):
+                channel_mae = row.get("startup_100_channel_mae")
+                if (isinstance(channel_mae, list) and len(channel_mae) == 2
+                        and all(finite_number(value) and value >= 0 for value in channel_mae)):
+                    clean["startup_100_channel_mae"] = channel_mae
+                alternatives = row.get("startup_alternatives")
+                if isinstance(alternatives, list):
+                    checked_alts = []
+                    seen_containers = set()
+                    for alt in alternatives[:2]:
+                        if not isinstance(alt, dict):
+                            continue
+                        container, alt_status = alt.get("container"), alt.get("status")
+                        if (container not in ("no-edit-m4a", "adts")
+                                or container in seen_containers
+                                or alt_status not in ("measured", "candidate-error")):
+                            continue
+                        item = {"container": container, "status": alt_status}
+                        if alt_status == "measured":
+                            keys = ("reference_mae", "first_100_mae", "first_1024_mae", "tail_mae")
+                            if not all(finite_number(alt.get(k)) and alt[k] >= 0 for k in keys):
+                                continue
+                            item.update({k: alt[k] for k in keys})
+                            item["recovered"] = max(item[k] for k in keys) < 0.002
+                        seen_containers.add(container)
+                        checked_alts.append(item)
+                    clean["startup_alternatives"] = checked_alts
             seen_formats.add(key)
             formats.append(clean)
             continue
