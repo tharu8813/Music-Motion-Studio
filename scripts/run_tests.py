@@ -128,12 +128,12 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         candidates = []
         raw_candidates = data.get("priming_candidates")
         if isinstance(raw_candidates, list):
-            for candidate in raw_candidates[:2]:
+            for candidate in raw_candidates[:3]:
                 if not isinstance(candidate, dict):
                     continue
                 container = candidate.get("container")
                 status = candidate.get("status")
-                if container not in ("no-edit-m4a", "adts") or status not in (
+                if container not in ("no-edit-m4a", "adts", "copy-no-edit") or status not in (
                     "measured", "format-mismatch", "candidate-error"
                 ):
                     continue
