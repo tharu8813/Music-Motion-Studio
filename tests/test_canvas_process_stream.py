@@ -285,8 +285,17 @@ class CanvasProcessStreamTests(unittest.TestCase):
 
         def pump() -> None:
             self.application.processEvents()
+            if encoder is not None and encoder.poll() not in (None, 0):
+                _stdout, stderr = encoder.communicate()
+                raise CanvasPipeError(
+                    f"FFmpeg exited before Canvas EOF ({encoder.returncode}): "
+                    + stderr.decode("utf-8", "replace")
+                )
             if monotonic() > deadline:
-                raise CanvasPipeError("Timed out waiting for FFmpeg stream EOF.")
+                raise CanvasPipeError(
+                    "Timed out waiting for FFmpeg stream EOF: "
+                    + repr({key: stream.diagnostics() for key, stream in streams.items()})
+                )
 
         def sample(index: int, rate: int, step_size: int) -> ExportFrameSample:
             return ExportFrameSample(
