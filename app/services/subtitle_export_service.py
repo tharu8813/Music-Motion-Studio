@@ -61,6 +61,11 @@ class SubtitleExportService:
                     continue
                 events.setdefault(start_ms, []).append((True, clip_index, cue_index, text))
                 events.setdefault(end_ms, []).append((False, clip_index, cue_index, text))
+        return SubtitleExportService._resolve_events(events)
+
+    @staticmethod
+    def _resolve_events(events: dict[int, list[tuple[bool, int, int, str]]]) -> list[SubtitleCue]:
+        """Flatten independently timed intervals to nonoverlapping display states."""
         times = sorted(events)
         active: dict[int, dict[int, str]] = {}
         result: list[SubtitleCue] = []
@@ -193,7 +198,28 @@ class SubtitleExportService:
         if not adjusted:
             raise LyricsError("No timed lyrics remain after applying the track offset.")
         if suffix == "lrc":
-            content = LyricsService.format_lrc(adjusted, title=title, artist=artist)
+            if any(cue.get("words") for cue in cues):
+                # Keep the enhanced LRC word-marker conversion contract.
+                content = LyricsService.format_lrc(adjusted, title=title, artist=artist)
+            else:
+                # Plain LRC has no explicit end marker. Use the same event
+                # sweep as playlist export, including clear entries and the
+                # return to an older line after an overlapping line ends.
+                events: dict[int, list[tuple[bool, int, int, str]]] = {}
+                ordered = sorted(adjusted, key=lambda cue: (cue["start"], cue["end"]))
+                for index, cue in enumerate(ordered):
+                    start_ms, end_ms = round(cue["start"] * 1000), round(cue["end"] * 1000)
+                    if end_ms <= start_ms:
+                        continue
+                    text = "\n".join(line.strip() for line in cue["text"].splitlines() if line.strip())
+                    if not text:
+                        continue
+                    events.setdefault(start_ms, []).append((True, 0, index, text))
+                    events.setdefault(end_ms, []).append((False, 0, index, text))
+                resolved = cls._resolve_events(events)
+                if not resolved:
+                    raise LyricsError("No timed lyrics remain at this format's time resolution.")
+                content = cls.format_lrc(resolved, title=title, artist=artist)
         elif suffix == "srt":
             content = cls.format_srt([
                 SubtitleCue(cue["start"], cue["end"],
