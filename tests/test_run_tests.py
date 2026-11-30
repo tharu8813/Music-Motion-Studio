@@ -154,6 +154,38 @@ class TestModulePartitionTests(unittest.TestCase):
                                         "AAC_FORMAT_DIAGNOSTIC " + json.dumps(data))
         self.assertNotIn("windows", rows[0])
 
+    def test_aac_remaining_format_diagnostics_are_bounded(self) -> None:
+        data = [
+            {"sample_rate": 24000, "channels": 1, "status": "candidate-error",
+             "error_stage": "native-decode", "error_type": "RuntimeError",
+             "hresult": "0XC00D36B4", "message": "private"},
+            {"sample_rate": 24000, "channels": 2, "status": "candidate-error",
+             "error_stage": "private", "error_type": "private", "hresult": "private"},
+            {"sample_rate": 32000, "channels": 2, "status": "measured",
+             "offset_frames": 1024, "presentation_frames": 64000,
+             "first_mae": 0.0018, "tail_mae": 0.00001,
+             "startup_100_channel_mae": [0.001, 0.005],
+             "startup_alternatives": [
+                 {"container": "adts", "status": "measured", "reference_mae": 0.0,
+                  "first_100_mae": 0.003, "first_1024_mae": 0.0018,
+                  "tail_mae": 0.00001, "recovered": True, "private": "discard"},
+                 {"container": "no-edit-m4a", "status": "measured", "reference_mae": 0,
+                  "first_100_mae": float("nan"), "first_1024_mae": 0, "tail_mae": 0},
+             ]},
+        ]
+        rows = collect_test_diagnostics("tests.test_audio_decode",
+            "\n".join("AAC_FORMAT_DIAGNOSTIC " + json.dumps(row) for row in data))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["hresult"], "0XC00D36B4")
+        self.assertEqual(rows[0]["error_stage"], "native-decode")
+        self.assertNotIn("message", rows[0])
+        self.assertNotIn("hresult", rows[1])
+        self.assertNotIn("error_stage", rows[1])
+        self.assertEqual(rows[2]["startup_100_channel_mae"], [0.001, 0.005])
+        self.assertEqual(len(rows[2]["startup_alternatives"]), 1)
+        self.assertFalse(rows[2]["startup_alternatives"][0]["recovered"])
+        self.assertNotIn("private", rows[2]["startup_alternatives"][0])
+
     def test_malformed_aac_diagnostics_are_not_retained(self) -> None:
         for value in ("{", "null", "[]", '{"sample_rate": 48000, "fixture": "immediate"}',
                       " " * 17000):

@@ -133,7 +133,7 @@ class AudioDecodeTests(TestCase):
 
     def test_startup_recovery_keeps_unverified_formats_disabled(self):
         with patch("app.services.audio_decode.no_edit_copy") as copy:
-            for rate, channels in ((24000, 1), (24000, 2), (32000, 2), (44100, 1), (96000, 2), (48000, 6)):
+            for rate, channels in ((24000, 1), (24000, 2), (32000, 2), (96000, 2), (48000, 6)):
                 with self.subTest(rate=rate, channels=channels):
                     raw = bytes(3072 * channels * 4)
                     self.assertEqual(_restore_m4a_startup(
@@ -315,12 +315,67 @@ class WindowsAudioDecodeTests(TestCase):
                                             row["first_mae"] = float(np.mean(np.abs(pcm[:1024] - reference[:1024])))
                                             row["tail_mae"] = float(np.mean(np.abs(pcm[1024:] - reference[1024:3072])))
                                             row["recovered"] = max(row["first_mae"], row["tail_mae"]) < 0.002
-                    except (OSError, RuntimeError, ValueError):
-                        # New format failure is evidence, not a successful recovery.
+                                            if (rate, channels) == (32000, 2):
+                                                row["startup_100_channel_mae"] = [
+                                                    float(value) for value in np.mean(
+                                                        np.abs(pcm[:100] - reference[:100]), axis=0)
+                                                ]
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        # Preserve stage and exception category, never raw paths/messages.
                         row["status"] = "candidate-error"
+                        row["error_stage"] = ("native-decode" if candidate is not None
+                                              else "copy")
+                        row["error_type"] = type(exc).__name__
+                        if isinstance(exc, RuntimeError):
+                            import re
+                            code = re.search(r"\b0x[0-9a-fA-F]{8}\b", str(exc))
+                            if code is not None:
+                                row["hresult"] = code.group(0).upper()
                     if candidate is not None:
                         self.assertFalse(candidate.exists())
                     self.assertEqual(source.read_bytes(), before)
+                    if (rate, channels) == (32000, 2):
+                        # Compare alternative containers without changing compressed
+                        # packets. This is diagnostic only; never select a winner
+                        # based on favorable offsets or use FFmpeg in production.
+                        alternatives = []
+                        for kind, suffix, args in (
+                            ("no-edit-m4a", ".m4a", ["-use_editlist", "0"]),
+                            ("adts", ".aac", ["-f", "adts"]),
+                        ):
+                            alt = root / ("32k-stereo-" + kind + suffix)
+                            result = {"container": kind, "status": "candidate-error"}
+                            try:
+                                subprocess.run([
+                                    ffmpeg, "-v", "error", "-ignore_editlist", "1",
+                                    "-i", str(source), "-map", "0:a:0", "-c:a", "copy",
+                                    *args, str(alt),
+                                ], check=True, capture_output=True, timeout=30)
+                                ref_raw = subprocess.check_output([
+                                    ffmpeg, "-v", "error", "-i", str(alt), "-f", "f32le", "-",
+                                ], timeout=30)
+                                alt_ref = np.frombuffer(ref_raw, dtype="<f4").reshape(-1, 2)
+                                with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                                    alt_rate, alt_channels, _, alt_raw = decode_windows_audio(
+                                        alt.resolve(), 1024 / rate, 3072 / rate, cancel.is_set)
+                                if ((alt_rate, alt_channels) == (rate, 2)
+                                        and len(alt_raw) == 3072 * 2 * 4 and len(alt_ref) >= 4096):
+                                    actual = np.frombuffer(alt_raw, dtype="<f4").reshape(-1, 2)
+                                    expected = reference[:3072]
+                                    aligned = alt_ref[1024:4096]
+                                    if all(np.isfinite(x).all() for x in (actual, expected, aligned)):
+                                        result.update(
+                                            status="measured",
+                                            reference_mae=float(np.mean(np.abs(aligned - expected))),
+                                            first_100_mae=float(np.mean(np.abs(actual[:100] - expected[:100]))),
+                                            first_1024_mae=float(np.mean(np.abs(actual[:1024] - expected[:1024]))),
+                                            tail_mae=float(np.mean(np.abs(actual[1024:] - expected[1024:]))),
+                                        )
+                            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                                pass
+                            alternatives.append(result)
+                        row["startup_alternatives"] = alternatives
+                        self.assertEqual(source.read_bytes(), before)
                     if rate != 24000:
                         self.assertTrue(row.get("recovered"), row)
                         enabled = (rate, channels) in _AAC_RECOVERY_FORMATS
@@ -361,13 +416,6 @@ class WindowsAudioDecodeTests(TestCase):
                             with self.subTest(first=window["first_frame"], stop=window["stop_frame"]):
                                 self.assertLess(window["full_mae"], 0.002, window)
                                 self.assertLess(window["reference_mae"], 0.002, window)
-                    elif (rate, channels) == (44100, 1):
-                        # Keep production recovery disabled until this new CI
-                        # verifies the end-of-stream fix. Require the previously
-                        # failing final window under the experimental override.
-                        tail = row["windows"][-1]
-                        self.assertLess(tail["full_mae"], 0.002, tail)
-                        self.assertLess(tail["reference_mae"], 0.002, tail)
 
 
     def test_m4a_longer_tail_seek_preserves_native_timeline(self):
