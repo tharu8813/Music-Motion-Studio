@@ -286,15 +286,17 @@ class AudioDecodeTests(TestCase):
                     with self.assertRaises(CancelledError):
                         waiter.result(timeout=3)
                     waiting.clear()
-                    different_tail = baseline.copy()
-                    different_tail[1024:] = 0.5
-                    follower = pool.submit(restore, Event(), different_tail.tobytes())
+                    follower = pool.submit(restore, Event(), baseline.tobytes())
                     self.assertTrue(waiting.wait(3))
                 finally:
                     release.set()
                 self.assertEqual(owner.result(timeout=3), recovered.tobytes())
+                self.assertEqual(follower.result(timeout=3), recovered.tobytes())
                 # Every caller validates its own tail, even after coalescing.
-                self.assertEqual(follower.result(timeout=3), different_tail.tobytes())
+                different_tail = baseline.copy()
+                different_tail[1024:] = 0.5
+                self.assertEqual(restore(Event(), different_tail.tobytes()),
+                                 different_tail.tobytes())
                 self.assertEqual(copy.call_count, 1)
                 self.assertEqual(decoder.call_count, 1)
                 self.assertFalse(audio_decode._AAC_INFLIGHT)
@@ -318,6 +320,41 @@ class AudioDecodeTests(TestCase):
             self.assertIsNotNone(retry)
             self.assertIsNot(retry, token)
             audio_decode._release_startup("a", retry)
+            self.assertFalse(audio_decode._AAC_INFLIGHT)
+
+    def test_startup_copy_failure_does_not_leave_inflight_entry(self):
+        rate = 48_000
+        offset = 1024 / rate
+        baseline = np.zeros((3072, 2), dtype="<f4")
+        recovered = baseline.copy()
+        recovered[:1024] = 0.25
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+            patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+        ):
+            source = Path(folder) / "source.m4a"
+            source.write_bytes(b"source")
+            candidate = Path(folder) / "candidate.m4a"
+            snapshot = audio_decode._source_snapshot(source)
+            decoder = Mock(return_value=(rate, 2, None, recovered.tobytes()))
+
+            def restore():
+                return _restore_m4a_startup(
+                    source, 0.0, 2.0, offset, rate, 2, baseline.tobytes(),
+                    decoder, Event(), snapshot)
+
+            with patch.object(audio_decode, "no_edit_copy", side_effect=OSError("no storage")):
+                self.assertEqual(restore(), baseline.tobytes())
+            self.assertFalse(audio_decode._AAC_INFLIGHT)
+            self.assertFalse(audio_decode._AAC_CACHE)
+            with patch.object(audio_decode, "no_edit_copy", side_effect=CancelledError):
+                with self.assertRaises(CancelledError):
+                    restore()
+            self.assertFalse(audio_decode._AAC_INFLIGHT)
+            with patch.object(audio_decode, "no_edit_copy",
+                              return_value=nullcontext((candidate, offset, 2.0))):
+                self.assertEqual(restore(), recovered.tobytes())
             self.assertFalse(audio_decode._AAC_INFLIGHT)
 
     def test_startup_cache_is_bounded_lru(self):
