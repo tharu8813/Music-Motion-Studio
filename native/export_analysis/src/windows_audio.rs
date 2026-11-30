@@ -162,6 +162,62 @@ fn decode(
                 .SetCurrentMediaType(AUDIO, None, &media_type)
                 .map_err(|error| decode_stage_error("pcm-negotiation", error))?;
         }
+        let initial = current_pcm_format(&reader)?;
+        let duration_ticks = reader
+            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+            .ok()
+            .and_then(|mut value| {
+                let ticks = PropVariantToUInt64(&value).ok();
+                let _ = PropVariantClear(&mut value);
+                ticks
+            })
+            .filter(|ticks| *ticks != 0);
+        let adts = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("aac"));
+        let initial_frames = duration_ticks.map(|ticks| ticks_to_frames(ticks, initial.rate));
+        let (format, pcm) = read_samples(
+            &reader,
+            initial,
+            adts,
+            start,
+            duration,
+            seek_preroll_seconds(initial.rate, initial_frames, start),
+            cancelled,
+        )?;
+        let total_frames = duration_ticks
+            .map(|ticks| ticks_to_frames(ticks, format.rate))
+            .filter(|frames| *frames != 0);
+        Ok((format.rate, format.channels, total_frames, pcm))
+    }
+}
+
+// A longer bounded preroll near EOF lets the decoder reconstruct its
+// history before returning a short final window. Ordinary seeks stay unchanged.
+fn seek_preroll_seconds(rate: u32, total_frames: Option<u64>, start: f64) -> f64 {
+    if total_frames.is_some_and(|frames| {
+        let end = frames as f64 / f64::from(rate);
+        start <= end && end - start <= 0.25
+    }) {
+        2.0
+    } else {
+        0.5
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PcmFormat {
+    rate: u32,
+    channels: u32,
+    pcm16: bool,
+}
+
+fn ticks_to_frames(ticks: u64, rate: u32) -> u64 {
+    (ticks as f64 * f64::from(rate) / TICKS_PER_SECOND).round() as u64
+}
+
+fn current_pcm_format(reader: &IMFSourceReader) -> PyResult<PcmFormat> {
+    unsafe {
         let current = reader
             .GetCurrentMediaType(AUDIO)
             .map_err(|error| decode_stage_error("current-type", error))?;
@@ -186,67 +242,39 @@ fn decode(
                 "Windows audio decoding requires mono or stereo",
             ));
         }
-        let total_frames = reader
-            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
-            .ok()
-            .and_then(|mut value| {
-                let ticks = PropVariantToUInt64(&value).ok();
-                let _ = PropVariantClear(&mut value);
-                ticks
-                    .map(|ticks| (ticks as f64 * f64::from(rate) / TICKS_PER_SECOND).round() as u64)
-            })
-            .filter(|frames| *frames != 0);
-        let adts = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("aac"));
-        let pcm = if duration == Some(0.0) {
-            Vec::new()
-        } else {
-            read_samples(
-                &reader,
-                rate,
-                channels,
-                adts,
-                pcm16,
-                start,
-                duration,
-                seek_preroll_seconds(rate, total_frames, start),
-                cancelled,
-            )?
-        };
-        Ok((rate, channels, total_frames, pcm))
+        Ok(PcmFormat { rate, channels, pcm16 })
     }
 }
 
-// A longer bounded preroll near EOF lets the decoder reconstruct its
-// history before returning a short final window. Ordinary seeks stay unchanged.
-fn seek_preroll_seconds(rate: u32, total_frames: Option<u64>, start: f64) -> f64 {
-    if total_frames.is_some_and(|frames| {
-        let end = frames as f64 / f64::from(rate);
-        start <= end && end - start <= 0.25
-    }) {
-        2.0
-    } else {
-        0.5
+fn accept_pcm_format(current: PcmFormat, observed: PcmFormat, locked: bool) -> PyResult<PcmFormat> {
+    if locked && current != observed {
+        return Err(PyRuntimeError::new_err(
+            "Windows audio format changed during decoding [stage=type-changed]",
+        ));
     }
+    Ok(observed)
 }
 
-fn read_samples(
-    reader: &IMFSourceReader,
-    rate: u32,
-    channels: u32,
-    adts: bool,
-    pcm16: bool,
-    start: f64,
-    duration: Option<f64>,
-    preroll: f64,
-    cancelled: Option<&Py<PyAny>>,
-) -> PyResult<Vec<u8>> {
+fn frame_window(rate: u32, start: f64, duration: Option<f64>) -> (i64, i64) {
     let first = (start * f64::from(rate)).round() as i64;
     let stop = duration.map_or(i64::MAX, |seconds| {
         ((start + seconds) * f64::from(rate)).round() as i64
     });
-    if !adts && start > preroll {
+    (first, stop)
+}
+
+fn read_samples(
+    reader: &IMFSourceReader,
+    mut format: PcmFormat,
+    adts: bool,
+    start: f64,
+    duration: Option<f64>,
+    preroll: f64,
+    cancelled: Option<&Py<PyAny>>,
+) -> PyResult<(PcmFormat, Vec<u8>)> {
+    let metadata_only = duration == Some(0.0);
+    let (first, mut stop) = frame_window(format.rate, start, duration);
+    if !metadata_only && !adts && start > preroll {
         // Begin before the requested sample to allow decoder preroll.
         let position = PROPVARIANT {
             Anonymous: PROPVARIANT_0 {
@@ -261,12 +289,24 @@ fn read_samples(
         };
         let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &position) };
     }
-    let frame_size = channels as usize * if pcm16 { 2 } else { size_of::<f32>() };
     let mut output = Vec::new();
     let mut next = first;
     let mut decoded_until = 0;
-    while next < stop {
+    let mut locked = false;
+    let mut startup_reads = 0;
+    // The advertised type may be provisional until the first decoded sample.
+    // Metadata queries also read a bounded number of samples to report the
+    // effective format rather than a speculative sample rate.
+    while !locked || next < stop {
         check_cancel(cancelled)?;
+        if !locked {
+            startup_reads += 1;
+            if startup_reads > 64 {
+                return Err(PyRuntimeError::new_err(
+                    "Windows audio did not establish a PCM format [stage=initial-format]",
+                ));
+            }
+        }
         let (mut flags, mut timestamp, mut sample) = (0, 0, None);
         unsafe {
             reader.ReadSample(
@@ -284,30 +324,12 @@ fn read_samples(
                 "Windows audio decoder reported a stream error [stage=stream-error]",
             ));
         }
-        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-            let current = unsafe { reader.GetCurrentMediaType(AUDIO) }.map_err(decode_error)?;
-            let matches = unsafe {
-                current
-                    .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
-                    .map_err(decode_error)?
-                    == channels
-                    && current
-                        .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
-                        .map_err(decode_error)?
-                        == rate
-                    && if pcm16 {
-                        current.GetGUID(&MF_MT_SUBTYPE).map_err(decode_error)?
-                            == MFAudioFormat_PCM
-                            && current.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).ok() == Some(16)
-                    } else {
-                        current.GetGUID(&MF_MT_SUBTYPE).map_err(decode_error)?
-                            == MFAudioFormat_Float
-                    }
-            };
-            if !matches {
-                return Err(PyRuntimeError::new_err(
-                    "Windows audio format changed during decoding [stage=type-changed]",
-                ));
+        if !locked || flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            let observed = current_pcm_format(reader)?;
+            let updated = accept_pcm_format(format, observed, locked)?;
+            if updated != format {
+                format = updated;
+                (next, stop) = frame_window(format.rate, start, duration);
             }
         }
         if let Some(sample) = sample {
@@ -315,16 +337,24 @@ fn read_samples(
             let (mut pointer, mut size) = (ptr::null_mut(), 0);
             unsafe { buffer.Lock(&mut pointer, None, Some(&mut size)) }.map_err(decode_error)?;
             let size = size as usize;
+            let frame_size = format.channels as usize * if format.pcm16 { 2 } else { size_of::<f32>() };
             if size % frame_size != 0 || (size != 0 && pointer.is_null()) {
                 let _ = unsafe { buffer.Unlock() };
                 return Err(PyRuntimeError::new_err("Invalid Windows PCM buffer"));
+            }
+            if size != 0 {
+                locked = true;
+            }
+            if metadata_only && locked {
+                unsafe { buffer.Unlock() }.map_err(decode_error)?;
+                break;
             }
             // ADTS seeks are approximate and their timestamps can accumulate
             // rounding error. Read from the beginning and count decoded frames.
             let buffer_start = if adts {
                 decoded_until
             } else {
-                (timestamp as f64 * f64::from(rate) / TICKS_PER_SECOND).round() as i64
+                (timestamp as f64 * f64::from(format.rate) / TICKS_PER_SECOND).round() as i64
             };
             let buffer_stop = buffer_start.saturating_add((size / frame_size) as i64);
             decoded_until = buffer_stop;
@@ -334,7 +364,7 @@ fn read_samples(
                 let offset = (from - buffer_start) as usize * frame_size;
                 let length = (to - from) as usize * frame_size;
                 let bytes = unsafe { std::slice::from_raw_parts(pointer.add(offset), length) };
-                if pcm16 {
+                if format.pcm16 {
                     append_pcm16_as_float(&mut output, bytes);
                 } else {
                     output.extend_from_slice(bytes);
@@ -347,7 +377,12 @@ fn read_samples(
             break;
         }
     }
-    Ok(output)
+    if !locked {
+        return Err(PyRuntimeError::new_err(
+            "Windows audio returned no PCM format [stage=initial-format]",
+        ));
+    }
+    Ok((format, output))
 }
 
 #[pyfunction]
@@ -376,7 +411,21 @@ pub(super) fn decode_windows_audio<'py>(
 
 #[cfg(test)]
 mod tests {
-    use super::{append_pcm16_as_float, seek_preroll_seconds};
+    use super::{accept_pcm_format, append_pcm16_as_float, frame_window, seek_preroll_seconds,
+                ticks_to_frames, PcmFormat};
+
+    #[test]
+    fn initial_format_can_change_but_decoded_format_is_locked() {
+        let initial = PcmFormat { rate: 48_000, channels: 2, pcm16: false };
+        let actual = PcmFormat { rate: 24_000, channels: 1, pcm16: false };
+        assert_eq!(accept_pcm_format(initial, actual, false).unwrap(), actual);
+        assert_eq!(accept_pcm_format(actual, actual, true).unwrap(), actual);
+        assert_eq!(frame_window(actual.rate, 1024.0 / 24_000.0, Some(3072.0 / 24_000.0)),
+                   (1024, 4096));
+        assert_eq!(ticks_to_frames(20_000_000, actual.rate), 48_000);
+        // Avoid constructing Python exceptions in Rust-only test binaries;
+        // the Python integration tests exercise the native path.
+    }
 
     #[test]
     fn pcm16_fallback_preserves_interleaved_samples_and_scale() {
