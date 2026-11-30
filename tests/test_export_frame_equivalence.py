@@ -121,6 +121,102 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.application = QApplication.instance() or QApplication([])
 
+    def test_real_ffmpeg_preserves_optimized_lyric_tail_frames(self) -> None:
+        """Decode a real lossless diagnostic video and compare every CFR pixel."""
+        from pathlib import Path
+        import subprocess
+        from tempfile import TemporaryDirectory
+        from app.renderer.static_video_stream import (
+            DirectVideoEncodingProfile, StaticVideoStreamEncoder,
+        )
+        from app.utils.subprocess_utils import hidden_process_kwargs
+
+        configured = os.environ.get("PLAYLIST_CANVAS_TEST_FFMPEG", "").strip()
+        if not configured:
+            self.skipTest("Set PLAYLIST_CANVAS_TEST_FFMPEG for real lyric video checks.")
+        executable = Path(configured)
+        self.assertTrue(executable.is_file())
+        width, height = 192, 108
+        for direction in ("left", "up"):
+            scene = CanvasScene()
+            scene.set_artboard_size(width, height)
+            source = Source(
+                SourceType.LYRICS, "Lyrics", x=4, y=4, width=184, height=100,
+                font_size=20, subtitle_animation="cascade",
+                subtitle_animation_duration=.6, subtitle_flow_direction=direction,
+                subtitle_context_lines=1, subtitle_next_lines=1,
+                subtitle_intro_enabled=False, subtitle_intro_midtrack=False,
+                subtitle_karaoke_enabled=(direction == "up"),
+            )
+            scene.addItem(SourceItem(source))
+            lyrics = [
+                {"start": .2, "end": 1.4, "text": "First"},
+                {"start": 1.4, "end": 2.6, "text": "Repeat"},
+                {"start": 2.6, "end": 2.7, "text": "Final"},
+            ]
+            if direction == "up":
+                for cue in lyrics:
+                    cue["format"] = "ttml"
+                    cue["words"] = [{"start": cue["start"], "end": cue["end"],
+                                     "text": cue["text"], "offset": 0}]
+            track = PlaylistTrack("synthetic.wav", "Synthetic", duration_seconds=3.4, lyrics=lyrics)
+            for fps in (30, 60):
+                with self.subTest(direction=direction, fps=fps), TemporaryDirectory() as folder:
+                    samples = ExportTimelinePlanner.build([track], [source], fps)
+                    baseline = self._legacy_capture(
+                        scene, track, samples, [track], set(), (None, None),
+                        transparent=False,
+                    )
+                    reference = _expand_cfr_images(baseline, fps)
+                    self.assertEqual(len(reference), round(track.duration_seconds * fps))
+                    expected = bytearray()
+                    for image in reference:
+                        rgb = image.convertToFormat(QImage.Format.Format_RGB888)
+                        self.assertEqual(rgb.bytesPerLine(), width * 3)
+                        expected.extend(rgb.constBits())
+                    # A real FFV1 RGB diagnostic avoids lossy codec differences.
+                    # Use the production bounded writer and frame repetition.
+                    encoder = StaticVideoStreamEncoder(
+                        executable, Path(folder) / "lyrics.mkv", fps,
+                        direct_profile=DirectVideoEncodingProfile(
+                            width, height, "ffv1", pixel_format="bgr0"),
+                    )
+
+                    def stage(image, seconds, _key):
+                        encoder.submit(image, seconds)
+                        return RenderFrame(image.copy(), seconds)
+
+                    capturer = ExportCanvasCapturer(
+                        scene, [track], track.duration_seconds, set(), [(None, None)],
+                        stage, lambda: None, lambda *_: None, output_fps=fps,
+                    )
+                    try:
+                        optimized = capturer.coalesce_samples(samples, "base")
+                        self.assertLessEqual(len(optimized), len(samples))
+                        for sample in optimized:
+                            capturer.capture_stream(sample, "base")
+                        result = encoder.finish()
+                    except BaseException:
+                        encoder.cancel()
+                        raise
+                    self.assertEqual(result.frame_count, len(reference))
+                    self.assertAlmostEqual(result.duration_seconds, track.duration_seconds)
+                    decoded = subprocess.run([
+                        str(executable), "-v", "error", "-i", str(result.path),
+                        "-map", "0:v:0", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+                    ], capture_output=True, check=True, timeout=30, **hidden_process_kwargs()).stdout
+                    self.assertEqual(len(decoded), len(reference) * width * height * 3)
+                    self.assertEqual(sha256(decoded).digest(), sha256(expected).digest())
+                    if direction == "up":
+                        # The brief final cue ends before its .6s scroll.
+                        # Require multiple different output pictures during the
+                        # post-cue release, not just identical repeated frames.
+                        size = width * height * 3
+                        tail = [sha256(decoded[i*size:(i+1)*size]).digest()
+                                for i in range(round(2.75*fps), round(3.15*fps))]
+                        self.assertGreater(len(set(tail)), 2)
+            scene.clear()
+
     def test_preview_can_paint_full_dirty_region_on_a_cached_base(self) -> None:
         scene = CanvasScene()
         scene.set_artboard_size(160, 90)
