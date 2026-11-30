@@ -16,7 +16,7 @@
 | GPU 내보내기 | [프레임 전송 계약](NATIVE_FRAME_TRANSPORT.md), [프로젝트 런타임 계약](NATIVE_PROJECT_RUNTIME.md), [Affine v2 계약](architecture/native-affine-v2.md) |
 | 성능·검증 | [GPU 계측](PROCESS_SCOPED_GPU_PROFILING.md), [설계·측정 이력](architecture/README.md), [벤치마크 판정 기준](architecture/2026-11-14-p1-abba-verdicts.md) |
 | 오류·복구 | [크래시 리포트](CRASH_REPORTING.md), 로드맵 Phase 2 및 8 |
-| 배포·릴리즈·현지화 | [릴리즈 노트 작성 원칙](RELEASE_NOTES_GUIDELINES.md), [버전별 릴리즈 노트](releases/), [릴리즈 노트 데이터](release-notes/README.md), [언어팩](language-packs/README.md) |
+| 배포·릴리즈·현지화 | [릴리즈 승인 체크포인트](RELEASE_READINESS.md), [릴리즈 노트 작성 원칙](RELEASE_NOTES_GUIDELINES.md), [버전별 릴리즈 노트](releases/), [릴리즈 노트 데이터](release-notes/README.md), [언어팩](language-packs/README.md) |
 
 실시간 진행 상태는 [전체 리뷰 #136](https://github.com/tharu8813/Music-Motion-Studio/issues/136), [미리보기 #159](https://github.com/tharu8813/Music-Motion-Studio/issues/159), 열린 PR과 최신 CI에서 확인합니다. 오래된 일지의 체크 표시를 최신 검증 완료로 해석하지 않습니다.
 
