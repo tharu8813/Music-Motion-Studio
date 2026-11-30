@@ -1972,24 +1972,38 @@ class WindowsAudioDecodeTests(TestCase):
                                                      cancel, full_pcm_cache=cache),
                                      (rate, 2, count, raw[first*8:stop*8]))
                 self.assertEqual(native.call_count, calls)
-                # Real AAC: compare identical short startup PCM with and
-                # without a retained full baseline, holding the candidate warm.
+                # Real AAC: measure paired short-window requests, keeping
+                # the same candidate warm. Alternate order to reduce warm-up
+                # bias. Timings are diagnostic, never a flaky speed gate.
+                from time import perf_counter
+
+                startup_observations = []
                 for first, stop in ((0, 100), (512, 1536)):
-                    calls = native.call_count
-                    report = {}
-                    uncached = _decode_windows(source, first/rate, (stop-first)/rate, cancel,
-                                               recovery_report=report)[3]
-                    self.assertEqual(report["status"], "applied")
-                    self.assertTrue(report["cache_hit"])
-                    self.assertEqual(native.call_count-calls, 2)
-                    calls = native.call_count
-                    cached = _decode_windows(source, first/rate, (stop-first)/rate, cancel,
-                                             recovery_report=report, full_pcm_cache=cache)[3]
-                    self.assertEqual(report["status"], "applied")
-                    self.assertTrue(report["cache_hit"])
-                    self.assertEqual(native.call_count-calls, 1)
-                    self.assertEqual(cached, uncached)
-                    self.assertEqual(cached, raw[first*8:stop*8])
+                    timings = {False: [], True: []}
+                    for repeat in range(4):
+                        for reuse in ((False, True) if repeat % 2 == 0 else (True, False)):
+                            calls = native.call_count
+                            report = {}
+                            started = perf_counter()
+                            part = _decode_windows(
+                                source, first/rate, (stop-first)/rate, cancel,
+                                recovery_report=report, full_pcm_cache=cache if reuse else None)[3]
+                            elapsed = (perf_counter()-started)*1000
+                            self.assertEqual(report["status"], "applied")
+                            self.assertTrue(report["cache_hit"])
+                            self.assertEqual(native.call_count-calls, 1 if reuse else 2)
+                            self.assertEqual(part, raw[first*8:stop*8])
+                            timings[reuse].append(elapsed)
+                    startup_observations.append({
+                        "first_frame": first, "stop_frame": stop,
+                        "observations": [{
+                            "cache": reuse, "native_calls": 1 if reuse else 2,
+                            "decode_ms": timings[reuse],
+                        } for reuse in (False, True)],
+                    })
+                print("AAC_STARTUP_PROBE_DIAGNOSTIC " + json.dumps({
+                    "sample_rate": rate, "seconds": seconds, "windows": startup_observations,
+                }, sort_keys=True, allow_nan=False), flush=True)
                 calls = native.call_count
                 cache.clear()
                 _decode_windows(source, (count-100)/rate, 100/rate, cancel, full_pcm_cache=cache)

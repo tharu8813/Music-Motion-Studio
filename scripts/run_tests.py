@@ -96,6 +96,8 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     packet_container_prefix = "AAC_PACKET_CONTAINER_DIAGNOSTIC "
     packet_container_measurements = []
     seen_packet_container = set()
+    startup_probe_prefix = "AAC_STARTUP_PROBE_DIAGNOSTIC "
+    startup_probe_measurements = []
     vocal_reuse_prefix = "AAC_VOCAL_REUSE_DIAGNOSTIC "
     vocal_reuse_measurements = []
     origin_cost_prefix = "AAC_ORIGIN_COST_DIAGNOSTIC "
@@ -286,6 +288,53 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                     "windows": checked,
                     **{k.replace("_mae", "_passed"): all(max(w[k]) < 0.002 for w in checked)
                        for k in metrics},
+                })
+            continue
+        if line.startswith(startup_probe_prefix):
+            if startup_probe_measurements or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(startup_probe_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if (not isinstance(row, dict) or type(row.get("sample_rate")) is not int
+                    or row["sample_rate"] != 44100 or type(row.get("seconds")) is not int
+                    or row["seconds"] != 180):
+                continue
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != 2:
+                continue
+            checked = []
+            for window, (first, stop) in zip(windows, ((0, 100), (512, 1536))):
+                if (not isinstance(window, dict)
+                        or type(window.get("first_frame")) is not int
+                        or type(window.get("stop_frame")) is not int
+                        or (window["first_frame"], window["stop_frame"]) != (first, stop)):
+                    break
+                observations = window.get("observations")
+                if not isinstance(observations, list) or len(observations) != 2:
+                    break
+                clean = []
+                for expected_cache, obs in zip((False, True), observations):
+                    if (not isinstance(obs, dict) or obs.get("cache") is not expected_cache
+                            or type(obs.get("native_calls")) is not int
+                            or obs["native_calls"] != (1 if expected_cache else 2)):
+                        break
+                    times = obs.get("decode_ms")
+                    if (not isinstance(times, list) or len(times) != 4
+                            or not all(type(t) in (int, float) and 0 <= t <= 600000
+                                       and isfinite(t) for t in times)):
+                        break
+                    ordered = sorted(times)
+                    clean.append({"cache": expected_cache, "native_calls": obs["native_calls"],
+                                  "decode_ms": times, "median_ms": (ordered[1]+ordered[2])/2})
+                if len(clean) != 2:
+                    break
+                checked.append({"first_frame": first, "stop_frame": stop, "observations": clean})
+            if len(checked) == 2:
+                startup_probe_measurements.append({
+                    "kind": "aac_startup_probe", "sample_rate": 44100, "seconds": 180,
+                    "windows": checked,
                 })
             continue
         if line.startswith(vocal_reuse_prefix):
@@ -896,6 +945,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     return (records + formats + cache_measurements + long_measurements + stereo_measurements
             + coding_measurements + localized_measurements + tail_measurements
             + seek_history_measurements + origin_cost_measurements + vocal_reuse_measurements
+            + startup_probe_measurements
             + packet_container_measurements + held_back_measurements)
 
 
