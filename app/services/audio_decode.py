@@ -103,10 +103,21 @@ def _store_startup(key, recovered):
             _AAC_CACHE.popitem(last=False)
 
 
-def _discard_startup(key):
+def _discard_startup(key, recovered):
+    """Discard only the exact cache generation that failed validation."""
     if key is not None:
         with _AAC_CACHE_LOCK:
-            _AAC_CACHE.pop(key, None)
+            if _AAC_CACHE.get(key) is recovered:
+                _AAC_CACHE.pop(key, None)
+
+
+def _accept_cached_startup(key, recovered):
+    """Do not resurrect a cache hit invalidated or evicted during validation."""
+    with _AAC_CACHE_LOCK:
+        if _AAC_CACHE.get(key) is not recovered:
+            return False
+        _AAC_CACHE.move_to_end(key)
+        return True
 
 
 def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decoder, cancel,
@@ -160,11 +171,11 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
                 if (candidate_rate, candidate_channels) != (rate, channels):
                     return finish("candidate-format-mismatch")
         if len(recovered) != _AAC_PROBE_FRAMES * frame_bytes:
-            _discard_startup(key)
+            _discard_startup(key, recovered)
             return finish("invalid-candidate")
         samples = np.frombuffer(recovered, dtype="<f4").reshape(-1, channels)
         if not np.isfinite(samples).all():
-            _discard_startup(key)
+            _discard_startup(key, recovered)
             return finish("invalid-candidate")
         # Revalidate the full known-good tail even on cache hits. Only the
         # candidate copy and decode are avoided, not the timeline guard.
@@ -177,7 +188,7 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
                 path.resolve(), 0.0, _AAC_PROBE_FRAMES / rate, event.is_set)
             if ((baseline_rate, baseline_channels) != (rate, channels)
                     or len(probe) != _AAC_PROBE_FRAMES * frame_bytes):
-                _discard_startup(key)
+                _discard_startup(key, recovered)
                 return finish("invalid-baseline")
             tail = np.frombuffer(probe, dtype="<f4").reshape(-1, channels)[block:]
         # An average over both channels and both access units can hide a
@@ -185,7 +196,7 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
         # the existing tolerance, without changing the presentation indices.
         expected_tail = samples[block:]
         if tail.shape != expected_tail.shape or not np.isfinite(tail).all():
-            _discard_startup(key)
+            _discard_startup(key, recovered)
             return finish("tail-mismatch")
         errors = np.mean(
             np.abs(np.subtract(tail, expected_tail, dtype=np.float64))
@@ -193,14 +204,18 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
             axis=1,
         )
         if not np.isfinite(errors).all() or np.any(errors >= 0.002):
-            _discard_startup(key)
+            _discard_startup(key, recovered)
             return finish("tail-mismatch")
         if event.is_set():
             raise CancelledError()
         if snapshot is not None and _source_snapshot(path) != snapshot:
-            _discard_startup(key)
+            _discard_startup(key, recovered)
             return finish("source-changed")
-        _store_startup(key, bytes(recovered))
+        if cache_hit:
+            if not _accept_cached_startup(key, recovered):
+                return finish("cache-invalidated")
+        else:
+            _store_startup(key, bytes(recovered))
         return finish("applied", recovered[first * frame_bytes:(first + count) * frame_bytes]
                       + raw[count * frame_bytes:], count)
     except InterruptedError as error:

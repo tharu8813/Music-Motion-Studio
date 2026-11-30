@@ -398,6 +398,81 @@ class AudioDecodeTests(TestCase):
                 self.assertEqual(decoder.call_count, 1)
                 self.assertFalse(audio_decode._AAC_INFLIGHT)
 
+    def test_validating_cache_hit_cannot_resurrect_invalidated_candidate(self):
+        rate, offset = 48000, 1024 / 48000
+        baseline = np.zeros((3072, 2), dtype="<f4")
+        baseline[1024:] = 0.125
+        recovered = baseline.copy()
+        recovered[:1024] = 0.25
+        replacement = recovered.copy()
+        replacement[:1024] = 0.375
+        entered, release = Event(), Event()
+        accept = audio_decode._accept_cached_startup
+
+        def delayed_accept(key, pcm):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test did not release cache hit")
+            return accept(key, pcm)
+
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+            patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            source = Path(folder) / "source.m4a"
+            source.write_bytes(b"source")
+            snapshot = audio_decode._source_snapshot(source)
+            decoder = Mock(return_value=(rate, 2, None, recovered.tobytes()))
+
+            def restore(raw, report=None):
+                return _restore_m4a_startup(
+                    source, 0.0, 2.0, offset, rate, 2, raw, decoder, Event(),
+                    snapshot, recovery_report=report)
+
+            with patch.object(audio_decode, "no_edit_copy",
+                              return_value=nullcontext((Path(folder) / "candidate.m4a", offset, 2.0))) as copy:
+                self.assertEqual(restore(baseline.tobytes()), recovered.tobytes())
+                report = {}
+                with patch.object(audio_decode, "_accept_cached_startup", side_effect=delayed_accept):
+                    waiter = pool.submit(restore, baseline.tobytes(), report)
+                    try:
+                        self.assertTrue(entered.wait(3))
+                        # Reject the same cached candidate using a conflicting tail.
+                        mismatch = baseline.copy()
+                        mismatch[2048:, 1] = 0.5
+                        self.assertEqual(restore(mismatch.tobytes()), mismatch.tobytes())
+                        self.assertFalse(audio_decode._AAC_CACHE)
+                        # A new owner may publish a fresh candidate before the
+                        # original hit completes its validation.
+                        decoder.return_value = (rate, 2, None, replacement.tobytes())
+                        self.assertEqual(restore(baseline.tobytes()), replacement.tobytes())
+                    finally:
+                        release.set()
+                    self.assertEqual(waiter.result(timeout=3), baseline.tobytes())
+                self.assertEqual(report, {"status": "cache-invalidated", "replaced_frames": 0,
+                                          "cache_hit": True})
+                self.assertEqual(restore(baseline.tobytes()), replacement.tobytes())
+                self.assertEqual(copy.call_count, 2)
+                self.assertFalse(audio_decode._AAC_INFLIGHT)
+
+    def test_stale_cache_rejection_cannot_remove_new_candidate(self):
+        with patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()):
+            old = bytes(bytearray(b"candidate"))
+            new = bytes(bytearray(b"candidate"))
+            self.assertIsNot(old, new)
+            self.assertEqual(old, new)
+            audio_decode._store_startup("key", old)
+            audio_decode._discard_startup("key", old)
+            audio_decode._store_startup("key", new)
+            audio_decode._discard_startup("key", old)
+            self.assertIs(audio_decode._cached_startup("key"), new)
+            self.assertFalse(audio_decode._accept_cached_startup("key", old))
+            self.assertTrue(audio_decode._accept_cached_startup("key", new))
+            audio_decode._discard_startup("key", new)
+            self.assertIsNone(audio_decode._cached_startup("key"))
+
     def test_startup_owner_failure_releases_claim_and_timeout_preserves_owner(self):
         with (
             patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
