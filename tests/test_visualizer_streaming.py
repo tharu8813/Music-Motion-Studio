@@ -91,6 +91,75 @@ class VisualizerChildRecordTests(unittest.TestCase):
             self.assertEqual(len(records), 2)
             self.assertTrue(all(json.loads(path.read_text())["job_id"] == job for path in records))
 
+    def test_parallel_layer_failure_stops_siblings_without_user_cancel(self):
+        renderer = PythonVisualizerRenderer(Path("unused-ffmpeg"))
+        overlay = VisualizerOverlay(0, 0, 16, 16, "bars", "white")
+        cancel = threading.Event()
+        sibling_started = threading.Event()
+        sibling_stopped = threading.Event()
+        started = []
+        lock = threading.Lock()
+        root_error = PythonVisualizerError("first encoder failed")
+
+        def encode(path, _overlay, _levels, _fps, local_cancel, *_):
+            with lock:
+                started.append(path.name)
+            if path.name == "python_visualizer_00.mov":
+                if not sibling_started.wait(3):
+                    raise AssertionError("second encoder never started")
+                raise root_error
+            if path.name == "python_visualizer_01.mov":
+                sibling_started.set()
+                deadline = monotonic() + 3
+                while not local_cancel.is_set() and monotonic() < deadline:
+                    threading.Event().wait(0.01)
+                if not local_cancel.is_set():
+                    raise AssertionError("sibling did not receive failure stop")
+                sibling_stopped.set()
+                raise PythonVisualizerError("Rendering was cancelled.")
+            raise AssertionError("queued layer must not start after failure")
+
+        progress = []
+        with (
+            TemporaryDirectory() as folder,
+            patch("app.renderer.python_visualizer.os.cpu_count", return_value=8),
+            patch.object(renderer, "_audio_levels",
+                         return_value=(np.zeros((1, 8), dtype=np.float32), None, None)),
+            patch.object(renderer, "_encode_layer", side_effect=encode),
+        ):
+            with self.assertRaises(PythonVisualizerError) as raised:
+                renderer.render_layers(Path("unused.wav"), [overlay]*4, 30, Path(folder),
+                                       cancel, lambda fraction, message: progress.append((fraction, message)))
+        self.assertIs(raised.exception, root_error)
+        self.assertTrue(sibling_stopped.is_set())
+        self.assertCountEqual(started, ["python_visualizer_00.mov", "python_visualizer_01.mov"])
+        self.assertFalse(cancel.is_set())
+        self.assertFalse(any(message == "Visualizer frames complete" for _, message in progress))
+
+    def test_parallel_layers_forward_user_cancel_without_completion(self):
+        renderer = PythonVisualizerRenderer(Path("unused-ffmpeg"))
+        overlay = VisualizerOverlay(0, 0, 16, 16, "bars", "white")
+        cancel = threading.Event()
+        progress = []
+
+        def encode(_path, _overlay, _levels, _fps, local_cancel, *_):
+            cancel.set()
+            self.assertTrue(local_cancel.is_set())
+
+        with (
+            TemporaryDirectory() as folder,
+            patch("app.renderer.python_visualizer.os.cpu_count", return_value=2),
+            patch.object(renderer, "_audio_levels",
+                         return_value=(np.zeros((1, 8), dtype=np.float32), None, None)),
+            patch.object(renderer, "_encode_layer", side_effect=encode),
+        ):
+            with self.assertRaisesRegex(PythonVisualizerError, "cancelled"):
+                renderer.render_layers(Path("unused.wav"), [overlay], 30, Path(folder),
+                                       cancel, lambda fraction, message: progress.append((fraction, message)))
+        self.assertTrue(cancel.is_set())
+        self.assertFalse(any(message == "Visualizer frames complete" for _, message in progress))
+
+
 
 @unittest.skipUnless(piped_export_supported(), "named pipes unavailable")
 class VisualizerStreamingTests(unittest.TestCase):
