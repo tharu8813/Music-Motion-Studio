@@ -110,6 +110,94 @@ def diagnose_priming_remux(ffmpeg, source, reference, rate, offset):
 
 
 class AudioDecodeTests(TestCase):
+    def test_m4a_timeline_rejects_source_change_during_edit_or_native_decode(self):
+        rate = 48000
+        for phase in ("edit", "native"):
+            for start, duration in ((0.0, None), (1.0, 0.2), (0.0, 0.0)):
+                with self.subTest(phase=phase, start=start, duration=duration), TemporaryDirectory() as folder:
+                    source = Path(folder) / "source.m4a"
+                    source.write_bytes(b"original")
+                    raw = bytes(100 * 2 * 4)
+                    report = {}
+
+                    def edit(path):
+                        if phase == "edit":
+                            path.write_bytes(b"changed source during metadata")
+                        return 1024 / rate, 2.0
+
+                    def decode(*args):
+                        if phase == "native":
+                            source.write_bytes(b"changed source during native decode")
+                        return rate, 2, 96000, raw
+
+                    decoder = Mock(side_effect=decode)
+                    with (
+                        patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decoder)}),
+                        patch.object(audio_decode, "m4a_audio_edit", side_effect=edit),
+                        patch.object(audio_decode, "_restore_m4a_startup") as restore,
+                    ):
+                        with self.assertRaisesRegex(AudioDecodeError, "source changed"):
+                            _decode_windows(source, start, duration, Event(), recovery_report=report)
+                    self.assertEqual(decoder.call_count, 0 if phase == "edit" else 1)
+                    restore.assert_not_called()
+                    self.assertEqual(report, {"status": "source-changed", "replaced_frames": 0,
+                                              "cache_hit": False})
+
+    def test_m4a_timeline_cancellation_wins_over_source_change(self):
+        rate = 48000
+        for phase in ("edit", "native"):
+            with self.subTest(phase=phase), TemporaryDirectory() as folder:
+                source = Path(folder) / "source.m4a"
+                source.write_bytes(b"original")
+                cancel = Event()
+
+                def change():
+                    source.write_bytes(b"changed source")
+                    cancel.set()
+
+                def edit(_):
+                    if phase == "edit":
+                        change()
+                    return 1024 / rate, 2.0
+
+                def decode(*_):
+                    change()
+                    return rate, 2, 96000, b""
+
+                decoder = Mock(side_effect=decode)
+                with (
+                    patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decoder)}),
+                    patch.object(audio_decode, "m4a_audio_edit", side_effect=edit),
+                    patch.object(audio_decode, "_restore_m4a_startup") as restore,
+                ):
+                    with self.assertRaises(CancelledError):
+                        _decode_windows(source, 0.0, None, cancel)
+                self.assertEqual(decoder.call_count, 0 if phase == "edit" else 1)
+                restore.assert_not_called()
+
+    def test_m4a_stable_source_preserves_later_window_and_metadata_only(self):
+        rate = 48000
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "source.m4a"
+            source.write_bytes(b"stable")
+            decoder = Mock()
+            report = {}
+            with (
+                patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decoder)}),
+                patch.object(audio_decode, "m4a_audio_edit", return_value=(1024 / rate, 2.0)),
+                patch.object(audio_decode, "no_edit_copy") as copy,
+            ):
+                for start, duration, raw, status in (
+                    (1.9, 0.2, bytes(4800 * 2 * 4), "outside-startup"),
+                    (0.0, 0.0, b"", "empty"),
+                ):
+                    with self.subTest(start=start, duration=duration):
+                        decoder.return_value = (rate, 2, 97000, raw)
+                        self.assertEqual(_decode_windows(source, start, duration, Event(), recovery_report=report),
+                                         (rate, 2, 96000, raw))
+                        self.assertEqual(report["status"], status)
+                copy.assert_not_called()
+
     def test_windows_startup_recovery_requires_predecode_source_snapshot(self):
         rate = 48000
         offset = 1024 / rate
