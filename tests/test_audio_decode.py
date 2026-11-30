@@ -283,6 +283,12 @@ class WindowsAudioDecodeTests(TestCase):
                               f"first_mae={first_mae:.8f} tail_mae={tail_mae:.8f}", flush=True)
                         self.assertLess(first_mae, 0.002)
                         self.assertLess(tail_mae, 0.002)
+                        priming.append({
+                            "container": "copy-no-edit", "status": "measured",
+                            "offset_frames": 1024, "native_frames": prefix_frames,
+                            "native_first_mae": first_mae, "native_tail_mae": tail_mae,
+                            "recovered": True,
+                        })
                         print("AAC_STARTUP_DIAGNOSTIC " + json.dumps({
                             "sample_rate": rate, "fixture": kind,
                             "edit": edit, "native_frames": len(native),
