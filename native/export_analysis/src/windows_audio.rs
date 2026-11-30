@@ -288,6 +288,25 @@ fn frame_window(rate: u32, start: f64, duration: Option<f64>) -> (i64, i64) {
     (first, stop)
 }
 
+// The returned PCM has no per-frame timestamps. Never silently compress
+// an in-window timestamp hole into a shorter, misaligned sample sequence.
+// Empty samples, preroll and already-consumed overlap carry no new frames.
+fn pcm_window_intersection(
+    next: i64,
+    stop: i64,
+    buffer_start: i64,
+    buffer_stop: i64,
+) -> Result<Option<(i64, i64)>, &'static str> {
+    if next >= stop || buffer_start >= buffer_stop || buffer_stop <= next {
+        return Ok(None);
+    }
+    if buffer_start > next {
+        return Err("Windows audio timestamp gap [stage=pcm-continuity]");
+    }
+    let to = stop.min(buffer_stop);
+    Ok(Some((next, to)))
+}
+
 fn read_samples(
     reader: &IMFSourceReader,
     mut format: PcmFormat,
@@ -312,7 +331,9 @@ fn read_samples(
                 }),
             },
         };
-        let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &position) };
+        let seek = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &position) };
+        check_cancel(cancelled)?;
+        seek.map_err(|error| decode_stage_error("seek", error))?;
     }
     let mut output = Vec::new();
     let mut next = first;
@@ -383,18 +404,24 @@ fn read_samples(
             };
             let buffer_stop = buffer_start.saturating_add((size / frame_size) as i64);
             decoded_until = buffer_stop;
-            let from = next.max(buffer_start);
-            let to = stop.min(buffer_stop);
-            if from < to && !pointer.is_null() {
-                let offset = (from - buffer_start) as usize * frame_size;
-                let length = (to - from) as usize * frame_size;
-                let bytes = unsafe { std::slice::from_raw_parts(pointer.add(offset), length) };
-                if format.pcm16 {
-                    append_pcm16_as_float(&mut output, bytes);
-                } else {
-                    output.extend_from_slice(bytes);
+            match pcm_window_intersection(next, stop, buffer_start, buffer_stop) {
+                Ok(Some((from, to))) => {
+                    let offset = (from - buffer_start) as usize * frame_size;
+                    let length = (to - from) as usize * frame_size;
+                    let bytes = unsafe { std::slice::from_raw_parts(pointer.add(offset), length) };
+                    if format.pcm16 {
+                        append_pcm16_as_float(&mut output, bytes);
+                    } else {
+                        output.extend_from_slice(bytes);
+                    }
+                    next = to;
                 }
-                next = to;
+                Ok(None) => {}
+                Err(message) => {
+                    unsafe { buffer.Unlock() }.map_err(decode_error)?;
+                    check_cancel(cancelled)?;
+                    return Err(PyRuntimeError::new_err(message));
+                }
             }
             unsafe { buffer.Unlock() }.map_err(decode_error)?;
         }
@@ -440,8 +467,34 @@ pub(super) fn decode_windows_audio<'py>(
 mod tests {
     use super::{
         accept_pcm_format, append_pcm16_as_float, can_accept_pcm_format, frame_window,
-        seek_preroll_seconds, ticks_to_frames, PcmFormat,
+        pcm_window_intersection, seek_preroll_seconds, ticks_to_frames, PcmFormat,
     };
+
+    #[test]
+    fn pcm_window_intersection_preserves_contiguous_requested_frames() {
+        assert_eq!(pcm_window_intersection(100, 200, 0, 100), Ok(None));
+        assert_eq!(pcm_window_intersection(100, 200, 0, 150), Ok(Some((100, 150))));
+        assert_eq!(pcm_window_intersection(150, 200, 120, 180), Ok(Some((150, 180))));
+        assert_eq!(pcm_window_intersection(180, 200, 180, 240), Ok(Some((180, 200))));
+        assert_eq!(pcm_window_intersection(200, 200, 220, 240), Ok(None));
+        assert_eq!(pcm_window_intersection(0, 100, -1024, 50), Ok(Some((0, 50))));
+        assert_eq!(pcm_window_intersection(100, 200, 150, 150), Ok(None));
+    }
+
+    #[test]
+    fn pcm_window_intersection_rejects_missing_requested_frames() {
+        for (next, stop, first, last) in [
+            (0, 100, 1, 100),
+            (100, 200, 101, 150),
+            (150, 200, 180, 250),
+            (150, 200, 200, 250),
+        ] {
+            assert_eq!(
+                pcm_window_intersection(next, stop, first, last),
+                Err("Windows audio timestamp gap [stage=pcm-continuity]")
+            );
+        }
+    }
 
     #[test]
     fn initial_format_can_change_but_decoded_format_is_locked() {
