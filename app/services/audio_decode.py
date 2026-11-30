@@ -460,8 +460,8 @@ def read_pcm(
                 blocks.append(block)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         if _windows_audio(path):
-            return _read_windows_pcm(path, cancel_event, sample_rate, channels, start, duration,
-                                     full_pcm_cache=full_pcm_cache)
+            kwargs = {} if full_pcm_cache is None else {"full_pcm_cache": full_pcm_cache}
+            return _read_windows_pcm(path, cancel_event, sample_rate, channels, start, duration, **kwargs)
         if isinstance(error, AudioDecodeError):
             raise
         raise AudioDecodeError(f"Could not read audio: {error}") from error
