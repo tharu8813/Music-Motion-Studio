@@ -110,24 +110,86 @@ def diagnose_priming_remux(ffmpeg, source, reference, rate, offset):
 
 
 class AudioDecodeTests(TestCase):
+    def test_windows_startup_recovery_requires_predecode_source_snapshot(self):
+        rate = 48000
+        offset = 1024 / rate
+        raw = bytes(3072 * 2 * 4)
+        decoder = Mock(return_value=(rate, 2, 96000, raw))
+        report = {}
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(audio_decode, "_source_snapshot", return_value=None) as snapshot,
+            patch.object(audio_decode, "m4a_audio_edit", return_value=(offset, 2.0)),
+            patch.object(audio_decode, "_claim_startup") as claim,
+            patch.object(audio_decode, "no_edit_copy") as copy,
+            patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decoder)}),
+        ):
+            source = Path(folder) / "source.m4a"
+            source.write_bytes(b"source")
+            result = _decode_windows(source, 0.0, None, Event(), recovery_report=report)
+            self.assertEqual(result, (rate, 2, 96000, raw))
+            self.assertEqual(report, {"status": "source-unavailable", "replaced_frames": 0,
+                                      "cache_hit": False})
+            snapshot.assert_called_once_with(source)
+            decoder.assert_called_once()
+            claim.assert_not_called()
+            copy.assert_not_called()
+
+    def test_startup_missing_snapshot_preserves_cancellation_and_skips_recovery(self):
+        rate = 48000
+        raw = bytes(3072 * 2 * 4)
+        cancel = Event()
+        decoder = Mock()
+        report = {}
+        with (
+            patch.object(audio_decode, "_claim_startup") as claim,
+            patch.object(audio_decode, "no_edit_copy") as copy,
+            patch.object(audio_decode, "_source_snapshot") as snapshot,
+        ):
+            source = Path("missing.m4a")
+            def restore():
+                return _restore_m4a_startup(source, 0, 2.0, 1024 / rate, rate, 2,
+                                            raw, decoder, cancel, None, recovery_report=report)
+            self.assertIs(restore(), raw)
+            self.assertEqual(report, {"status": "source-unavailable", "replaced_frames": 0,
+                                      "cache_hit": False})
+            cancel.set()
+            with self.assertRaises(CancelledError):
+                restore()
+            claim.assert_not_called()
+            copy.assert_not_called()
+            snapshot.assert_not_called()
+            decoder.assert_not_called()
+
     def test_startup_recovery_replaces_only_intersecting_frames(self):
         rate = 48_000
         offset = 1024 / rate
-        source = Path("original.m4a")
-        candidate = Path("candidate.m4a")
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        source = Path(folder.name) / "original.m4a"
+        source.write_bytes(b"source")
+        snapshot = audio_decode._source_snapshot(source)
+        self.assertIsNotNone(snapshot)
+        candidate = Path(folder.name) / "candidate.m4a"
+        cache_patch = patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict())
+        cache_patch.start()
+        self.addCleanup(cache_patch.stop)
+        inflight_patch = patch.object(audio_decode, "_AAC_INFLIGHT", {})
+        inflight_patch.start()
+        self.addCleanup(inflight_patch.stop)
         baseline = np.zeros((3072, 2), dtype="<f4")
         baseline[1024:] = 0.125
         recovered = baseline.copy()
         recovered[:1024] = 0.25
-        decoder = Mock(return_value=(rate, 2, None, recovered.tobytes()))
         for first, stop in ((0, 3072), (0, 100), (512, 1500), (1023, 1024), (1024, 2048)):
+            decoder = Mock(return_value=(rate, 2, None, recovered.tobytes()))
             with self.subTest(first=first, stop=stop), patch(
                 "app.services.audio_decode.no_edit_copy",
                 return_value=nullcontext((candidate, offset, 2.0)),
             ) as copy:
                 actual = _restore_m4a_startup(
                     source, first / rate, 2.0, offset, rate, 2,
-                    baseline[first:stop].tobytes(), decoder, Event(),
+                    baseline[first:stop].tobytes(), decoder, Event(), snapshot,
                 )
                 self.assertEqual(actual, recovered[first:stop].tobytes())
                 self.assertEqual(copy.call_count, int(first < 1024))
@@ -232,8 +294,19 @@ class AudioDecodeTests(TestCase):
     def test_short_startup_recovery_checks_complete_original_tail(self):
         rate = 24_000
         offset = 1024 / rate
-        source = Path("original.m4a")
-        candidate = Path("candidate.m4a")
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        source = Path(folder.name) / "original.m4a"
+        source.write_bytes(b"source")
+        snapshot = audio_decode._source_snapshot(source)
+        self.assertIsNotNone(snapshot)
+        candidate = Path(folder.name) / "candidate.m4a"
+        cache_patch = patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict())
+        cache_patch.start()
+        self.addCleanup(cache_patch.stop)
+        inflight_patch = patch.object(audio_decode, "_AAC_INFLIGHT", {})
+        inflight_patch.start()
+        self.addCleanup(inflight_patch.stop)
         baseline = np.zeros((3072, 1), dtype="<f4")
         baseline[1024:] = 0.125
         restored = baseline.copy()
@@ -252,7 +325,7 @@ class AudioDecodeTests(TestCase):
                            return_value=nullcontext((candidate, offset, 2.0))):
                     result = _restore_m4a_startup(
                         source, 0.0, 2.0, offset, rate, 1,
-                        baseline[:100].tobytes(), decoder, Event())
+                        baseline[:100].tobytes(), decoder, Event(), snapshot)
                 self.assertEqual(result, (baseline if mismatch else restored)[:100].tobytes())
                 self.assertEqual(decoder.call_count, 2)
                 self.assertEqual(decoder.call_args.args[:3],
@@ -311,8 +384,19 @@ class AudioDecodeTests(TestCase):
 
     def test_short_startup_recovery_rejects_invalid_tail_probe(self):
         rate = 24_000
-        source = Path("original.m4a")
-        candidate = Path("candidate.m4a")
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        source = Path(folder.name) / "original.m4a"
+        source.write_bytes(b"source")
+        snapshot = audio_decode._source_snapshot(source)
+        self.assertIsNotNone(snapshot)
+        candidate = Path(folder.name) / "candidate.m4a"
+        cache_patch = patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict())
+        cache_patch.start()
+        self.addCleanup(cache_patch.stop)
+        inflight_patch = patch.object(audio_decode, "_AAC_INFLIGHT", {})
+        inflight_patch.start()
+        self.addCleanup(inflight_patch.stop)
         offset = 1024 / rate
         raw = bytes(100 * 4)
         recovered = np.full((3072, 1), 0.125, dtype="<f4").tobytes()
@@ -328,12 +412,12 @@ class AudioDecodeTests(TestCase):
             ):
                 decoder = Mock(side_effect=[(rate, 1, None, recovered), probe])
                 self.assertEqual(_restore_m4a_startup(
-                    source, 0.0, 2.0, offset, rate, 1, raw, decoder, Event()), raw)
+                    source, 0.0, 2.0, offset, rate, 1, raw, decoder, Event(), snapshot), raw)
         with patch("app.services.audio_decode.no_edit_copy",
                    return_value=nullcontext((candidate, offset, 2.0))):
             decoder = Mock(side_effect=[(rate, 1, None, recovered), InterruptedError()])
             with self.assertRaises(CancelledError):
-                _restore_m4a_startup(source, 0.0, 2.0, offset, rate, 1, raw, decoder, Event())
+                _restore_m4a_startup(source, 0.0, 2.0, offset, rate, 1, raw, decoder, Event(), snapshot)
 
     def test_startup_cache_reuses_candidate_but_revalidates_current_tail(self):
         rate = 48_000
@@ -599,15 +683,26 @@ class AudioDecodeTests(TestCase):
                     raw = bytes(3072 * channels * 4)
                     self.assertEqual(_restore_m4a_startup(
                         Path("source.m4a"), 0.0, 2.0, 1024 / rate, rate, channels,
-                        raw, Mock(), Event()), raw)
+                        raw, Mock(), Event(), None), raw)
             copy.assert_not_called()
 
     def test_startup_recovery_rejects_mismatch_and_preserves_cancellation(self):
         rate = 48_000
         offset = 1024 / rate
         baseline = np.zeros((3072, 2), dtype="<f4").tobytes()
-        source = Path("original.m4a")
-        candidate = Path("candidate.m4a")
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        source = Path(folder.name) / "original.m4a"
+        source.write_bytes(b"source")
+        snapshot = audio_decode._source_snapshot(source)
+        self.assertIsNotNone(snapshot)
+        candidate = Path(folder.name) / "candidate.m4a"
+        cache_patch = patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict())
+        cache_patch.start()
+        self.addCleanup(cache_patch.stop)
+        inflight_patch = patch.object(audio_decode, "_AAC_INFLIGHT", {})
+        inflight_patch.start()
+        self.addCleanup(inflight_patch.stop)
         decoder = Mock()
         for value in ((rate, 1, None, baseline),
                       (rate, 2, None, baseline[:-8]),
@@ -617,17 +712,17 @@ class AudioDecodeTests(TestCase):
             with patch("app.services.audio_decode.no_edit_copy",
                        return_value=nullcontext((candidate, offset, 2.0))):
                 self.assertEqual(_restore_m4a_startup(
-                    source, 0, 2.0, offset, rate, 2, baseline, decoder, Event()), baseline)
+                    source, 0, 2.0, offset, rate, 2, baseline, decoder, Event(), snapshot), baseline)
         with patch("app.services.audio_decode.no_edit_copy", side_effect=OSError("no storage")):
             self.assertEqual(_restore_m4a_startup(
-                source, 0, 2.0, offset, rate, 2, baseline, decoder, Event()), baseline)
+                source, 0, 2.0, offset, rate, 2, baseline, decoder, Event(), snapshot), baseline)
         with patch("app.services.audio_decode.no_edit_copy", side_effect=CancelledError):
             with self.assertRaises(CancelledError):
-                _restore_m4a_startup(source, 0, 2.0, offset, rate, 2, baseline, decoder, Event())
+                _restore_m4a_startup(source, 0, 2.0, offset, rate, 2, baseline, decoder, Event(), snapshot)
         with patch("app.services.audio_decode.no_edit_copy") as copy:
             for raw, edit in ((b"", offset), (baseline, 0.0)):
                 self.assertEqual(_restore_m4a_startup(
-                    source, 0, 2.0, edit, rate, 2, raw, decoder, Event()), raw)
+                    source, 0, 2.0, edit, rate, 2, raw, decoder, Event(), snapshot), raw)
             copy.assert_not_called()
 
     def test_priming_candidate_uses_exact_offset_and_checks_reference(self):
