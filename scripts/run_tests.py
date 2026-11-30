@@ -102,7 +102,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             result["error_type"] = row["error_type"]
         if row.get("native_stage") in ("platform", "create-reader", "pcm-type",
                                        "pcm-negotiation", "current-type", "read-sample",
-                                       "stream-error", "type-changed"):
+                                       "stream-error", "type-changed", "initial-format"):
             result["native_stage"] = row["native_stage"]
         code = row.get("hresult")
         if isinstance(code, str) and re.fullmatch(r"0X[0-9A-F]{8}", code):
@@ -184,6 +184,14 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                     item = {"probe": kind, "status": probe_status}
                     if probe_status == "candidate-error":
                         item.update(native_error_fields(probe))
+                    for name, maximum in (("native_rate", 384000), ("native_channels", 64),
+                                          ("native_frames", 1536000)):
+                        value = probe.get(name)
+                        if type(value) is int and 0 < value <= maximum:
+                            item[name] = value
+                    tail = probe.get("tail_mae")
+                    if kind == "original-window" and probe_status == "measured" and finite_number(tail) and tail >= 0:
+                        item["tail_mae"] = tail
                     seen_probes.add(kind)
                     probes.append(item)
                 clean["native_probes"] = probes

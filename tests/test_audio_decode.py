@@ -351,8 +351,11 @@ class WindowsAudioDecodeTests(TestCase):
                             probe = {"probe": kind, "status": "candidate-error"}
                             try:
                                 with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
-                                    nr, nc, _, raw = decode_windows_audio(
+                                    nr, nc, nf, raw = decode_windows_audio(
                                         source.resolve(), 0.0, duration, cancel.is_set)
+                                probe.update(native_rate=nr, native_channels=nc)
+                                if nf is not None:
+                                    probe["native_frames"] = nf
                                 probe["status"] = "format-mismatch"
                                 if (nr, nc) == (rate, channels):
                                     wanted = 0 if kind == "metadata" else 3072 * channels * 4
@@ -362,6 +365,10 @@ class WindowsAudioDecodeTests(TestCase):
                                         probe["status"] = "invalid-pcm"
                                     else:
                                         probe["status"] = "measured"
+                                        if kind == "original-window":
+                                            samples = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
+                                            probe["tail_mae"] = float(np.mean(np.abs(
+                                                samples[1024:] - reference[1024:3072])))
                             except (OSError, RuntimeError, ValueError) as exc:
                                 probe.update(native_error_fields(exc))
                             probes.append(probe)
@@ -444,6 +451,16 @@ class WindowsAudioDecodeTests(TestCase):
                                 })
                         self.assertEqual(source.read_bytes(), before)
                     print("AAC_FORMAT_DIAGNOSTIC " + json.dumps(row, sort_keys=True), flush=True)
+                    if rate == 24000:
+                        for probe in row["native_probes"]:
+                            with self.subTest(probe=probe["probe"]):
+                                self.assertEqual(probe["status"], "measured", probe)
+                                self.assertEqual((probe["native_rate"], probe["native_channels"]),
+                                                 (rate, channels))
+                                if probe["probe"] == "original-window":
+                                    self.assertLess(probe["tail_mae"], 0.002, probe)
+                        # Recovery is still experimental; the original decode
+                        # must work before enabling any new recovery format.
                     if row.get("production_enabled"):
                         for window in row["windows"]:
                             with self.subTest(first=window["first_frame"], stop=window["stop_frame"]):
