@@ -87,6 +87,9 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     cache_prefix = "AAC_CACHE_DIAGNOSTIC "
     long_measurements = []
     long_prefix = "AAC_LONG_DIAGNOSTIC "
+    stereo_prefix = "AAC_STEREO_DIAGNOSTIC "
+    stereo_measurements = []
+    seen_stereo = set()
     seen_formats = set()
     format_prefix = "AAC_FORMAT_DIAGNOSTIC "
     block_keys = {
@@ -114,6 +117,49 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         return result
 
     for line in stdout.splitlines():
+        if line.startswith(stereo_prefix):
+            if len(stereo_measurements) >= 8 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(stereo_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, bitrate, fixture = (row.get("sample_rate"), row.get("bitrate_kbps"),
+                                      row.get("fixture"))
+            if (type(rate) is not int or rate not in (24000, 32000)
+                    or type(bitrate) is not int or bitrate not in (96, 192)
+                    or fixture not in ("immediate", "silence-then-tone")):
+                continue
+            key = (rate, bitrate, fixture)
+            if key in seen_stereo:
+                continue
+            windows = row.get("windows")
+            bounds = ((0, 100), (0, 1024), (1024, 3072))
+            if not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            checked = []
+            metrics = ("reference_source_mae", "native_source_mae", "restored_source_mae",
+                       "native_reference_mae", "restored_reference_mae", "restored_native_mae")
+            for window, (first, stop) in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or type(window.get("first_frame")) is not int or window["first_frame"] != first
+                        or type(window.get("stop_frame")) is not int or window["stop_frame"] != stop
+                        or not all(finite_number(window.get(k)) and 0 <= window[k] <= 4
+                                   for k in metrics)):
+                    break
+                checked.append({"first_frame": first, "stop_frame": stop,
+                                **{k: window[k] for k in metrics}})
+            if len(checked) == len(bounds):
+                seen_stereo.add(key)
+                stereo_measurements.append({
+                    "kind": "aac_stereo_source", "sample_rate": rate,
+                    "bitrate_kbps": bitrate, "fixture": fixture, "windows": checked,
+                    "reference_prefix_passed": all(w["restored_reference_mae"] < 0.002 for w in checked),
+                    "source_startup_improved": checked[0]["restored_source_mae"] < checked[0]["native_source_mae"],
+                })
+            continue
         if line.startswith(long_prefix):
             if long_measurements or len(line) > 4096:
                 continue
@@ -383,7 +429,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             "blocks": [{key: block[key] for key in sorted(block_keys)} for block in blocks],
             **({"priming_candidates": candidates} if candidates else {}),
         })
-    return records + formats + cache_measurements + long_measurements
+    return records + formats + cache_measurements + long_measurements + stereo_measurements
 
 
 def main() -> int:
