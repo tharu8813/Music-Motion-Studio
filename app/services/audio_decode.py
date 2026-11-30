@@ -184,12 +184,20 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
             return finish("busy")  # Another request still owns this candidate.
         if recovered is None:
             with no_edit_copy(path, event) as (candidate, candidate_offset, candidate_length):
+                if event.is_set():
+                    raise CancelledError()
                 if candidate_offset != offset or candidate_length != length:
                     return finish("candidate-edit-mismatch")
                 candidate_rate, candidate_channels, _, recovered = decoder(
                     candidate.resolve(), offset, _AAC_PROBE_FRAMES / rate, event.is_set)
+                if event.is_set():
+                    raise CancelledError()
                 if (candidate_rate, candidate_channels) != (rate, channels):
                     return finish("candidate-format-mismatch")
+            if event.is_set():
+                raise CancelledError()
+            if _source_snapshot(path) != snapshot:
+                return finish("source-changed")
         if len(recovered) != _AAC_PROBE_FRAMES * frame_bytes:
             _discard_startup(key, recovered)
             return finish("invalid-candidate")
@@ -206,6 +214,8 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
         else:
             baseline_rate, baseline_channels, _, probe = decoder(
                 path.resolve(), 0.0, _AAC_PROBE_FRAMES / rate, event.is_set)
+            if event.is_set():
+                raise CancelledError()
             if ((baseline_rate, baseline_channels) != (rate, channels)
                     or len(probe) != _AAC_PROBE_FRAMES * frame_bytes):
                 _discard_startup(key, recovered)
@@ -253,6 +263,8 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
     if recovery_report is not None:
         recovery_report.update(status="not-attempted", replaced_frames=0, cache_hit=False)
     try:
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
         from music_motion_native import decode_windows_audio
 
         is_m4a = path.suffix.lower() == ".m4a"
@@ -268,9 +280,13 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
         if length is not None:
             remaining = max(0.0, length - start)
             duration = remaining if duration is None else min(duration, remaining)
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
         rate, channels, frames, pcm = decode_windows_audio(
             path.resolve(), start, duration, cancel.is_set if cancel is not None else None,
         )
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
         if length is not None:
             frames = round(length * rate)
             if is_m4a:
