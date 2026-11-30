@@ -337,6 +337,62 @@ class TestModulePartitionTests(unittest.TestCase):
         self.assertTrue(collect(changed)[0]["native_container_passed"])
         self.assertEqual(len(collect({"windows": None}, valid)), 1)
 
+    def test_aac_startup_probe_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        row = {
+            "sample_rate": 44100, "seconds": 180, "private": "private.m4a",
+            "windows": [{
+                "first_frame": first, "stop_frame": stop, "private": "private.wav",
+                "observations": [{
+                    "cache": cache, "native_calls": 1 if cache else 2,
+                    "decode_ms": [40, 10, 30, 20] if not cache else [4, 1, 3, 2],
+                    "median_ms": 999, "private": "private",
+                } for cache in (False, True)],
+            } for first, stop in ((0, 100), (512, 1536))],
+        }
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_STARTUP_PROBE_DIAGNOSTIC " + json.dumps(record) for record in records))
+
+        retained, = collect(row, row)
+        self.assertNotIn("private", json.dumps(retained))
+        self.assertEqual(retained, {
+            "kind": "aac_startup_probe", "sample_rate": 44100, "seconds": 180,
+            "windows": [{
+                "first_frame": w["first_frame"], "stop_frame": w["stop_frame"],
+                "observations": [{
+                    "cache": obs["cache"], "native_calls": obs["native_calls"],
+                    "decode_ms": obs["decode_ms"], "median_ms": 2.5 if obs["cache"] else 25,
+                } for obs in w["observations"]],
+            } for w in row["windows"]],
+        })
+        for change in (
+            {"sample_rate": 48000}, {"seconds": True}, {"windows": []},
+            {"windows": row["windows"][::-1]}, {"private": "x" * 4096},
+        ):
+            self.assertEqual(collect({**row, **change}), [])
+        for key, value in (
+            ("cache", 0), ("native_calls", True), ("native_calls", 1),
+            ("decode_ms", [1, 2, 3]), ("decode_ms", [1, 2, 3, 4, 5]),
+            ("decode_ms", [True, 2, 3, 4]), ("decode_ms", [-1, 2, 3, 4]),
+            ("decode_ms", [600001, 2, 3, 4]), ("decode_ms", [10**400, 2, 3, 4]),
+            ("decode_ms", [float("nan"), 2, 3, 4]),
+            ("decode_ms", [float("inf"), 2, 3, 4]),
+        ):
+            invalid = deepcopy(row)
+            invalid["windows"][0]["observations"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        invalid = deepcopy(row)
+        invalid["windows"][0]["first_frame"] = False
+        self.assertEqual(collect(invalid), [])
+        self.assertEqual(len(collect(invalid, row)), 1)
+        # Timing regressions are retained as measurements, not rejected.
+        slower = deepcopy(row)
+        slower["windows"][0]["observations"][1]["decode_ms"] = [100]*4
+        self.assertEqual(collect(slower)[0]["windows"][0]["observations"][1]["median_ms"], 100)
+
     def test_aac_vocal_reuse_diagnostics_are_bounded_and_consistent(self):
         from copy import deepcopy
 
