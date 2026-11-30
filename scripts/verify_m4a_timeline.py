@@ -18,7 +18,7 @@ from time import perf_counter
 
 import numpy as np
 
-from app.services.audio_decode import _AAC_RECOVERY_FORMATS, _decode_windows
+from app.services.audio_decode import _AAC_RECOVERY_FORMATS, _decode_windows, _source_snapshot
 from app.services.m4a_priming import MAX_COPY_BYTES
 from app.video.duration_probe import m4a_audio_edit
 
@@ -102,13 +102,45 @@ def verify(source: Path, ffmpeg: str) -> dict:
         raise RuntimeError("Windows native decoder required")
     if source.suffix.lower() != ".m4a" or not 0 < source.stat().st_size <= MAX_COPY_BYTES:
         raise ValueError("Unsupported source")
+    snapshot = _source_snapshot(source)
+    if snapshot is None:
+        raise OSError("Source identity unavailable")
     size = source.stat().st_size
+
+    def check_source():
+        if _source_snapshot(source) != snapshot:
+            raise _SourceChanged()
+
+    try:
+        before = _digest(source)
+        check_source()
+        report = _verify_stable(source, ffmpeg, size, check_source)
+        check_source()
+        if _digest(source) != before:
+            raise _SourceChanged()
+        check_source()
+        return report
+    except (OSError, RuntimeError, ValueError, ImportError, subprocess.SubprocessError) as error:
+        # A failed decoder or reference process can be the first indication
+        # of replacement/deletion. Never expose partial comparison metrics.
+        if isinstance(error, _SourceChanged) or _source_snapshot(source) != snapshot:
+            return {"schema": 1, "status": "source-changed",
+                    "source_unchanged": False, "passed": False}
+        raise
+
+
+class _SourceChanged(RuntimeError):
+    """The source identity changed during the local verification."""
+
+
+def _verify_stable(source, ffmpeg, size, check_source):
     offset, duration = m4a_audio_edit(source)
+    check_source()
     if duration is None or not math.isfinite(duration) or not 0 < duration <= MAX_SECONDS:
         raise ValueError("A bounded presentation edit is required")
-    before = _digest(source)
     cancel = Event()
     rate, channels, count, raw = _decode_windows(source, 0.0, 0.0, cancel)
+    check_source()
     if (rate not in (24000, 32000, 44100, 48000) or channels not in (1, 2)
             or count != round(duration * rate) or count < 3072 or raw
             or not math.isfinite(offset) or abs(offset * rate - 1024) > 1e-6):
@@ -122,6 +154,7 @@ def verify(source: Path, ffmpeg: str) -> dict:
             "-map", "0:a:0", "-vn", "-sn", "-dn", "-t",
             str((count + 2048) / rate), "-f", "f32le", str(reference),
         ], check=True, capture_output=True, timeout=120)
+        check_source()
         reference_size = reference.stat().st_size
         if (reference_size % (channels * 4)
                 or not count * channels * 4 <= reference_size <= (count + 2048) * channels * 4):
@@ -131,6 +164,9 @@ def verify(source: Path, ffmpeg: str) -> dict:
         nr, nc, frames, raw = _decode_windows(source, 0.0, duration, cancel,
                                               recovery_report=recovery)
         full_ms = (perf_counter() - start) * 1000
+        check_source()
+        if recovery.get("status") == "source-changed":
+            raise _SourceChanged()
         if (nr, nc, frames) != (rate, channels, count):
             raise ValueError("Native format changed")
         full = _pcm(raw, count, channels)
@@ -148,6 +184,9 @@ def verify(source: Path, ffmpeg: str) -> dict:
                     source, first / rate, (stop-first) / rate, cancel,
                     recovery_report=window_recovery)
                 elapsed = (perf_counter() - start) * 1000
+                check_source()
+                if window_recovery.get("status") == "source-changed":
+                    raise _SourceChanged()
                 if (nr, nc, frames) != (rate, channels, count):
                     raise ValueError("Native window format changed")
                 part = _pcm(part_raw, stop-first, channels)
@@ -159,15 +198,14 @@ def verify(source: Path, ffmpeg: str) -> dict:
                     "recovery": window_recovery,
                 })
         full_mae = total / count
-    unchanged = _digest(source) == before
     return {
         "schema": 1, "sample_rate": rate, "channels": channels,
         "presentation_frames": count, "source_bytes": size,
         "startup_recovery_enabled": (rate, channels) in _AAC_RECOVERY_FORMATS,
         "full_ms": full_ms, "full_mae": full_mae, "windows": windows,
         "recovery": recovery,
-        "source_unchanged": unchanged,
-        **_classify(full_mae, windows, unchanged),
+        "source_unchanged": True,
+        **_classify(full_mae, windows, True),
     }
 
 

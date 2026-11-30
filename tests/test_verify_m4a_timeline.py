@@ -74,6 +74,92 @@ class M4ATimelineVerifierTests(unittest.TestCase):
                 self.assertTrue(good["timeline_passed"])
                 self.assertTrue(good["reference_passed"])
 
+    def test_source_change_aborts_comparison_without_partial_metrics(self):
+        rate, channels, count = 48000, 2, 3072
+        pcm = np.full((count, channels), 0.125, dtype="<f4")
+        for phase in ("edit", "metadata-error", "reference", "full", "window",
+                      "window-recovery", "deleted", "digest"):
+            with self.subTest(phase=phase), TemporaryDirectory() as folder:
+                source = Path(folder) / "private-song.m4a"
+                source.write_bytes(b"original")
+                calls = []
+
+                def change():
+                    source.write_bytes(b"changed source generation")
+
+                def edit(_):
+                    if phase == "edit":
+                        change()
+                    return 1024 / rate, count / rate
+
+                def decode(_path, start, duration, _cancel, *, recovery_report=None):
+                    calls.append((start, duration))
+                    if duration == 0:
+                        if phase == "metadata-error":
+                            change()
+                            raise RuntimeError("private decoder error")
+                        return rate, channels, count, b""
+                    if len(calls) == 2 and phase == "full":
+                        change()
+                    if len(calls) == 3:
+                        if phase == "window":
+                            change()
+                        elif phase == "deleted":
+                            source.unlink()
+                            raise OSError("private source path")
+                        elif phase == "window-recovery":
+                            recovery_report.update(status="source-changed")
+                    first = round(start * rate)
+                    stop = min(count, round((start + duration) * rate))
+                    return rate, channels, count, pcm[first:stop].tobytes()
+
+                def make_reference(command, **kwargs):
+                    Path(command[-1]).write_bytes(pcm.tobytes())
+                    if phase == "reference":
+                        change()
+
+                original_digest = verifier._digest
+                digests = []
+
+                def digest(path):
+                    value = original_digest(path)
+                    digests.append(value)
+                    if phase == "digest" and len(digests) == 2:
+                        return b"different digest"
+                    return value
+
+                with (
+                    patch.object(verifier.sys, "platform", "win32"),
+                    patch.object(verifier, "m4a_audio_edit", side_effect=edit),
+                    patch.object(verifier, "_decode_windows", side_effect=decode),
+                    patch.object(verifier.subprocess, "run", side_effect=make_reference),
+                    patch.object(verifier, "_digest", side_effect=digest),
+                ):
+                    report = verifier.verify(source, "ffmpeg")
+                self.assertEqual(report, {"schema": 1, "status": "source-changed",
+                                          "source_unchanged": False, "passed": False})
+                expected_calls = {"edit": 0, "metadata-error": 1, "reference": 1,
+                                  "full": 2, "window": 3, "window-recovery": 3,
+                                  "deleted": 3, "digest": 9}
+                self.assertEqual(len(calls), expected_calls[phase])
+                self.assertNotIn("private", json.dumps(report))
+
+    def test_unchanged_source_decoder_error_remains_an_error(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "private-song.m4a"
+            source.write_bytes(b"original")
+            with (
+                patch.object(verifier.sys, "platform", "win32"),
+                patch.object(verifier, "m4a_audio_edit", return_value=(1024 / 48000, 2.0)),
+                patch.object(verifier, "_decode_windows", side_effect=RuntimeError("private error")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    verifier.verify(source, "ffmpeg")
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(verifier.main([str(source)]), 2)
+                self.assertEqual(json.loads(output.getvalue()),
+                                 {"schema": 1, "status": "error", "error_type": "RuntimeError"})
+
     def test_classification_preserves_strict_pass_gate(self):
         windows = [
             {"first_frame": first, "stop_frame": stop,
