@@ -663,9 +663,14 @@ class WindowsAudioDecodeTests(TestCase):
             self.assertGreater(source.stat().st_size, 64 * 1024 * 1024)
             with source.open("rb") as stream:
                 before = hashlib.file_digest(stream, "sha256").digest()
-            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")), \\
+                    patch.object(audio_decode, "no_edit_copy", wraps=audio_decode.no_edit_copy) as copy:
                 actual = read_pcm(source, cancel, sample_rate=rate, channels=2,
                                   start=0.0, duration=3072 / rate)
+                repeated = read_pcm(source, cancel, sample_rate=rate, channels=2,
+                                    start=0.0, duration=100 / rate)
+                self.assertEqual(copy.call_count, 1)
+            np.testing.assert_array_equal(repeated, actual[:100])
             self.assertEqual(actual.shape, (3072, 2))
             self.assertTrue(np.isfinite(actual).all())
             for first, stop in ((0, 1024), (1024, 3072)):
