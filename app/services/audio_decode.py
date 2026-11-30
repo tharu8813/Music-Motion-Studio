@@ -303,7 +303,9 @@ def _convert_channels(pcm: np.ndarray, channels: int) -> np.ndarray:
     if pcm.shape[1] == channels:
         return pcm
     if channels == 1:
-        return pcm.mean(axis=1, keepdims=True, dtype=np.float32)
+        # Accumulate in float64: adding two finite float32 peaks can overflow
+        # even though their arithmetic mean is representable as float32.
+        return pcm.mean(axis=1, keepdims=True, dtype=np.float64).astype(np.float32)
     return np.repeat(pcm * np.float32(math.sqrt(0.5)), channels, axis=1)
 
 
@@ -352,6 +354,10 @@ def read_pcm(
                 block = _convert_channels(block, channels)
                 if resampler is not None:
                     block = resampler.resample_chunk(block, last=remaining == 0)
+                if cancel_event.is_set():
+                    raise CancelledError()
+                if not np.isfinite(block).all():
+                    raise AudioDecodeError("Audio conversion produced invalid samples.")
                 blocks.append(block)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         if _windows_audio(path):
@@ -382,4 +388,6 @@ def _read_windows_pcm(
             raise AudioDecodeError(f"Could not resample Windows audio: {error}") from error
     if cancel.is_set():
         raise CancelledError()
+    if not np.isfinite(pcm).all():
+        raise AudioDecodeError("Audio conversion produced invalid samples.")
     return pcm if pcm.flags.writeable else pcm.copy()
