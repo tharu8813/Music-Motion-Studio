@@ -1268,6 +1268,116 @@ class WindowsAudioDecodeTests(TestCase):
                                 "fixture": fixture_kind, "windows": windows,
                             }, sort_keys=True), flush=True)
 
+    def test_m4a_localized_verifier_format_matrix(self):
+        """Qualify diagnostic math across production and held-back AAC formats."""
+        from scipy.signal import chirp
+        from scripts.verify_m4a_timeline import MAE_LIMIT, verify
+
+        ffmpeg = fixture_ffmpeg()
+        cancel = Event()
+        formats = ((24000, 1), (32000, 1), (44100, 1), (48000, 1),
+                   (44100, 2), (24000, 2), (32000, 2))
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rate, channels in formats:
+                with self.subTest(rate=rate, channels=channels):
+                    count = rate * 2
+                    t = np.arange(count) / rate
+                    left = 0.15 * chirp(t, 100, 2, 2200)
+                    signal = (left[:, None] if channels == 1 else np.column_stack((
+                        left, 0.2 * chirp(t, 2000, 2, 250))))
+                    wav = root / f"localized-{rate}-{channels}.wav"
+                    source = wav.with_suffix(".m4a")
+                    soundfile.write(wav, signal, rate, subtype="PCM_16")
+                    subprocess.run([
+                        ffmpeg, "-v", "error", "-i", str(wav), "-c:a", "aac",
+                        "-profile:a", "aac_low", "-b:a",
+                        "96k" if channels == 1 else "128k", str(source),
+                    ], check=True, capture_output=True, timeout=30)
+                    reference = np.frombuffer(subprocess.check_output([
+                        ffmpeg, "-v", "error", "-i", str(source), "-f", "f32le", "-",
+                    ], timeout=30), dtype="<f4").reshape(-1, channels)
+                    self.assertGreaterEqual(len(reference), count)
+                    reference = reference[:count]
+                    before = source.read_bytes()
+                    enabled = (rate, channels) in _AAC_RECOVERY_FORMATS
+                    self.assertEqual(enabled, channels == 1 or rate == 44100)
+
+                    def metrics(actual, expected):
+                        self.assertEqual(actual.shape, expected.shape)
+                        self.assertTrue(np.isfinite(actual).all())
+                        self.assertTrue(np.isfinite(expected).all())
+                        error = np.abs(actual.astype(np.float64) - expected.astype(np.float64))
+                        blocks = [error[first:first + 1024].mean(axis=0)
+                                  for first in range(0, len(error), 1024)]
+                        return error.mean(axis=0), np.max(blocks, axis=0)
+
+                    with (
+                        patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+                        patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+                        patch.object(audio_decode, "no_edit_copy", wraps=audio_decode.no_edit_copy) as copy,
+                    ):
+                        report = verify(source, ffmpeg)
+                        self.assertTrue(report["source_unchanged"])
+                        self.assertEqual((report["sample_rate"], report["channels"],
+                                          report["presentation_frames"]), (rate, channels, count))
+                        self.assertEqual(report["startup_recovery_enabled"], enabled)
+                        self.assertEqual(len(report["windows"]), 7)
+                        with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                            nr, nc, frames, raw = _decode_windows(source, 0.0, None, cancel)
+                            self.assertEqual((nr, nc, frames), (rate, channels, count))
+                            full = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
+                            mean, peak = metrics(full, reference)
+                            np.testing.assert_allclose(report["full_reference_channel_mae"], mean,
+                                                       rtol=0, atol=1e-8)
+                            np.testing.assert_allclose(report["full_reference_max_block_mae"], peak,
+                                                       rtol=0, atol=1e-8)
+                            timeline_failures, reference_failures = [], []
+                            for index, row in enumerate(report["windows"]):
+                                first, stop = row["first_frame"], row["stop_frame"]
+                                nr, nc, frames, raw = _decode_windows(
+                                    source, first / rate, (stop-first) / rate, cancel)
+                                self.assertEqual((nr, nc, frames), (rate, channels, count))
+                                part = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
+                                self.assertEqual(part.shape, (stop-first, channels))
+                                for key, expected, failures in (
+                                    ("full", full[first:stop], timeline_failures),
+                                    ("reference", reference[first:stop], reference_failures),
+                                ):
+                                    window_mean, window_peak = metrics(part, expected)
+                                    np.testing.assert_allclose(row[key + "_channel_mae"], window_mean,
+                                                               rtol=0, atol=1e-8)
+                                    np.testing.assert_allclose(row[key + "_max_block_mae"], window_peak,
+                                                               rtol=0, atol=1e-8)
+                                    if np.any(window_peak >= MAE_LIMIT):
+                                        failures.append(index)
+                        self.assertEqual(report["localized_timeline_failed_windows"], timeline_failures)
+                        self.assertEqual(report["localized_reference_failed_windows"], reference_failures)
+                        self.assertEqual(report["localized_timeline_passed"], not timeline_failures)
+                        self.assertEqual(report["localized_reference_passed"],
+                                         bool(np.all(peak < MAE_LIMIT)) and not reference_failures)
+                        self.assertEqual(report["passed"],
+                                         report["timeline_passed"] and report["reference_passed"])
+                        if not enabled:
+                            copy.assert_not_called()
+                            self.assertEqual(report["recovery"]["status"], "unsupported-format")
+                            self.assertEqual(report["recovery"]["replaced_frames"], 0)
+                        self.assertFalse(audio_decode._AAC_INFLIGHT)
+                    self.assertEqual(source.read_bytes(), before)
+                    # Record measured evidence, not an assertion that all
+                    # cross-decoder discrepancies must disappear.
+                    print("AAC_LOCALIZED_MATRIX " + json.dumps({
+                        "sample_rate": rate, "channels": channels,
+                        "production_enabled": enabled,
+                        "passed": report["passed"],
+                        "localized_timeline_passed": report["localized_timeline_passed"],
+                        "localized_reference_passed": report["localized_reference_passed"],
+                        "full_reference_channel_mae": report["full_reference_channel_mae"],
+                        "full_reference_max_block_mae": report["full_reference_max_block_mae"],
+                        "timeline_failed_windows": timeline_failures,
+                        "reference_failed_windows": reference_failures,
+                    }, sort_keys=True, allow_nan=False), flush=True)
+
     def test_m4a_priming_additional_format_matrix(self):
         """Require verified formats in production; measure held-back formats separately."""
         from scipy.signal import chirp
