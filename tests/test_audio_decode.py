@@ -1,4 +1,5 @@
 from concurrent.futures import CancelledError
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import os
@@ -14,7 +15,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import soundfile
 
-from app.services.audio_decode import AudioDecodeError, _decode_windows, read_pcm
+from app.services.audio_decode import AudioDecodeError, _decode_windows, _restore_m4a_startup, read_pcm
 
 
 def startup_waveform_metrics(source, native, reference, block_size=1024):
@@ -106,6 +107,56 @@ def diagnose_priming_remux(ffmpeg, source, reference, rate, offset):
 
 
 class AudioDecodeTests(TestCase):
+    def test_startup_recovery_replaces_only_intersecting_frames(self):
+        rate = 48_000
+        offset = 1024 / rate
+        source = Path("original.m4a")
+        candidate = Path("candidate.m4a")
+        baseline = np.zeros((3072, 2), dtype="<f4")
+        baseline[1024:] = 0.125
+        recovered = baseline.copy()
+        recovered[:1024] = 0.25
+        decoder = Mock(return_value=(rate, 2, None, recovered.tobytes()))
+        for first, stop in ((0, 3072), (0, 100), (512, 1500), (1023, 1024), (1024, 2048)):
+            with self.subTest(first=first, stop=stop), patch(
+                "app.services.audio_decode.no_edit_copy",
+                return_value=nullcontext((candidate, offset, 2.0)),
+            ) as copy:
+                actual = _restore_m4a_startup(
+                    source, first / rate, 2.0, offset, rate, 2,
+                    baseline[first:stop].tobytes(), decoder, Event(),
+                )
+                self.assertEqual(actual, recovered[first:stop].tobytes())
+                self.assertEqual(copy.call_count, int(first < 1024))
+
+    def test_startup_recovery_rejects_mismatch_and_preserves_cancellation(self):
+        rate = 48_000
+        offset = 1024 / rate
+        baseline = np.zeros((3072, 2), dtype="<f4").tobytes()
+        source = Path("original.m4a")
+        candidate = Path("candidate.m4a")
+        decoder = Mock()
+        for value in ((rate, 1, None, baseline),
+                      (rate, 2, None, baseline[:-8]),
+                      (rate, 2, None, np.full((3072, 2), np.nan, dtype="<f4").tobytes()),
+                      (rate, 2, None, np.full((3072, 2), 0.25, dtype="<f4").tobytes())):
+            decoder.return_value = value
+            with patch("app.services.audio_decode.no_edit_copy",
+                       return_value=nullcontext((candidate, offset, 2.0))):
+                self.assertEqual(_restore_m4a_startup(
+                    source, 0, 2.0, offset, rate, 2, baseline, decoder, Event()), baseline)
+        with patch("app.services.audio_decode.no_edit_copy", side_effect=OSError("no storage")):
+            self.assertEqual(_restore_m4a_startup(
+                source, 0, 2.0, offset, rate, 2, baseline, decoder, Event()), baseline)
+        with patch("app.services.audio_decode.no_edit_copy", side_effect=CancelledError):
+            with self.assertRaises(CancelledError):
+                _restore_m4a_startup(source, 0, 2.0, offset, rate, 2, baseline, decoder, Event())
+        with patch("app.services.audio_decode.no_edit_copy") as copy:
+            for raw, edit in ((b"", offset), (baseline, 0.0)):
+                self.assertEqual(_restore_m4a_startup(
+                    source, 0, 2.0, edit, rate, 2, raw, decoder, Event()), raw)
+            copy.assert_not_called()
+
     def test_priming_candidate_uses_exact_offset_and_checks_reference(self):
         reference = np.tile(np.array([[0.2, -0.1]], dtype=np.float32), (4096, 1))
         priming = np.zeros((1024, 2), dtype=np.float32)
@@ -238,7 +289,7 @@ class WindowsAudioDecodeTests(TestCase):
                             self.assertEqual((native_rate, channels, frames), (rate, 2, len(original)))
                             native = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
                             self.assertEqual(native.shape, original.shape)
-                            for first, stop in ((0, 1024), (1024, 2048), (2048, 3072),
+                            for first, stop in ((0, 1024), (512, 1536), (1024, 2048), (2048, 3072),
                                                 (rate // 2 + 1, rate // 2 + 1025)):
                                 actual = read_pcm(source, cancel, sample_rate=rate, channels=2,
                                                   start=first / rate, duration=(stop-first) / rate)
@@ -295,9 +346,9 @@ class WindowsAudioDecodeTests(TestCase):
                             "reference_frames": len(reference), "blocks": rows,
                             "priming_candidates": priming,
                         }, sort_keys=True), flush=True)
-                        # Existing cross-decoder startup policy excludes at most
-                        # two AAC units. Do not relax the steady-state threshold.
-                        for row in rows[2:]:
+                        # Production output must now meet the same threshold
+                        # at frame zero as well as the steady-state tail.
+                        for row in rows:
                             self.assertLess(row["native_reference_mae"], 0.002)
 
     def test_aac_and_m4a_keep_the_timeline_through_local_analysis_and_eq(self):
