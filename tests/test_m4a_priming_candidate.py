@@ -14,7 +14,7 @@ def box(kind, payload):
 
 def fixture():
     timescale = b"\0" * 12 + struct.pack(">I", 48000) + b"\0" * 4
-    edit = b"\0" * 4 + struct.pack(">IIiI", 96000, 1024, 65536)
+    edit = b"\0" * 4 + struct.pack(">IIiI", 1, 96000, 1024, 65536)
     description = b"\0" * 4 + struct.pack(">I", 1) + box(b"mp4a", b"\0" * 28)
     media = box(b"hdlr", b"\0" * 8 + b"soun") + box(b"mdhd", timescale)
     media += box(b"minf", box(b"stbl", box(b"stsd", description)))
