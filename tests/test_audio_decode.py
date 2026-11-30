@@ -1914,12 +1914,9 @@ class WindowsAudioDecodeTests(TestCase):
                             # This experiment records disagreement rather than
                             # relaxing the existing production qualification.
                             self.assertNotIn((rate, 2), _AAC_RECOVERY_FORMATS)
-                            # Qualify the real production wrapper under a test-local
-                            # allowlist override. Never enable a held-back format
-                            # based solely on a candidate's isolated error.
+                            # Exercise request-local qualification without a
+                            # process-wide allowlist override.
                             with (
-                                patch.object(audio_decode, "_AAC_RECOVERY_FORMATS",
-                                             _AAC_RECOVERY_FORMATS | {(rate, 2)}),
                                 patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
                                 patch.object(audio_decode, "_AAC_INFLIGHT", {}),
                                 patch.object(audio_decode, "no_edit_copy",
@@ -1928,7 +1925,8 @@ class WindowsAudioDecodeTests(TestCase):
                             ):
                                 report = {}
                                 nr, nc, frames, raw = _decode_windows(
-                                    source, 0.0, None, cancel, recovery_report=report)
+                                    source, 0.0, None, cancel, recovery_report=report,
+                                    experimental_stereo=True)
                                 self.assertEqual((nr, nc, frames), (rate, 2, rate * 2))
                                 full = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
                                 self.assertEqual(full.shape, original.shape)
@@ -1945,7 +1943,7 @@ class WindowsAudioDecodeTests(TestCase):
                                     part_report = {}
                                     nr, nc, frames, part_raw = _decode_windows(
                                         source, first / rate, (stop-first) / rate, cancel,
-                                        recovery_report=part_report)
+                                        recovery_report=part_report, experimental_stereo=True)
                                     self.assertEqual((nr, nc, frames), (rate, 2, count))
                                     part = np.frombuffer(part_raw, dtype="<f4").reshape(-1, 2)
                                     self.assertEqual(part.shape, (stop-first, 2))
@@ -1968,6 +1966,16 @@ class WindowsAudioDecodeTests(TestCase):
                                     }
                                     self.assertLess(max(row["window_full_mae"]), 0.002)
                                     qualified.append(row)
+                                # Even a warm experimental candidate cannot enable
+                                # recovery for an ordinary concurrent/default caller.
+                                default_report = {}
+                                nr, nc, frames, default_raw = _decode_windows(
+                                    source, 0, 3072/rate, cancel, recovery_report=default_report)
+                                self.assertEqual((nr, nc, frames), (rate, 2, count))
+                                np.testing.assert_array_equal(
+                                    np.frombuffer(default_raw, dtype="<f4").reshape(-1, 2), native)
+                                self.assertEqual(default_report["status"], "unsupported-format")
+                                self.assertEqual(default_report["replaced_frames"], 0)
                                 self.assertEqual(copy.call_count, 1)
                                 self.assertFalse(audio_decode._AAC_INFLIGHT)
                             self.assertNotIn((rate, 2), audio_decode._AAC_RECOVERY_FORMATS)
