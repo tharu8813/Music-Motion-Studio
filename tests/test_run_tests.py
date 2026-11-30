@@ -211,6 +211,69 @@ class TestModulePartitionTests(unittest.TestCase):
         # Invalid rows cannot consume the format's deduplication slot.
         self.assertEqual(len(collect({**valid, "windows": None}, valid)), 1)
 
+    def test_aac_packet_container_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        rows = []
+        for rate in (24000, 32000, 44100):
+            count = rate * 2
+            for mode in ("default", "no-pns"):
+                rows.append({
+                    "sample_rate": rate, "mode": mode, "presentation_frames": count,
+                    "packet_payload_equal": True, "private": "private.m4a",
+                    "windows": [{
+                        "first_frame": first, "stop_frame": stop,
+                        "native_container_mae": [0.002, 0.0],
+                        "reference_container_mae": [0.0, 0.0],
+                        "m4a_reference_mae": [0.001, 0.0],
+                        "adts_reference_mae": [0.001, 0.0],
+                        "private": "private.aac",
+                    } for first, stop in ((0, 100), (0, 1024), (1024, 3072), (count-100, count))],
+                })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_PACKET_CONTAINER_DIAGNOSTIC " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 6)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual, {
+                "kind": "aac_packet_container", "sample_rate": expected["sample_rate"],
+                "mode": expected["mode"], "presentation_frames": expected["presentation_frames"],
+                "packet_payload_equal": True,
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in expected["windows"]],
+                "native_container_passed": False, "reference_container_passed": True,
+                "m4a_reference_passed": True, "adts_reference_passed": True,
+            })
+        valid = rows[-1]
+        for change in (
+            {"sample_rate": 48000}, {"sample_rate": True}, {"mode": "other"},
+            {"presentation_frames": 96000}, {"packet_payload_equal": False},
+            {"packet_payload_equal": 1}, {"windows": []}, {"windows": None},
+            {"windows": valid["windows"][::-1]}, {"private": "x" * 4096},
+        ):
+            self.assertEqual(collect({**valid, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1),
+            ("native_container_mae", [0.0]), ("reference_container_mae", [True, 0.0]),
+            ("m4a_reference_mae", [float("nan"), 0.0]),
+            ("adts_reference_mae", [float("inf"), 0.0]),
+            ("adts_reference_mae", [10**400, 0.0]),
+            ("native_container_mae", [-0.1, 0.0]),
+            ("native_container_mae", [0.003, 0.0]),
+        ):
+            invalid = deepcopy(valid)
+            invalid["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        changed = deepcopy(valid)
+        for window in changed["windows"]:
+            window["native_container_mae"] = [0.001, 0.0]
+        self.assertTrue(collect(changed)[0]["native_container_passed"])
+        self.assertEqual(len(collect({"windows": None}, valid)), 1)
+
     def test_aac_vocal_reuse_diagnostics_are_bounded_and_consistent(self):
         from copy import deepcopy
 

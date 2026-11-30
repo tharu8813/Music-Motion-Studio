@@ -90,6 +90,9 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     stereo_prefix = "AAC_STEREO_DIAGNOSTIC "
     stereo_measurements = []
     seen_stereo = set()
+    packet_container_prefix = "AAC_PACKET_CONTAINER_DIAGNOSTIC "
+    packet_container_measurements = []
+    seen_packet_container = set()
     vocal_reuse_prefix = "AAC_VOCAL_REUSE_DIAGNOSTIC "
     vocal_reuse_measurements = []
     origin_cost_prefix = "AAC_ORIGIN_COST_DIAGNOSTIC "
@@ -230,6 +233,57 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                 "timeline_failed_windows": timeline, "reference_failed_windows": reference,
                 **window_fields,
             })
+            continue
+        if line.startswith(packet_container_prefix):
+            if len(packet_container_measurements) >= 6 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(packet_container_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, mode = row.get("sample_rate"), row.get("mode")
+            if (type(rate) is not int or rate not in (24000, 32000, 44100)
+                    or mode not in ("default", "no-pns")
+                    or row.get("packet_payload_equal") is not True):
+                continue
+            key = (rate, mode)
+            count = rate * 2
+            if (key in seen_packet_container or type(row.get("presentation_frames")) is not int
+                    or row["presentation_frames"] != count):
+                continue
+            bounds = ((0, 100), (0, 1024), (1024, 3072), (count-100, count))
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            metrics = ("native_container_mae", "reference_container_mae",
+                       "m4a_reference_mae", "adts_reference_mae")
+            checked = []
+            for window, bound in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or any(type(window.get(k)) is not int for k in ("first_frame", "stop_frame"))
+                        or (window["first_frame"], window["stop_frame"]) != bound):
+                    break
+                if not all(isinstance(window.get(k), list) and len(window[k]) == 2
+                           and all(type(v) in (int, float) and 0 <= v <= 4 and isfinite(v)
+                                   for v in window[k]) for k in metrics):
+                    break
+                # Distances between four PCM arrays form a cycle; no edge
+                # can exceed the sum of the three other edges.
+                if any(max(values) > sum(values)-max(values)+1e-12
+                       for values in zip(*(window[k] for k in metrics))):
+                    break
+                checked.append({k: window[k] for k in ("first_frame", "stop_frame", *metrics)})
+            if len(checked) == len(bounds):
+                seen_packet_container.add(key)
+                packet_container_measurements.append({
+                    "kind": "aac_packet_container", "sample_rate": rate, "mode": mode,
+                    "presentation_frames": count, "packet_payload_equal": True,
+                    "windows": checked,
+                    **{k.replace("_mae", "_passed"): all(max(w[k]) < 0.002 for w in checked)
+                       for k in metrics},
+                })
             continue
         if line.startswith(vocal_reuse_prefix):
             if vocal_reuse_measurements or len(line) > 4096:
@@ -794,7 +848,8 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         })
     return (records + formats + cache_measurements + long_measurements + stereo_measurements
             + coding_measurements + localized_measurements + tail_measurements
-            + seek_history_measurements + origin_cost_measurements + vocal_reuse_measurements)
+            + seek_history_measurements + origin_cost_measurements + vocal_reuse_measurements
+            + packet_container_measurements)
 
 
 def main() -> int:
