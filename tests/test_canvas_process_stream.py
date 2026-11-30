@@ -263,6 +263,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
         have been sent, including the terminal low-FPS alpha frame.
         """
         from app.renderer.ffmpeg.filter_graph import layered_filter_graph
+        from app.ffmpeg.input_queue import adapt_rawvideo_input_queues
         from app.preview.export_session import ExportSession
 
         fps, count, step = 60, 360, 5
@@ -336,6 +337,9 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     "-fps_mode", "cfr", "-r", str(fps), "-pix_fmt", "yuv420p",
                     "-f", "framemd5", str(output),
                 ]
+                command = [command[0], *adapt_rawvideo_input_queues(
+                    command[0], command[1:], cancel_event=self.cancel,
+                )]
                 encoder = subprocess.Popen(
                     command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                     **hidden_process_kwargs(),

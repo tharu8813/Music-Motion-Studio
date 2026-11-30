@@ -1,7 +1,7 @@
-"""Compare actual FFmpeg input-queue acceptance without changing production.
+"""Compare FFmpeg queue options and gate actual production pipe compatibility.
 
-The candidate job collects failures as evidence; it is not a compatibility gate.
-The existing pinned 9.0 deployment baseline remains mandatory.
+Both verified versions must pass the real, unpatched integration tests.
+The default-only experiment remains separate evidence.
 """
 from __future__ import annotations
 
@@ -120,20 +120,22 @@ def run_diagnostic(series: str, output: Path, install_root: Path) -> bool:
             report["option_probes"].append(result)
     env = {**os.environ, "PLAYLIST_CANVAS_TEST_FFMPEG": exe, "QT_QPA_PLATFORM": "offscreen",
            "QT_FFMPEG_DECODING_HW_DEVICE_TYPES": ","}
-    for index, test in enumerate(TESTS):
+    for index, test in enumerate(DEFAULT_QUEUE_TESTS):
         log = output / f"test-{index}.txt"
         result = run_logged([sys.executable, "-m", "unittest", "-v", test], log,
                             timeout=100, env=env)
         result.update(test=test, passed=test_passed(
             result, log.read_text(encoding="utf-8", errors="replace")))
         report["tests"].append(result)
-    report["compatibility_passed"] = (
-        all(test["passed"] for test in report["tests"])
-        and any(probe["option"] == "-thread_queue_size" and probe["accepted"]
-                for probe in report["option_probes"])
+    report["explicit_input_option_accepted"] = any(
+        probe["option"] == "-thread_queue_size" and probe["accepted"]
+        for probe in report["option_probes"]
     )
-    # Separate experiment: use default FFmpeg input scheduling only in these
-    # test subprocesses. Do not change real application queue configuration.
+    report["compatibility_passed"] = all(test["passed"] for test in report["tests"])
+    for test in report["tests"]:
+        print(f"FFmpeg {series} production: {test['test'].rsplit('.', 1)[-1]} "
+              f"passed={test['passed']}", flush=True)
+    # Separate experiment: bypass the production queue choice in these tests.
     report["default_queue_tests"] = []
     for index, test in enumerate(DEFAULT_QUEUE_TESTS):
         log = output / f"default-test-{index}.txt"
@@ -156,8 +158,8 @@ def run_diagnostic(series: str, output: Path, install_root: Path) -> bool:
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary).open("a", encoding="utf-8") as handle:
             handle.write(f"### FFmpeg {series} queue diagnostic\n\n"
-                         f"Actual compatibility: **{report['compatibility_passed']}**. "
-                         "A successful diagnostic collection is not a compatibility pass.\n\n"
+                         f"Production compatibility: **{report['compatibility_passed']}**. "
+                         f"Explicit input option accepted: **{report['explicit_input_option_accepted']}**.\n\n"
                          f"Default queue experiment: **{report['default_queue_experiment_passed']}**. "
                          "This is not a production fix or a memory bound guarantee.\n\n")
     return report["compatibility_passed"]
@@ -170,7 +172,7 @@ def main() -> int:
     parser.add_argument("--install-root", required=True, type=Path)
     args = parser.parse_args()
     passed = run_diagnostic(args.series, args.output, args.install_root)
-    return 0 if passed or args.series == "9.1" else 1
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

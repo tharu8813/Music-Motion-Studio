@@ -25,6 +25,7 @@ from tempfile import TemporaryDirectory, mkstemp
 from PySide6.QtGui import QImage, QImageReader
 
 from app.ffmpeg.audio_effects import audio_effect_graph
+from app.ffmpeg.input_queue import adapt_rawvideo_input_queues
 from app.ffmpeg.process import (
     FFmpegProcessCancelled, FFmpegProcessError, parse_progress_seconds, run_ffmpeg,
 )
@@ -2365,10 +2366,15 @@ class FFmpegRenderer:
              cancel_event: threading.Event | None = None,
              capture_stderr: list[str] | None = None) -> None:
         """Run FFmpeg, forward machine progress, and terminate safely on cancellation."""
-        command = [str(self.executable), "-hide_banner", "-loglevel", "error", *arguments]
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RenderCancelledError("Rendering was cancelled.")
+            arguments = adapt_rawvideo_input_queues(
+                self.executable, arguments, cancel_event=cancel_event,
+            )
+            command = [str(self.executable), "-hide_banner", "-loglevel", "error", *arguments]
             run_ffmpeg(command, progress_parser, cancel_event, capture_stderr)
-        except FFmpegProcessCancelled as error:
+        except (FFmpegProcessCancelled, CancelledError) as error:
             raise RenderCancelledError(str(error)) from error
         except FFmpegProcessError as error:
             raise RenderError(str(error)) from error
