@@ -702,6 +702,72 @@ class AudioDecodeTests(TestCase):
         np.testing.assert_array_equal(pcm[:, 0], pcm[:, 1])
         np.testing.assert_allclose(pcm[200:-200], 0.25 / np.sqrt(2), atol=1e-5)
 
+    def test_stereo_mix_of_finite_float_peaks_stays_finite(self):
+        rate = 8000
+        peak = np.finfo(np.float32).max
+        original = np.array([[peak, peak], [-peak, -peak], [peak, -peak]],
+                            dtype=np.float32)
+        expected = np.array([[peak], [-peak], [0]], dtype=np.float32)
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "float.wav"
+            soundfile.write(source, original, rate, subtype="FLOAT")
+            with np.errstate(over="raise", invalid="raise"):
+                pcm = read_pcm(source, Event(), sample_rate=rate, channels=1)
+            self.assertEqual(pcm.dtype, np.float32)
+            np.testing.assert_array_equal(pcm, expected)
+            with patch.object(audio_decode, "_decode_windows",
+                              return_value=(rate, 2, len(original), original.astype("<f4").tobytes())):
+                with np.errstate(over="raise", invalid="raise"):
+                    native = audio_decode._read_windows_pcm(
+                        source, Event(), rate, 1, 0.0, None)
+            np.testing.assert_array_equal(native, expected)
+
+    def test_resampler_invalid_output_rejected_by_both_pcm_paths(self):
+        rate = 8000
+        original = np.full((rate, 1), 0.125, dtype=np.float32)
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "mono.wav"
+            soundfile.write(source, original, rate, subtype="FLOAT")
+            for invalid in (np.nan, np.inf, -np.inf):
+                with self.subTest(invalid=invalid):
+                    result = np.full((4000, 1), invalid, dtype=np.float32)
+                    with patch("soxr.ResampleStream") as stream:
+                        stream.return_value.resample_chunk.return_value = result
+                        with self.assertRaisesRegex(AudioDecodeError, "conversion produced invalid samples"):
+                            read_pcm(source, Event(), sample_rate=4000, channels=1)
+                    with (
+                        patch.object(audio_decode, "_decode_windows",
+                                     return_value=(rate, 1, len(original), original.astype("<f4").tobytes())),
+                        patch("soxr.resample", return_value=result),
+                    ):
+                        with self.assertRaisesRegex(AudioDecodeError, "conversion produced invalid samples"):
+                            audio_decode._read_windows_pcm(source, Event(), 4000, 1, 0.0, None)
+
+    def test_cancellation_during_resampling_takes_precedence_over_invalid_output(self):
+        rate = 8000
+        original = np.full((rate, 1), 0.125, dtype=np.float32)
+        cancel = Event()
+
+        def interrupted(*args, **kwargs):
+            cancel.set()
+            return np.full((4000, 1), np.nan, dtype=np.float32)
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "mono.wav"
+            soundfile.write(source, original, rate, subtype="FLOAT")
+            with patch("soxr.ResampleStream") as stream:
+                stream.return_value.resample_chunk.side_effect = interrupted
+                with self.assertRaises(CancelledError):
+                    read_pcm(source, cancel, sample_rate=4000, channels=1)
+            cancel.clear()
+            with (
+                patch.object(audio_decode, "_decode_windows",
+                             return_value=(rate, 1, len(original), original.astype("<f4").tobytes())),
+                patch("soxr.resample", side_effect=interrupted),
+            ):
+                with self.assertRaises(CancelledError):
+                    audio_decode._read_windows_pcm(source, cancel, 4000, 1, 0.0, None)
+
     def test_reports_corrupt_files_and_cancellation_separately(self):
         with TemporaryDirectory() as directory:
             source = Path(directory) / "damaged.wav"
