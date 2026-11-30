@@ -6,6 +6,8 @@ from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
+import subprocess
+import sys
 import tracemalloc
 from types import SimpleNamespace
 import unittest
@@ -20,7 +22,7 @@ from app.models.source import Source, SourceType
 from app.preview.export_canvas_capture import ExportCanvasCapturer
 from app.renderer.export_timeline import ExportFrameSample, ExportTimelinePlanner
 from app.renderer.ffmpeg_renderer import VisualizerOverlay
-from app.renderer.python_visualizer import PythonVisualizerRenderer
+from app.renderer.python_visualizer import PythonVisualizerRenderer, PythonVisualizerError
 from app.utils.native_staging_owner import native_child_scope, record_scoped_process
 from app.services.history_service import HistoryService
 from app.services.project_service import ProjectLoadCancelled, ProjectService
@@ -70,7 +72,7 @@ class AudioOptimizationTests(unittest.TestCase):
         renderer = PythonVisualizerRenderer(Path("unused"))
         values = np.array([-32768, 0, 32767], dtype="<i2")
         process = SimpleNamespace(stdout=io.BytesIO(values.tobytes()),
-                                  stderr=io.BytesIO(), wait=lambda: 0)
+                                  stderr=io.BytesIO(), poll=lambda: 0, wait=lambda: 0)
         with TemporaryDirectory() as raw, native_child_scope(Path(raw), "a" * 32):
             with (patch("app.renderer.python_visualizer.subprocess.Popen", return_value=process),
                   self.assertLogs("app.utils.native_staging_owner", level="WARNING") as logs):
@@ -84,10 +86,83 @@ class AudioOptimizationTests(unittest.TestCase):
     def test_pcm_scaling_preserves_signed_extremes(self):
         renderer = PythonVisualizerRenderer(Path("unused"))
         values = np.array([-32768, -1, 0, 1, 32767], dtype="<i2")
-        process = SimpleNamespace(stdout=io.BytesIO(values.tobytes()), stderr=io.BytesIO(), wait=lambda: 0)
+        process = SimpleNamespace(stdout=io.BytesIO(values.tobytes()), stderr=io.BytesIO(), poll=lambda: 0, wait=lambda: 0)
         with patch("app.renderer.python_visualizer.subprocess.Popen", return_value=process):
             decoded = renderer._decode_pcm(Path("unused"), 1, threading.Event())
         np.testing.assert_array_equal(decoded, values.astype(np.float32) / 32768.0)
+
+    def test_pcm_decoder_drains_large_stderr_before_pcm(self):
+        renderer = PythonVisualizerRenderer(Path("unused"))
+        actual_popen = subprocess.Popen
+        values = np.array([-32768, 0, 32767, 1024], dtype="<i2")
+        command = [
+            sys.executable, "-c",
+            "import sys; sys.stderr.buffer.write(b'x'*200000); "
+            "sys.stderr.flush(); sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))",
+            values.tobytes().hex(),
+        ]
+        cancel = threading.Event()
+        watchdog = threading.Timer(10, cancel.set)
+        watchdog.start()
+        try:
+            with patch("app.renderer.python_visualizer.subprocess.Popen",
+                       side_effect=lambda _, **kwargs: actual_popen(command, **kwargs)):
+                decoded = renderer._decode_pcm(Path("unused"), 2, cancel)
+            np.testing.assert_array_equal(decoded, values.astype(np.float32) / 32768)
+        finally:
+            watchdog.cancel()
+            watchdog.join()
+
+    def test_pcm_decoder_cancels_quiet_child_and_reaps_it(self):
+        renderer = PythonVisualizerRenderer(Path("unused"))
+        actual_popen = subprocess.Popen
+        cancel = threading.Event()
+        children = []
+        timers = []
+
+        def launch(_, **kwargs):
+            process = actual_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+            children.append(process)
+            timer = threading.Timer(0.2, cancel.set)
+            timers.append(timer)
+            timer.start()
+            return process
+
+        try:
+            with patch("app.renderer.python_visualizer.subprocess.Popen", side_effect=launch):
+                with self.assertRaisesRegex(PythonVisualizerError, "cancelled"):
+                    renderer._decode_pcm(Path("unused"), 1, cancel)
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].poll())
+            self.assertTrue(children[0].stdout.closed)
+            self.assertTrue(children[0].stderr.closed)
+        finally:
+            for timer in timers:
+                timer.cancel()
+                timer.join()
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
+    def test_pcm_decoder_rejects_partial_frames_and_pre_cancel(self):
+        renderer = PythonVisualizerRenderer(Path("unused"))
+        for channels, raw in ((1, b"x"), (2, b"xx"), (2, b"xxx")):
+            with self.subTest(channels=channels, size=len(raw)):
+                process = SimpleNamespace(stdout=io.BytesIO(raw), stderr=io.BytesIO(),
+                                          poll=lambda: 0, wait=lambda: 0)
+                with patch("app.renderer.python_visualizer.subprocess.Popen", return_value=process):
+                    with self.assertRaisesRegex(PythonVisualizerError, "incomplete PCM frame"):
+                        renderer._decode_pcm(Path("unused"), channels, threading.Event())
+                self.assertTrue(process.stdout.closed)
+                self.assertTrue(process.stderr.closed)
+        cancel = threading.Event()
+        cancel.set()
+        with patch("app.renderer.python_visualizer.subprocess.Popen") as launch:
+            with self.assertRaisesRegex(PythonVisualizerError, "cancelled"):
+                renderer._decode_pcm(Path("unused"), 1, cancel)
+            launch.assert_not_called()
+
 
 
 class HistoryOptimizationTests(unittest.TestCase):
