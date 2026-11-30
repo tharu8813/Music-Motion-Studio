@@ -310,6 +310,87 @@ class M4ATimelineVerifierTests(unittest.TestCase):
         self.assertTrue(np.isfinite(error))
         self.assertEqual(error, 2 * float(maximum))
 
+    def test_experimental_stereo_requires_applied_recovery_and_localized_parity(self):
+        rate, channels, count = 24000, 2, 48000
+        reference = np.zeros((count, channels), dtype="<f4")
+        for phase in ("good", "declined", "partial-declined", "hidden-error", "source-changed"):
+            with self.subTest(phase=phase), TemporaryDirectory() as folder:
+                source = Path(folder) / "private-song.m4a"
+                source.write_bytes(b"source")
+                native = reference.copy()
+                if phase == "hidden-error":
+                    native[4096:5120, 1] = 0.003
+                calls = []
+
+                def decode(_path, start, duration, _cancel, *, recovery_report=None,
+                           experimental_stereo=False):
+                    calls.append(experimental_stereo)
+                    if duration == 0:
+                        return rate, channels, count, b""
+                    first = round(start * rate)
+                    stop = min(count, round((start + duration) * rate))
+                    replaced = max(0, min(stop, 1024)-first)
+                    status = "applied" if replaced else "outside-startup"
+                    if phase == "declined" or (phase == "partial-declined" and stop == 100):
+                        status, replaced = "tail-mismatch", 0
+                    if phase == "source-changed" and stop == 100:
+                        source.write_bytes(b"changed source")
+                    recovery_report.update(status=status, replaced_frames=replaced, cache_hit=False)
+                    return rate, channels, count, native[first:stop].tobytes()
+
+                def make_reference(command, **kwargs):
+                    Path(command[-1]).write_bytes(reference.tobytes())
+
+                with (
+                    patch.object(verifier.sys, "platform", "win32"),
+                    patch.object(verifier, "m4a_audio_edit", return_value=(1024 / rate, count / rate)),
+                    patch.object(verifier, "_decode_windows", side_effect=decode),
+                    patch.object(verifier.subprocess, "run", side_effect=make_reference),
+                ):
+                    report = verifier.verify(source, "ffmpeg", experimental_stereo=True)
+                self.assertFalse(calls[0])
+                self.assertTrue(all(calls[1:]))
+                if phase == "source-changed":
+                    self.assertEqual(report, {"schema": 1, "status": "source-changed",
+                                              "source_unchanged": False, "passed": False})
+                    continue
+                self.assertEqual(len(calls), 9)
+                self.assertTrue(report["passed"])
+                self.assertFalse(report["startup_recovery_enabled"])
+                self.assertEqual(report["recovery_policy"], "experimental-stereo")
+                self.assertEqual(report["experimental_recovery_applied"],
+                                 phase not in ("declined", "partial-declined"))
+                self.assertEqual(report["qualification_passed"], phase == "good")
+                self.assertNotIn("private-song", json.dumps(report, allow_nan=False))
+                self.assertEqual(source.read_bytes(), b"source")
+
+    def test_experimental_stereo_rejects_other_formats_before_reference(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "source.m4a"
+            source.touch()
+            source.write_bytes(b"source")
+            for rate, channels in ((48000, 2), (24000, 1), (44100, 2)):
+                with self.subTest(rate=rate, channels=channels), (
+                    patch.object(verifier.sys, "platform", "win32")
+                ), patch.object(verifier, "m4a_audio_edit", return_value=(1024 / rate, 2.0)), (
+                    patch.object(verifier, "_decode_windows", return_value=(rate, channels, rate*2, b""))
+                ), patch.object(verifier.subprocess, "run") as run:
+                    with self.assertRaisesRegex(ValueError, "24/32 kHz stereo"):
+                        verifier.verify(source, "ffmpeg", experimental_stereo=True)
+                    run.assert_not_called()
+
+    def test_experimental_cli_uses_strict_qualification_not_aggregate_pass(self):
+        for report, expected in (
+            ({"passed": True, "qualification_passed": True}, 0),
+            ({"passed": True, "qualification_passed": False}, 1),
+            ({"passed": False, "status": "source-changed"}, 1),
+        ):
+            with patch.object(verifier, "verify", return_value=report) as verify:
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(verifier.main(["private.m4a", "--experimental-stereo"]), expected)
+                self.assertEqual(json.loads(output.getvalue()), report)
+                verify.assert_called_once_with(Path("private.m4a"), "ffmpeg", experimental_stereo=True)
+
     def test_cli_status_and_redacted_errors(self):
         with patch.object(verifier, "verify", side_effect=ValueError("private filename")):
             with redirect_stdout(io.StringIO()) as output:
