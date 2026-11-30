@@ -186,6 +186,32 @@ class TestModulePartitionTests(unittest.TestCase):
         self.assertFalse(rows[2]["startup_alternatives"][0]["recovered"])
         self.assertNotIn("private", rows[2]["startup_alternatives"][0])
 
+    def test_aac_native_failure_probes_keep_only_known_stages(self) -> None:
+        data = {"sample_rate": 24000, "channels": 1, "status": "candidate-error",
+                "error_stage": "native-decode", "error_type": "RuntimeError",
+                "native_stage": "pcm-negotiation", "hresult": "0XC00D36B4",
+                "native_probes": [
+                    {"probe": "metadata", "status": "measured", "path": "private"},
+                    {"probe": "original-window", "status": "candidate-error",
+                     "error_type": "RuntimeError", "native_stage": "read-sample",
+                     "hresult": "0XC00D36B4", "message": "private"},
+                ]}
+        rows = collect_test_diagnostics("tests.test_audio_decode",
+                                        "AAC_FORMAT_DIAGNOSTIC " + json.dumps(data))
+        self.assertEqual(rows[0]["native_stage"], "pcm-negotiation")
+        self.assertEqual(rows[0]["native_probes"], [
+            {"probe": "metadata", "status": "measured"},
+            {"probe": "original-window", "status": "candidate-error",
+             "error_type": "RuntimeError", "native_stage": "read-sample",
+             "hresult": "0XC00D36B4"},
+        ])
+        data["native_stage"] = "private"
+        data["native_probes"][1]["native_stage"] = "private"
+        rows = collect_test_diagnostics("tests.test_audio_decode",
+                                        "AAC_FORMAT_DIAGNOSTIC " + json.dumps(data))
+        self.assertNotIn("native_stage", rows[0])
+        self.assertNotIn("native_stage", rows[0]["native_probes"][1])
+
     def test_malformed_aac_diagnostics_are_not_retained(self) -> None:
         for value in ("{", "null", "[]", '{"sample_rate": 48000, "fixture": "immediate"}',
                       " " * 17000):
