@@ -72,15 +72,32 @@ def _find_ffprobe(ffmpeg_executable: str | Path | None) -> Path | None:
 
 def _frame_rate(value: object) -> float:
     try:
-        numerator, _, denominator = str(value).partition("/")
-        rate = float(numerator) / float(denominator or 1)
-    except (ValueError, ZeroDivisionError):
+        numerator, separator, denominator = str(value).partition("/")
+        num = float(numerator)
+        den = float(denominator) if separator else 1.0
+        if not (isfinite(num) and isfinite(den) and num > 0 and den > 0):
+            return 0.0
+        rate = num / den
+    except (ValueError, OverflowError, ZeroDivisionError):
         return 0.0
     return rate if isfinite(rate) and rate > 0 else 0.0
 
 
+def _nonnegative_integer(value: object) -> int | None:
+    """FFprobe integer fields may be JSON integers or decimal strings."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    try:
+        number = int(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if number >= 0 else None
+
+
 def _stream_duration(value: object) -> float | None:
     """Some containers omit per-stream duration; do not invent a value."""
+    if isinstance(value, bool):
+        return None
     try:
         duration = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -131,19 +148,26 @@ def validate_export_output(
         audio = next((item for item in streams if isinstance(item, dict)
                       and item.get("codec_type") == "audio"), None)
         format_data = payload.get("format")
-        if not isinstance(format_data, dict):
+        if format_data is None:
             format_data = {}
+        if not isinstance(format_data, dict) or any(not isinstance(item, dict) for item in streams):
+            return ExportValidationResult(False, error="FFprobe returned invalid video metadata.")
 
         observed_fps = _frame_rate(stream.get("avg_frame_rate")) or _frame_rate(stream.get("r_frame_rate"))
-        duration = float(format_data.get("duration") or 0.0)
-        frame_count = int(stream.get("nb_frames") or 0) if stream.get("nb_frames") != "N/A" else 0
+        duration = _stream_duration(format_data.get("duration"))
+        width = _nonnegative_integer(stream.get("width")) or 0
+        height = _nonnegative_integer(stream.get("height")) or 0
+        raw_count = stream.get("nb_frames")
+        frame_count = _nonnegative_integer(raw_count)
         warnings: list[str] = []
-        if int(stream.get("width") or 0) != int(expected_width) or int(stream.get("height") or 0) != int(expected_height):
-            warnings.append(f"resolution {stream.get('width')}×{stream.get('height')} (expected {expected_width}×{expected_height})")
+        if width <= 0 or height <= 0 or width != int(expected_width) or height != int(expected_height):
+            warnings.append(f"resolution {width}×{height} (expected {expected_width}×{expected_height})")
+        if frame_count is None and raw_count not in (None, "", "N/A"):
+            warnings.append("Video frame count is invalid.")
         if abs(observed_fps - expected_fps) > 0.05:
             warnings.append(f"FPS {observed_fps:.3f} (expected {expected_fps})")
         tolerance = max(0.12, 2.0 / max(1, expected_fps))
-        if not isfinite(duration) or duration <= 0:
+        if duration is None:
             warnings.append("Container duration is unavailable or invalid.")
         elif expected_duration_seconds > 0 and abs(duration - expected_duration_seconds) > tolerance:
             warnings.append(f"duration {duration:.2f}s (expected {expected_duration_seconds:.2f}s)")
@@ -161,8 +185,8 @@ def validate_export_output(
                         f"(expected {expected_duration_seconds:.2f}s)"
                     )
         return ExportValidationResult(
-            True, int(stream.get("width") or 0), int(stream.get("height") or 0),
-            observed_fps, duration, frame_count, str(stream.get("codec_name") or ""),
+            True, width, height, observed_fps, duration or 0.0, frame_count or 0,
+            str(stream.get("codec_name") or ""),
             str(stream.get("pix_fmt") or ""), tuple(warnings),
         )
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as error:
@@ -204,8 +228,7 @@ def validate_audio_export_output(
                 or not isinstance(format_data, dict)):
             return ExportValidationResult(False, error="FFprobe returned invalid audio metadata.", audio_only=True)
         audio = next((item for item in streams if item.get("codec_type") == "audio"), {})
-        raw_duration = format_data.get("duration")
-        duration = None if isinstance(raw_duration, bool) else _stream_duration(raw_duration)
+        duration = _stream_duration(format_data.get("duration"))
         warnings = []
         if not audio:
             warnings.append("No audio stream was found.")

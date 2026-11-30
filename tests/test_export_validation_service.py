@@ -146,6 +146,102 @@ class ExportValidationServiceTests(unittest.TestCase):
         self.assertFalse(result.available)
         self.assertEqual(result.error, "FFprobe returned invalid video metadata.")
 
+    def test_video_probe_normalizes_invalid_container_duration(self):
+        video = {"codec_type": "video", "width": 640, "height": 360,
+                 "avg_frame_rate": "30/1", "nb_frames": "60"}
+        audio = {"codec_type": "audio"}
+        for duration in (None, "", "N/A", "NaN", "inf", "-inf", float("nan"),
+                         float("inf"), 0, -1, True, False, {}, [], 10**400):
+            with self.subTest(duration=duration):
+                completed = CompletedProcess([], 0, json.dumps({
+                    "streams": [video, audio], "format": {"duration": duration},
+                }), "")
+                with (
+                    patch("app.services.export_validation_service._find_ffprobe",
+                          return_value=Path("ffprobe")),
+                    patch("app.services.export_validation_service.subprocess.run", return_value=completed),
+                ):
+                    result = validate_export_output(
+                        "video.mp4", expected_width=640, expected_height=360,
+                        expected_fps=30, expected_duration_seconds=2, require_audio=True,
+                    )
+                self.assertTrue(result.available)
+                self.assertFalse(result.passed)
+                self.assertEqual(result.duration_seconds, 0.0)
+                self.assertIn("Container duration is unavailable or invalid.", result.warnings)
+
+    def test_video_probe_rejects_invalid_integer_fields(self):
+        video = {"codec_type": "video", "width": 640, "height": 360,
+                 "avg_frame_rate": "30/1", "nb_frames": "60"}
+        for field in ("width", "height", "nb_frames"):
+            for invalid in (True, False, -1, 640.5, float("nan"), float("inf"), [], {}, "bad"):
+                with self.subTest(field=field, invalid=invalid):
+                    completed = CompletedProcess([], 0, json.dumps({
+                        "streams": [{**video, field: invalid}], "format": {"duration": "2.0"},
+                    }), "")
+                    with (
+                        patch("app.services.export_validation_service._find_ffprobe",
+                              return_value=Path("ffprobe")),
+                        patch("app.services.export_validation_service.subprocess.run", return_value=completed),
+                    ):
+                        result = validate_export_output(
+                            "video.mp4", expected_width=640, expected_height=360,
+                            expected_fps=30, expected_duration_seconds=2,
+                        )
+                    self.assertTrue(result.available)
+                    self.assertFalse(result.passed)
+                    self.assertEqual(getattr(result, "frame_count" if field == "nb_frames" else field), 0)
+                    self.assertTrue(any(
+                        ("frame count" if field == "nb_frames" else "resolution") in warning
+                        for warning in result.warnings
+                    ))
+
+    def test_video_probe_rejects_invalid_rate_operands_but_keeps_nominal_fallback(self):
+        for invalid in ("-30/-1", "30/", "30/0", "inf/inf", "30/inf", "NaN/1"):
+            for nominal in ("30/1", "0/0"):
+                with self.subTest(invalid=invalid, nominal=nominal):
+                    completed = CompletedProcess([], 0, json.dumps({
+                        "streams": [{"width": "640", "height": "360",
+                                     "avg_frame_rate": invalid, "r_frame_rate": nominal,
+                                     "nb_frames": "60"}],
+                        "format": {"duration": "2.0"},
+                    }), "")
+                    with (
+                        patch("app.services.export_validation_service._find_ffprobe",
+                              return_value=Path("ffprobe")),
+                        patch("app.services.export_validation_service.subprocess.run", return_value=completed),
+                    ):
+                        result = validate_export_output(
+                            "video.mp4", expected_width=640, expected_height=360,
+                            expected_fps=30, expected_duration_seconds=2,
+                        )
+                    self.assertEqual(result.passed, nominal == "30/1")
+                    self.assertEqual(result.fps, 30 if nominal == "30/1" else 0)
+                    self.assertEqual(result.frame_count, 60)
+
+    def test_video_probe_rejects_malformed_mixed_streams_and_format(self):
+        video = {"codec_type": "video", "width": 640, "height": 360,
+                 "avg_frame_rate": "30/1"}
+        for streams, format_data in (([video, None], {"duration": "2.0"}),
+                                     ([video, 1], {"duration": "2.0"}),
+                                     ([video], []), ([video], "bad")):
+            with self.subTest(streams=streams, format_data=format_data):
+                completed = CompletedProcess([], 0, json.dumps({
+                    "streams": streams, "format": format_data,
+                }).encode(), b"")
+                with (
+                    patch("app.services.export_validation_service._find_ffprobe",
+                          return_value=Path("ffprobe")),
+                    patch("app.services.export_validation_service.run_probe", return_value=completed),
+                ):
+                    result = validate_export_output(
+                        "video.mp4", expected_width=640, expected_height=360,
+                        expected_fps=30, cancel_event=Event(),
+                    )
+                self.assertFalse(result.available)
+                self.assertFalse(result.passed)
+                self.assertEqual(result.error, "FFprobe returned invalid video metadata.")
+
     def test_audio_probe_rejects_malformed_metadata_shapes(self):
         audio = {"codec_type": "audio", "codec_name": "flac"}
         for payload in (
