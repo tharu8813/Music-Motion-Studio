@@ -90,6 +90,9 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     stereo_prefix = "AAC_STEREO_DIAGNOSTIC "
     stereo_measurements = []
     seen_stereo = set()
+    coding_prefix = "AAC_CODING_TOOL_DIAGNOSTIC "
+    coding_measurements = []
+    seen_coding = set()
     seen_formats = set()
     format_prefix = "AAC_FORMAT_DIAGNOSTIC "
     block_keys = {
@@ -117,6 +120,45 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         return result
 
     for line in stdout.splitlines():
+        if line.startswith(coding_prefix):
+            if len(coding_measurements) >= 12 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(coding_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, bitrate, mode = (row.get("sample_rate"), row.get("bitrate_kbps"), row.get("mode"))
+            if (type(rate) is not int or type(bitrate) is not int
+                    or (rate, bitrate) not in ((24000, 128), (32000, 128), (48000, 192))
+                    or mode not in ("default", "no-pns", "no-is", "no-pns-is")):
+                continue
+            key = (rate, mode)
+            if key in seen_coding:
+                continue
+            bounds = ((0, 100), (0, 1024), (1024, 3072))
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            checked = []
+            metrics = ("reference_source_mae", "restored_source_mae", "restored_reference_mae")
+            for window, (first, stop) in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or type(window.get("first_frame")) is not int or window["first_frame"] != first
+                        or type(window.get("stop_frame")) is not int or window["stop_frame"] != stop
+                        or not all(finite_number(window.get(k)) and 0 <= window[k] <= 4 for k in metrics)):
+                    break
+                checked.append({"first_frame": first, "stop_frame": stop,
+                                **{k: window[k] for k in metrics}})
+            if len(checked) == len(bounds):
+                seen_coding.add(key)
+                coding_measurements.append({
+                    "kind": "aac_coding_tools", "sample_rate": rate,
+                    "bitrate_kbps": bitrate, "mode": mode, "windows": checked,
+                    "reference_prefix_passed": all(w["restored_reference_mae"] < 0.002 for w in checked),
+                })
+            continue
         if line.startswith(stereo_prefix):
             if len(stereo_measurements) >= 8 or len(line) > 4096:
                 continue
@@ -429,7 +471,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             "blocks": [{key: block[key] for key in sorted(block_keys)} for block in blocks],
             **({"priming_candidates": candidates} if candidates else {}),
         })
-    return records + formats + cache_measurements + long_measurements + stereo_measurements
+    return records + formats + cache_measurements + long_measurements + stereo_measurements + coding_measurements
 
 
 def main() -> int:

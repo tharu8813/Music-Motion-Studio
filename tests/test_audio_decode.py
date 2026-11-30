@@ -512,6 +512,69 @@ def fixture_ffmpeg():
 @skipUnless(sys.platform == "win32" and fixture_ffmpeg(),
             "Requires Windows audio decoding and FFmpeg for test fixture generation.")
 class WindowsAudioDecodeTests(TestCase):
+    def test_stereo_startup_encoder_tool_isolation(self):
+        """Change encoder tools only; do not infer the bitstream's actual tool use."""
+        from scipy.signal import chirp
+        from app.services.m4a_priming import no_edit_copy
+        from music_motion_native import decode_windows_audio
+
+        ffmpeg = fixture_ffmpeg()
+        cancel = Event()
+        modes = (
+            ("default", []),
+            ("no-pns", ["-aac_pns", "0"]),
+            ("no-is", ["-aac_is", "0"]),
+            ("no-pns-is", ["-aac_pns", "0", "-aac_is", "0"]),
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rate, bitrate in ((24000, 128), (32000, 128), (48000, 192)):
+                t = np.arange(rate * 2) / rate
+                signal = np.column_stack((0.15 * chirp(t, 100, 2, 2200),
+                                          0.2 * chirp(t, 2000, 2, 250)))
+                wav = root / f"{rate}.wav"
+                soundfile.write(wav, signal, rate, subtype="PCM_16")
+                original, original_rate = soundfile.read(wav, dtype="float32", always_2d=True)
+                self.assertEqual(original_rate, rate)
+                for mode, options in modes:
+                    with self.subTest(rate=rate, mode=mode):
+                        source = root / f"{rate}-{mode}.m4a"
+                        subprocess.run([
+                            ffmpeg, "-v", "error", "-i", str(wav), "-c:a", "aac",
+                            "-profile:a", "aac_low", "-b:a", f"{bitrate}k",
+                            *options, str(source),
+                        ], check=True, capture_output=True, timeout=30)
+                        reference = np.frombuffer(subprocess.check_output([
+                            ffmpeg, "-v", "error", "-i", str(source), "-f", "f32le", "-",
+                        ], timeout=30), dtype="<f4").reshape(-1, 2)
+                        self.assertGreaterEqual(len(reference), rate * 2)
+                        before = source.read_bytes()
+                        with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                            with no_edit_copy(source, cancel) as (candidate, offset, duration):
+                                self.assertAlmostEqual(offset * rate, 1024)
+                                self.assertEqual(round(duration * rate), rate * 2)
+                                nr, nc, _, raw = decode_windows_audio(
+                                    candidate.resolve(), offset, 3072 / rate, cancel.is_set)
+                                self.assertEqual((nr, nc), (rate, 2))
+                        self.assertFalse(candidate.exists())
+                        restored = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                        self.assertEqual(restored.shape, (3072, 2))
+                        self.assertTrue(all(np.isfinite(x).all() for x in (restored, reference, original)))
+                        self.assertEqual(source.read_bytes(), before)
+                        windows = []
+                        for first, stop in ((0, 100), (0, 1024), (1024, 3072)):
+                            a, b, c = (x[first:stop] for x in (original, reference, restored))
+                            windows.append({
+                                "first_frame": first, "stop_frame": stop,
+                                "reference_source_mae": float(np.mean(np.abs(b-a))),
+                                "restored_source_mae": float(np.mean(np.abs(c-a))),
+                                "restored_reference_mae": float(np.mean(np.abs(c-b))),
+                            })
+                        print("AAC_CODING_TOOL_DIAGNOSTIC " + json.dumps({
+                            "sample_rate": rate, "bitrate_kbps": bitrate,
+                            "mode": mode, "windows": windows,
+                        }, sort_keys=True), flush=True)
+
     def test_held_back_stereo_recovery_against_original_pcm(self):
         """Distinguish decoder disagreement from loss of the original signal."""
         from scipy.signal import chirp
