@@ -359,6 +359,28 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
         _release_startup(key, token)
 
 
+def _validate_m4a_presentation_pcm(rate, channels, length, start, duration, pcm):
+    """Reject truncated PCM when the simple edit declares exact frame bounds.
+
+    Movie time scales can round presentation durations to milliseconds. Do
+    not enforce an exact frame count for non-frame-aligned edit lengths or
+    requests; native rounding and container padding may differ there.
+    """
+    if rate <= 0 or channels not in (1, 2) or len(pcm) % (channels * 4):
+        raise AudioDecodeError("The M4A decoder returned invalid PCM geometry.")
+    if duration == 0.0:
+        if pcm:
+            raise AudioDecodeError("The M4A metadata request returned unexpected PCM.")
+        return
+    positions = (length * rate, start * rate, (start + duration) * rate)
+    if not all(math.isfinite(p) and abs(p-round(p)) <= 1e-6 for p in positions):
+        return
+    count, first, stop = map(round, positions)
+    expected = max(0, min(count, stop) - min(count, first))
+    if len(pcm) != expected * channels * 4:
+        raise AudioDecodeError("The M4A decoder returned incomplete or excess presentation PCM.")
+
+
 def _decode_windows(path: Path, start: float, duration: float | None, cancel: Event | None = None,
                     *, recovery_report=None, full_pcm_cache=None, experimental_stereo=False):
     if recovery_report is not None:
@@ -408,6 +430,7 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
         if length is not None:
             frames = round(length * rate)
             if is_m4a:
+                _validate_m4a_presentation_pcm(rate, channels, length, start, duration, pcm)
                 kwargs = {"experimental_stereo": True} if experimental_stereo is True else {}
                 pcm = _restore_m4a_startup(path, start, length, _media_offset,
                                            rate, channels, pcm, decode_windows_audio, cancel, snapshot,

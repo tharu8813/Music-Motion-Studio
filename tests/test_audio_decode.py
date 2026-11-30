@@ -139,7 +139,7 @@ class AudioDecodeTests(TestCase):
                     (first/rate, 100/rate, False), (0, 0, True),
                     (100/rate, 100/rate, True), ((first+0.5)/rate, 100/rate, True),
                 ):
-                    decoder.return_value = (rate, 2, count, b"")
+                    decoder.return_value = (rate, 2, count, bytes(0 if duration == 0 else 800))
                     _decode_windows(source, start, duration, cancel,
                                     full_pcm_cache=cache if opt_in else None)
                 self.assertEqual(decoder.call_count, 5)
@@ -395,6 +395,44 @@ class AudioDecodeTests(TestCase):
                 self.assertEqual(decoder.call_count, 0 if phase == "edit" else 1)
                 restore.assert_not_called()
 
+    def test_m4a_exact_presentation_rejects_short_or_excess_pcm_before_recovery(self):
+        rate, count = 24000, 48000
+        cancel = Event()
+        cache = audio_decode.M4aFullPcmCache()
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "source.m4a"
+            source.write_bytes(b"source")
+            decoder = Mock()
+            with (
+                patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decoder)}),
+                patch.object(audio_decode, "m4a_audio_edit", return_value=(1024/rate, 2.0)),
+                patch.object(audio_decode, "_restore_m4a_startup", side_effect=lambda *args, **kwargs: args[6]) as restore,
+            ):
+                for start, duration, expected in (
+                    (0, None, count), (1, 100/rate, 100),
+                    ((count-100)/rate, 200/rate, 100), (3, None, 0), (0, 0, 0),
+                ):
+                    with self.subTest(start=start, duration=duration):
+                        for invalid in {max(0, expected-1)*8, (expected+1)*8, expected*8+1} - {expected*8}:
+                            decoder.return_value = (rate, 2, count+1024, bytes(invalid))
+                            restore.reset_mock()
+                            with self.assertRaisesRegex(AudioDecodeError, "M4A.*PCM"):
+                                _decode_windows(source, start, duration, cancel, full_pcm_cache=cache)
+                            restore.assert_not_called()
+                            self.assertIsNone(cache._entry)
+                        decoder.return_value = (rate, 2, count+1024, bytes(expected*8))
+                        self.assertEqual(_decode_windows(source, start, duration, cancel),
+                                         (rate, 2, count, bytes(expected*8)))
+                # A non-frame-aligned edit or request may legitimately round
+                # differently. Do not enforce an unproven exact frame count.
+                decoder.return_value = (rate, 2, count, bytes(8))
+                self.assertEqual(_decode_windows(source, 0.5/rate, 2/rate, cancel)[3], bytes(8))
+                with patch.object(audio_decode, "m4a_audio_edit", return_value=(0, (count+0.5)/rate)):
+                    self.assertEqual(_decode_windows(source, 0, None, cancel)[3], bytes(8))
+                with patch.object(audio_decode, "m4a_audio_edit", return_value=(0, None)):
+                    self.assertEqual(_decode_windows(source, 0, None, cancel)[3], bytes(8))
+                self.assertIsNone(cache._entry)
+
     def test_m4a_stable_source_preserves_later_window_and_metadata_only(self):
         rate = 48000
         with TemporaryDirectory() as folder:
@@ -434,7 +472,7 @@ class AudioDecodeTests(TestCase):
         ):
             source = Path(folder) / "source.m4a"
             source.write_bytes(b"source")
-            result = _decode_windows(source, 0.0, None, Event(), recovery_report=report)
+            result = _decode_windows(source, 0.0, 3072/rate, Event(), recovery_report=report)
             self.assertEqual(result, (rate, 2, 96000, raw))
             self.assertEqual(report, {"status": "source-unavailable", "replaced_frames": 0,
                                       "cache_hit": False})
@@ -1168,6 +1206,8 @@ class AudioDecodeTests(TestCase):
                                               (0.0, 0.0, 0.0)):
                 with self.subTest(start=start, requested=requested):
                     decoder.reset_mock()
+                    decoder.return_value = (rate, 2, 133_120,
+                                            bytes(max(0, round((start+bounded)*rate)-round(start*rate))*8))
                     _, _, frames, _ = _decode_windows(source, start, requested)
                     decoder.assert_called_once_with(source.resolve(), start, bounded, None)
                     self.assertEqual(frames, 132_300)
