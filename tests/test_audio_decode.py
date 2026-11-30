@@ -189,6 +189,77 @@ class AudioDecodeTests(TestCase):
                 self.assertEqual(decoder.call_count, 4)
                 self.assertEqual(restore.call_count, 7)
 
+    def test_short_startup_reuses_complete_cached_tail_without_bypassing_overlap(self):
+        rate, count = 48000, 96000
+        offset = 1024/rate
+        baseline = np.full((count, 2), 0.125, dtype="<f4")
+        baseline[:1024] = 0
+        recovered = baseline[:3072].copy()
+        recovered[:1024] = 0.25
+        cache = audio_decode.M4aFullPcmCache()
+        cancel = Event()
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+            patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+        ):
+            source = Path(folder) / "source.m4a"
+            source.write_bytes(b"source")
+            candidate = Path(folder) / "candidate.m4a"
+            corrupt = False
+
+            def decode(path, start, duration, *_):
+                if path == candidate.resolve():
+                    return rate, 2, None, recovered.tobytes()
+                first = round(start*rate)
+                stop = round((start+duration)*rate)
+                result = baseline[first:stop].copy()
+                if corrupt and first == 512:
+                    result[512:, 1] += 0.003
+                return rate, 2, count, result.tobytes()
+
+            decoder = Mock(side_effect=decode)
+            with (
+                patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decoder)}),
+                patch.object(audio_decode, "m4a_audio_edit", return_value=(offset, 2.0)),
+                patch.object(audio_decode, "no_edit_copy", return_value=nullcontext((candidate, offset, 2.0))) as copy,
+            ):
+                full = _decode_windows(source, 0, None, cancel, full_pcm_cache=cache)[3]
+                self.assertIsNotNone(cache._entry)
+                self.assertEqual(decoder.call_count, 2)
+                self.assertEqual(copy.call_count, 1)
+                for first, stop in ((0, 100), (512, 1536), (1023, 2100)):
+                    with self.subTest(first=first, stop=stop):
+                        calls = decoder.call_count
+                        report = {}
+                        part = _decode_windows(source, first/rate, (stop-first)/rate, cancel,
+                                               recovery_report=report, full_pcm_cache=cache)[3]
+                        self.assertEqual(part, full[first*8:stop*8])
+                        self.assertEqual(decoder.call_count-calls, 1)
+                        self.assertEqual(report["status"], "applied")
+                        self.assertTrue(report["cache_hit"])
+                # Cached full tail alone cannot authorize an inconsistent
+                # separately decoded window at the splice.
+                corrupt = True
+                report = {}
+                calls = decoder.call_count
+                part = _decode_windows(source, 512/rate, 1024/rate, cancel,
+                                       recovery_report=report, full_pcm_cache=cache)[3]
+                self.assertEqual(decoder.call_count-calls, 1)
+                self.assertEqual(report["status"], "tail-mismatch")
+                self.assertFalse(audio_decode._AAC_CACHE)
+                self.assertEqual(part[:512*8], baseline[512:1024].tobytes())
+                corrupt = False
+                # Rebuild the candidate, then clear only the full cache.
+                _decode_windows(source, 0, 100/rate, cancel, full_pcm_cache=cache)
+                cache.clear()
+                calls = decoder.call_count
+                part = _decode_windows(source, 0, 100/rate, cancel, full_pcm_cache=cache)[3]
+                self.assertEqual(part, full[:800])
+                self.assertEqual(decoder.call_count-calls, 2)
+                self.assertEqual(copy.call_count, 2)
+                self.assertFalse(audio_decode._AAC_INFLIGHT)
+
     def test_full_pcm_cache_aggregate_budget_is_atomic_and_reusable(self):
         from threading import Barrier
         from weakref import ref
@@ -1901,6 +1972,25 @@ class WindowsAudioDecodeTests(TestCase):
                                                      cancel, full_pcm_cache=cache),
                                      (rate, 2, count, raw[first*8:stop*8]))
                 self.assertEqual(native.call_count, calls)
+                # Real AAC: compare identical short startup PCM with and
+                # without a retained full baseline, holding the candidate warm.
+                for first, stop in ((0, 100), (512, 1536)):
+                    calls = native.call_count
+                    report = {}
+                    uncached = _decode_windows(source, first/rate, (stop-first)/rate, cancel,
+                                               recovery_report=report)[3]
+                    self.assertEqual(report["status"], "applied")
+                    self.assertTrue(report["cache_hit"])
+                    self.assertEqual(native.call_count-calls, 2)
+                    calls = native.call_count
+                    cached = _decode_windows(source, first/rate, (stop-first)/rate, cancel,
+                                             recovery_report=report, full_pcm_cache=cache)[3]
+                    self.assertEqual(report["status"], "applied")
+                    self.assertTrue(report["cache_hit"])
+                    self.assertEqual(native.call_count-calls, 1)
+                    self.assertEqual(cached, uncached)
+                    self.assertEqual(cached, raw[first*8:stop*8])
+                calls = native.call_count
                 cache.clear()
                 _decode_windows(source, (count-100)/rate, 100/rate, cancel, full_pcm_cache=cache)
                 self.assertEqual(native.call_count, calls + 1)
