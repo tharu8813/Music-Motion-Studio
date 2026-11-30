@@ -132,7 +132,85 @@ class SubtitleTimingTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             target = Path(folder) / "words.lrc"
             SubtitleExportService.export_track_lyrics(lyrics, target)
-            self.assertEqual(LyricsService.load(target), lyrics)
+            saved = LyricsService.load(target)
+            self.assertEqual([row for row in saved if row["text"]], lyrics)
+            self.assertEqual(LyricsService.current_text(saved, 0), "")
+            self.assertEqual(LyricsService.current_text(saved, 10), "")
+
+    def test_enhanced_track_lrc_preserves_word_times_explicit_ends_and_gaps(self):
+        from copy import deepcopy
+
+        lyrics = [
+            {"start": 1, "end": 1.020, "text": "AB", "words": [
+                {"start": 1.001, "end": 1.005, "text": "A", "offset": 0},
+                {"start": 1.009, "end": 1.015, "text": "B", "offset": 1},
+            ]},
+            {"start": 1.025, "end": 1.031, "text": "C", "words": [
+                {"start": 1.025, "end": 1.029, "text": "C", "offset": 0},
+            ]},
+        ]
+        original = deepcopy(lyrics)
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "words.lrc"
+            SubtitleExportService.export_track_lyrics(lyrics, target, timing_offset=1.003)
+            saved = LyricsService.load(target)
+            visible = [row for row in saved if row["text"]]
+            self.assertEqual([(row["start"], row["end"], row["text"]) for row in visible],
+                             [(0, 0.017, "AB"), (0.022, 0.028, "C")])
+            self.assertEqual(visible[0]["words"], [
+                {"start": 0, "end": 0.002, "text": "A", "offset": 0},
+                {"start": 0.006, "end": 0.012, "text": "B", "offset": 1},
+            ])
+            self.assertEqual(visible[1]["words"], [
+                {"start": 0.022, "end": 0.026, "text": "C", "offset": 0},
+            ])
+            for time, text in ((0, "AB"), (0.016, "AB"), (0.017, ""), (0.021, ""),
+                               (0.022, "C"), (0.028, ""), (9, ""), (0.010, "AB")):
+                self.assertEqual(LyricsService.current_text(saved, time), text)
+            self.assertEqual(LyricsService.word_reveal(visible[0], 0.001), (0.5,))
+        self.assertEqual(lyrics, original)
+
+    def test_enhanced_track_lrc_rejects_unrepresentable_intervals_without_overwriting(self):
+        # Independent line overlaps, overlapping word intervals and untimed
+        # suffixes cannot round-trip through the enhanced LRC parser.
+        for lyrics in (
+            [{"start": 1, "end": 4, "text": "A", "words": [
+                {"start": 1, "end": 2, "text": "A", "offset": 0}]},
+             {"start": 2, "end": 3, "text": "B"}],
+            [{"start": 1, "end": 4, "text": "AB", "words": [
+                {"start": 1, "end": 3, "text": "A", "offset": 0},
+                {"start": 2, "end": 4, "text": "B", "offset": 1}]}],
+            [{"start": 1, "end": 4, "text": "AB", "words": [
+                {"start": 1, "end": 2, "text": "A", "offset": 0}]}],
+        ):
+            with self.subTest(lyrics=lyrics), TemporaryDirectory() as folder:
+                target = Path(folder) / "existing.lrc"
+                target.write_text("original", encoding="utf-8")
+                with self.assertRaisesRegex(LyricsError, "TTML"):
+                    SubtitleExportService.export_track_lyrics(lyrics, target)
+                self.assertEqual(target.read_text(encoding="utf-8"), "original")
+                ttml = target.with_suffix(".ttml")
+                SubtitleExportService.export_track_lyrics(lyrics, ttml)
+                self.assertTrue(ttml.is_file())
+
+    def test_enhanced_track_lrc_drops_expired_cues_before_export(self):
+        lyrics = [
+            {"start": 0, "end": 1, "text": "Expired", "words": [
+                {"start": 0, "end": 1, "text": "Expired", "offset": 0}]},
+            {"start": 2, "end": 3, "text": "Later", "words": [
+                {"start": 2, "end": 2.5, "text": "Later", "offset": 0}]},
+        ]
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "words.lrc"
+            SubtitleExportService.export_track_lyrics(lyrics, target, timing_offset=1)
+            saved = LyricsService.load(target)
+            self.assertEqual([row["text"] for row in saved if row["text"]], ["Later"])
+            self.assertEqual(LyricsService.current_text(saved, 0), "")
+            self.assertEqual(LyricsService.current_text(saved, 1.25), "Later")
+            self.assertEqual(LyricsService.current_text(saved, 2), "")
+            with self.assertRaises(LyricsError):
+                SubtitleExportService.export_track_lyrics(lyrics, target, timing_offset=4)
+            self.assertEqual(LyricsService.load(target), saved)
 
     def test_overlapping_lyrics_within_a_track_remain_visible_until_each_end(self):
         track = PlaylistTrack("song.wav", "Song", duration_seconds=10, lyrics=[
