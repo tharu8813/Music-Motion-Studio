@@ -128,6 +128,32 @@ class TestModulePartitionTests(unittest.TestCase):
         ])
         self.assertEqual(collect_test_diagnostics("tests.test_other", output), [])
 
+    def test_aac_window_metrics_keep_failed_experimental_format_visible(self) -> None:
+        rate = 32000
+        windows = [
+            {"first_frame": first, "stop_frame": stop, "full_mae": 0.0001,
+             "reference_mae": 0.0032 if first == 0 else 0.0001,
+             "private": "discard"}
+            for first, stop in ((0, 100), (512, 1536), (1024, 2048),
+                                (rate // 2 + 1, rate // 2 + 1025), (rate * 2 - 100, rate * 2))
+        ]
+        data = {"sample_rate": rate, "channels": 2, "status": "measured",
+                "offset_frames": 1024, "presentation_frames": rate * 2,
+                "first_mae": 0.0018, "tail_mae": 0.00001,
+                "production_enabled": False, "windows": windows}
+        rows = collect_test_diagnostics("tests.test_audio_decode",
+                                        "AAC_FORMAT_DIAGNOSTIC " + json.dumps(data))
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["recovered"])
+        self.assertFalse(rows[0]["production_enabled"])
+        self.assertFalse(rows[0]["windows_passed"])
+        self.assertEqual(rows[0]["windows"][0]["reference_mae"], 0.0032)
+        self.assertNotIn("private", rows[0]["windows"][0])
+        windows[0]["reference_mae"] = float("nan")
+        rows = collect_test_diagnostics("tests.test_audio_decode",
+                                        "AAC_FORMAT_DIAGNOSTIC " + json.dumps(data))
+        self.assertNotIn("windows", rows[0])
+
     def test_malformed_aac_diagnostics_are_not_retained(self) -> None:
         for value in ("{", "null", "[]", '{"sample_rate": 48000, "fixture": "immediate"}',
                       " " * 17000):

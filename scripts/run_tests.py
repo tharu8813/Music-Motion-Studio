@@ -129,6 +129,28 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                     continue
                 clean.update(first_mae=first, tail_mae=tail,
                              recovered=max(first, tail) < 0.002)
+            windows = row.get("windows")
+            if (status == "measured" and type(row.get("production_enabled")) is bool
+                    and isinstance(windows, list) and len(windows) == 5):
+                expected = ((0, 100), (512, 1536), (1024, 2048),
+                            (rate // 2 + 1, rate // 2 + 1025), (rate * 2 - 100, rate * 2))
+                checked = []
+                for window, (first_frame, stop_frame) in zip(windows, expected):
+                    if (not isinstance(window, dict)
+                            or window.get("first_frame") != first_frame
+                            or window.get("stop_frame") != stop_frame):
+                        break
+                    full_mae, reference_mae = window.get("full_mae"), window.get("reference_mae")
+                    if (not finite_number(full_mae) or not finite_number(reference_mae)
+                            or min(full_mae, reference_mae) < 0):
+                        break
+                    checked.append({"first_frame": first_frame, "stop_frame": stop_frame,
+                                    "full_mae": full_mae, "reference_mae": reference_mae})
+                if len(checked) == len(expected):
+                    clean["production_enabled"] = row["production_enabled"]
+                    clean["windows"] = checked
+                    clean["windows_passed"] = all(
+                        max(w["full_mae"], w["reference_mae"]) < 0.002 for w in checked)
             seen_formats.add(key)
             formats.append(clean)
             continue

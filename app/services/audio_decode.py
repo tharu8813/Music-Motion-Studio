@@ -17,6 +17,11 @@ from app.services.m4a_priming import no_edit_copy
 _LOG = logging.getLogger(__name__)
 _AAC_STARTUP_FRAMES = 1024
 _AAC_PROBE_FRAMES = 3072
+# Only formats passing both full and partial PCM verification.
+# 32 kHz stereo and 44.1 kHz mono remain experimental after #377.
+_AAC_RECOVERY_FORMATS = frozenset({
+    (32_000, 1), (44_100, 2), (48_000, 1), (48_000, 2),
+})
 
 
 class AudioDecodeError(RuntimeError):
@@ -30,8 +35,8 @@ def _windows_audio(path: Path) -> bool:
 def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decoder, cancel):
     """Replace only the affected presentation frames; preserve the original tail."""
     block = _AAC_STARTUP_FRAMES
-    # Limit the first production rollout to the measured stereo formats.
-    if (rate not in (44_100, 48_000) or channels != 2 or length is None
+    # Limit production recovery to the measured sample rates and channels.
+    if ((rate, channels) not in _AAC_RECOVERY_FORMATS or length is None
             or round(length * rate) < _AAC_PROBE_FRAMES
             or abs(offset * rate - block) > 1e-6 or not raw):
         return raw
