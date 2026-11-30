@@ -18,6 +18,11 @@ from app.video.duration_probe import _boxes, _box_prefix, m4a_audio_edit
 MAX_COPY_BYTES = 64 * 1024 * 1024
 
 
+def _stat_signature(info):
+    """Compare snapshots taken by the same stat API, not across APIs."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _unique(boxes, kind):
     matches = [(start, end) for name, start, end in boxes if name == kind]
     if len(matches) != 1:
@@ -61,9 +66,14 @@ def no_edit_copy(source: Path, cancel: Event, *, limit: int = MAX_COPY_BYTES):
         raise CancelledError()
     if source.suffix.lower() != ".m4a":
         raise ValueError("Only M4A is supported")
+    path_before = _stat_signature(source.stat())
     with source.open("rb") as original:
-        initial = os.fstat(original.fileno())
+        handle_before = _stat_signature(os.fstat(original.fileno()))
+        if path_before != _stat_signature(source.stat()):
+            raise ValueError("Source changed while opening")
         end = original.seek(0, 2)
+        if end != path_before[2] or end != handle_before[2]:
+            raise ValueError("Source size changed while opening")
         if not 0 < end <= limit:
             raise ValueError("M4A exceeds priming copy limit")
         offset, duration = m4a_audio_edit(source)
@@ -89,11 +99,11 @@ def no_edit_copy(source: Path, cancel: Event, *, limit: int = MAX_COPY_BYTES):
                     raise CancelledError()
                 copy.seek(position)
                 copy.write(b"free")
-            # Reject concurrent replacements or changes during the copy.
-            def identity(stat):
-                return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-            if (identity(initial) != identity(os.fstat(original.fileno()))
-                    or identity(initial) != identity(source.stat())):
+            # Windows can report different file identity metadata through
+            # path-based stat and descriptor-based fstat. Compare each API
+            # against its own initial snapshot to detect writes/replacements.
+            if (handle_before != _stat_signature(os.fstat(original.fileno()))
+                    or path_before != _stat_signature(source.stat())):
                 raise ValueError("Source changed while copying")
             if cancel.is_set():
                 raise CancelledError()
