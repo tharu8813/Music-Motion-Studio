@@ -104,6 +104,16 @@ class SubtitleTimingTests(unittest.TestCase):
                     self.assertEqual(LyricsService.current_text(parsed, elapsed), expected)
         self.assertEqual(lyrics, before)
 
+    def test_plain_track_lrc_preserves_escaped_multiline_text(self):
+        lyrics = [{"start": 1, "end": 2, "text": "First\n\n[Translation]\n  Second"}]
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "multiline.lrc"
+            SubtitleExportService.export_track_lyrics(lyrics, target)
+            self.assertIn(r"First\n\n[Translation]\n  Second", target.read_text(encoding="utf-8"))
+            parsed = LyricsService.load(target)
+            self.assertEqual(LyricsService.current_text(parsed, 1.5), lyrics[0]["text"])
+            self.assertEqual(LyricsService.current_text(parsed, 2), "")
+
     def test_plain_track_lrc_rejects_only_expired_or_submillisecond_cues(self):
         with TemporaryDirectory() as folder:
             target = Path(folder) / "existing.lrc"
