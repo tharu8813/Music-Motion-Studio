@@ -26,6 +26,25 @@ TESTS = (
 )
 
 
+DEFAULT_QUEUE_TESTS = TESTS + (
+    "tests.test_visualizer_streaming.VisualizerStreamingIntegrationTests."
+    "test_final_video_and_audio_match_movie_path",
+    "tests.test_canvas_pipe.PipedFinalRenderIntegrationTests."
+    "test_piped_base_and_alpha_layer_composite_into_the_final_video",
+    "tests.test_canvas_pipe.PipedFinalRenderIntegrationTests."
+    "test_cancel_during_live_encode_leaves_no_output",
+)
+
+
+def without_explicit_input_queue(arguments: list[str]) -> list[str]:
+    """Experiment only: remove exactly the known rawvideo pipe input prefix."""
+    if (len(arguments) < 5 or arguments[:2] != ["-thread_queue_size", "4"]
+            or "-i" not in arguments or "-f" not in arguments
+            or arguments[arguments.index("-f") + 1] != "rawvideo"):
+        raise ValueError("Expected the existing bounded rawvideo input options")
+    return arguments[2:]
+
+
 def queue_options(help_text: str) -> list[str]:
     """Only probe advertised queue-like option names, plus the existing option."""
     names = {"-thread_queue_size"}
@@ -113,13 +132,34 @@ def run_diagnostic(series: str, output: Path, install_root: Path) -> bool:
         and any(probe["option"] == "-thread_queue_size" and probe["accepted"]
                 for probe in report["option_probes"])
     )
+    # Separate experiment: use default FFmpeg input scheduling only in these
+    # test subprocesses. Do not change real application queue configuration.
+    report["default_queue_tests"] = []
+    for index, test in enumerate(DEFAULT_QUEUE_TESTS):
+        log = output / f"default-test-{index}.txt"
+        result = run_logged(
+            [sys.executable, "-m", "scripts.run_ffmpeg_default_queue_test", test],
+            log, timeout=100, env=env,
+        )
+        log_text = log.read_text(encoding="utf-8", errors="replace")
+        result.update(test=test, passed=test_passed(result, log_text))
+        report["default_queue_tests"].append(result)
+        print(f"FFmpeg {series} default queue: {test.rsplit('.', 1)[-1]} "
+              f"passed={result['passed']}", flush=True)
+    report["default_queue_experiment_passed"] = all(
+        test["passed"] for test in report["default_queue_tests"]
+    )
     (output / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"FFmpeg {series}: compatibility_passed={report['compatibility_passed']}", flush=True)
+    print(f"FFmpeg {series}: default_queue_experiment_passed="
+          f"{report['default_queue_experiment_passed']}", flush=True)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary).open("a", encoding="utf-8") as handle:
             handle.write(f"### FFmpeg {series} queue diagnostic\n\n"
                          f"Actual compatibility: **{report['compatibility_passed']}**. "
-                         "A successful diagnostic collection is not a compatibility pass.\n\n")
+                         "A successful diagnostic collection is not a compatibility pass.\n\n"
+                         f"Default queue experiment: **{report['default_queue_experiment_passed']}**. "
+                         "This is not a production fix or a memory bound guarantee.\n\n")
     return report["compatibility_passed"]
 
 
