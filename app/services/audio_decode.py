@@ -59,15 +59,22 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
             samples = np.frombuffer(recovered, dtype="<f4").reshape(-1, channels)
             if not np.isfinite(samples).all():
                 return raw
-            # Where the requested window overlaps the known-good tail,
-            # reject a candidate that does not share its presentation timeline.
-            tail_count = min(len(raw) // frame_bytes - count, _AAC_PROBE_FRAMES - block)
-            if tail_count > 0:
-                baseline = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
-                error = float(np.mean(np.abs(
-                    baseline[count:count + tail_count] - samples[block:block + tail_count])))
-                if not math.isfinite(error) or error >= 0.002:
+            # Use the same complete known-good tail for every recovery,
+            # including requests that end before the first 1024 frames.
+            tail_count = _AAC_PROBE_FRAMES - block
+            baseline = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
+            if len(baseline) - count >= tail_count:
+                tail = baseline[count:count + tail_count]
+            else:
+                baseline_rate, baseline_channels, _, probe = decoder(
+                    path.resolve(), 0.0, _AAC_PROBE_FRAMES / rate, event.is_set)
+                if ((baseline_rate, baseline_channels) != (rate, channels)
+                        or len(probe) != _AAC_PROBE_FRAMES * frame_bytes):
                     return raw
+                tail = np.frombuffer(probe, dtype="<f4").reshape(-1, channels)[block:]
+            error = float(np.mean(np.abs(tail - samples[block:])))
+            if not math.isfinite(error) or error >= 0.002:
+                return raw
             result = recovered[first * frame_bytes:(first + count) * frame_bytes] + raw[count * frame_bytes:]
         if event.is_set():
             raise CancelledError()
