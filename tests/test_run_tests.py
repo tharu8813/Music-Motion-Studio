@@ -234,6 +234,33 @@ class TestModulePartitionTests(unittest.TestCase):
         self.assertNotIn("native_rate", rows[0]["native_probes"][0])
         self.assertNotIn("tail_mae", rows[0]["native_probes"][1])
 
+    def test_aac_pcm16_diagnostic_retains_only_valid_metrics(self) -> None:
+        row = {"sample_rate": 24000, "channels": 2, "status": "measured",
+               "offset_frames": 1024, "presentation_frames": 48000,
+               "first_mae": 0.0015, "tail_mae": 0.00001,
+               "startup_100_channel_mae": [0.002, 0.003],
+               "pcm16_probe": {"status": "measured", "first_100_mae": 0.003,
+                               "first_1024_mae": 0.0015, "tail_mae": 0.00001,
+                               "default_mae": 0.00002, "recovered": True,
+                               "private": "discard"}}
+        rows = collect_test_diagnostics("tests.test_audio_decode",
+                                        "AAC_FORMAT_DIAGNOSTIC " + json.dumps(row))
+        self.assertEqual(rows[0]["startup_100_channel_mae"], [0.002, 0.003])
+        self.assertFalse(rows[0]["pcm16_probe"]["recovered"])
+        self.assertNotIn("private", rows[0]["pcm16_probe"])
+        row["pcm16_probe"]["first_100_mae"] = float("nan")
+        rows = collect_test_diagnostics("tests.test_audio_decode",
+                                        "AAC_FORMAT_DIAGNOSTIC " + json.dumps(row))
+        self.assertNotIn("pcm16_probe", rows[0])
+        row["pcm16_probe"] = {"status": "candidate-error", "native_stage": "pcm-negotiation",
+                              "hresult": "0XC00D36B4", "message": "discard"}
+        rows = collect_test_diagnostics("tests.test_audio_decode",
+                                        "AAC_FORMAT_DIAGNOSTIC " + json.dumps(row))
+        self.assertEqual(rows[0]["pcm16_probe"], {
+            "status": "candidate-error", "native_stage": "pcm-negotiation",
+            "hresult": "0XC00D36B4",
+        })
+
     def test_malformed_aac_diagnostics_are_not_retained(self) -> None:
         for value in ("{", "null", "[]", '{"sample_rate": 48000, "fixture": "immediate"}',
                       " " * 17000):

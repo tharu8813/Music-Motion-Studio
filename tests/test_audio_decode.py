@@ -384,7 +384,7 @@ class WindowsAudioDecodeTests(TestCase):
                                             row["first_mae"] = float(np.mean(np.abs(pcm[:1024] - reference[:1024])))
                                             row["tail_mae"] = float(np.mean(np.abs(pcm[1024:] - reference[1024:3072])))
                                             row["recovered"] = max(row["first_mae"], row["tail_mae"]) < 0.002
-                                            if (rate, channels) == (32000, 2):
+                                            if channels == 2 and rate in (24000, 32000):
                                                 row["startup_100_channel_mae"] = [
                                                     float(value) for value in np.mean(
                                                         np.abs(pcm[:100] - reference[:100]), axis=0)
@@ -398,6 +398,41 @@ class WindowsAudioDecodeTests(TestCase):
                     if candidate is not None:
                         self.assertFalse(candidate.exists())
                     self.assertEqual(source.read_bytes(), before)
+                    if channels == 2 and rate in (24000, 32000) and row["status"] == "measured":
+                        # Compare the exact same compressed packets and offset,
+                        # with only the negotiated native output subtype changed.
+                        result = {"status": "candidate-error"}
+                        pcm16_candidate = None
+                        try:
+                            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                                with no_edit_copy(source, cancel) as (pcm16_candidate, offset, length):
+                                    self.assertAlmostEqual(offset * rate, 1024)
+                                    self.assertEqual(round(length * rate), rate * 2)
+                                    nr, nc, _, raw = decode_windows_audio(
+                                        pcm16_candidate.resolve(), offset, 3072 / rate,
+                                        cancel.is_set, pcm16_only=True)
+                                    result["status"] = "format-mismatch"
+                                    if (nr, nc) == (rate, channels):
+                                        result["status"] = "length-mismatch"
+                                        if len(raw) == 3072 * channels * 4:
+                                            actual = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
+                                            result["status"] = "invalid-pcm"
+                                            if np.isfinite(actual).all():
+                                                # PCM16 conversion must preserve the quantization grid.
+                                                self.assertTrue(np.all(actual * 32768 == np.round(actual * 32768)))
+                                                result.update(
+                                                    status="measured",
+                                                    first_100_mae=float(np.mean(np.abs(actual[:100] - reference[:100]))),
+                                                    first_1024_mae=float(np.mean(np.abs(actual[:1024] - reference[:1024]))),
+                                                    tail_mae=float(np.mean(np.abs(actual[1024:] - reference[1024:3072]))),
+                                                    default_mae=float(np.mean(np.abs(actual - pcm))),
+                                                )
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            result.update(native_error_fields(exc))
+                        if pcm16_candidate is not None:
+                            self.assertFalse(pcm16_candidate.exists())
+                        row["pcm16_probe"] = result
+                        self.assertEqual(source.read_bytes(), before)
                     if rate == 24000:
                         # Distinguish negotiation/metadata failure from sample
                         # decoding failure in the original unmodified container.
