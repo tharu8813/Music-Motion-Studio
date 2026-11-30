@@ -258,6 +258,37 @@ class WindowsAudioDecodeTests(TestCase):
                             round(edit[0] * rate),
                         )
                         self.assertEqual(source.read_bytes(), original_bytes)
+
+                        # Prove the same recovery without external remuxing:
+                        # hide the edit in a bounded temporary byte-for-byte
+                        # copy and decode only a short presentation prefix.
+                        from scripts.m4a_priming_candidate import no_edit_copy
+                        from music_motion_native import decode_windows_audio
+                        prefix_frames = 3072
+                        with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                            with no_edit_copy(source, cancel) as (candidate, offset, length):
+                                self.assertEqual(round(offset * rate), 1024)
+                                self.assertEqual(length, 2.0)
+                                recovered_rate, recovered_channels, _, recovered_raw = decode_windows_audio(
+                                    candidate.resolve(), offset, prefix_frames / rate, cancel.is_set,
+                                )
+                                self.assertEqual((recovered_rate, recovered_channels), (rate, 2))
+                                recovered = np.frombuffer(recovered_raw, dtype="<f4").reshape(-1, 2)
+                                self.assertEqual(recovered.shape, (prefix_frames, 2))
+                            self.assertFalse(candidate.exists())
+                        self.assertEqual(source.read_bytes(), original_bytes)
+                        first_mae = float(np.mean(np.abs(recovered[:1024] - reference[:1024])))
+                        tail_mae = float(np.mean(np.abs(recovered[1024:] - reference[1024:prefix_frames])))
+                        print(f"In-process no-edit candidate {rate} {kind}: "
+                              f"first_mae={first_mae:.8f} tail_mae={tail_mae:.8f}", flush=True)
+                        self.assertLess(first_mae, 0.002)
+                        self.assertLess(tail_mae, 0.002)
+                        priming.append({
+                            "container": "copy-no-edit", "status": "measured",
+                            "offset_frames": 1024, "native_frames": prefix_frames,
+                            "native_first_mae": first_mae, "native_tail_mae": tail_mae,
+                            "recovered": True,
+                        })
                         print("AAC_STARTUP_DIAGNOSTIC " + json.dumps({
                             "sample_rate": rate, "fixture": kind,
                             "edit": edit, "native_frames": len(native),
