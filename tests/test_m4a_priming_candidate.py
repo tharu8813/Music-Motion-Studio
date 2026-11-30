@@ -7,7 +7,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from scripts.m4a_priming_candidate import no_edit_copy
+from scripts.m4a_priming_candidate import MAX_COPY_BYTES, no_edit_copy
+from app.services.m4a_priming import MIN_FREE_BYTES
 
 
 def box(kind, payload):
@@ -103,6 +104,41 @@ class M4APrimingCandidateTests(unittest.TestCase):
             with self.assertRaises(CancelledError), no_edit_copy(source, cancel):
                 self.fail("cancelled copy")
             self.assertEqual(source.read_bytes(), original)
+
+    def test_temporary_volume_preflight_and_cleanup(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "original.m4a"
+            original = fixture()
+            source.write_bytes(original)
+            for free in (len(original) - 1, len(original) + MIN_FREE_BYTES - 1):
+                with self.subTest(free=free), patch(
+                    "app.services.m4a_priming.shutil.disk_usage",
+                    return_value=SimpleNamespace(free=free),
+                ) as usage:
+                    with self.assertRaisesRegex(OSError, "Insufficient temporary disk space"):
+                        with no_edit_copy(source, Event()):
+                            self.fail("insufficient space must not yield")
+                    candidate_dir = Path(usage.call_args.args[0])
+                    self.assertFalse(candidate_dir.exists())
+            with patch("app.services.m4a_priming.shutil.disk_usage",
+                       return_value=SimpleNamespace(free=len(original) + MIN_FREE_BYTES)):
+                with no_edit_copy(source, Event()) as (target, _, _):
+                    self.assertEqual(target.read_bytes(), original.replace(b"edts", b"free", 1))
+                self.assertFalse(target.exists())
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_hard_cap_cannot_be_overridden(self):
+        # Reject before copying or creating temporary storage.
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "oversize.m4a"
+            with source.open("wb") as stream:
+                stream.write(fixture())
+                stream.truncate(MAX_COPY_BYTES + 1)
+            with patch("app.services.m4a_priming.TemporaryDirectory") as temporary:
+                with self.assertRaisesRegex(ValueError, "copy limit"):
+                    with no_edit_copy(source, Event(), limit=MAX_COPY_BYTES + 1):
+                        self.fail("hard cap must not be bypassed")
+                temporary.assert_not_called()
 
     def test_rejects_unsupported_codec_and_fragmented_container(self):
         with TemporaryDirectory() as folder:
