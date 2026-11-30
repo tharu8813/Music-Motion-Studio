@@ -12,12 +12,41 @@ import struct
 import os
 import shutil
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Lock
 
 from app.video.duration_probe import _boxes, _box_prefix, m4a_audio_edit
 
 MAX_COPY_BYTES = 256 * 1024 * 1024
 MIN_FREE_BYTES = 64 * 1024 * 1024
+MAX_ACTIVE_COPY_BYTES = 512 * 1024 * 1024
+_COPY_BUDGET_LOCK = Lock()
+_active_copy_bytes = 0
+
+
+@contextmanager
+def _reserve_copy_bytes(size: int, cancel: Event):
+    """Bound total logical temporary copy size within this process."""
+    global _active_copy_bytes
+    with _COPY_BUDGET_LOCK:
+        if cancel.is_set():
+            raise CancelledError()
+        if size > MAX_ACTIVE_COPY_BYTES - _active_copy_bytes:
+            raise OSError("M4A recovery temporary copy budget exhausted")
+        _active_copy_bytes += size
+    try:
+        yield
+    finally:
+        with _COPY_BUDGET_LOCK:
+            _active_copy_bytes -= size
+
+
+def _check_copy_space(folder):
+    # Count all outstanding reservations, including copies that may already
+    # occupy disk space. This intentionally conservative check is not an OS
+    # reservation, and may reject work before the volume is actually full.
+    with _COPY_BUDGET_LOCK:
+        if shutil.disk_usage(folder).free < _active_copy_bytes + MIN_FREE_BYTES:
+            raise OSError("Insufficient temporary disk space for M4A recovery")
 
 
 def _stat_signature(info):
@@ -82,12 +111,13 @@ def no_edit_copy(source: Path, cancel: Event, *, limit: int = MAX_COPY_BYTES):
         if offset <= 0 or duration is None or duration <= 0:
             raise ValueError("Expected a positive simple presentation edit")
         position = _edit_type_position(original, end)
-        with TemporaryDirectory(prefix="mms-priming-") as folder:
-            # Check the actual temporary volume before opening the destination.
-            # This is a best-effort preflight, not a reservation against other
-            # processes; write failures still unwind the private directory.
-            if shutil.disk_usage(folder).free < end + MIN_FREE_BYTES:
-                raise OSError("Insufficient temporary disk space for M4A recovery")
+        # Hold the reservation until the private directory has been cleaned
+        # up, including while the native decoder is using the candidate.
+        with (
+            _reserve_copy_bytes(end, cancel),
+            TemporaryDirectory(prefix="mms-priming-") as folder,
+        ):
+            _check_copy_space(folder)
             if cancel.is_set():
                 raise CancelledError()
             target = Path(folder) / "candidate.m4a"

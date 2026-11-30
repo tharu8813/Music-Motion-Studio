@@ -1,4 +1,4 @@
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from scripts.m4a_priming_candidate import MAX_COPY_BYTES, no_edit_copy
 from app.services.m4a_priming import MIN_FREE_BYTES
+from app.services import m4a_priming
 
 
 def box(kind, payload):
@@ -126,6 +127,96 @@ class M4APrimingCandidateTests(unittest.TestCase):
                     self.assertEqual(target.read_bytes(), original.replace(b"edts", b"free", 1))
                 self.assertFalse(target.exists())
             self.assertEqual(source.read_bytes(), original)
+
+    def test_concurrent_copy_budget_is_held_until_cleanup(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "original.m4a"
+            other = Path(folder) / "other.m4a"
+            original = fixture()
+            source.write_bytes(original)
+            other.write_bytes(original)
+            size = len(original)
+            entered, release = Event(), Event()
+
+            def hold_copy():
+                with no_edit_copy(source, Event()) as (target, _, _):
+                    entered.set()
+                    if not release.wait(5):
+                        raise AssertionError("test did not release copy")
+                    self.assertTrue(target.exists())
+                self.assertFalse(target.exists())
+
+            with (
+                patch.object(m4a_priming, "MAX_ACTIVE_COPY_BYTES", size * 2 - 1),
+                patch.object(m4a_priming.shutil, "disk_usage",
+                             return_value=SimpleNamespace(free=MIN_FREE_BYTES + size * 4)),
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                owner = pool.submit(hold_copy)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    self.assertEqual(m4a_priming._active_copy_bytes, size)
+                    with self.assertRaisesRegex(OSError, "copy budget exhausted"):
+                        with no_edit_copy(other, Event()):
+                            self.fail("aggregate budget must not be exceeded")
+                    self.assertEqual(m4a_priming._active_copy_bytes, size)
+                finally:
+                    release.set()
+                owner.result(timeout=3)
+                self.assertEqual(m4a_priming._active_copy_bytes, 0)
+                with no_edit_copy(other, Event()) as (target, _, _):
+                    self.assertEqual(target.read_bytes(), original.replace(b"edts", b"free", 1))
+                self.assertFalse(target.exists())
+            self.assertEqual(m4a_priming._active_copy_bytes, 0)
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(other.read_bytes(), original)
+
+    def test_aggregate_space_check_and_exact_budget_boundary(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "original.m4a"
+            source.write_bytes(fixture())
+            size = source.stat().st_size
+            with (
+                patch.object(m4a_priming, "MAX_ACTIVE_COPY_BYTES", size * 2),
+                patch.object(m4a_priming.shutil, "disk_usage",
+                             return_value=SimpleNamespace(free=MIN_FREE_BYTES + size * 2)) as usage,
+            ):
+                with no_edit_copy(source, Event()):
+                    with no_edit_copy(source, Event()):
+                        self.assertEqual(m4a_priming._active_copy_bytes, size * 2)
+                    self.assertEqual(m4a_priming._active_copy_bytes, size)
+                    usage.return_value = SimpleNamespace(free=MIN_FREE_BYTES + size * 2 - 1)
+                    with self.assertRaisesRegex(OSError, "Insufficient temporary disk space"):
+                        with no_edit_copy(source, Event()):
+                            self.fail("all reservations must be considered")
+                    self.assertEqual(m4a_priming._active_copy_bytes, size)
+                self.assertEqual(m4a_priming._active_copy_bytes, 0)
+
+    def test_copy_budget_released_on_cancel_and_context_failure(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "original.m4a"
+            source.write_bytes(fixture())
+            size = source.stat().st_size
+            cancel = Event()
+            def cancel_during_preflight(_folder):
+                cancel.set()
+                return SimpleNamespace(free=MIN_FREE_BYTES + size)
+            with patch.object(m4a_priming.shutil, "disk_usage", side_effect=cancel_during_preflight):
+                with self.assertRaises(CancelledError):
+                    with no_edit_copy(source, cancel):
+                        self.fail("cancelled copy must not yield")
+            self.assertEqual(m4a_priming._active_copy_bytes, 0)
+            with patch.object(m4a_priming, "TemporaryDirectory", side_effect=OSError("no storage")):
+                with self.assertRaisesRegex(OSError, "no storage"):
+                    with no_edit_copy(source, Event()):
+                        self.fail("failed storage must not yield")
+            self.assertEqual(m4a_priming._active_copy_bytes, 0)
+            with self.assertRaisesRegex(RuntimeError, "decode failed"):
+                with no_edit_copy(source, Event()) as (target, _, _):
+                    self.assertEqual(m4a_priming._active_copy_bytes, size)
+                    raise RuntimeError("decode failed")
+            self.assertFalse(target.exists())
+            self.assertEqual(m4a_priming._active_copy_bytes, 0)
 
     def test_hard_cap_cannot_be_overridden(self):
         # Reject before copying or creating temporary storage.
