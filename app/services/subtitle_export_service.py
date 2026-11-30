@@ -112,13 +112,14 @@ class SubtitleExportService:
         # and the final silence. At a shared boundary the next text wins.
         entries: dict[int, str] = {0: ""}
         for cue in cues:
-            start, end = round(cue.start * 100), round(cue.end * 100)
+            start, end = round(cue.start * 1000), round(cue.end * 1000)
             if end <= start:
                 continue
             entries[start] = cue.text
             entries[end] = ""
         header = LyricsService.format_lrc([], title=title, artist=artist)
-        lines = [f"[{LyricsService.lrc_timestamp(time / 100)}]{text}" for time, text in sorted(entries.items())]
+        lines = [f"[{LyricsService.lrc_timestamp(time / 1000, millisecond_precision=True)}]{text}"
+                 for time, text in sorted(entries.items())]
         # Multiline cues contain physical line breaks, including the two rows
         # used for an outgoing and incoming track in a mix.
         return header + "\n".join(lines) + ("\n" if lines else "")

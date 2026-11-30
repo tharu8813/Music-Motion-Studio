@@ -35,6 +35,37 @@ Later
         ])
         self.assertEqual(PlaylistTrack.from_dict({"file_path": "song.wav", "title": "Song", "lyrics": cues}).lyrics, cues)
 
+    def test_lrc_serialization_preserves_millisecond_cues_and_word_markers(self):
+        content = ("[00:01.001]<00:01.001>가<00:01.003>나<00:01.004>\\nTranslation\n"
+                   "[00:01.005]Second\n"
+                   "[00:01.009]Third\n"
+                   "[00:01.010]Fourth\n"
+                   "[00:59.999]Before minute\n"
+                   "[01:00.001]After minute\n")
+        cues = LyricsService.parse(content, ".lrc")
+        serialized = LyricsService.format_lrc(cues)
+        self.assertIn("[00:01.001]", serialized)
+        self.assertIn("<00:01.003>", serialized)
+        self.assertIn("<00:01.004>", serialized)
+        self.assertIn("[00:01.01]Fourth", serialized)
+        self.assertIn("[00:59.999]", serialized)
+        self.assertIn("[01:00.001]", serialized)
+        restored = LyricsService.parse(serialized, ".lrc")
+        self.assertEqual(restored, cues)
+        for timestamp, text in (
+            (1.0, ""), (1.002, "가나\nTranslation"), (1.006, "Second"),
+            (1.009, "Third"), (1.010, "Fourth"), (59.999, "Before minute"),
+            (60.0, "Before minute"), (60.001, "After minute"), (1.002, "가나\nTranslation"),
+        ):
+            self.assertEqual(LyricsService.current_text(restored, timestamp), text)
+        self.assertEqual(LyricsService.word_reveal(restored[0], 1.002),
+                         LyricsService.word_reveal(cues[0], 1.002))
+        self.assertEqual(LyricsService.lrc_timestamp(1.001), "00:01.00")
+        self.assertEqual(LyricsService.lrc_timestamp(59.9996, millisecond_precision=True), "01:00.00")
+        with TemporaryDirectory() as raw:
+            saved = LyricsService.save_lrc(Path(raw) / "precise.lrc", cues)
+            self.assertEqual(LyricsService.load(saved), cues)
+
     def test_invalid_timestamps_and_backwards_cues_are_rejected(self):
         for start, end in (
             ("00:00:10,000", "00:00:05,000"),
