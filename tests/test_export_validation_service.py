@@ -146,6 +146,78 @@ class ExportValidationServiceTests(unittest.TestCase):
         self.assertFalse(result.available)
         self.assertEqual(result.error, "FFprobe returned invalid video metadata.")
 
+    def test_audio_probe_rejects_malformed_metadata_shapes(self):
+        audio = {"codec_type": "audio", "codec_name": "flac"}
+        for payload in (
+            [], None, "unexpected", 3,
+            {"streams": {"unexpected": "shape"}},
+            {"streams": "audio"},
+            {"streams": [audio, None]},
+            {"streams": [audio, 3]},
+            {"streams": [audio], "format": []},
+            {"streams": [audio], "format": "bad"},
+        ):
+            for cancellable in (False, True):
+                with self.subTest(payload=payload, cancellable=cancellable):
+                    cancel = Event() if cancellable else None
+                    stdout = json.dumps(payload)
+                    completed = CompletedProcess([], 0, stdout.encode() if cancellable else stdout,
+                                                 b"" if cancellable else "")
+                    with (
+                        patch("app.services.export_validation_service._find_ffprobe",
+                              return_value=Path("ffprobe")),
+                        patch("app.services.export_validation_service.run_probe", return_value=completed),
+                        patch("app.services.export_validation_service.subprocess.run", return_value=completed),
+                    ):
+                        result = validate_audio_export_output("audio.flac", 2, cancel_event=cancel)
+                    self.assertFalse(result.available)
+                    self.assertFalse(result.passed)
+                    self.assertTrue(result.audio_only)
+                    self.assertEqual(result.error, "FFprobe returned invalid audio metadata.")
+
+    def test_audio_probe_rejects_invalid_duration_without_nonfinite_result(self):
+        audio = {"codec_type": "audio", "codec_name": "flac"}
+        for duration in (None, "", "N/A", "NaN", "inf", "-inf", float("nan"),
+                         float("inf"), 0, -1, True, False, {}, [], 10**400):
+            with self.subTest(duration=duration):
+                payload = {"streams": [audio], "format": {"duration": duration}}
+                completed = CompletedProcess([], 0, json.dumps(payload), "")
+                with (
+                    patch("app.services.export_validation_service._find_ffprobe",
+                          return_value=Path("ffprobe")),
+                    patch("app.services.export_validation_service.subprocess.run", return_value=completed),
+                ):
+                    result = validate_audio_export_output("audio.flac", 2)
+                self.assertTrue(result.available)
+                self.assertFalse(result.passed)
+                self.assertEqual(result.duration_seconds, 0.0)
+                self.assertIn("Container duration is unavailable or invalid.", result.warnings)
+
+    def test_audio_probe_preserves_valid_duration_and_stream_warning_policy(self):
+        audio = {"codec_type": "audio", "codec_name": "flac"}
+        for streams, duration, warning in (
+            ([audio], "2.0", None),
+            ([audio], 2.0, None),
+            ([audio], "2.1", None),
+            ([audio], "2.2", "duration"),
+            ([], "2.0", "No audio stream"),
+            ([audio, {"codec_type": "video"}], "2.0", "unexpected video"),
+        ):
+            with self.subTest(streams=streams, duration=duration):
+                completed = CompletedProcess([], 0, json.dumps({
+                    "streams": streams, "format": {"duration": duration},
+                }), "")
+                with (
+                    patch("app.services.export_validation_service._find_ffprobe",
+                          return_value=Path("ffprobe")),
+                    patch("app.services.export_validation_service.subprocess.run", return_value=completed),
+                ):
+                    result = validate_audio_export_output("audio.flac", 2)
+                self.assertEqual(result.passed, warning is None)
+                self.assertEqual(result.duration_seconds, float(duration))
+                if warning:
+                    self.assertTrue(any(warning in value for value in result.warnings))
+
     def test_failed_probe_surfaces_its_error_for_video_and_audio(self):
         completed = CompletedProcess([], 1, "{}", "Invalid data found\n")
         with patch("app.services.export_validation_service._find_ffprobe", return_value=Path("ffprobe")), \
