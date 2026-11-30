@@ -512,6 +512,83 @@ def fixture_ffmpeg():
 @skipUnless(sys.platform == "win32" and fixture_ffmpeg(),
             "Requires Windows audio decoding and FFmpeg for test fixture generation.")
 class WindowsAudioDecodeTests(TestCase):
+    def test_held_back_stereo_recovery_against_original_pcm(self):
+        """Distinguish decoder disagreement from loss of the original signal."""
+        from scipy.signal import chirp
+        from app.services.m4a_priming import no_edit_copy
+        from music_motion_native import decode_windows_audio
+
+        ffmpeg = fixture_ffmpeg()
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rate in (24000, 32000):
+                for bitrate in (96, 192):
+                    for fixture_kind in ("immediate", "silence-then-tone"):
+                        with self.subTest(rate=rate, bitrate=bitrate, fixture=fixture_kind):
+                            t = np.arange(rate * 2) / rate
+                            signal = np.column_stack((
+                                0.15 * chirp(t, 100, 2, 2200),
+                                0.2 * chirp(t, 2000, 2, 250),
+                            ))
+                            if fixture_kind == "silence-then-tone":
+                                signal[:1024] = 0
+                            wav = root / f"{rate}-{bitrate}-{fixture_kind}.wav"
+                            source = wav.with_suffix(".m4a")
+                            soundfile.write(wav, signal, rate, subtype="PCM_16")
+                            original, original_rate = soundfile.read(wav, dtype="float32", always_2d=True)
+                            self.assertEqual(original_rate, rate)
+                            subprocess.run([
+                                ffmpeg, "-v", "error", "-i", str(wav), "-c:a", "aac",
+                                "-profile:a", "aac_low", "-b:a", f"{bitrate}k", str(source),
+                            ], check=True, capture_output=True, timeout=30)
+                            reference = np.frombuffer(subprocess.check_output([
+                                ffmpeg, "-v", "error", "-i", str(source), "-f", "f32le", "-",
+                            ], timeout=30), dtype="<f4").reshape(-1, 2)
+                            self.assertGreaterEqual(len(reference), rate * 2)
+                            self.assertEqual(original.shape, (rate * 2, 2))
+                            before = source.read_bytes()
+                            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                                nr, nc, _, raw = decode_windows_audio(
+                                    source.resolve(), 0.0, 3072 / rate, cancel.is_set)
+                                self.assertEqual((nr, nc), (rate, 2))
+                                native = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                                with no_edit_copy(source, cancel) as (candidate, offset, length):
+                                    self.assertAlmostEqual(offset * rate, 1024)
+                                    self.assertEqual(round(length * rate), rate * 2)
+                                    nr, nc, _, raw = decode_windows_audio(
+                                        candidate.resolve(), offset, 3072 / rate, cancel.is_set)
+                                    self.assertEqual((nr, nc), (rate, 2))
+                                    restored = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                                self.assertFalse(candidate.exists())
+                            self.assertEqual(native.shape, (3072, 2))
+                            self.assertEqual(restored.shape, native.shape)
+                            self.assertTrue(all(np.isfinite(x).all() for x in
+                                                (original, reference, native, restored)))
+                            self.assertEqual(source.read_bytes(), before)
+                            windows = []
+                            for first, stop in ((0, 100), (0, 1024), (1024, 3072)):
+                                a, b, c, d = (pcm[first:stop] for pcm in
+                                              (original, reference, native, restored))
+                                def mae(left, right):
+                                    return float(np.mean(np.abs(left - right)))
+                                windows.append({
+                                    "first_frame": first, "stop_frame": stop,
+                                    "reference_source_mae": mae(b, a),
+                                    "native_source_mae": mae(c, a),
+                                    "restored_source_mae": mae(d, a),
+                                    "native_reference_mae": mae(c, b),
+                                    "restored_reference_mae": mae(d, b),
+                                    "restored_native_mae": mae(d, c),
+                                })
+                            # This experiment records disagreement rather than
+                            # relaxing the existing production qualification.
+                            self.assertNotIn((rate, 2), _AAC_RECOVERY_FORMATS)
+                            print("AAC_STEREO_DIAGNOSTIC " + json.dumps({
+                                "sample_rate": rate, "bitrate_kbps": bitrate,
+                                "fixture": fixture_kind, "windows": windows,
+                            }, sort_keys=True), flush=True)
+
     def test_m4a_priming_additional_format_matrix(self):
         """Require verified formats in production; measure held-back formats separately."""
         from scipy.signal import chirp
