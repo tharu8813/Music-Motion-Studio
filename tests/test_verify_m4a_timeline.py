@@ -52,12 +52,61 @@ class M4ATimelineVerifierTests(unittest.TestCase):
             ):
                 report = verifier.verify(source, "ffmpeg")
                 self.assertFalse(report["passed"])
+                self.assertEqual(report["status"], "startup-reference-mismatch")
+                self.assertTrue(report["timeline_passed"])
+                self.assertFalse(report["reference_passed"])
+                self.assertEqual(report["timeline_failed_windows"], [])
+                self.assertEqual(report["reference_failed_windows"], [0, 1, 2])
                 self.assertTrue(report["source_unchanged"])
                 self.assertEqual(report["windows"][0]["reference_mae"], 0.125)
                 self.assertEqual(report["windows"][0]["full_mae"], 0)
                 self.assertNotIn("private-song", json.dumps(report))
                 native[:] = reference
-                self.assertTrue(verifier.verify(source, "ffmpeg")["passed"])
+                good = verifier.verify(source, "ffmpeg")
+                self.assertTrue(good["passed"])
+                self.assertEqual(good["status"], "passed")
+                self.assertTrue(good["timeline_passed"])
+                self.assertTrue(good["reference_passed"])
+
+    def test_classification_preserves_strict_pass_gate(self):
+        windows = [
+            {"first_frame": first, "stop_frame": stop,
+             "full_mae": 0.0, "reference_mae": 0.0}
+            for first, stop in verifier.window_bounds(96000)
+        ]
+        limit = verifier.MAE_LIMIT
+
+        def check(full_mae, unchanged, status, timeline, reference):
+            result = verifier._classify(full_mae, windows, unchanged)
+            self.assertEqual(result["status"], status)
+            self.assertEqual(result["timeline_passed"], timeline)
+            self.assertEqual(result["reference_passed"], reference)
+            self.assertEqual(result["passed"], unchanged and timeline and reference)
+            return result
+
+        check(0.0, True, "passed", True, True)
+        windows[0]["reference_mae"] = limit
+        result = check(0.0, True, "startup-reference-mismatch", True, False)
+        self.assertEqual(result["reference_failed_windows"], [0])
+        windows[3]["reference_mae"] = limit
+        check(0.0, True, "reference-mismatch", True, False)
+        windows[0]["reference_mae"] = windows[3]["reference_mae"] = 0.0
+        check(limit, True, "reference-mismatch", True, False)
+        windows[4]["full_mae"] = limit
+        result = check(0.0, True, "native-window-mismatch", False, True)
+        self.assertEqual(result["timeline_failed_windows"], [4])
+        check(0.0, False, "source-changed", False, True)
+        windows[4]["full_mae"] = 0.0
+        check(0.0, False, "source-changed", True, True)
+
+    def test_finite_extreme_pcm_difference_does_not_overflow_float32(self):
+        maximum = np.finfo(np.float32).max
+        error = verifier._mae(
+            np.array([maximum], dtype=np.float32),
+            np.array([-maximum], dtype=np.float32),
+        )
+        self.assertTrue(np.isfinite(error))
+        self.assertEqual(error, 2 * float(maximum))
 
     def test_cli_status_and_redacted_errors(self):
         with patch.object(verifier, "verify", side_effect=ValueError("private filename")):

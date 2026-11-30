@@ -50,12 +50,50 @@ def _mae(left, right):
     if (left.shape != right.shape or not left.size
             or not np.isfinite(left).all() or not np.isfinite(right).all()):
         raise ValueError("Invalid PCM")
-    return float(np.mean(np.abs(left - right), dtype=np.float64))
+    return float(np.mean(np.abs(np.subtract(left, right, dtype=np.float64)), dtype=np.float64))
 
 
 def _digest(source):
     with source.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").digest()
+
+
+def _classify(full_mae, windows, unchanged):
+    """Distinguish timeline consistency from strict cross-decoder parity.
+
+    Localized reference disagreement is not evidence of PNS on a user track,
+    and it never changes the existing pass/fail criterion.
+    """
+    timeline_failures = [
+        index for index, row in enumerate(windows) if row["full_mae"] >= MAE_LIMIT
+    ]
+    reference_failures = [
+        index for index, row in enumerate(windows) if row["reference_mae"] >= MAE_LIMIT
+    ]
+    timeline_passed = not timeline_failures
+    reference_passed = full_mae < MAE_LIMIT and not reference_failures
+    startup_only = (
+        full_mae < MAE_LIMIT and bool(reference_failures)
+        and all(windows[index]["first_frame"] < 1024 for index in reference_failures)
+    )
+    if not unchanged:
+        status = "source-changed"
+    elif not timeline_passed:
+        status = "native-window-mismatch"
+    elif reference_passed:
+        status = "passed"
+    elif startup_only:
+        status = "startup-reference-mismatch"
+    else:
+        status = "reference-mismatch"
+    return {
+        "status": status,
+        "timeline_passed": timeline_passed,
+        "reference_passed": reference_passed,
+        "timeline_failed_windows": timeline_failures,
+        "reference_failed_windows": reference_failures,
+        "passed": unchanged and timeline_passed and reference_passed,
+    }
 
 
 def verify(source: Path, ffmpeg: str) -> dict:
@@ -123,8 +161,7 @@ def verify(source: Path, ffmpeg: str) -> dict:
         "startup_recovery_enabled": (rate, channels) in _AAC_RECOVERY_FORMATS,
         "full_ms": full_ms, "full_mae": full_mae, "windows": windows,
         "source_unchanged": unchanged,
-        "passed": unchanged and full_mae < MAE_LIMIT and all(
-            max(w["full_mae"], w["reference_mae"]) < MAE_LIMIT for w in windows),
+        **_classify(full_mae, windows, unchanged),
     }
 
 
