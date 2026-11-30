@@ -90,6 +90,9 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     stereo_prefix = "AAC_STEREO_DIAGNOSTIC "
     stereo_measurements = []
     seen_stereo = set()
+    origin_cost_prefix = "AAC_ORIGIN_COST_DIAGNOSTIC "
+    origin_cost_measurements = []
+    seen_origin_cost = set()
     seek_history_prefix = "AAC_SEEK_HISTORY_DIAGNOSTIC "
     seek_history_measurements = []
     seen_seek_history = set()
@@ -225,6 +228,53 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                 "timeline_failed_windows": timeline, "reference_failed_windows": reference,
                 **window_fields,
             })
+            continue
+        if line.startswith(origin_cost_prefix):
+            if len(origin_cost_measurements) >= 4 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(origin_cost_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, seconds, mode = row.get("sample_rate"), row.get("seconds"), row.get("mode")
+            if (type(rate) is not int or rate != 44100 or type(seconds) is not int
+                    or seconds not in (30, 180) or mode not in ("default", "no-pns")):
+                continue
+            key = (seconds, mode)
+            def valid_ms(value):
+                return type(value) in (int, float) and 0 <= value <= 600000 and isfinite(value)
+            if key in seen_origin_cost or not valid_ms(row.get("full_ms")):
+                continue
+            count = rate * seconds
+            bounds = ((count//2, count//2+100), (count-200, count-100), (count-100, count))
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            checked = []
+            metrics = ("seek_full_mae", "origin_full_mae")
+            for window, (first, stop) in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or type(window.get("first_frame")) is not int
+                        or type(window.get("stop_frame")) is not int
+                        or (window["first_frame"], window["stop_frame"]) != (first, stop)
+                        or not all(valid_ms(window.get(k)) for k in ("seek_ms", "origin_ms"))):
+                    break
+                if not all(isinstance(window.get(k), list) and len(window[k]) == 2
+                           and all(type(v) in (int, float) and 0 <= v <= 4 and isfinite(v)
+                                   for v in window[k]) for k in metrics):
+                    break
+                checked.append({k: window[k] for k in (
+                    "first_frame", "stop_frame", "seek_ms", "origin_ms", *metrics)})
+            if len(checked) == len(bounds):
+                seen_origin_cost.add(key)
+                origin_cost_measurements.append({
+                    "kind": "aac_origin_cost", "sample_rate": rate, "seconds": seconds,
+                    "mode": mode, "full_ms": row["full_ms"], "windows": checked,
+                    "seek_passed": all(max(w["seek_full_mae"]) < 0.002 for w in checked),
+                    "origin_passed": all(max(w["origin_full_mae"]) < 0.002 for w in checked),
+                })
             continue
         if line.startswith(seek_history_prefix):
             if len(seek_history_measurements) >= 4 or len(line) > 4096:
@@ -698,7 +748,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         })
     return (records + formats + cache_measurements + long_measurements + stereo_measurements
             + coding_measurements + localized_measurements + tail_measurements
-            + seek_history_measurements)
+            + seek_history_measurements + origin_cost_measurements)
 
 
 def main() -> int:
