@@ -87,6 +87,9 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     cache_prefix = "AAC_CACHE_DIAGNOSTIC "
     long_measurements = []
     long_prefix = "AAC_LONG_DIAGNOSTIC "
+    held_back_prefix = "AAC_HELD_BACK_QUALIFICATION "
+    held_back_measurements = []
+    seen_held_back = set()
     stereo_prefix = "AAC_STEREO_DIAGNOSTIC "
     stereo_measurements = []
     seen_stereo = set()
@@ -534,6 +537,50 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                     "reference_prefix_passed": all(w["restored_reference_mae"] < 0.002 for w in checked),
                 })
             continue
+        if line.startswith(held_back_prefix):
+            if len(held_back_measurements) >= 8 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(held_back_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, bitrate, fixture = (row.get("sample_rate"), row.get("bitrate_kbps"),
+                                      row.get("fixture"))
+            if (type(rate) is not int or rate not in (24000, 32000)
+                    or type(bitrate) is not int or bitrate not in (96, 192)
+                    or fixture not in ("immediate", "silence-then-tone")
+                    or row.get("recovery_applied") is not True
+                    or type(row.get("copy_count")) is not int or row["copy_count"] != 1):
+                continue
+            key = (rate, bitrate, fixture)
+            count = rate * 2
+            bounds = ((0, 100), (0, 1024), (512, 1536), (1024, 3072), (count-100, count))
+            windows = row.get("windows")
+            if key in seen_held_back or not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            metrics = ("window_full_mae", "window_reference_mae", "window_source_mae")
+            checked = []
+            for window, bound in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or any(type(window.get(k)) is not int for k in ("first_frame", "stop_frame"))
+                        or (window["first_frame"], window["stop_frame"]) != bound
+                        or not all(isinstance(window.get(k), list) and len(window[k]) == 2
+                                   and all(type(v) in (int, float) and 0 <= v <= 4 and isfinite(v)
+                                           for v in window[k]) for k in metrics)):
+                    break
+                checked.append({k: window[k] for k in ("first_frame", "stop_frame", *metrics)})
+            if len(checked) == len(bounds):
+                seen_held_back.add(key)
+                held_back_measurements.append({
+                    "kind": "aac_held_back_qualification", "sample_rate": rate,
+                    "bitrate_kbps": bitrate, "fixture": fixture,
+                    "recovery_applied": True, "copy_count": 1, "windows": checked,
+                    "timeline_passed": all(max(w["window_full_mae"]) < 0.002 for w in checked),
+                    "reference_passed": all(max(w["window_reference_mae"]) < 0.002 for w in checked),
+                })
+            continue
         if line.startswith(stereo_prefix):
             if len(stereo_measurements) >= 8 or len(line) > 4096:
                 continue
@@ -849,7 +896,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     return (records + formats + cache_measurements + long_measurements + stereo_measurements
             + coding_measurements + localized_measurements + tail_measurements
             + seek_history_measurements + origin_cost_measurements + vocal_reuse_measurements
-            + packet_container_measurements)
+            + packet_container_measurements + held_back_measurements)
 
 
 def main() -> int:
