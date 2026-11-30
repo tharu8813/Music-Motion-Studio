@@ -385,24 +385,27 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
                     *, recovery_report=None, full_pcm_cache=None, experimental_stereo=False):
     if recovery_report is not None:
         recovery_report.update(status="not-attempted", replaced_frames=0, cache_hit=False)
-    try:
+    snapshot = None
+
+    def check_source():
         if cancel is not None and cancel.is_set():
             raise CancelledError()
+        changed = snapshot is not None and _source_snapshot(path) != snapshot
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
+        if changed:
+            if recovery_report is not None:
+                recovery_report.update(status="source-changed", replaced_frames=0, cache_hit=False)
+            raise AudioDecodeError("The M4A source changed while reading its timeline. Try again.")
+
+    try:
+        check_source()
         from music_motion_native import decode_windows_audio
 
         is_m4a = path.suffix.lower() == ".m4a"
         # The edit duration and native PCM must describe the same source,
         # including metadata-only and non-startup requests.
         snapshot = _source_snapshot(path) if is_m4a else None
-
-        def check_source():
-            changed = snapshot is not None and _source_snapshot(path) != snapshot
-            if cancel is not None and cancel.is_set():
-                raise CancelledError()
-            if changed:
-                if recovery_report is not None:
-                    recovery_report.update(status="source-changed", replaced_frames=0, cache_hit=False)
-                raise AudioDecodeError("The M4A source changed while reading its timeline. Try again.")
         # Media Foundation's MP4 source exposes the presentation timeline.
         # The edit's media offset is not an additional presentation-time seek:
         # adding it again can discard AAC priming twice and shorten the track.
@@ -437,13 +440,20 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
                                            recovery_report=recovery_report, **kwargs)
         elif is_m4a and frames is not None:
             pcm = pcm[:max(0, frames - round(start * rate)) * channels * 4]
+        # Optional recovery may have declined a candidate because the
+        # source changed, or a cancellation may have arrived during cleanup.
+        # Never expose a stale baseline as a successful read.
+        check_source()
         if cache_key is not None and full_request:
-            check_source()
             full_pcm_cache._remember(cache_key, rate, channels, frames, baseline, check_source)
+            check_source()
         return rate, channels, frames, pcm
     except InterruptedError as error:
         raise CancelledError() from error
     except (ImportError, OSError, RuntimeError, ValueError, struct.error) as error:
+        # A failed metadata/native operation may be the first indication of
+        # replacement/deletion. Cancellation retains priority over both.
+        check_source()
         raise AudioDecodeError(str(error)) from error
 
 
