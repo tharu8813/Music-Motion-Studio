@@ -95,6 +95,20 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     def finite_number(value):
         return type(value) in (int, float) and isfinite(value)
 
+    def native_error_fields(row):
+        result = {}
+        if row.get("error_type") in ("OSError", "RuntimeError", "ValueError",
+                                     "PermissionError", "FileNotFoundError"):
+            result["error_type"] = row["error_type"]
+        if row.get("native_stage") in ("platform", "create-reader", "pcm-type",
+                                       "pcm-negotiation", "current-type", "read-sample",
+                                       "stream-error", "type-changed"):
+            result["native_stage"] = row["native_stage"]
+        code = row.get("hresult")
+        if isinstance(code, str) and re.fullmatch(r"0X[0-9A-F]{8}", code):
+            result["hresult"] = code
+        return result
+
     for line in stdout.splitlines():
         if line.startswith(format_prefix) and len(line) <= 2048:
             try:
@@ -154,12 +168,25 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             if status == "candidate-error":
                 if row.get("error_stage") in ("copy", "native-decode"):
                     clean["error_stage"] = row["error_stage"]
-                if row.get("error_type") in ("OSError", "RuntimeError", "ValueError",
-                                             "PermissionError", "FileNotFoundError"):
-                    clean["error_type"] = row["error_type"]
-                code = row.get("hresult")
-                if isinstance(code, str) and re.fullmatch(r"0X[0-9A-F]{8}", code):
-                    clean["hresult"] = code
+                clean.update(native_error_fields(row))
+            if rate == 24000 and isinstance(row.get("native_probes"), list):
+                probes = []
+                seen_probes = set()
+                for probe in row["native_probes"][:2]:
+                    if not isinstance(probe, dict):
+                        continue
+                    kind, probe_status = probe.get("probe"), probe.get("status")
+                    if (kind not in ("metadata", "original-window") or kind in seen_probes
+                            or probe_status not in ("measured", "candidate-error",
+                                                   "format-mismatch", "length-mismatch",
+                                                   "invalid-pcm")):
+                        continue
+                    item = {"probe": kind, "status": probe_status}
+                    if probe_status == "candidate-error":
+                        item.update(native_error_fields(probe))
+                    seen_probes.add(kind)
+                    probes.append(item)
+                clean["native_probes"] = probes
             if key == (32000, 2):
                 channel_mae = row.get("startup_100_channel_mae")
                 if (isinstance(channel_mae, list) and len(channel_mae) == 2
