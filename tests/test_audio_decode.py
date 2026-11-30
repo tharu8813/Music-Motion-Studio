@@ -1983,6 +1983,25 @@ class WindowsAudioDecodeTests(TestCase):
                                                        rtol=0, atol=1e-8)
                             np.testing.assert_allclose(report["full_reference_max_block_mae"], peak,
                                                        rtol=0, atol=1e-8)
+                            regions = report["full_reference_regions"]
+                            self.assertEqual([r["region"] for r in regions],
+                                             ["first100", "startup", "interior", "tail", "last100"])
+                            failed_regions = []
+                            for row, (first, stop) in zip(regions, (
+                                (0, 100), (0, 1024), (1024, count-1024),
+                                (count-1024, count), (count-100, count),
+                            )):
+                                self.assertEqual((row["first_frame"], row["stop_frame"]), (first, stop))
+                                region_mean, region_peak = metrics(full[first:stop], reference[first:stop])
+                                np.testing.assert_allclose(row["reference_channel_mae"], region_mean,
+                                                           rtol=0, atol=1e-8)
+                                np.testing.assert_allclose(row["reference_max_block_mae"], region_peak,
+                                                           rtol=0, atol=1e-8)
+                                passed = bool(np.all(region_peak < MAE_LIMIT))
+                                self.assertEqual(row["passed"], passed)
+                                if not passed:
+                                    failed_regions.append(row["region"])
+                            self.assertEqual(report["full_reference_failed_regions"], failed_regions)
                             timeline_failures, reference_failures = [], []
                             for index, row in enumerate(report["windows"]):
                                 first, stop = row["first_frame"], row["stop_frame"]

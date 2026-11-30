@@ -57,15 +57,65 @@ def _mae(left, right):
     return float(np.mean(_absolute_error(left, right), dtype=np.float64))
 
 
-def _channel_metrics(left, right):
-    """Bounded channel statistics; blocks start at the compared slice's origin."""
-    error = _absolute_error(left, right)
+def _block_means(error):
     starts = np.arange(0, len(error), 1024)
     counts = np.diff(np.append(starts, len(error)))
-    blocks = np.add.reduceat(error, starts, axis=0) / counts[:, None]
+    return np.add.reduceat(error, starts, axis=0) / counts[:, None]
+
+
+def _metrics_from_error(error):
     return (float(np.mean(error, dtype=np.float64)),
             np.mean(error, axis=0, dtype=np.float64),
-            np.max(blocks, axis=0))
+            np.max(_block_means(error), axis=0))
+
+
+def _channel_metrics(left, right):
+    """Bounded channel statistics; blocks start at the compared slice's origin."""
+    return _metrics_from_error(_absolute_error(left, right))
+
+
+class _ReferenceRegions:
+    """Fixed-size full-PCM diagnostics; update with sequential aligned chunks.
+
+    First/last 100 overlap the startup/tail regions intentionally. The
+    interior starts at frame 1024 and its blocks remain globally aligned.
+    Short regions may cross chunk boundaries, so their single block is
+    finalized from the combined sum rather than a maximum of partial means.
+    """
+
+    def __init__(self, count, channels):
+        self.regions = [
+            (name, first, stop, np.zeros(channels), np.zeros(channels))
+            for name, first, stop in (
+                ("first100", 0, 100), ("startup", 0, 1024),
+                ("interior", 1024, count-1024),
+                ("tail", count-1024, count), ("last100", count-100, count),
+            )
+        ]
+
+    def update(self, first, error):
+        stop = first + len(error)
+        for name, lo, hi, total, maximum in self.regions:
+            a, b = max(first, lo), min(stop, hi)
+            if a >= b:
+                continue
+            part = error[a-first:b-first]
+            total += np.sum(part, axis=0, dtype=np.float64)
+            if name == "interior":
+                np.maximum(maximum, np.max(_block_means(part), axis=0), out=maximum)
+
+    def report(self):
+        rows = []
+        for name, first, stop, total, maximum in self.regions:
+            mean = total / (stop-first)
+            blocks = maximum if name == "interior" else mean
+            rows.append({
+                "region": name, "first_frame": first, "stop_frame": stop,
+                "reference_channel_mae": mean.tolist(),
+                "reference_max_block_mae": blocks.tolist(),
+                "passed": bool(np.all(blocks < MAE_LIMIT)),
+            })
+        return rows
 
 
 def _digest(source):
@@ -189,13 +239,16 @@ def _verify_stable(source, ffmpeg, size, check_source):
         total = 0.0
         channel_total = np.zeros(channels, dtype=np.float64)
         block_max = np.zeros(channels, dtype=np.float64)
+        reference_regions = _ReferenceRegions(count, channels)
         with reference.open("rb") as stream:
             # 65536 is a multiple of 1024: block boundaries stay aligned
             # across chunks, including the final partial block.
             for first in range(0, count, 65536):
                 stop = min(count, first + 65536)
-                error, channel_error, block_error = _channel_metrics(
+                absolute = _absolute_error(
                     full[first:stop], _read_reference(stream, first, stop, channels))
+                error, channel_error, block_error = _metrics_from_error(absolute)
+                reference_regions.update(first, absolute)
                 total += error * (stop - first)
                 channel_total += channel_error * (stop - first)
                 np.maximum(block_max, block_error, out=block_max)
@@ -237,6 +290,7 @@ def _verify_stable(source, ffmpeg, size, check_source):
             index for index, row in enumerate(windows)
             if max(row["reference_max_block_mae"]) >= MAE_LIMIT
         ]
+    regions = reference_regions.report()
     return {
         "schema": 1, "sample_rate": rate, "channels": channels,
         "presentation_frames": count, "source_bytes": size,
@@ -244,6 +298,8 @@ def _verify_stable(source, ffmpeg, size, check_source):
         "full_ms": full_ms, "full_mae": full_mae, "windows": windows,
         "full_reference_channel_mae": (channel_total / count).tolist(),
         "full_reference_max_block_mae": block_max.tolist(),
+        "full_reference_regions": regions,
+        "full_reference_failed_regions": [r["region"] for r in regions if not r["passed"]],
         "localized_timeline_failed_windows": localized_timeline_failures,
         "localized_reference_failed_windows": localized_reference_failures,
         "localized_reference_passed": bool(np.all(block_max < MAE_LIMIT)) and not localized_reference_failures,
