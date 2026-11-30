@@ -197,6 +197,10 @@ class M4ATimelineVerifierTests(unittest.TestCase):
                 # The existing aggregate pass gate deliberately stays stable.
                 self.assertTrue(report["passed"])
                 self.assertFalse(report["localized_reference_passed"])
+                self.assertEqual(report["full_reference_failed_regions"],
+                                 {"unsampled-block": ["interior"],
+                                  "partial-final-block": ["last100"],
+                                  "window-only": []}[phase])
                 self.assertEqual(report["full_reference_channel_mae"][0], 0.0)
                 self.assertEqual(report["full_reference_max_block_mae"][0], 0.0)
                 if phase == "window-only":
@@ -216,6 +220,46 @@ class M4ATimelineVerifierTests(unittest.TestCase):
                     self.assertEqual(report["localized_reference_failed_windows"],
                                      [] if phase == "unsampled-block" else [6])
                 json.dumps(report, allow_nan=False)
+
+    def test_reference_regions_match_independent_slices_across_chunk_boundary(self):
+        for count in (3072, 65536 + 50, 131072 + 512, 65536 + 1024 + 100):
+            for channels in (1, 2):
+                with self.subTest(count=count, channels=channels):
+                    error = np.zeros((count, channels), dtype=np.float64)
+                    error[:100, 0] = 0.004
+                    error[1024:2048, -1] = 0.003
+                    error[-100:, -1] = 0.006
+                    regions = verifier._ReferenceRegions(count, channels)
+                    for first in range(0, count, 65536):
+                        regions.update(first, error[first:first+65536])
+                    rows = regions.report()
+                    self.assertEqual([row["region"] for row in rows],
+                                     ["first100", "startup", "interior", "tail", "last100"])
+                    for row, (first, stop) in zip(rows, (
+                        (0, 100), (0, 1024), (1024, count-1024),
+                        (count-1024, count), (count-100, count),
+                    )):
+                        self.assertEqual((row["first_frame"], row["stop_frame"]), (first, stop))
+                        part = error[first:stop]
+                        means = np.mean(part, axis=0)
+                        maximum = np.max([np.mean(part[i:i+1024], axis=0)
+                                          for i in range(0, len(part), 1024)], axis=0)
+                        np.testing.assert_allclose(row["reference_channel_mae"], means, atol=1e-15)
+                        np.testing.assert_allclose(row["reference_max_block_mae"], maximum, atol=1e-15)
+                        self.assertEqual(row["passed"], bool(np.all(maximum < verifier.MAE_LIMIT)))
+
+    def test_reference_regions_report_independent_localized_failures(self):
+        count = 65536 + 50
+        error = np.zeros((count, 2), dtype=np.float64)
+        error[:100, 0] = 0.004
+        error[-100:, 1] = 0.003
+        regions = verifier._ReferenceRegions(count, 2)
+        for first in range(0, count, 65536):
+            regions.update(first, error[first:first+65536])
+        rows = regions.report()
+        self.assertEqual([r["region"] for r in rows if not r["passed"]], ["first100", "last100"])
+        self.assertAlmostEqual(rows[-1]["reference_channel_mae"][1], 0.003)
+        self.assertAlmostEqual(rows[-2]["reference_channel_mae"][1], 0.003 * 100 / 1024)
 
     def test_channel_metrics_mono_and_partial_block(self):
         reference = np.zeros((1025, 1), dtype="<f4")
