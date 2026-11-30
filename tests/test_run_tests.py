@@ -68,6 +68,69 @@ class TestModulePartitionTests(unittest.TestCase):
         self.assertEqual(parse_unittest_slowest_tests("Ran 5 tests\nOK"), [])
         self.assertEqual(parse_unittest_slowest_tests(""), [])
 
+    def test_localized_aac_matrix_diagnostics_are_allowlisted_and_deduplicated(self):
+        formats = ((24000, 1), (32000, 1), (44100, 1), (48000, 1),
+                   (44100, 2), (24000, 2), (32000, 2))
+        rows = []
+        for rate, channels in formats:
+            rows.append({
+                "sample_rate": rate, "channels": channels,
+                "production_enabled": channels == 1 or rate == 44100,
+                "passed": True, "localized_timeline_passed": True,
+                "localized_reference_passed": False,
+                "full_reference_channel_mae": [0.0001] * channels,
+                "full_reference_max_block_mae": [0.003] * channels,
+                "timeline_failed_windows": [], "reference_failed_windows": [0, 2],
+                "private": "private-song.m4a",
+            })
+        output = "\n".join("AAC_LOCALIZED_MATRIX " + json.dumps(row) for row in rows * 2)
+        result = collect_test_diagnostics("tests.test_audio_decode", output)
+        self.assertEqual(len(result), 7)
+        self.assertEqual(collect_test_diagnostics("tests.other", output), [])
+        self.assertEqual([(row["sample_rate"], row["channels"]) for row in result],
+                         list(formats))
+        self.assertNotIn("private", json.dumps(result))
+        for actual, expected in zip(result, rows):
+            self.assertEqual(actual, {
+                "kind": "aac_localized_matrix",
+                **{key: value for key, value in expected.items() if key != "private"},
+            })
+
+    def test_localized_aac_matrix_rejects_invalid_fields_and_inconsistent_flags(self):
+        valid = {
+            "sample_rate": 44100, "channels": 2, "production_enabled": True,
+            "passed": True, "localized_timeline_passed": True,
+            "localized_reference_passed": True,
+            "full_reference_channel_mae": [0.0001, 0.0002],
+            "full_reference_max_block_mae": [0.0003, 0.0004],
+            "timeline_failed_windows": [], "reference_failed_windows": [],
+        }
+        invalid = (
+            {"sample_rate": 48000}, {"sample_rate": 44100.0}, {"channels": True},
+            {"production_enabled": False}, {"production_enabled": 1}, {"passed": 1},
+            {"full_reference_channel_mae": [0.0001]},
+            {"full_reference_channel_mae": [0.0001, True]},
+            {"full_reference_channel_mae": [0.0001, float("nan")]},
+            {"full_reference_max_block_mae": [0.0003, float("inf")]},
+            {"full_reference_max_block_mae": [0.0003, 10**400]},
+            {"full_reference_max_block_mae": [0.0003, -0.1]},
+            {"full_reference_max_block_mae": [0.00001, 0.0004]},
+            {"full_reference_max_block_mae": [0.0003, 0.002]},
+            {"timeline_failed_windows": [0, 0]}, {"reference_failed_windows": [2, 1]},
+            {"reference_failed_windows": [7]}, {"timeline_failed_windows": [True]},
+            {"timeline_failed_windows": [0]}, {"reference_failed_windows": [0]},
+            {"localized_timeline_passed": 1}, {"localized_reference_passed": False},
+        )
+        for change in invalid:
+            with self.subTest(change=change):
+                line = "AAC_LOCALIZED_MATRIX " + json.dumps({**valid, **change})
+                self.assertEqual(collect_test_diagnostics("tests.test_audio_decode", line), [])
+        for payload in ("{bad", "[]", "null", json.dumps({**valid, "padding": "x" * 4096})):
+            self.assertEqual(collect_test_diagnostics(
+                "tests.test_audio_decode", "AAC_LOCALIZED_MATRIX " + payload), [])
+        line = "AAC_LOCALIZED_MATRIX " + json.dumps(valid)
+        self.assertEqual(len(collect_test_diagnostics("tests.test_audio_decode", line)), 1)
+
     def test_successful_aac_metrics_are_allowlisted_and_bounded(self) -> None:
         block = {
             "first_frame": 0, "stop_frame": 1024,

@@ -93,6 +93,9 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     coding_prefix = "AAC_CODING_TOOL_DIAGNOSTIC "
     coding_measurements = []
     seen_coding = set()
+    localized_prefix = "AAC_LOCALIZED_MATRIX "
+    localized_measurements = []
+    seen_localized = set()
     seen_formats = set()
     format_prefix = "AAC_FORMAT_DIAGNOSTIC "
     block_keys = {
@@ -120,6 +123,57 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         return result
 
     for line in stdout.splitlines():
+        if line.startswith(localized_prefix):
+            if len(localized_measurements) >= 7 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(localized_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, channels = row.get("sample_rate"), row.get("channels")
+            if type(rate) is not int or type(channels) is not int:
+                continue
+            key = (rate, channels)
+            if key not in ((24000, 1), (32000, 1), (44100, 1), (48000, 1),
+                           (44100, 2), (24000, 2), (32000, 2)) or key in seen_localized:
+                continue
+            enabled = channels == 1 or rate == 44100
+            if row.get("production_enabled") is not enabled or type(row.get("passed")) is not bool:
+                continue
+            mean = row.get("full_reference_channel_mae")
+            peak = row.get("full_reference_max_block_mae")
+            if not all(isinstance(values, list) and len(values) == channels
+                       and all(type(value) in (int, float) and 0 <= value <= 4
+                               and isfinite(value) for value in values)
+                       for values in (mean, peak)):
+                continue
+            # A maximum block mean cannot be below the weighted full mean
+            # except for negligible floating-point rounding.
+            if any(a > b + 1e-12 for a, b in zip(mean, peak)):
+                continue
+            timeline = row.get("timeline_failed_windows")
+            reference = row.get("reference_failed_windows")
+            if not all(isinstance(indices, list) and len(indices) <= 7
+                       and all(type(index) is int and 0 <= index < 7 for index in indices)
+                       and indices == sorted(set(indices)) for indices in (timeline, reference)):
+                continue
+            timeline_passed = not timeline
+            reference_passed = max(peak) < 0.002 and not reference
+            if (row.get("localized_timeline_passed") is not timeline_passed
+                    or row.get("localized_reference_passed") is not reference_passed):
+                continue
+            seen_localized.add(key)
+            localized_measurements.append({
+                "kind": "aac_localized_matrix", "sample_rate": rate, "channels": channels,
+                "production_enabled": enabled, "passed": row["passed"],
+                "full_reference_channel_mae": mean, "full_reference_max_block_mae": peak,
+                "localized_timeline_passed": timeline_passed,
+                "localized_reference_passed": reference_passed,
+                "timeline_failed_windows": timeline, "reference_failed_windows": reference,
+            })
+            continue
         if line.startswith(coding_prefix):
             if len(coding_measurements) >= 12 or len(line) > 4096:
                 continue
@@ -471,7 +525,8 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             "blocks": [{key: block[key] for key in sorted(block_keys)} for block in blocks],
             **({"priming_candidates": candidates} if candidates else {}),
         })
-    return records + formats + cache_measurements + long_measurements + stereo_measurements + coding_measurements
+    return (records + formats + cache_measurements + long_measurements + stereo_measurements
+            + coding_measurements + localized_measurements)
 
 
 def main() -> int:
