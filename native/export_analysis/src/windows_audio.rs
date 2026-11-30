@@ -59,7 +59,21 @@ impl Drop for MfSession {
 }
 
 fn decode_error(error: windows::core::Error) -> PyErr {
-    PyRuntimeError::new_err(format!("Windows audio decoding failed: {error}"))
+    decode_stage_error("platform", error)
+}
+
+fn decode_stage_error(stage: &str, error: windows::core::Error) -> PyErr {
+    PyRuntimeError::new_err(format!(
+        "Windows audio decoding failed [stage={stage}] [HRESULT=0x{:08X}]: {error}",
+        error.code().0 as u32
+    ))
+}
+
+fn append_pcm16_as_float(output: &mut Vec<u8>, pcm: &[u8]) {
+    for sample in pcm.chunks_exact(2) {
+        let value = i16::from_le_bytes([sample[0], sample[1]]) as f32 / 32768.0;
+        output.extend_from_slice(&value.to_le_bytes());
+    }
 }
 
 fn check_cancel(cancelled: Option<&Py<PyAny>>) -> PyResult<()> {
@@ -115,7 +129,7 @@ fn decode(
         let mut reader = None;
         create_reader(PCWSTR(filename.as_ptr()), ptr::null_mut(), &mut reader)
             .ok()
-            .map_err(decode_error)?;
+            .map_err(|error| decode_stage_error("create-reader", error))?;
         let reader =
             reader.ok_or_else(|| PyRuntimeError::new_err("Missing Windows audio reader"))?;
         reader
@@ -134,10 +148,33 @@ fn decode(
         media_type
             .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)
             .map_err(decode_error)?;
-        reader
-            .SetCurrentMediaType(AUDIO, None, &media_type)
-            .map_err(decode_error)?;
-        let current = reader.GetCurrentMediaType(AUDIO).map_err(decode_error)?;
+        // Some native decoders reject float output negotiation but accept PCM16.
+        // Keep the normal float path; convert PCM16 to the same float32 contract
+        // only if the initial negotiation fails.
+        if reader.SetCurrentMediaType(AUDIO, None, &media_type).is_err() {
+            media_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
+                .map_err(|error| decode_stage_error("pcm-type", error))?;
+            media_type
+                .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+                .map_err(|error| decode_stage_error("pcm-type", error))?;
+            reader
+                .SetCurrentMediaType(AUDIO, None, &media_type)
+                .map_err(|error| decode_stage_error("pcm-negotiation", error))?;
+        }
+        let current = reader
+            .GetCurrentMediaType(AUDIO)
+            .map_err(|error| decode_stage_error("current-type", error))?;
+        let subtype = current
+            .GetGUID(&MF_MT_SUBTYPE)
+            .map_err(|error| decode_stage_error("current-type", error))?;
+        let pcm16 = subtype == MFAudioFormat_PCM
+            && current.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).ok() == Some(16);
+        if subtype != MFAudioFormat_Float && !pcm16 {
+            return Err(PyRuntimeError::new_err(
+                "Windows audio decoding failed [stage=current-type]: unsupported PCM output",
+            ));
+        }
         let rate = current
             .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
             .map_err(decode_error)?;
@@ -170,6 +207,7 @@ fn decode(
                 rate,
                 channels,
                 adts,
+                pcm16,
                 start,
                 duration,
                 seek_preroll_seconds(rate, total_frames, start),
@@ -198,6 +236,7 @@ fn read_samples(
     rate: u32,
     channels: u32,
     adts: bool,
+    pcm16: bool,
     start: f64,
     duration: Option<f64>,
     preroll: f64,
@@ -222,7 +261,7 @@ fn read_samples(
         };
         let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &position) };
     }
-    let frame_size = channels as usize * size_of::<f32>();
+    let frame_size = channels as usize * if pcm16 { 2 } else { size_of::<f32>() };
     let mut output = Vec::new();
     let mut next = first;
     let mut decoded_until = 0;
@@ -239,10 +278,10 @@ fn read_samples(
                 Some(&mut sample),
             )
         }
-        .map_err(decode_error)?;
+        .map_err(|error| decode_stage_error("read-sample", error))?;
         if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
             return Err(PyRuntimeError::new_err(
-                "Windows audio decoder reported a stream error",
+                "Windows audio decoder reported a stream error [stage=stream-error]",
             ));
         }
         if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
@@ -256,11 +295,18 @@ fn read_samples(
                         .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
                         .map_err(decode_error)?
                         == rate
-                    && current.GetGUID(&MF_MT_SUBTYPE).map_err(decode_error)? == MFAudioFormat_Float
+                    && if pcm16 {
+                        current.GetGUID(&MF_MT_SUBTYPE).map_err(decode_error)?
+                            == MFAudioFormat_PCM
+                            && current.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).ok() == Some(16)
+                    } else {
+                        current.GetGUID(&MF_MT_SUBTYPE).map_err(decode_error)?
+                            == MFAudioFormat_Float
+                    }
             };
             if !matches {
                 return Err(PyRuntimeError::new_err(
-                    "Windows audio format changed during decoding",
+                    "Windows audio format changed during decoding [stage=type-changed]",
                 ));
             }
         }
@@ -287,9 +333,12 @@ fn read_samples(
             if from < to && !pointer.is_null() {
                 let offset = (from - buffer_start) as usize * frame_size;
                 let length = (to - from) as usize * frame_size;
-                output.extend_from_slice(unsafe {
-                    std::slice::from_raw_parts(pointer.add(offset), length)
-                });
+                let bytes = unsafe { std::slice::from_raw_parts(pointer.add(offset), length) };
+                if pcm16 {
+                    append_pcm16_as_float(&mut output, bytes);
+                } else {
+                    output.extend_from_slice(bytes);
+                }
                 next = to;
             }
             unsafe { buffer.Unlock() }.map_err(decode_error)?;
@@ -327,7 +376,20 @@ pub(super) fn decode_windows_audio<'py>(
 
 #[cfg(test)]
 mod tests {
-    use super::seek_preroll_seconds;
+    use super::{append_pcm16_as_float, seek_preroll_seconds};
+
+    #[test]
+    fn pcm16_fallback_preserves_interleaved_samples_and_scale() {
+        let samples = [i16::MIN, i16::MAX, 0, -16384, 16384];
+        let bytes: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+        let mut output = Vec::new();
+        append_pcm16_as_float(&mut output, &bytes);
+        let values: Vec<f32> = output
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        assert_eq!(values, vec![-1.0, 32767.0 / 32768.0, 0.0, -0.5, 0.5]);
+    }
 
     #[test]
     fn only_near_end_seeks_get_longer_preroll() {

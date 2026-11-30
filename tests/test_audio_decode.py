@@ -253,6 +253,20 @@ class AudioDecodeTests(TestCase):
                 read_pcm(source, cancel, sample_rate=8_000, channels=1)
 
 
+def native_error_fields(exc):
+    """Bounded diagnostics for synthetic native decoder failures."""
+    import re
+
+    fields = {"error_type": type(exc).__name__}
+    stage = re.search(r"\[stage=([a-z-]+)\]", str(exc))
+    code = re.search(r"\b0x[0-9a-fA-F]{8}\b", str(exc))
+    if stage is not None:
+        fields["native_stage"] = stage.group(1)
+    if code is not None:
+        fields["hresult"] = code.group(0).upper()
+    return fields
+
+
 def fixture_ffmpeg():
     return os.environ.get("PLAYLIST_CANVAS_TEST_FFMPEG") or shutil.which("ffmpeg")
 
@@ -325,15 +339,34 @@ class WindowsAudioDecodeTests(TestCase):
                         row["status"] = "candidate-error"
                         row["error_stage"] = ("native-decode" if candidate is not None
                                               else "copy")
-                        row["error_type"] = type(exc).__name__
-                        if isinstance(exc, RuntimeError):
-                            import re
-                            code = re.search(r"\b0x[0-9a-fA-F]{8}\b", str(exc))
-                            if code is not None:
-                                row["hresult"] = code.group(0).upper()
+                        row.update(native_error_fields(exc))
                     if candidate is not None:
                         self.assertFalse(candidate.exists())
                     self.assertEqual(source.read_bytes(), before)
+                    if rate == 24000:
+                        # Distinguish negotiation/metadata failure from sample
+                        # decoding failure in the original unmodified container.
+                        probes = []
+                        for kind, duration in (("metadata", 0.0), ("original-window", 3072 / rate)):
+                            probe = {"probe": kind, "status": "candidate-error"}
+                            try:
+                                with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                                    nr, nc, _, raw = decode_windows_audio(
+                                        source.resolve(), 0.0, duration, cancel.is_set)
+                                probe["status"] = "format-mismatch"
+                                if (nr, nc) == (rate, channels):
+                                    wanted = 0 if kind == "metadata" else 3072 * channels * 4
+                                    if len(raw) != wanted:
+                                        probe["status"] = "length-mismatch"
+                                    elif not np.isfinite(np.frombuffer(raw, dtype="<f4")).all():
+                                        probe["status"] = "invalid-pcm"
+                                    else:
+                                        probe["status"] = "measured"
+                            except (OSError, RuntimeError, ValueError) as exc:
+                                probe.update(native_error_fields(exc))
+                            probes.append(probe)
+                        row["native_probes"] = probes
+                        self.assertEqual(source.read_bytes(), before)
                     if (rate, channels) == (32000, 2):
                         # Compare alternative containers without changing compressed
                         # packets. This is diagnostic only; never select a winner
