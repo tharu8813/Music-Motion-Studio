@@ -173,6 +173,52 @@ class SubtitleExportService:
             append_text(paragraph, text[offset:])
         return ET.tostring(root, encoding="unicode", xml_declaration=True) + "\n"
 
+    @staticmethod
+    def _format_enhanced_lrc(cues: list[dict], *, title: str, artist: str) -> str:
+        """Represent explicit nonoverlapping intervals without losing word timing.
+
+        LRC infers an end from the next timestamp and cannot represent
+        independently overlapping cue intervals. TTML remains the rich format.
+        """
+        entries = []
+        expected = []
+        previous_end = 0
+        for cue in sorted(cues, key=lambda row: (row["start"], row["end"])):
+            start, end = round(cue["start"] * 1000), round(cue["end"] * 1000)
+            if end <= start:
+                continue
+            if start < previous_end:
+                raise LyricsError("Overlapping word-timed lyrics cannot be preserved in LRC. Export as TTML instead.")
+            if start > previous_end:
+                entries.append({"start": previous_end / 1000, "text": ""})
+            entries.append(cue)
+            expected.append(cue)
+            previous_end = end
+        if not expected:
+            raise LyricsError("No timed lyrics remain at this format's time resolution.")
+        entries.append({"start": previous_end / 1000, "text": ""})
+        content = LyricsService.format_lrc(entries, title=title, artist=artist)
+
+        # Do not publish a file that the application's own parser cannot read,
+        # or that silently introduces/loses explicit word intervals.
+        message = "These word-timed lyrics cannot be preserved in LRC. Export as TTML instead."
+        try:
+            restored = [row for row in LyricsService.parse(content, ".lrc") if row["text"]]
+        except LyricsError as error:
+            raise LyricsError(message) from error
+
+        def signature(row):
+            return (
+                round(row["start"] * 1000), round(row["end"] * 1000),
+                row["text"] if row.get("words") else row["text"].strip(),
+                [(round(word["start"] * 1000), round(word["end"] * 1000),
+                  word["offset"], word["text"]) for word in row.get("words", [])],
+            )
+
+        if [signature(row) for row in restored] != [signature(row) for row in expected]:
+            raise LyricsError(message)
+        return content
+
     @classmethod
     def export_track_lyrics(
         cls, cues: list[dict], output_path: str | Path, *, timing_offset: float = 0.0,
@@ -191,7 +237,7 @@ class SubtitleExportService:
             start = max(0.0, source_start - timing_offset)
             end = max(start, float(cue.get("end", source_start + 8.0)) - timing_offset)
             text = LyricsService.decode_line_breaks(cue.get("text", ""))
-            if not text.strip() or (suffix != "lrc" and end <= start):
+            if not text.strip() or end <= start:
                 continue
             words = [
                 {**word, "start": max(start, min(end, word["start"] - timing_offset)),
@@ -202,9 +248,8 @@ class SubtitleExportService:
         if not adjusted:
             raise LyricsError("No timed lyrics remain after applying the track offset.")
         if suffix == "lrc":
-            if any(cue.get("words") for cue in cues):
-                # Keep the enhanced LRC word-marker conversion contract.
-                content = LyricsService.format_lrc(adjusted, title=title, artist=artist)
+            if any(cue.get("words") for cue in adjusted):
+                content = cls._format_enhanced_lrc(adjusted, title=title, artist=artist)
             else:
                 # Plain LRC has no explicit end marker. Use the same event
                 # sweep as playlist export, including clear entries and the
