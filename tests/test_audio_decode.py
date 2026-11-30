@@ -110,6 +110,75 @@ def diagnose_priming_remux(ffmpeg, source, reference, rate, offset):
 
 
 class AudioDecodeTests(TestCase):
+    def test_full_pcm_cache_reuses_only_complete_stable_native_windows(self):
+        rate, count = 24000, 48000
+        raw = np.arange(count * 2, dtype=np.float32).tobytes()
+        cache = audio_decode.M4aFullPcmCache(max_bytes=len(raw))
+        cancel = Event()
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "source.m4a"
+            source.write_bytes(b"original")
+            decoder = Mock(return_value=(rate, 2, count, raw))
+            with (
+                patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(decode_windows_audio=decoder)}),
+                patch.object(audio_decode, "m4a_audio_edit", return_value=(1024 / rate, 2.0)),
+            ):
+                # Held-back stereo deliberately bypasses startup recovery.
+                self.assertEqual(_decode_windows(source, 0, None, cancel, full_pcm_cache=cache),
+                                 (rate, 2, count, raw))
+                self.assertEqual(decoder.call_count, 1)
+                first, stop = 12000, 12100
+                expected = raw[first*8:stop*8]
+                self.assertEqual(_decode_windows(source, first/rate, (stop-first)/rate, cancel,
+                                                 full_pcm_cache=cache),
+                                 (rate, 2, count, expected))
+                self.assertEqual(decoder.call_count, 1)
+                # No opt-in, metadata-only, startup and non-integral frames
+                # must continue to call the original decoder.
+                for start, duration, opt_in in (
+                    (first/rate, 100/rate, False), (0, 0, True),
+                    (100/rate, 100/rate, True), ((first+0.5)/rate, 100/rate, True),
+                ):
+                    decoder.return_value = (rate, 2, count, b"")
+                    _decode_windows(source, start, duration, cancel,
+                                    full_pcm_cache=cache if opt_in else None)
+                self.assertEqual(decoder.call_count, 5)
+                cancel.set()
+                with self.assertRaises(CancelledError):
+                    _decode_windows(source, first/rate, 100/rate, cancel, full_pcm_cache=cache)
+                self.assertEqual(decoder.call_count, 5)
+                cancel.clear()
+                source.write_bytes(b"changed source generation")
+                decoder.return_value = (rate, 2, count, bytes(800))
+                self.assertEqual(_decode_windows(source, first/rate, 100/rate, cancel,
+                                                 full_pcm_cache=cache)[3], bytes(800))
+                self.assertEqual(decoder.call_count, 6)
+                cache.clear()
+                self.assertIsNone(cache._entry)
+
+    def test_full_pcm_cache_rejects_invalid_payloads_and_honors_capacity(self):
+        cache = audio_decode.M4aFullPcmCache(max_bytes=16)
+        check = Mock()
+        key = ("generation",)
+        for raw, count in ((bytes(8), 2), (bytes(24), 3),
+                           (np.array([float("nan"), 0, 0, 0], dtype="<f4").tobytes(), 2),
+                           (bytearray(16), 2)):
+            cache._remember(key, 24000, 2, count, raw, check)
+            self.assertIsNone(cache._entry)
+        valid = bytes(16)
+        cache._remember(key, 24000, 2, 2, valid, check)
+        self.assertIs(cache._entry[-1], valid)
+        cache._remember(("new generation",), 24000, 2, 2, valid, check)
+        self.assertEqual(cache._entry[0], ("new generation",))
+        for cap in (0, -1, True, 64*1024*1024+1):
+            with self.assertRaises(ValueError):
+                audio_decode.M4aFullPcmCache(cap)
+        cache.clear()
+        check.side_effect = CancelledError
+        with self.assertRaises(CancelledError):
+            cache._remember(key, 24000, 2, 2, valid, check)
+        self.assertIsNone(cache._entry)
+
     def test_m4a_timeline_rejects_source_change_during_edit_or_native_decode(self):
         rate = 48000
         for phase in ("edit", "native"):
@@ -1418,6 +1487,52 @@ class WindowsAudioDecodeTests(TestCase):
                         for row in windows:
                             self.assertLess(max(row["origin_full_mae"]), 0.002, row)
                         del full, raw
+
+    def test_music_length_m4a_full_pcm_cache_reuses_native_baseline(self):
+        """Reuse an already requested full decode without re-seeking."""
+        from scipy.signal import chirp
+        from music_motion_native import decode_windows_audio
+
+        rate, seconds = 44100, 180
+        count = rate * seconds
+        t = np.arange(rate * 6) / rate
+        motif = np.column_stack((0.15 * chirp(t, 100, 6, 2200),
+                                 0.2 * chirp(t, 2000, 6, 250)))
+        cache = audio_decode.M4aFullPcmCache()
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            wav = Path(directory) / "source.wav"
+            source = wav.with_suffix(".m4a")
+            soundfile.write(wav, np.tile(motif, (seconds // 6, 1)), rate, subtype="PCM_16")
+            subprocess.run([fixture_ffmpeg(), "-v", "error", "-i", str(wav),
+                            "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "128k",
+                            str(source)], check=True, capture_output=True, timeout=60)
+            before = source.read_bytes()
+            with (
+                patch.dict(sys.modules, {"music_motion_native": SimpleNamespace(
+                    decode_windows_audio=Mock(wraps=decode_windows_audio))}),
+                patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+                patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+                patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")),
+            ):
+                native = sys.modules["music_motion_native"].decode_windows_audio
+                nr, nc, frames, raw = _decode_windows(
+                    source, 0, None, cancel, full_pcm_cache=cache)
+                self.assertEqual((nr, nc, frames, len(raw)), (rate, 2, count, count*8))
+                calls = native.call_count
+                self.assertIsNotNone(cache._entry)
+                self.assertLessEqual(len(cache._entry[-1]), cache.max_bytes)
+                for first, stop in ((count//2, count//2+100), (count-200, count-100),
+                                    (count-100, count)):
+                    self.assertEqual(_decode_windows(source, first/rate, (stop-first)/rate,
+                                                     cancel, full_pcm_cache=cache),
+                                     (rate, 2, count, raw[first*8:stop*8]))
+                self.assertEqual(native.call_count, calls)
+                cache.clear()
+                _decode_windows(source, (count-100)/rate, 100/rate, cancel, full_pcm_cache=cache)
+                self.assertEqual(native.call_count, calls + 1)
+                self.assertFalse(audio_decode._AAC_INFLIGHT)
+            self.assertEqual(source.read_bytes(), before)
 
     def test_held_back_stereo_recovery_against_original_pcm(self):
         """Distinguish decoder disagreement from loss of the original signal."""

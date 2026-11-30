@@ -46,6 +46,64 @@ def _source_snapshot(path):
         return None
 
 
+class M4aFullPcmCache:
+    """Caller-owned single-entry cache of complete native presentation PCM.
+
+    Only an already requested full decode may populate this cache. Later
+    frame-aligned, non-startup windows can reuse that immutable baseline.
+    The cap covers retained payload, not total process memory.
+    """
+
+    MAX_BYTES = 64 * 1024 * 1024
+
+    def __init__(self, max_bytes=MAX_BYTES):
+        if type(max_bytes) is not int or not 0 < max_bytes <= self.MAX_BYTES:
+            raise ValueError("Invalid M4A PCM cache capacity")
+        self.max_bytes = max_bytes
+        self._entry = None
+        self._lock = Lock()
+
+    def clear(self):
+        with self._lock:
+            self._entry = None
+
+    def _lookup(self, key, start, duration):
+        if key is None or duration is None or duration <= 0:
+            return None
+        with self._lock:
+            entry = self._entry
+        if entry is None or entry[0] != key:
+            return None
+        _, rate, channels, frames, pcm = entry
+        first_exact, stop_exact = start * rate, (start + duration) * rate
+        if not math.isfinite(first_exact) or not math.isfinite(stop_exact):
+            return None
+        first, stop = round(first_exact), round(stop_exact)
+        # Avoid rounding-policy differences at fractional frame boundaries.
+        if (abs(first_exact - first) > 1e-6 or abs(stop_exact - stop) > 1e-6
+                or not _AAC_STARTUP_FRAMES <= first < stop <= frames):
+            return None
+        frame_bytes = channels * 4
+        return rate, channels, frames, pcm[first * frame_bytes:stop * frame_bytes]
+
+    def _remember(self, key, rate, channels, frames, pcm, check_source):
+        if (key is None or type(rate) is not int or rate <= 0
+                or channels not in (1, 2) or type(frames) is not int or frames <= 0
+                or not isinstance(pcm, bytes)
+                or len(pcm) != frames * channels * 4 or len(pcm) > self.max_bytes):
+            return
+        # Bounded validation scratch space; retain the existing immutable
+        # byte object instead of making a second complete PCM copy.
+        samples = np.frombuffer(pcm, dtype="<f4")
+        for first in range(0, len(samples), 65536):
+            check_source()
+            if not np.isfinite(samples[first:first+65536]).all():
+                return
+        check_source()
+        with self._lock:
+            self._entry = (key, rate, channels, frames, pcm)
+
+
 def _cached_startup(key):
     if key is None:
         return None
@@ -259,7 +317,7 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
 
 
 def _decode_windows(path: Path, start: float, duration: float | None, cancel: Event | None = None,
-                    *, recovery_report=None):
+                    *, recovery_report=None, full_pcm_cache=None):
     if recovery_report is not None:
         recovery_report.update(status="not-attempted", replaced_frames=0, cache_hit=False)
     try:
@@ -285,14 +343,25 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
         # adding it again can discard AAC priming twice and shorten the track.
         # Keep the edit's duration to trim trailing encoder padding.
         _media_offset, length = m4a_audio_edit(path) if is_m4a else (0.0, None)
+        full_request = start == 0.0 and duration is None
+        cache_key = ((snapshot, decode_windows_audio, _media_offset, length)
+                     if full_pcm_cache is not None and snapshot is not None
+                     and length is not None and length > 0 and math.isfinite(length)
+                     else None)
         if length is not None:
             remaining = max(0.0, length - start)
             duration = remaining if duration is None else min(duration, remaining)
         check_source()
-        rate, channels, frames, pcm = decode_windows_audio(
-            path.resolve(), start, duration, cancel.is_set if cancel is not None else None,
-        )
+        cached = (full_pcm_cache._lookup(cache_key, start, duration)
+                  if cache_key is not None and not full_request else None)
+        if cached is None:
+            rate, channels, frames, pcm = decode_windows_audio(
+                path.resolve(), start, duration, cancel.is_set if cancel is not None else None,
+            )
+        else:
+            rate, channels, frames, pcm = cached
         check_source()
+        baseline = pcm
         if length is not None:
             frames = round(length * rate)
             if is_m4a:
@@ -301,6 +370,9 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
                                            recovery_report=recovery_report)
         elif is_m4a and frames is not None:
             pcm = pcm[:max(0, frames - round(start * rate)) * channels * 4]
+        if cache_key is not None and full_request:
+            check_source()
+            full_pcm_cache._remember(cache_key, rate, channels, frames, baseline, check_source)
         return rate, channels, frames, pcm
     except InterruptedError as error:
         raise CancelledError() from error
