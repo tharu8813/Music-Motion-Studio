@@ -566,6 +566,58 @@ class WindowsAudioDecodeTests(TestCase):
                                 self.assertLess(window["reference_mae"], 0.002, window)
 
 
+    def test_m4a_recovery_accepts_container_over_previous_copy_cap(self):
+        """Real AAC in a valid >64 MiB container, with unchanged packet offsets."""
+        import hashlib
+        import struct
+        from scipy.signal import chirp
+
+        rate = 48_000
+        cancel = Event()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            wav = root / "source.wav"
+            source = wav.with_suffix(".m4a")
+            t = np.arange(rate * 2) / rate
+            signal = np.column_stack((
+                0.15 * chirp(t, 100, 2, 2200),
+                0.2 * chirp(t, 2000, 2, 250),
+            ))
+            soundfile.write(wav, signal, rate, subtype="PCM_16")
+            subprocess.run([fixture_ffmpeg(), "-v", "error", "-i", str(wav),
+                            "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "128k",
+                            str(source)], check=True, capture_output=True, timeout=30)
+            reference = np.frombuffer(subprocess.check_output([
+                fixture_ffmpeg(), "-v", "error", "-i", str(source), "-f", "f32le", "-",
+            ], timeout=30), dtype="<f4").reshape(-1, 2)
+            self.assertGreaterEqual(len(reference), 3072)
+            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                normal = read_pcm(source, cancel, sample_rate=rate, channels=2,
+                                  start=0.0, duration=3072 / rate)
+            # Append a valid top-level free box. This tests container size,
+            # not the decoding cost of a genuinely long audio stream.
+            padding = 65 * 1024 * 1024
+            with source.open("r+b") as stream:
+                end = stream.seek(0, 2)
+                stream.write(struct.pack(">I4s", padding, b"free"))
+                stream.truncate(end + padding)
+            self.assertGreater(source.stat().st_size, 64 * 1024 * 1024)
+            with source.open("rb") as stream:
+                before = hashlib.file_digest(stream, "sha256").digest()
+            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                actual = read_pcm(source, cancel, sample_rate=rate, channels=2,
+                                  start=0.0, duration=3072 / rate)
+            self.assertEqual(actual.shape, (3072, 2))
+            self.assertTrue(np.isfinite(actual).all())
+            for first, stop in ((0, 1024), (1024, 3072)):
+                with self.subTest(first=first, stop=stop):
+                    self.assertLess(float(np.mean(np.abs(
+                        actual[first:stop] - reference[first:stop]))), 0.002)
+                    self.assertLess(float(np.mean(np.abs(
+                        actual[first:stop] - normal[first:stop]))), 0.002)
+            with source.open("rb") as stream:
+                self.assertEqual(hashlib.file_digest(stream, "sha256").digest(), before)
+
     def test_m4a_longer_tail_seek_preserves_native_timeline(self):
         """Exercise a seek that still starts after zero with the longer preroll."""
         from scipy.signal import chirp
