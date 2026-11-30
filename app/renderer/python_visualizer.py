@@ -109,9 +109,18 @@ class PythonVisualizerRenderer:
         layer_frames = [0] * len(overlays)
         layer_frame_totals = [len(levels)] * len(overlays)
         progress_lock = threading.Lock()
+        failure_lock = threading.Lock()
+        layer_stop = threading.Event()
+        first_failure: list[Exception] = []
+
+        class LayerCancellation:
+            def is_set(self) -> bool:
+                return cancel_event.is_set() or layer_stop.is_set()
+
+        layer_cancel = LayerCancellation()
 
         def encode_layer(index: int, overlay: object) -> tuple[int, Path]:
-            if cancel_event.is_set():
+            if layer_cancel.is_set():
                 raise PythonVisualizerError("Rendering was cancelled.")
             path = directory / f"python_visualizer_{index:02d}.mov"
             source_levels = waveform_levels if getattr(overlay, "kind", "") == "waveform" else levels
@@ -138,10 +147,19 @@ class PythonVisualizerRenderer:
                     progress_callback, 0.15 + 0.85 * aggregate, message,
                 )
 
-            self._encode_layer(
-                path, overlay, source_levels, fps, cancel_event, report_layer,
-                stereo_levels, track_windows,
-            )
+            try:
+                self._encode_layer(
+                    path, overlay, source_levels, fps, layer_cancel, report_layer,
+                    stereo_levels, track_windows,
+                )
+            except Exception as error:
+                # Publish the root failure before waking siblings. Do not set
+                # the caller's cancellation event: a failure is not a user cancel.
+                with failure_lock:
+                    if not first_failure:
+                        first_failure.append(error)
+                    layer_stop.set()
+                raise
             return index, path
 
         worker_count = min(
@@ -158,9 +176,23 @@ class PythonVisualizerRenderer:
                 executor.submit(copy_context().run, encode_layer, index, overlay)
                 for index, overlay in enumerate(overlays)
             ]
-            for future in as_completed(futures):
-                index, path = future.result()
-                paths[index] = path
+            try:
+                for future in as_completed(futures):
+                    index, path = future.result()
+                    paths[index] = path
+            except BaseException:
+                layer_stop.set()
+                for future in futures:
+                    future.cancel()
+                # A stopped sibling can complete first; surface the original
+                # error instead of an internal "cancelled" exception.
+                with failure_lock:
+                    failure = first_failure[0] if first_failure else None
+                if failure is not None:
+                    raise failure
+                raise
+        if cancel_event.is_set():
+            raise PythonVisualizerError("Rendering was cancelled.")
         self._report(progress_callback, 1.0, "Visualizer frames complete")
         return [path for path in paths if path is not None]
 
