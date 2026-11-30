@@ -549,6 +549,23 @@ class ExportTimelinePlanner:
                         intervals.append((start_time, end_time))
                 if source.subtitle_intro_enabled and cues:
                     intervals.append((0.0, float(cues[0]["start"]) - track_offset - source.subtitle_timing_offset))
+                # The horizontal staged entrance runs BEFORE a cue starts.
+                # The normal start/end animation schedule below cannot sample
+                # this motion when the preceding lyric is already stable.
+                # Bound the schedule by the maximum prefetch duration; grouped
+                # TTML display anchors may shorten the actual motion, so the
+                # shared capture key still decides which frames can coalesce.
+                if (source.subtitle_flow_direction in {"left", "right"}
+                        and source.subtitle_next_lines != 0
+                        and source.subtitle_animation != "none"
+                        and source.subtitle_animation_duration > 0):
+                    for index in range(1, len(track.lyrics) - 1):
+                        edge = float(track.lyrics[index]["start"]) - track_offset - source.subtitle_timing_offset
+                        a = max(intro, edge - source.subtitle_animation_duration)
+                        b = min(intro + stable, edge)
+                        if b > a:
+                            steps = max(1, ceil((b - a) * animation_fps))
+                            ranges.append(ExportTimelinePlanner._sample_range(a, b - a, steps))
                 for a, b in intervals:
                     if source.subtitle_animation != "none":
                         b += source.subtitle_animation_duration
