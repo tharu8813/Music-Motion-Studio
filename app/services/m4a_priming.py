@@ -10,12 +10,14 @@ from contextlib import contextmanager
 from pathlib import Path
 import struct
 import os
+import shutil
 from tempfile import TemporaryDirectory
 from threading import Event
 
 from app.video.duration_probe import _boxes, _box_prefix, m4a_audio_edit
 
-MAX_COPY_BYTES = 64 * 1024 * 1024
+MAX_COPY_BYTES = 256 * 1024 * 1024
+MIN_FREE_BYTES = 64 * 1024 * 1024
 
 
 def _stat_signature(info):
@@ -74,13 +76,20 @@ def no_edit_copy(source: Path, cancel: Event, *, limit: int = MAX_COPY_BYTES):
         end = original.seek(0, 2)
         if end != path_before[2] or end != handle_before[2]:
             raise ValueError("Source size changed while opening")
-        if not 0 < end <= limit:
+        if not 0 < end <= min(limit, MAX_COPY_BYTES):
             raise ValueError("M4A exceeds priming copy limit")
         offset, duration = m4a_audio_edit(source)
         if offset <= 0 or duration is None or duration <= 0:
             raise ValueError("Expected a positive simple presentation edit")
         position = _edit_type_position(original, end)
         with TemporaryDirectory(prefix="mms-priming-") as folder:
+            # Check the actual temporary volume before opening the destination.
+            # This is a best-effort preflight, not a reservation against other
+            # processes; write failures still unwind the private directory.
+            if shutil.disk_usage(folder).free < end + MIN_FREE_BYTES:
+                raise OSError("Insufficient temporary disk space for M4A recovery")
+            if cancel.is_set():
+                raise CancelledError()
             target = Path(folder) / "candidate.m4a"
             original.seek(0)
             remaining = end
