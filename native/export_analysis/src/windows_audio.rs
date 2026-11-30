@@ -246,8 +246,12 @@ fn current_pcm_format(reader: &IMFSourceReader) -> PyResult<PcmFormat> {
     }
 }
 
+fn can_accept_pcm_format(current: PcmFormat, observed: PcmFormat, locked: bool) -> bool {
+    !locked || current == observed
+}
+
 fn accept_pcm_format(current: PcmFormat, observed: PcmFormat, locked: bool) -> PyResult<PcmFormat> {
-    if locked && current != observed {
+    if !can_accept_pcm_format(current, observed, locked) {
         return Err(PyRuntimeError::new_err(
             "Windows audio format changed during decoding [stage=type-changed]",
         ));
@@ -377,7 +381,7 @@ fn read_samples(
             break;
         }
     }
-    if !locked {
+    if !locked && metadata_only {
         return Err(PyRuntimeError::new_err(
             "Windows audio returned no PCM format [stage=initial-format]",
         ));
@@ -411,8 +415,10 @@ pub(super) fn decode_windows_audio<'py>(
 
 #[cfg(test)]
 mod tests {
-    use super::{accept_pcm_format, append_pcm16_as_float, frame_window, seek_preroll_seconds,
-                ticks_to_frames, PcmFormat};
+    use super::{
+        accept_pcm_format, append_pcm16_as_float, can_accept_pcm_format, frame_window,
+        seek_preroll_seconds, ticks_to_frames, PcmFormat,
+    };
 
     #[test]
     fn initial_format_can_change_but_decoded_format_is_locked() {
@@ -423,8 +429,8 @@ mod tests {
         assert_eq!(frame_window(actual.rate, 1024.0 / 24_000.0, Some(3072.0 / 24_000.0)),
                    (1024, 4096));
         assert_eq!(ticks_to_frames(20_000_000, actual.rate), 48_000);
-        // Avoid constructing Python exceptions in Rust-only test binaries;
-        // the Python integration tests exercise the native path.
+        assert!(!can_accept_pcm_format(actual, initial, true));
+        assert!(can_accept_pcm_format(actual, actual, true));
     }
 
     #[test]
