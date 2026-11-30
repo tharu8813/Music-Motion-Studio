@@ -176,6 +176,7 @@ fn decode(
         let adts = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("aac"));
+        let m4a = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"));
         let initial_frames = duration_ticks.map(|ticks| ticks_to_frames(ticks, initial.rate));
         let (format, pcm) = read_samples(
             &reader,
@@ -183,7 +184,7 @@ fn decode(
             adts,
             start,
             duration,
-            seek_preroll_seconds(initial.rate, initial_frames, start),
+            seek_preroll_seconds(initial.rate, initial_frames, start, m4a),
             cancelled,
         )?;
         if pcm16_only && !format.pcm16 {
@@ -200,12 +201,20 @@ fn decode(
 
 // A longer bounded preroll near EOF lets the decoder reconstruct its
 // history before returning a short final window. Ordinary seeks stay unchanged.
-fn seek_preroll_seconds(rate: u32, total_frames: Option<u64>, start: f64) -> f64 {
+fn seek_preroll_seconds(rate: u32, total_frames: Option<u64>, start: f64, m4a: bool) -> f64 {
     if total_frames.is_some_and(|frames| {
         let end = frames as f64 / f64::from(rate);
         start <= end && end - start <= 0.25
     }) {
-        2.0
+        // A tiny positive seek near the origin can change AAC decoder
+        // state compared with a fresh reader. For short M4A tail requests,
+        // read from the origin instead (at most 0.5s extra preroll).
+        // Long tail seeks and other formats keep their existing policy.
+        if m4a && start <= 2.5 {
+            2.5
+        } else {
+            2.0
+        }
     } else {
         0.5
     }
@@ -455,11 +464,26 @@ mod tests {
 
     #[test]
     fn only_near_end_seeks_get_longer_preroll() {
-        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 1.99), 2.0);
-        assert_eq!(seek_preroll_seconds(44_100, Some(441_000), 9.8), 2.0);
-        assert_eq!(seek_preroll_seconds(44_100, Some(441_000), 9.0), 0.5);
-        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 0.0), 0.5);
-        assert_eq!(seek_preroll_seconds(44_100, None, 1.99), 0.5);
-        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 3.0), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 1.99, false), 2.0);
+        assert_eq!(seek_preroll_seconds(44_100, Some(441_000), 9.8, false), 2.0);
+        assert_eq!(seek_preroll_seconds(44_100, Some(441_000), 9.0, false), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 0.0, false), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, None, 1.99, false), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 3.0, false), 0.5);
+    }
+
+    #[test]
+    fn short_m4a_tail_avoids_tiny_positive_seek() {
+        let end = 64_512.0 / 32_000.0;
+        for first in [64_312.0, 64_412.0] {
+            let start = first / 32_000.0;
+            assert!(start > 2.0 && start < end);
+            assert!(start <= seek_preroll_seconds(32_000, Some(64_512), start, true));
+            assert_eq!(seek_preroll_seconds(32_000, Some(64_512), start, false), 2.0);
+        }
+        assert_eq!(seek_preroll_seconds(32_000, Some(88_000), 2.6, true), 2.0);
+        assert_eq!(seek_preroll_seconds(32_000, Some(320_000), 9.9, true), 2.0);
+        assert_eq!(seek_preroll_seconds(32_000, Some(64_512), 1.0, true), 0.5);
+        assert_eq!(seek_preroll_seconds(32_000, None, 2.01, true), 0.5);
     }
 }
