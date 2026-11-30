@@ -1,5 +1,6 @@
 """Read local audio as frame-major float32 PCM for analysis."""
 
+import logging
 import math
 import struct
 import sys
@@ -10,6 +11,12 @@ from threading import Event
 import numpy as np
 
 from app.video.duration_probe import m4a_audio_edit
+from app.services.m4a_priming import no_edit_copy
+
+
+_LOG = logging.getLogger(__name__)
+_AAC_STARTUP_FRAMES = 1024
+_AAC_PROBE_FRAMES = 3072
 
 
 class AudioDecodeError(RuntimeError):
@@ -18,6 +25,57 @@ class AudioDecodeError(RuntimeError):
 
 def _windows_audio(path: Path) -> bool:
     return sys.platform == "win32" and path.suffix.lower() in {".aac", ".m4a"}
+
+
+def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decoder, cancel):
+    """Replace only the affected presentation frames; preserve the original tail."""
+    block = _AAC_STARTUP_FRAMES
+    # Limit the first production rollout to the measured stereo formats.
+    if (rate not in (44_100, 48_000) or channels != 2 or length is None
+            or round(length * rate) < _AAC_PROBE_FRAMES
+            or abs(offset * rate - block) > 1e-6 or not raw):
+        return raw
+    first = round(start * rate)
+    frame_bytes = channels * 4
+    count = min(len(raw) // frame_bytes, block - first)
+    if count <= 0 or len(raw) % frame_bytes:
+        return raw
+    event = cancel if cancel is not None else Event()
+    try:
+        with no_edit_copy(path, event) as (candidate, candidate_offset, candidate_length):
+            if candidate_offset != offset or candidate_length != length:
+                return raw
+            candidate_rate, candidate_channels, _, recovered = decoder(
+                candidate.resolve(), offset, _AAC_PROBE_FRAMES / rate, event.is_set)
+            if (candidate_rate, candidate_channels) != (rate, channels):
+                return raw
+            if len(recovered) != _AAC_PROBE_FRAMES * frame_bytes:
+                return raw
+            samples = np.frombuffer(recovered, dtype="<f4").reshape(-1, channels)
+            if not np.isfinite(samples).all():
+                return raw
+            # Where the requested window overlaps the known-good tail,
+            # reject a candidate that does not share its presentation timeline.
+            tail_count = min(len(raw) // frame_bytes - count, _AAC_PROBE_FRAMES - block)
+            if tail_count > 0:
+                baseline = np.frombuffer(raw, dtype="<f4").reshape(-1, channels)
+                error = float(np.mean(np.abs(
+                    baseline[count:count + tail_count] - samples[block:block + tail_count])))
+                if not math.isfinite(error) or error >= 0.002:
+                    return raw
+            result = recovered[first * frame_bytes:(first + count) * frame_bytes] + raw[count * frame_bytes:]
+        if event.is_set():
+            raise CancelledError()
+        return result
+    except InterruptedError as error:
+        raise CancelledError() from error
+    except (OSError, RuntimeError, ValueError, struct.error):
+        if event.is_set():
+            raise CancelledError()
+        # Unsupported containers or unavailable temporary storage must not
+        # prevent the existing decoder from reading otherwise playable audio.
+        _LOG.debug("M4A startup recovery unavailable; retaining native PCM")
+        return raw
 
 
 def _decode_windows(path: Path, start: float, duration: float | None, cancel: Event | None = None):
@@ -38,6 +96,9 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
         )
         if length is not None:
             frames = round(length * rate)
+            if is_m4a:
+                pcm = _restore_m4a_startup(path, start, length, _media_offset,
+                                           rate, channels, pcm, decode_windows_audio, cancel)
         elif is_m4a and frames is not None:
             pcm = pcm[:max(0, frames - round(start * rate)) * channels * 4]
         return rate, channels, frames, pcm
