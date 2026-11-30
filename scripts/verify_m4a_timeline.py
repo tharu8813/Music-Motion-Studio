@@ -18,7 +18,9 @@ from time import perf_counter
 
 import numpy as np
 
-from app.services.audio_decode import _AAC_RECOVERY_FORMATS, _decode_windows, _source_snapshot
+from app.services.audio_decode import (
+    _AAC_EXPERIMENTAL_STEREO_FORMATS, _AAC_RECOVERY_FORMATS, _decode_windows, _source_snapshot,
+)
 from app.services.m4a_priming import MAX_COPY_BYTES
 from app.video.duration_probe import m4a_audio_edit
 
@@ -161,8 +163,8 @@ def _classify(full_mae, windows, unchanged):
     }
 
 
-def verify(source: Path, ffmpeg: str) -> dict:
-    """Compare the actual production native full and window paths with FFmpeg."""
+def verify(source: Path, ffmpeg: str, *, experimental_stereo=False) -> dict:
+    """Compare production PCM, or explicitly qualify held-back stereo, locally."""
     if sys.platform != "win32":
         raise RuntimeError("Windows native decoder required")
     if source.suffix.lower() != ".m4a" or not 0 < source.stat().st_size <= MAX_COPY_BYTES:
@@ -179,7 +181,7 @@ def verify(source: Path, ffmpeg: str) -> dict:
     try:
         before = _digest(source)
         check_source()
-        report = _verify_stable(source, ffmpeg, size, check_source)
+        report = _verify_stable(source, ffmpeg, size, check_source, experimental_stereo=experimental_stereo)
         check_source()
         if _digest(source) != before:
             raise _SourceChanged()
@@ -198,7 +200,7 @@ class _SourceChanged(RuntimeError):
     """The source identity changed during the local verification."""
 
 
-def _verify_stable(source, ffmpeg, size, check_source):
+def _verify_stable(source, ffmpeg, size, check_source, *, experimental_stereo=False):
     offset, duration = m4a_audio_edit(source)
     check_source()
     if duration is None or not math.isfinite(duration) or not 0 < duration <= MAX_SECONDS:
@@ -210,6 +212,9 @@ def _verify_stable(source, ffmpeg, size, check_source):
             or count != round(duration * rate) or count < 3072 or raw
             or not math.isfinite(offset) or abs(offset * rate - 1024) > 1e-6):
         raise ValueError("Unsupported presentation format")
+    if experimental_stereo and (rate, channels) not in _AAC_EXPERIMENTAL_STEREO_FORMATS:
+        raise ValueError("Experimental qualification requires 24/32 kHz stereo")
+    decode_kwargs = {"experimental_stereo": True} if experimental_stereo else {}
     with TemporaryDirectory(prefix="mms-timeline-check-") as folder:
         reference = Path(folder) / "reference.f32"
         # Bound reference output to the declared presentation + two AAC units.
@@ -227,7 +232,7 @@ def _verify_stable(source, ffmpeg, size, check_source):
         start = perf_counter()
         recovery = {}
         nr, nc, frames, raw = _decode_windows(source, 0.0, duration, cancel,
-                                              recovery_report=recovery)
+                                              recovery_report=recovery, **decode_kwargs)
         full_ms = (perf_counter() - start) * 1000
         check_source()
         if recovery.get("status") == "source-changed":
@@ -257,7 +262,7 @@ def _verify_stable(source, ffmpeg, size, check_source):
                 window_recovery = {}
                 nr, nc, frames, part_raw = _decode_windows(
                     source, first / rate, (stop-first) / rate, cancel,
-                    recovery_report=window_recovery)
+                    recovery_report=window_recovery, **decode_kwargs)
                 elapsed = (perf_counter() - start) * 1000
                 check_source()
                 if window_recovery.get("status") == "source-changed":
@@ -291,7 +296,7 @@ def _verify_stable(source, ffmpeg, size, check_source):
             if max(row["reference_max_block_mae"]) >= MAE_LIMIT
         ]
     regions = reference_regions.report()
-    return {
+    report = {
         "schema": 1, "sample_rate": rate, "channels": channels,
         "presentation_frames": count, "source_bytes": size,
         "startup_recovery_enabled": (rate, channels) in _AAC_RECOVERY_FORMATS,
@@ -308,21 +313,43 @@ def _verify_stable(source, ffmpeg, size, check_source):
         "source_unchanged": True,
         **_classify(full_mae, windows, True),
     }
+    if experimental_stereo:
+        # Do not let a good aggregate result or a declined recovery masquerade
+        # as successful experimental qualification.
+        recovery_applied = (
+            recovery.get("status") == "applied" and recovery.get("replaced_frames") == 1024
+            and all(w["recovery"].get("status") == "applied"
+                    and w["recovery"].get("replaced_frames") == min(w["stop_frame"], 1024)-w["first_frame"]
+                    for w in windows if w["first_frame"] < 1024)
+        )
+        report.update(
+            recovery_policy="experimental-stereo",
+            experimental_recovery_applied=recovery_applied,
+            qualification_passed=(report["passed"] and recovery_applied
+                                  and report["localized_timeline_passed"]
+                                  and report["localized_reference_passed"]
+                                  and not report["full_reference_failed_regions"]),
+        )
+    return report
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--experimental-stereo", action="store_true",
+                        help="Locally qualify held-back 24/32 kHz stereo; does not change application policy")
     args = parser.parse_args(argv)
     try:
-        report = verify(args.source, args.ffmpeg)
+        kwargs = {"experimental_stereo": True} if args.experimental_stereo else {}
+        report = verify(args.source, args.ffmpeg, **kwargs)
     except (OSError, RuntimeError, ValueError, ImportError, subprocess.SubprocessError) as exc:
         # No source filename, audio, raw error or FFmpeg stderr in the report.
         print(json.dumps({"schema": 1, "status": "error", "error_type": type(exc).__name__}))
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
-    return 0 if report["passed"] else 1
+    passed = report.get("qualification_passed", False) if args.experimental_stereo else report["passed"]
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
