@@ -2560,6 +2560,27 @@ class WindowsAudioDecodeTests(TestCase):
                             }
                             windows.append(row)
                             self.assertLess(max(row["full_mae"], row["reference_mae"]), 0.002, row)
+                    # Exercise the native reader across many PCM buffers,
+                    # including fractional AAC-unit boundaries and a request
+                    # extending beyond the declared presentation end.
+                    for first, requested_stop in (
+                        (rate * 60 + 1, rate * 60 + 72_017),
+                        (count - 2500, count + 500),
+                    ):
+                        with self.subTest(continuity=(first, requested_stop)):
+                            stop = min(count, requested_stop)
+                            nr, nc, frames, raw_window = _decode_windows(
+                                source, first / rate, (requested_stop-first) / rate, cancel)
+                            self.assertEqual((nr, nc, frames), (rate, channels, count))
+                            part = np.frombuffer(raw_window, dtype="<f4").reshape(-1, channels)
+                            self.assertEqual(part.shape, (stop-first, channels))
+                            self.assertTrue(np.isfinite(part).all())
+                            error = np.mean(np.abs(np.subtract(
+                                part, full[first:stop], dtype=np.float64)), axis=0)
+                            self.assertLess(float(np.max(error)), 0.002)
+                    nr, nc, frames, empty = _decode_windows(
+                        source, (count+100)/rate, 0.1, cancel)
+                    self.assertEqual((nr, nc, frames, empty), (rate, channels, count, b""))
                     self.assertEqual(copy.call_count, 1)
                 print("AAC_LONG_DIAGNOSTIC " + json.dumps({
                     "fixture": "five-minute-aac", "sample_rate": rate,
