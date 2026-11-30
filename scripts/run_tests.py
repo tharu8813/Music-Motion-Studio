@@ -110,7 +110,7 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         return result
 
     for line in stdout.splitlines():
-        if line.startswith(format_prefix) and len(line) <= 2048:
+        if line.startswith(format_prefix) and len(line) <= 4096:
             try:
                 row = json.loads(line[len(format_prefix):])
             except (ValueError, RecursionError):
@@ -195,13 +195,25 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                     seen_probes.add(kind)
                     probes.append(item)
                 clean["native_probes"] = probes
-            if key == (32000, 2):
+            if key in ((24000, 2), (32000, 2)):
+                probe = row.get("pcm16_probe")
+                if isinstance(probe, dict):
+                    probe_status = probe.get("status")
+                    if probe_status in ("candidate-error", "format-mismatch", "length-mismatch", "invalid-pcm"):
+                        clean["pcm16_probe"] = {"status": probe_status, **native_error_fields(probe)}
+                    elif probe_status == "measured":
+                        keys = ("first_100_mae", "first_1024_mae", "tail_mae", "default_mae")
+                        if all(finite_number(probe.get(k)) and probe[k] >= 0 for k in keys):
+                            clean["pcm16_probe"] = {
+                                "status": probe_status, **{k: probe[k] for k in keys},
+                                "recovered": max(probe[k] for k in keys[:3]) < 0.002,
+                            }
                 channel_mae = row.get("startup_100_channel_mae")
                 if (isinstance(channel_mae, list) and len(channel_mae) == 2
                         and all(finite_number(value) and value >= 0 for value in channel_mae)):
                     clean["startup_100_channel_mae"] = channel_mae
                 alternatives = row.get("startup_alternatives")
-                if isinstance(alternatives, list):
+                if key == (32000, 2) and isinstance(alternatives, list):
                     checked_alts = []
                     seen_containers = set()
                     for alt in alternatives[:2]:
