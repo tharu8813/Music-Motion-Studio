@@ -768,6 +768,55 @@ class AudioDecodeTests(TestCase):
                 with self.assertRaises(CancelledError):
                     audio_decode._read_windows_pcm(source, cancel, 4000, 1, 0.0, None)
 
+    def test_preview_quantization_clips_extreme_pcm_before_scaling(self):
+        from app.models.playlist import PlaylistTrack
+        from app.preview.audio_analysis_worker import AudioAnalysisWorker
+        from app.renderer.ffmpeg_renderer import VisualizerOverlay
+        from app.renderer.python_visualizer import PythonVisualizerRenderer
+
+        renderer = PythonVisualizerRenderer(None)
+        rate = renderer.sample_rate
+        peak = np.finfo(np.float32).max
+        # Distinct channels also exercise the real stereo meter path.
+        pattern = np.array([[peak, 0.125], [-peak, -0.125],
+                            [1.0, 0.5], [-1.0, -0.5],
+                            [0.25, 0.0], [-0.25, 0.0]], dtype=np.float32)
+        original = np.tile(pattern, (rate // len(pattern) + 1, 1))[:rate]
+        # Independent float64 reference for the existing signed PCM16 contract.
+        expected = (np.clip(np.rint(original.astype(np.float64) * 32768),
+                            -32768, 32767) / 32768).astype(np.float32)
+        overlay = VisualizerOverlay(x=0, y=0, width=100, height=100,
+                                    style="bars", color="#FFFFFF", kind="level_meter")
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "extreme.wav"
+            reference = Path(directory) / "reference.wav"
+            soundfile.write(source, original, rate, subtype="FLOAT")
+            soundfile.write(reference, expected, rate, subtype="FLOAT")
+
+            def analyze(path):
+                worker = AudioAnalysisWorker(
+                    renderer, PlaylistTrack(str(path), "Tone", duration_seconds=1.0),
+                    24, fps=30, needs_waveform=True, overlays=(overlay,),
+                )
+                with np.errstate(over="raise", invalid="raise"):
+                    return worker._analyze_audio()
+
+            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")):
+                actual, control = analyze(source), analyze(reference)
+            for name in ("levels", "waveform", "bass"):
+                self.assertTrue(np.isfinite(actual[name]).all())
+                np.testing.assert_array_equal(actual[name], control[name])
+            self.assertEqual(actual["waveform"].shape, (30, 32))
+            self.assertEqual(actual["levels"].shape, (30, 24))
+            levels, peaks = actual["meters"][0]
+            self.assertEqual(levels.shape, (30, 2))
+            self.assertEqual(peaks.shape, (30, 2))
+            self.assertTrue(np.isfinite(levels).all())
+            self.assertTrue(np.isfinite(peaks).all())
+            self.assertTrue(np.all(levels[:, 0] > levels[:, 1]))
+            np.testing.assert_array_equal(levels, control["meters"][0][0])
+            np.testing.assert_array_equal(peaks, control["meters"][0][1])
+
     def test_reports_corrupt_files_and_cancellation_separately(self):
         with TemporaryDirectory() as directory:
             source = Path(directory) / "damaged.wav"
