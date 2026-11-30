@@ -236,7 +236,8 @@ def _recovery_tail_matches(actual, expected):
 
 
 def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decoder, cancel,
-                         snapshot, *, recovery_report=None, experimental_stereo=False):
+                         snapshot, *, recovery_report=None, experimental_stereo=False,
+                         cached_probe=None):
     """Replace only the affected presentation frames; preserve the original tail."""
     cache_hit = False
 
@@ -313,8 +314,13 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
         if len(baseline) - count >= tail_count:
             tail = baseline[count:count + tail_count]
         else:
-            baseline_rate, baseline_channels, _, probe = decoder(
-                path.resolve(), 0.0, _AAC_PROBE_FRAMES / rate, event.is_set)
+            # A caller-owned complete native baseline can supply the same
+            # origin probe without a second native decode. The actual short
+            # request still comes from its own decoder and is checked below.
+            prior = cached_probe() if cached_probe is not None else None
+            if prior is None or prior[:2] != (rate, channels):
+                prior = decoder(path.resolve(), 0.0, _AAC_PROBE_FRAMES / rate, event.is_set)
+            baseline_rate, baseline_channels, _, probe = prior
             if event.is_set():
                 raise CancelledError()
             if ((baseline_rate, baseline_channels) != (rate, channels)
@@ -435,6 +441,11 @@ def _decode_windows(path: Path, start: float, duration: float | None, cancel: Ev
             if is_m4a:
                 _validate_m4a_presentation_pcm(rate, channels, length, start, duration, pcm)
                 kwargs = {"experimental_stereo": True} if experimental_stereo is True else {}
+                if cache_key is not None and not full_request:
+                    # Lazy lookup: only short startup requests that reach the
+                    # separate-tail validation need this bounded slice.
+                    kwargs["cached_probe"] = lambda: full_pcm_cache._lookup(
+                        cache_key, 0.0, _AAC_PROBE_FRAMES / rate)
                 pcm = _restore_m4a_startup(path, start, length, _media_offset,
                                            rate, channels, pcm, decode_windows_audio, cancel, snapshot,
                                            recovery_report=recovery_report, **kwargs)
