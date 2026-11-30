@@ -120,6 +120,22 @@ def _accept_cached_startup(key, recovered):
         return True
 
 
+def _recovery_tail_matches(actual, expected):
+    """Check every channel and access-unit segment, including partial units."""
+    if actual.shape != expected.shape or not len(actual) or not np.isfinite(actual).all():
+        return False
+    block = _AAC_STARTUP_FRAMES
+    for first in range(0, len(actual), block):
+        stop = first + block
+        errors = np.mean(
+            np.abs(np.subtract(actual[first:stop], expected[first:stop], dtype=np.float64)),
+            axis=0,
+        )
+        if not np.isfinite(errors).all() or np.any(errors >= 0.002):
+            return False
+    return True
+
+
 def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decoder, cancel,
                          snapshot=None, *, recovery_report=None):
     """Replace only the affected presentation frames; preserve the original tail."""
@@ -191,19 +207,16 @@ def _restore_m4a_startup(path, start, length, offset, rate, channels, raw, decod
                 _discard_startup(key, recovered)
                 return finish("invalid-baseline")
             tail = np.frombuffer(probe, dtype="<f4").reshape(-1, channels)[block:]
-        # An average over both channels and both access units can hide a
-        # mismatched channel or block. Require each independently to meet
-        # the existing tolerance, without changing the presentation indices.
+        # Validate the full known-good tail. When a separate probe was
+        # necessary, also verify the actual requested PCM at the splice:
+        # the probe cannot establish that this particular seek was aligned.
         expected_tail = samples[block:]
-        if tail.shape != expected_tail.shape or not np.isfinite(tail).all():
+        if not _recovery_tail_matches(tail, expected_tail):
             _discard_startup(key, recovered)
             return finish("tail-mismatch")
-        errors = np.mean(
-            np.abs(np.subtract(tail, expected_tail, dtype=np.float64))
-            .reshape(-1, block, channels),
-            axis=1,
-        )
-        if not np.isfinite(errors).all() or np.any(errors >= 0.002):
+        overlap = len(baseline) - count
+        if 0 < overlap < tail_count and not _recovery_tail_matches(
+                baseline[count:], expected_tail[:overlap]):
             _discard_startup(key, recovered)
             return finish("tail-mismatch")
         if event.is_set():
