@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - 'scripts/diagnose_ffmpeg_input_queues.py'
+      - 'scripts/benchmark_ffmpeg_pipe_memory.py'
+      - 'tests/test_ffmpeg_pipe_memory.py'
       - 'scripts/run_ffmpeg_default_queue_test.py'
       - 'app/ffmpeg/input_queue.py'
       - 'app/renderer/ffmpeg_renderer.py'
@@ -26,7 +28,7 @@ jobs:
   compare-queue-options:
     name: Collect FFmpeg ${{ matrix.series }} queue evidence
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -41,12 +43,14 @@ jobs:
       - name: Install locked dependencies
         run: python -m pip install -r requirements-lock.txt
       - name: Test diagnostic and production queue helpers
-        run: python -m unittest -v tests.test_ffmpeg_queue_diagnostic tests.test_ffmpeg_input_queue
+        run: python -m unittest -v tests.test_ffmpeg_queue_diagnostic tests.test_ffmpeg_input_queue tests.test_ffmpeg_pipe_memory
       - name: Verify production pipe compatibility and collect CLI evidence
         shell: pwsh
         run: |
           python -m scripts.diagnose_ffmpeg_input_queues --series "${{ matrix.series }}" --output queue-report --install-root (Join-Path $env:RUNNER_TEMP "ffmpeg-queue-${{ matrix.series }}")
           if ($LASTEXITCODE -ne 0) { throw 'Queue diagnostic collection or production compatibility failed' }
+      - name: Verify high-resolution live pipe MP4 and record FFmpeg memory
+        run: python -m scripts.benchmark_ffmpeg_pipe_memory --diagnostic queue-report/report.json --output queue-report/high-resolution
       - name: Upload diagnostic logs and JSON
         if: always()
         uses: actions/upload-artifact@v6
