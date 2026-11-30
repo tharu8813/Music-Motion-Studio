@@ -47,6 +47,10 @@ class DistributionVerificationTests(unittest.TestCase):
                 for missing in ("app/automix/analysis/models/yamnet.onnx",
                                 "app/resources/help/ko/lyrics_transition.png",
                                 "python314.dll",
+                                "numpy/_core/_multiarray_umath.test.pyd",
+                                "onnxruntime/capi/onnxruntime_pybind11_state.test.pyd",
+                                "assets/icons/spin_down.svg",
+                                "assets/icons/spin_up.svg",
                                 "ctranslate2/_ext.test.pyd", "sentencepiece/_sentencepiece.test.pyd",
                                 "music_motion_native.test.pyd",
                                 "native/d3d11_qt_canvas_stream_export.exe",
@@ -55,6 +59,15 @@ class DistributionVerificationTests(unittest.TestCase):
                     target.unlink()
                     self.assertEqual(verify_distribution.main(), 1, missing)
                     target.touch()
+                manifest = distribution / "integrity.json"
+                records = json.loads(manifest.read_text(encoding="utf-8"))
+                for name in ("_internal/numpy/_core/_multiarray_umath.test.pyd",
+                             "_internal/onnxruntime/capi/onnxruntime_pybind11_state.test.pyd"):
+                    incomplete = {"files": {key: value for key, value in records["files"].items() if key != name}}
+                    manifest.write_text(json.dumps(incomplete), encoding="utf-8")
+                    self.assertEqual(verify_distribution.main(), 1, name)
+                manifest.write_text(json.dumps(records), encoding="utf-8")
+                self.assertEqual(verify_distribution.main(), 0)
 
     def test_integrity_manifest_is_required_and_covers_gpu_worker(self):
         with TemporaryDirectory() as directory:
@@ -128,6 +141,51 @@ class DistributionVerificationTests(unittest.TestCase):
                     )
                     file.write_bytes(b"original-release-asset")
             self.assertEqual(verify(distribution, required), [])
+
+    def test_every_manifest_entry_is_checked_without_rejecting_unlisted_user_files(self):
+        with TemporaryDirectory() as directory:
+            distribution = Path(directory)
+            for name in verify_distribution.CRITICAL_HASH_PATHS:
+                target = distribution / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"binary")
+            relative = "_internal/PySide6/plugins/platforms/qwindows.dll"
+            plugin = distribution / relative
+            plugin.parent.mkdir(parents=True)
+            plugin.write_bytes(b"original-plugin")
+            self._write_manifest(distribution)
+            (distribution / "user-notes.txt").write_bytes(b"user data")
+            verify = verify_distribution._verify_integrity_manifest
+            self.assertEqual(verify(distribution, set()), [])
+            plugin.write_bytes(b"corrupt-plugin")
+            self.assertIn("integrity SHA-256 mismatch: " + relative, verify(distribution, set()))
+            plugin.unlink()
+            self.assertIn("integrity file missing: " + relative, verify(distribution, set()))
+
+    def test_unsafe_manifest_paths_and_case_aliases_are_rejected(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            distribution = root / "dist"
+            distribution.mkdir()
+            for name in verify_distribution.CRITICAL_HASH_PATHS:
+                target = distribution / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"binary")
+            outside = root / "outside.txt"
+            outside.write_bytes(b"outside")
+            self._write_manifest(distribution)
+            manifest = distribution / "integrity.json"
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            digest = hashlib.sha256(outside.read_bytes()).hexdigest()
+            for name in ("../outside.txt", str(outside).replace("\\", "/"),
+                         "C:/outside.txt", "_internal/../outside.txt", "_internal/x:stream"):
+                doc["files"][name] = digest
+            doc["files"]["music motion studio.exe"] = digest
+            manifest.write_text(json.dumps(doc), encoding="utf-8")
+            errors = verify_distribution._verify_integrity_manifest(distribution, set())
+            self.assertEqual(sum("unsafe file path" in error for error in errors), 5)
+            self.assertTrue(any("duplicate Windows file path" in error for error in errors))
+            self.assertEqual(outside.read_bytes(), b"outside")
 
     def test_tampering_with_critical_binary_fails_release_verification(self):
         with TemporaryDirectory() as directory:

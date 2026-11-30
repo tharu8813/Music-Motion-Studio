@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 
 
@@ -19,6 +19,8 @@ REQUIRED_FILES = (
     Path("app/resources/help/en/canvas_workspace.png"),
     Path("app/ui/studio.qss"),
     Path("assets/icons/check.svg"),
+    Path("assets/icons/spin_down.svg"),
+    Path("assets/icons/spin_up.svg"),
     Path("assets/icons/spin_down_disabled.svg"),
     Path("assets/icons/spin_up_disabled.svg"),
     Path("LICENSE.txt"),
@@ -73,23 +75,42 @@ def _verify_integrity_manifest(
         if not isinstance(expected, str) or re.fullmatch(r"[a-fA-F0-9]{64}", expected) is None:
             errors.append(f"integrity.json missing valid SHA-256: {record}")
 
-    # Hash all required bundled assets, not only the launcher/Python/GPU worker.
-    # This also covers dynamically discovered localized help and native .pyd
-    # files. Invalid manifest entries were reported above; missing files are
-    # reported by the caller's required-file checks.
-    for name in sorted(required):
-        expected = records.get(name.as_posix())
-        file = distribution / name
-        if not file.is_file() or not isinstance(expected, str) or re.fullmatch(r"[a-fA-F0-9]{64}", expected) is None:
+    # Verify every recorded shipped file, including dependency DLLs and Qt
+    # plugins not individually named in REQUIRED_FILES. Unlisted installer-
+    # added files and user-owned files are deliberately not treated as errors.
+    root = distribution.resolve()
+    seen: set[str] = set()
+    for record, expected in sorted(records.items()):
+        parts = record.split("/")
+        if (not record or "\\" in record or any(part in {"", ".", ".."} for part in parts)
+                or any(":" in part or part.endswith((" ", ".")) for part in parts)
+                or PureWindowsPath(record).anchor):
+            errors.append(f"integrity.json unsafe file path: {record}")
             continue
+        folded = record.casefold()
+        if folded in seen:
+            errors.append(f"integrity.json duplicate Windows file path: {record}")
+            continue
+        seen.add(folded)
+        if not isinstance(expected, str) or re.fullmatch(r"[a-fA-F0-9]{64}", expected) is None:
+            if Path(record) not in required:
+                errors.append(f"integrity.json missing valid SHA-256: {record}")
+            continue
+        file = root.joinpath(*parts)
         try:
+            if not file.resolve().is_relative_to(root):
+                errors.append(f"integrity.json unsafe file path: {record}")
+                continue
+            if not file.is_file():
+                errors.append(f"integrity file missing: {record}")
+                continue
             with file.open("rb") as handle:
                 actual = hashlib.file_digest(handle, "sha256").hexdigest()
-        except OSError:
-            errors.append(f"integrity check could not read: {name.as_posix()}")
+        except (OSError, RuntimeError, ValueError):
+            errors.append(f"integrity check could not read: {record}")
         else:
             if actual.lower() != expected.lower():
-                errors.append(f"integrity SHA-256 mismatch: {name.as_posix()}")
+                errors.append(f"integrity SHA-256 mismatch: {record}")
     return errors
 
 
@@ -109,20 +130,20 @@ def main() -> int:
     ]
     if not executable.is_file():
         missing.append(str(executable))
-    numpy_core = internal / "numpy" / "_core"
-    if not numpy_core.is_dir() or not list(numpy_core.glob("_multiarray_umath*.pyd")):
-        missing.append("_internal/numpy/_core/_multiarray_umath*.pyd")
-    if not list((internal / "onnxruntime" / "capi").glob("onnxruntime_pybind11_state*.pyd")):
-        missing.append("_internal/onnxruntime/capi/onnxruntime_pybind11_state*.pyd")
     native_files: set[Path] = set()
-    for package, pattern in (("ctranslate2", "_ext*.pyd"), ("sentencepiece", "_sentencepiece*.pyd")):
-        found = list((internal / package).glob(pattern))
+    for package, pattern in (
+        ("numpy/_core", "_multiarray_umath*.pyd"),
+        ("onnxruntime/capi", "onnxruntime_pybind11_state*.pyd"),
+        ("ctranslate2", "_ext*.pyd"),
+        ("sentencepiece", "_sentencepiece*.pyd"),
+    ):
+        found = [path for path in (internal / package).glob(pattern) if path.is_file()]
         if not found:
             missing.append(f"_internal/{package}/{pattern}")
         native_files.update(path.relative_to(internal) for path in found)
     # The Rust extension is installed on the build host and bundled in the
     # package. It is not compiled or installed on the end user's computer.
-    found_rust = list(internal.rglob("music_motion_native*.pyd"))
+    found_rust = [path for path in internal.rglob("music_motion_native*.pyd") if path.is_file()]
     if not found_rust:
         missing.append("_internal/**/music_motion_native*.pyd")
     native_files.update(path.relative_to(internal) for path in found_rust)
@@ -133,7 +154,7 @@ def main() -> int:
     # manifest or does not record the essential binaries and assets.
     missing.extend(_verify_integrity_manifest(distribution, required_payload))
     if missing:
-        print("Missing distribution files:")
+        print("Distribution verification failed:")
         print("\n".join(f"- {path}" for path in missing))
         return 1
     print(f"Distribution OK: {executable}")
