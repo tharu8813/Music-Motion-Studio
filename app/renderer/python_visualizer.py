@@ -280,8 +280,10 @@ class PythonVisualizerRenderer:
             for worker in workers:
                 worker.join()
             check_streams()
-        except CanvasPipeError as error:
+        except (CanvasPipeError, PythonVisualizerError) as error:
             check_streams()
+            if isinstance(error, PythonVisualizerError):
+                raise
             raise PythonVisualizerError(str(error)) from error
         finally:
             # Signal first, so writers blocked on connect, queue or write can
