@@ -18,9 +18,9 @@ _LOG = logging.getLogger(__name__)
 _AAC_STARTUP_FRAMES = 1024
 _AAC_PROBE_FRAMES = 3072
 # Only formats passing both full and partial PCM verification.
-# 32 kHz stereo and 44.1 kHz mono remain experimental after #377.
+# 32 kHz stereo remains experimental; 44.1 kHz mono passed #378.
 _AAC_RECOVERY_FORMATS = frozenset({
-    (32_000, 1), (44_100, 2), (48_000, 1), (48_000, 2),
+    (32_000, 1), (44_100, 1), (44_100, 2), (48_000, 1), (48_000, 2),
 })
 
 
