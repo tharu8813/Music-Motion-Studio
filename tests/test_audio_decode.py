@@ -805,6 +805,37 @@ class WindowsAudioDecodeTests(TestCase):
                         actual[first:stop] - reference[first:stop]))), 0.002)
                     self.assertLess(float(np.mean(np.abs(
                         actual[first:stop] - normal[first:stop]))), 0.002)
+            # Compare identical short requests with the process-local PCM
+            # cache cleared before every read versus retained between reads.
+            # OS file caching is intentionally not controlled; elapsed time is
+            # diagnostic only. Copy count and PCM equivalence are strict.
+            from time import perf_counter
+
+            measurements = {}
+            for mode in ("cold", "warm"):
+                timings = []
+                with (
+                    patch.object(audio_decode, "_AAC_CACHE", audio_decode.OrderedDict()),
+                    patch.object(audio_decode, "_AAC_INFLIGHT", {}),
+                    patch("subprocess.Popen", side_effect=AssertionError("unexpected external decoder")),
+                    patch.object(audio_decode, "no_edit_copy", wraps=audio_decode.no_edit_copy) as copy,
+                ):
+                    for _ in range(3):
+                        if mode == "cold":
+                            with audio_decode._AAC_CACHE_LOCK:
+                                audio_decode._AAC_CACHE.clear()
+                        started = perf_counter()
+                        samples = read_pcm(source, cancel, sample_rate=rate, channels=2,
+                                           start=0.0, duration=100 / rate)
+                        timings.append((perf_counter() - started) * 1000.0)
+                        np.testing.assert_array_equal(samples, actual[:100])
+                    self.assertEqual(copy.call_count, 3 if mode == "cold" else 1)
+                    measurements[mode] = {"copy_count": copy.call_count, "elapsed_ms": timings}
+            print("AAC_CACHE_DIAGNOSTIC " + json.dumps({
+                "fixture": "large-padded-m4a", "source_bytes": source.stat().st_size,
+                "sample_rate": rate, "channels": 2, "request_frames": 100,
+                **measurements,
+            }, sort_keys=True), flush=True)
             with source.open("rb") as stream:
                 self.assertEqual(hashlib.file_digest(stream, "sha256").digest(), before)
 
