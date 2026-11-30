@@ -6,7 +6,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scripts.run_tests import discover_modules, parse_unittest_slowest_tests, partition_modules
+from scripts.run_tests import (
+    collect_test_diagnostics, discover_modules, parse_unittest_slowest_tests, partition_modules,
+)
+import json
 
 
 class TestModulePartitionTests(unittest.TestCase):
@@ -64,6 +67,38 @@ class TestModulePartitionTests(unittest.TestCase):
     def test_parser_does_not_invent_durations_from_old_python_logs(self) -> None:
         self.assertEqual(parse_unittest_slowest_tests("Ran 5 tests\nOK"), [])
         self.assertEqual(parse_unittest_slowest_tests(""), [])
+
+    def test_successful_aac_metrics_are_allowlisted_and_bounded(self) -> None:
+        block = {
+            "first_frame": 0, "stop_frame": 1024,
+            "native_reference_mae": 0.01, "native_source_mae": 0.02,
+            "reference_source_mae": 0.03, "source_rms": 0.1,
+            "native_rms": 0.09, "reference_rms": 0.1,
+            "native_peak_error": 0.04, "reference_peak_error": 0.05,
+            "unrelated": "do not retain",
+        }
+        data = {
+            "sample_rate": 44100, "fixture": "immediate",
+            "native_frames": 88200, "reference_frames": 89088,
+            "edit": [0.023, 2.0], "blocks": [block] * 4,
+            "unrelated": "do not retain",
+        }
+        line = "AAC_STARTUP_DIAGNOSTIC " + json.dumps(data)
+        output = "private arbitrary output\n" + "\n".join([line] * 6)
+        rows = collect_test_diagnostics("tests.test_audio_decode", output)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["kind"], "aac_startup")
+        self.assertEqual(rows[0]["blocks"][0]["native_reference_mae"], 0.01)
+        self.assertNotIn("unrelated", rows[0])
+        self.assertNotIn("unrelated", rows[0]["blocks"][0])
+        self.assertEqual(collect_test_diagnostics("tests.test_other", output), [])
+
+    def test_malformed_aac_diagnostics_are_not_retained(self) -> None:
+        for value in ("{", "null", "[]", '{"sample_rate": 48000, "fixture": "immediate"}',
+                      " " * 17000):
+            with self.subTest(value=value[:40]):
+                self.assertEqual(collect_test_diagnostics(
+                    "tests.test_audio_decode", "AAC_STARTUP_DIAGNOSTIC " + value), [])
 
     def test_filename_filters_and_exclusions_are_deterministic(self) -> None:
         with TemporaryDirectory() as raw:
