@@ -299,7 +299,135 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
                         tail = [sha256(decoded[i*size:(i+1)*size]).digest()
                                 for i in range(round(2.75*fps), round(3.15*fps))]
                         self.assertGreater(len(set(tail)), 2)
+                        if fps == 60:
+                            self._assert_final_mp4_lyric_audio_sync(
+                                executable, Path(folder), result, decoded,
+                            )
             scene.clear()
+
+    def _assert_final_mp4_lyric_audio_sync(self, executable, folder, intermediate, reference_rgb):
+        """Exercise the production MP4 renderer with two known audio markers."""
+        import subprocess
+        import wave
+        import numpy as np
+        from app.renderer.ffmpeg_renderer import FFmpegRenderer, PreparedVideoInput, RenderSettings
+        from app.services.export_validation_service import validate_export_output
+        from app.utils.subprocess_utils import hidden_process_kwargs
+
+        rate = 48_000
+        duration = 3.4
+        fps = intermediate.fps
+        width, height = intermediate.width, intermediate.height
+        self.assertEqual(fps, 60)
+        # The second marker coincides with the 100ms final lyric interval
+        # in the synthetic TTML source. The earlier marker detects a
+        # constant offset as well as drift between two positions.
+        markers = ((.4, .6), (2.6, 2.7))
+        pcm = np.zeros(round(rate * duration), dtype="<i2")
+        for start, stop in markers:
+            first, last = round(start * rate), round(stop * rate)
+            t = np.arange(last - first, dtype=np.float64) / rate
+            pcm[first:last] = np.round(12_000 * np.sin(2 * np.pi * 1000 * t)).astype("<i2")
+        audio_path = folder / "markers.wav"
+        with wave.open(str(audio_path), "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(rate)
+            audio.writeframes(pcm.tobytes())
+
+        output = folder / "lyrics-with-audio.mp4"
+        track = PlaylistTrack(str(audio_path), "Timing markers", duration_seconds=duration)
+        renderer = FFmpegRenderer(executable)
+        settings = RenderSettings(fps=fps, output_width=width, output_height=height)
+        renderer.preflight_export([track], output, settings)
+        renderer.render(
+            PreparedVideoInput(intermediate.path, duration, width, height, fps),
+            [track], output, settings,
+        )
+        validation = validate_export_output(
+            output, expected_width=width, expected_height=height,
+            expected_fps=fps, expected_duration_seconds=duration,
+            ffmpeg_executable=executable, require_audio=True,
+        )
+        self.assertTrue(validation.passed, (validation.error, validation.warnings))
+        self.assertEqual(validation.codec, "h264")
+        self.assertEqual(validation.frame_count, round(duration * fps))
+
+        def decode(*arguments):
+            return subprocess.run(
+                [str(executable), "-v", "error", "-i", str(output), *arguments, "pipe:1"],
+                capture_output=True, check=True, timeout=30, **hidden_process_kwargs(),
+            ).stdout
+
+        video = decode("-map", "0:v:0", "-fps_mode", "passthrough",
+                       "-pix_fmt", "rgb24", "-f", "rawvideo")
+        self.assertEqual(len(video), len(reference_rgb))
+        size = width * height * 3
+        # Compare against an independent CFR encode of the already verified
+        # RGB pictures, not an arbitrary RGB error budget for a lossy codec.
+        # Raw input supplies its own exact timestamps, bypassing the prepared
+        # MKV timestamps, production renderer, audio and mux pipeline.
+        # Match the intended BGR0 -> yuv420p conversion and default x264
+        # profile explicitly; do not call the production filter/codec helpers.
+        rgb = np.frombuffer(reference_rgb, dtype=np.uint8).reshape(-1, height, width, 3)
+        bgr0 = np.zeros((*rgb.shape[:-1], 4), dtype=np.uint8)
+        bgr0[..., :3] = rgb[..., ::-1]
+        control_path = folder / "independent-cfr-reference.mp4"
+        subprocess.run([
+            str(executable), "-v", "error", "-y", "-threads", "0",
+            "-filter_threads", "1",
+            "-f", "rawvideo", "-pixel_format", "bgr0",
+            "-video_size", f"{width}x{height}", "-framerate", str(fps),
+            "-i", "pipe:0", "-map", "0:v:0", "-an",
+            "-vf", (f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"),
+            "-fps_mode", "cfr", "-r", str(fps), "-c:v", "libx264",
+            "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",
+            "-t", f"{duration:.6f}", str(control_path),
+        ], input=bgr0.tobytes(), capture_output=True, check=True,
+           timeout=30, **hidden_process_kwargs())
+        control = subprocess.run([
+            str(executable), "-v", "error", "-i", str(control_path),
+            "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "rgb24",
+            "-f", "rawvideo", "pipe:1",
+        ], capture_output=True, check=True, timeout=30, **hidden_process_kwargs()).stdout
+        self.assertEqual(len(control), len(reference_rgb))
+        expected = np.frombuffer(control, dtype=np.uint8).reshape(-1, size)
+        observed = np.frombuffer(video, dtype=np.uint8).reshape(-1, size)
+        original = rgb.reshape(-1, size)
+        mismatches = np.flatnonzero(np.any(expected != observed, axis=1))
+        # Exact decoded parity at the SAME index: no nearest-frame matching,
+        # no widening of the timing tolerance to cover compression artifacts.
+        if len(mismatches):
+            control_mae = np.mean(np.abs(original.astype(np.int16) - expected.astype(np.int16)), axis=1)
+            actual_mae = np.mean(np.abs(original.astype(np.int16) - observed.astype(np.int16)), axis=1)
+            delta = np.mean(np.abs(expected.astype(np.int16) - observed.astype(np.int16)), axis=1)
+            self.fail(
+                f"Final MP4 differs from independent CFR encode at {len(mismatches)} frames; "
+                f"first indices={mismatches[:20].tolist()}, "
+                f"max control/actual RGB MAE={control_mae.max():.4f}/{actual_mae.max():.4f}, "
+                f"max decoded control-to-output MAE={delta.max():.4f}"
+            )
+        tail = range(round(2.75 * fps), round(3.15 * fps))
+        self.assertGreater(len({sha256(video[i*size:(i+1)*size]).digest() for i in tail}), 2)
+
+        audio = np.frombuffer(
+            decode("-map", "0:a:0", "-ac", "1", "-ar", str(rate), "-f", "f32le"),
+            dtype="<f4",
+        )
+        self.assertTrue(np.isfinite(audio).all())
+        # AAC may retain up to a few codec padding samples at the end.
+        # Check the actual marker positions separately from stream metadata.
+        self.assertLessEqual(abs(len(audio) - len(pcm)), 2048)
+        block = rate // 100
+        rms = np.sqrt(np.mean(audio[:len(audio)//block*block].reshape(-1, block)**2, axis=1))
+        active = np.flatnonzero(rms > .08)
+        groups = np.split(active, np.flatnonzero(np.diff(active) > 1) + 1)
+        self.assertEqual(len(groups), len(markers))
+        for group, (start, stop) in zip(groups, markers, strict=True):
+            self.assertGreater(len(group), 0)
+            self.assertAlmostEqual(group[0] / 100, start, delta=.03)
+            self.assertAlmostEqual((group[-1] + 1) / 100, stop, delta=.03)
 
     def test_coalescing_preserves_half_frame_boundaries_after_duration_regrouping(self) -> None:
         """Equal pixels do not authorize moving a frame to another timestamp."""
