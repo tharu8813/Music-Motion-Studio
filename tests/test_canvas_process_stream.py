@@ -504,8 +504,17 @@ class CanvasProcessStreamTests(unittest.TestCase):
             reduced_overlay=False, imported_gap=True, gapless=True,
         )
 
+    @unittest.skipUnless(os.environ.get('PLAYLIST_CANVAS_TEST_FFMPEG') and piped_export_supported(),
+                         'Real FFmpeg pipe test is opt-in')
+    def test_crossfade_lyric_handoff_matches_serial_final_mp4(self):
+        """Use the resolved mix midpoint, not the incoming audio start, for Canvas."""
+        self._assert_lyric_session_mp4_parity(
+            reduced_overlay=False, imported_gap=True, crossfade=True,
+        )
+
     def _assert_lyric_session_mp4_parity(
-        self, *, reduced_overlay, native_transport=False, imported_gap=False, gapless=False,
+        self, *, reduced_overlay, native_transport=False, imported_gap=False,
+        gapless=False, crossfade=False,
     ):
         import wave
         from hashlib import sha256
@@ -521,9 +530,16 @@ class CanvasProcessStreamTests(unittest.TestCase):
 
         executable = Path(os.environ["PLAYLIST_CANVAS_TEST_FFMPEG"])
         self.assertTrue(executable.is_file())
-        fps, duration, width, height = 60, 7.0 if gapless else 6.0, 192, 108
-        boundary = 5.5
-        if gapless:
+        self.assertFalse(gapless and crossfade)
+        multi_track = gapless or crossfade
+        fps, width, height = 60, 192, 108
+        source_duration = 7.0 if multi_track else 6.0
+        split = 5.5
+        overlap = .2 if crossfade else 0.0
+        duration = source_duration-overlap
+        audio_start = split-overlap
+        boundary = split-overlap/2
+        if multi_track:
             self.assertTrue(imported_gap)
             self.assertFalse(reduced_overlay or native_transport)
         settings = RenderSettings(fps=fps, output_width=width, output_height=height)
@@ -538,7 +554,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
             routes = (("full-rate", True, False, False), ("reduced-rate", True, True, False))
         else:
             routes = (("serial", False, False, False), ("parallel", True, False, False))
-        markers = ((.4, .6), (5.2, 5.3), (5.6, 5.8)) if gapless else ((.4, .6), (5.2, 5.3))
+        markers = ((.4, .6), (5.2, 5.3), (5.6, 5.8)) if multi_track else ((.4, .6), (5.2, 5.3))
+        source_markers = (*markers[:-1], (markers[-1][0]+overlap, markers[-1][1]+overlap))
         rate = 48000
 
         def unexpected_staging(*_args):
@@ -548,8 +565,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
         with TemporaryDirectory(prefix="parallel-lyric-session-") as folder:
             root = Path(folder)
             audio_path = root / "markers.wav"
-            pcm = np.zeros(round(rate * duration), dtype="<i2")
-            for start, stop in markers:
+            pcm = np.zeros(round(rate * source_duration), dtype="<i2")
+            for start, stop in source_markers:
                 first, last = round(start * rate), round(stop * rate)
                 t = np.arange(last - first, dtype=np.float64) / rate
                 pcm[first:last] = np.round(12000 * np.sin(2 * np.pi * 1000 * t)).astype("<i2")
@@ -560,8 +577,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     audio.setframerate(rate)
                     audio.writeframes(samples.tobytes())
 
-            if gapless:
-                cut = round(boundary*rate)
+            if multi_track:
+                cut = round(split*rate)
                 incoming_path = root / "incoming.wav"
                 write_audio(audio_path, pcm[:cut])
                 write_audio(incoming_path, pcm[cut:])
@@ -673,13 +690,12 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     cancel = threading.Event()
                     tracks = [track]
                     compiled = prepared = None
-                    if gapless:
-                        # Deliberately stale, slightly overlong stored durations.
-                        # The real audio preparation must resolve the boundary
-                        # from decoded samples, not the editable track metadata.
-                        track.duration_seconds = boundary + .03
+                    if multi_track:
+                        # Gapless deliberately has stale metadata; fixed crossfade
+                        # uses the actual authored lengths for its overlap plan.
+                        track.duration_seconds = split + (.03 if gapless else 0.0)
                         incoming = PlaylistTrack(str(incoming_path), "Incoming",
-                            duration_seconds=duration-boundary+.03, lyrics=[
+                            duration_seconds=source_duration-split+(.03 if gapless else 0.0), lyrics=[
                                 {"start": 0.0, "end": .9, "text": "Incoming",
                                  "format": "ttml", "words": [
                                      {"start": 0.0, "end": .9, "text": "Incoming", "offset": 0},
@@ -693,29 +709,53 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         resolved = []
                         prepared = renderer.prepare_playlist_audio(
                             tracks, audio_work, settings,
+                            transition_mode="crossfade" if crossfade else "none",
+                            crossfade_seconds=overlap,
                             cancel_event=cancel, plan_callback=resolved.append,
                         )
                         self.assertEqual(len(resolved), 1)
                         compiled = resolved[0]
                         self.assertAlmostEqual(compiled.duration_seconds, duration, places=9)
-                        self.assertAlmostEqual(compiled.audio.clips[1].timeline_start, boundary, places=9)
+                        self.assertAlmostEqual(compiled.audio.clips[1].timeline_start, audio_start, places=9)
                         self.assertAlmostEqual(compiled.presentation.windows[1].timeline_start,
-                                               boundary, places=9)
-                        self.assertEqual(compiled.presentation.track_at(boundary-1/fps), track.id)
-                        self.assertEqual(compiled.presentation.track_at(boundary), incoming.id)
-                        self.assertAlmostEqual(compiled.presentation.local_time(boundary), 0.0)
+                                               audio_start, places=9)
+                        if crossfade:
+                            from app.timeline.render_plan import visual_segments
+                            self.assertEqual(len(compiled.audio.transitions), 1)
+                            transition = compiled.audio.transitions[0]
+                            self.assertAlmostEqual(transition.timeline_start, audio_start, places=9)
+                            self.assertAlmostEqual(transition.duration, overlap, places=9)
+                            segments = visual_segments(compiled)
+                            self.assertEqual([segment.track_id for segment in segments],
+                                             [track.id, incoming.id])
+                            self.assertAlmostEqual(segments[0].end, boundary, places=9)
+                            self.assertAlmostEqual(segments[1].start, boundary, places=9)
+                            self.assertTrue(segments[0].mixed_out and segments[1].mixed_in)
+                            self.assertAlmostEqual(segments[1].mix_in_seconds, overlap/2, places=9)
+                            self.assertEqual(compiled.presentation.track_at(audio_start+.001), incoming.id)
+                            self.assertAlmostEqual(compiled.presentation.local_time(boundary), overlap/2)
+                        else:
+                            self.assertEqual(compiled.presentation.track_at(boundary-1/fps), track.id)
+                            self.assertEqual(compiled.presentation.track_at(boundary), incoming.id)
+                            self.assertAlmostEqual(compiled.presentation.local_time(boundary), 0.0)
                     schedules = ExportTimelinePlanner.build_by_z_band(
                         tracks, sources, set(), bands, fps, compiled, lazy=True,
                     )
-                    if gapless:
+                    if multi_track:
                         from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
                         # Require actual CFR ownership in both independently
-                        # scheduled bands at the corrected audio boundary.
+                        # scheduled bands at the resolved visual boundary.
                         for key, schedule in schedules.items():
                             owners = []
                             for sample in iter_cfr_emitting_samples(schedule, fps):
                                 owners.extend([sample.track.id] *
                                               (sample.cfr_target_frame_count-len(owners)))
+                                if crossfade:
+                                    self.assertIsNotNone(sample.junction)
+                                    if sample.track.id == incoming.id:
+                                        self.assertGreaterEqual(sample.elapsed_seconds, overlap/2-1e-9)
+                                        self.assertAlmostEqual(sample.timeline_seconds-sample.elapsed_seconds,
+                                                               audio_start, places=9)
                             self.assertEqual(owners, [track.id]*round(boundary*fps)
                                 + [incoming.id]*round((duration-boundary)*fps), key)
                     if reduced_overlay:
@@ -833,7 +873,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         self.assertEqual(session._pipes, {})
                         if imported_gap:
                             self.assertEqual(track.to_dict(), before_track)
-                        if gapless:
+                        if multi_track:
                             self.assertEqual(incoming.to_dict(), before_incoming)
                     finally:
                         watchdog.cancel()
@@ -869,8 +909,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     # independently moving progress bar must not satisfy it.
                     pictures = np.frombuffer(video, dtype=np.uint8).reshape(-1, height, width, 3)
                     tail_hashes = {sha256(frame[4:88, 8:184].tobytes()).digest()
-                                   for frame in pictures[round(5.35*fps):
-                                                          round((boundary if gapless else 5.75)*fps)]}
+                                   for frame in pictures[round((5.32 if crossfade else 5.35)*fps):
+                                                          round((boundary if multi_track else 5.75)*fps)]}
                     self.assertGreater(len(tail_hashes), 2)
                     if imported_gap:
                         # Contrast a settled gap frame with the final cue and
@@ -878,7 +918,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         gap = pictures[round(4.0*fps), 4:88, 8:184]
                         active = pictures[round(5.25*fps), 4:88, 8:184]
                         self.assertFalse(np.array_equal(gap, active))
-                    if gapless:
+                    if multi_track:
                         # The outgoing scroll must not persist on the incoming
                         # track. Compare actual pictures on either side of the cut.
                         before_cut = pictures[round(boundary*fps)-1, 4:88, 8:184]
@@ -901,7 +941,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     audio = decode("-map", "0:a:0", "-ac", "1", "-ar", str(rate), "-f", "f32le")
                     samples = np.frombuffer(audio, dtype="<f4")
                     self.assertTrue(np.isfinite(samples).all())
-                    self.assertLessEqual(abs(len(samples) - len(pcm)), 2048)
+                    self.assertLessEqual(abs(len(samples) - round(duration*rate)), 2048)
                     block = rate // 100
                     rms = np.sqrt(np.mean(
                         samples[:len(samples)//block*block].reshape(-1, block)**2, axis=1))
