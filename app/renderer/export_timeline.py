@@ -294,6 +294,13 @@ class ExportTimelinePlanner:
                         continue
                     a = window_start + (left - source_in) / rate
                     b = window_start + (right - source_in) / rate
+                    # Distinct local float boundaries can map to the same
+                    # representable global timestamp (e.g. .05 plus 5.5).
+                    # That interval has no global duration. Keep the source
+                    # cursor advanced, but never emit a zero-duration sample.
+                    # No epsilon: every representable positive span survives.
+                    if b == a:
+                        continue
                     edges = [a, *(cut for cut in cuts if a < cut < b), b]
                     for piece_a, piece_b in zip(edges, edges[1:]):
                         if any(lo <= piece_a and piece_b <= hi for lo, hi in dense):
