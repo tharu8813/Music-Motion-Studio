@@ -520,9 +520,17 @@ class CanvasProcessStreamTests(unittest.TestCase):
             reduced_overlay=False, imported_gap=True, automix=True,
         )
 
+    @unittest.skipUnless(os.environ.get('PLAYLIST_CANVAS_TEST_FFMPEG') and piped_export_supported(),
+                         'Real FFmpeg pipe test is opt-in')
+    def test_automix_ramped_lyric_tail_matches_serial_final_mp4(self):
+        """Real ramped outgoing audio, final imported TTML and live Canvas."""
+        self._assert_lyric_session_mp4_parity(
+            reduced_overlay=False, imported_gap=True, automix=True, ramped=True,
+        )
+
     def _assert_lyric_session_mp4_parity(
         self, *, reduced_overlay, native_transport=False, imported_gap=False,
-        gapless=False, crossfade=False, automix=False,
+        gapless=False, crossfade=False, automix=False, ramped=False,
     ):
         import wave
         from hashlib import sha256
@@ -542,14 +550,37 @@ class CanvasProcessStreamTests(unittest.TestCase):
         mixed = crossfade or automix
         multi_track = gapless or mixed
         fps, width, height = 60, 192, 108
-        split = 5.5
-        incoming_rate = 1.2 if automix else 1.0
+        self.assertFalse(ramped and not automix)
+        # Two equal source slices of 1.2075s at 1.05x and 1.15x
+        # take 1.15s and 1.05s on screen. The 1.44s tail at
+        # 1.2x takes 1.2s, so 5.855s source maps to 5.4s.
+        split = 5.855 if ramped else 5.5
+        outgoing_duration = 5.4 if ramped else split
+        incoming_rate = 1.2 if automix and not ramped else 1.0
         incoming_duration = 1.5*incoming_rate
         source_duration = split+incoming_duration if multi_track else 6.0
         overlap = .2 if mixed else 0.0
-        duration = split+1.5-overlap if multi_track else source_duration
-        audio_start = split-overlap
-        boundary = split-overlap/2
+        duration = outgoing_duration+1.5-overlap if multi_track else source_duration
+        audio_start = outgoing_duration-overlap
+        boundary = outgoing_duration-overlap/2
+
+        def ramp_timeline(local):
+            if local <= 2:
+                return local
+            if local <= 3.2075:
+                return 2+(local-2)/1.05
+            if local <= 4.415:
+                return 3.15+(local-3.2075)/1.15
+            return 4.2+(local-4.415)/1.2
+
+        def ramp_source(seconds):
+            if seconds <= 2:
+                return seconds
+            if seconds <= 3.15:
+                return 2+(seconds-2)*1.05
+            if seconds <= 4.2:
+                return 3.2075+(seconds-3.15)*1.15
+            return 4.415+(seconds-4.2)*1.2
         if multi_track:
             self.assertTrue(imported_gap)
             self.assertFalse(reduced_overlay or native_transport)
@@ -570,6 +601,13 @@ class CanvasProcessStreamTests(unittest.TestCase):
             split+(seconds-audio_start)*incoming_rate if multi_track else seconds
             for seconds in markers[-1]
         ))
+        if ramped:
+            # Independent source markers in the unmodified, ramp and final
+            # constant-rate spans, plus a marker in the incoming track.
+            source_markers = ((.4, .6), (3.5, 3.7), (5.2, 5.3),
+                              (split+.3, split+.5))
+            markers = tuple(tuple(ramp_timeline(s) for s in pair)
+                            for pair in source_markers[:-1]) + ((5.5, 5.7),)
         rate = 48000
 
         def unexpected_staging(*_args):
@@ -724,7 +762,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         if automix:
                             from app.timeline.render_plan import (
                                 AudioRenderClip, AudioRenderPlan, AudioRenderTransition,
-                                CompiledRenderPlan, TransitionDsp, build_presentation_and_metadata,
+                                CompiledRenderPlan, TempoRamp, TransitionDsp, build_presentation_and_metadata,
                             )
                             from app.timeline.models import TransitionType
                             from app.automix.analysis.service import AnalysisBatchResult
@@ -733,7 +771,9 @@ class CanvasProcessStreamTests(unittest.TestCase):
                             # real AutoMix render_parts, finish_parts, loudness,
                             # audio encoding, resolved-plan callback and mux.
                             clips = (
-                                AudioRenderClip("out", track.id, 0.0, 0.0, split),
+                                AudioRenderClip("out", track.id, 0.0, 0.0, split,
+                                                tempo_ramp=TempoRamp(2, 4.415, 1.2, steps=2)
+                                                if ramped else None),
                                 AudioRenderClip("in", incoming.id, audio_start, 0.0,
                                                 incoming_duration, playback_rate=incoming_rate),
                             )
@@ -792,6 +832,13 @@ class CanvasProcessStreamTests(unittest.TestCase):
                             if automix:
                                 self.assertEqual(transition.dsp, TransitionDsp.SHORT_FADE)
                                 self.assertEqual(compiled.audio.clips, selected.audio.clips)
+                                if ramped:
+                                    self.assertIsNotNone(compiled.audio.clips[0].tempo_ramp)
+                                    self.assertAlmostEqual(compiled.audio.clips[0].timeline_end,
+                                                           outgoing_duration, places=9)
+                                    self.assertAlmostEqual(
+                                        compiled.presentation.windows[0].source_at(boundary),
+                                        ramp_source(boundary), places=9)
                         else:
                             self.assertEqual(compiled.presentation.track_at(boundary-1/fps), track.id)
                             self.assertEqual(compiled.presentation.track_at(boundary), incoming.id)
@@ -805,7 +852,14 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         # scheduled bands at the resolved visual boundary.
                         for key, schedule in schedules.items():
                             owners = []
+                            final_cue_frames = 0
                             for sample in iter_cfr_emitting_samples(schedule, fps):
+                                repeats = sample.cfr_target_frame_count-len(owners)
+                                if ramped and sample.track.id == track.id:
+                                    self.assertAlmostEqual(sample.elapsed_seconds,
+                                                           ramp_source(sample.timeline_seconds), places=8)
+                                    if 5.2 <= sample.elapsed_seconds < 5.3:
+                                        final_cue_frames += repeats
                                 owners.extend([sample.track.id] *
                                               (sample.cfr_target_frame_count-len(owners)))
                                 if mixed:
@@ -818,6 +872,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
                                             audio_start, places=9)
                             self.assertEqual(owners, [track.id]*round(boundary*fps)
                                 + [incoming.id]*round((duration-boundary)*fps), key)
+                            if ramped and key == "layer:0":
+                                self.assertGreaterEqual(final_cue_frames, 3)
                     if reduced_overlay:
                         from app.renderer.cfr_sample_pruning import uniform_cfr_frame_step
                         # Inject an explicitly uniform source schedule, not a
@@ -968,15 +1024,17 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     # Only the lyric region counts for release motion; the
                     # independently moving progress bar must not satisfy it.
                     pictures = np.frombuffer(video, dtype=np.uint8).reshape(-1, height, width, 3)
+                    tail_start = ramp_timeline(5.3)+1/fps if ramped else (5.32 if mixed else 5.35)
                     tail_hashes = {sha256(frame[4:88, 8:184].tobytes()).digest()
-                                   for frame in pictures[round((5.32 if mixed else 5.35)*fps):
+                                   for frame in pictures[round(tail_start*fps):
                                                           round((boundary if multi_track else 5.75)*fps)]}
                     self.assertGreater(len(tail_hashes), 2)
                     if imported_gap:
                         # Contrast a settled gap frame with the final cue and
                         # release interval; exclude the moving progress bar.
                         gap = pictures[round(4.0*fps), 4:88, 8:184]
-                        active = pictures[round(5.25*fps), 4:88, 8:184]
+                        active_time = ramp_timeline(5.25) if ramped else 5.25
+                        active = pictures[round(active_time*fps), 4:88, 8:184]
                         self.assertFalse(np.array_equal(gap, active))
                     if multi_track:
                         # The outgoing scroll must not persist on the incoming
