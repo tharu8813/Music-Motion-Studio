@@ -71,6 +71,52 @@ class KeyframeFfmpegTests(TestCase):
                 expected = 255 * evaluate_curve(points, index / 10, 0)
                 self.assertAlmostEqual(float(frame[0, 0, 0]), expected, delta=2, msg=f"{easing} frame {index}")
 
+    def test_real_ffmpeg_keyframe_expression_follows_ramped_source_time(self):
+        from app.timeline.models import TransitionType
+        from app.timeline.render_plan import (
+            AudioRenderClip, AudioRenderPlan, AudioRenderTransition, CompiledRenderPlan,
+            TempoRamp, build_presentation_and_metadata,
+        )
+        tracks = [PlaylistTrack("a.wav", "A", duration_seconds=7.5),
+                  PlaylistTrack("b.wav", "B", duration_seconds=1.5)]
+        source = Source(SourceType.SHAPE, "Opacity", opacity=.4)
+        source.keyframes.mode = "per_track"
+        source.keyframes.per_track_curves = {
+            tracks[0].id: {"opacity": [Keyframe(0, .2, "linear"), Keyframe(7.5, .8)]},
+            tracks[1].id: {"opacity": [Keyframe(0, .9, "linear"), Keyframe(1.5, .6)]},
+        }
+        clips = (
+            AudioRenderClip("a", tracks[0].id, 0, 0, 7.5,
+                            tempo_ramp=TempoRamp(2, 5.5, 2, steps=2)),
+            AudioRenderClip("b", tracks[1].id, 5, 0, 1.5),
+        )
+        transition = AudioRenderTransition("a", "b", 5, .4, TransitionType.EQUAL_POWER)
+        presentation, metadata, duration = build_presentation_and_metadata(clips)
+        plan = CompiledRenderPlan(AudioRenderPlan(clips, (transition,)), presentation, metadata, duration)
+        before = source.to_dict()
+        binding = KeyframeRenderBinding.build(source, plan)
+        self.assertEqual(len(binding.windows), 2)
+        expression = binding.expression("opacity", "T")
+        frames = self.ffmpeg(["color=white:s=2x2:r=10:d=6.7"],
+            f"[0:v]format=gbrp,geq=r='255*({expression})':g=0:b=0[out]",
+            width=2, height=2, duration=6.7)
+        self.assertEqual(len(frames), 67)
+        for index, frame in enumerate(frames):
+            t = index / 10
+            # Independent expected values, not a comparison of two paths
+            # that could share the same incorrect initial-rate approximation.
+            if t < 5.2:
+                local = (t if t <= 2 else 2+(t-2)*1.25 if t <= 3.4 else
+                         3.75+(t-3.4)*1.75 if t <= 4.4 else 5.5+(t-4.4)*2)
+                expected = .2+.6*local/7.5
+            elif t < 6.5:
+                expected = .9-.3*(t-5)/1.5
+            else:
+                expected = .4
+            self.assertAlmostEqual(float(frame[0, 0, 0]), 255*expected, delta=2, msg=str(t))
+            self.assertAlmostEqual(binding.values(t).get("opacity", source.opacity), expected, places=9)
+        self.assertEqual(source.to_dict(), before)
+
     def test_dynamic_odd_dimensions_rotate_on_fixed_transparent_envelope(self):
         source = Source(SourceType.SHAPE, "Rectangle", x=20, y=30,
                         width=17, height=11, fill_color="#FFFFFF")

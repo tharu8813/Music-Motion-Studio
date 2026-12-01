@@ -212,6 +212,14 @@ class PresentationWindow:
             return self.tempo_clip.source_at(clamped)
         return self.source_time_at_start + (clamped - self.timeline_start) * self.playback_rate
 
+    def timeline_at(self, source_seconds: float) -> float:
+        """Inverse clock restricted to this (possibly visually clipped) window."""
+        if self.tempo_clip is not None:
+            seconds = self.tempo_clip.timeline_at(source_seconds)
+        else:
+            seconds = self.timeline_start + (source_seconds - self.source_time_at_start) / self.playback_rate
+        return min(max(seconds, self.timeline_start), self.timeline_end)
+
 
 @dataclass(frozen=True, slots=True)
 class PresentationPlan:

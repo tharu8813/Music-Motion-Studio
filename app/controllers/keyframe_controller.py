@@ -72,7 +72,7 @@ class KeyframeController(QObject):
         if source and source.keyframes.mode != "global":
             window = self.local_window(self.track_id)
             if window:
-                return min(self.duration, max(self.minimum_time, window.source_time_at_start + (self.global_seconds - window.timeline_start) * window.playback_rate))
+                return min(self.duration, max(self.minimum_time, window.source_at(self.global_seconds)))
             return min(self.duration, max(0.0, self.global_seconds - self.window[1])) if self.window else 0.0
         return self.global_seconds
 
@@ -82,7 +82,7 @@ class KeyframeController(QObject):
             window = self.local_window(self.track_id)
             if window and self.window:
                 return min(self.window[0].duration_seconds,
-                           window.source_time_at_start + (window.timeline_end - window.timeline_start) * window.playback_rate)
+                           window.source_at(window.timeline_end))
             return self.window[0].duration_seconds if self.window else 0.0
         return self.plan.duration_seconds if self.plan is not None else max((end for _, _, end in self.windows), default=0.0)
 
@@ -111,7 +111,7 @@ class KeyframeController(QObject):
         window = self.local_window(self.track_id)
         if self.source and self.source.keyframes.mode != "global" and window:
             local = min(self.duration, max(self.minimum_time, seconds))
-            self.seek_global(window.timeline_start + (local - window.source_time_at_start) / window.playback_rate)
+            self.seek_global(window.timeline_at(local))
             return
         offset = self.window[1] if self.source and self.source.keyframes.mode != "global" and self.window else 0.0
         self.seek_global(offset + min(self.duration, max(0.0, seconds)))
@@ -123,7 +123,7 @@ class KeyframeController(QObject):
         active = next(((track, start, end) for track, start, end in self.windows
                        if start <= self.global_seconds < end), None)
         window = self.local_window(active[0].id) if active else None
-        local = (window.source_time_at_start + (self.global_seconds - window.timeline_start) * window.playback_rate
+        local = (window.source_at(self.global_seconds)
                  if window else self.global_seconds - active[1] if active else None)
         return evaluate(source, self.global_seconds, active[0].id if active else "",
                         local)
