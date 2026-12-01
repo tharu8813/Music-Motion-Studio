@@ -363,12 +363,51 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
                        "-pix_fmt", "rgb24", "-f", "rawvideo")
         self.assertEqual(len(video), len(reference_rgb))
         size = width * height * 3
-        # H.264/yuv420p is lossy, unlike the strict FFV1 comparison above.
-        # Compare the same display index, not the nearest matching frame.
-        expected = np.frombuffer(reference_rgb, dtype=np.uint8).reshape(-1, size)
+        # Compare against an independent CFR encode of the already verified
+        # RGB pictures, not an arbitrary RGB error budget for a lossy codec.
+        # Raw input supplies its own exact timestamps, bypassing the prepared
+        # MKV timestamps, production renderer, audio and mux pipeline.
+        # Match the intended BGR0 -> yuv420p conversion and default x264
+        # profile explicitly; do not call the production filter/codec helpers.
+        rgb = np.frombuffer(reference_rgb, dtype=np.uint8).reshape(-1, height, width, 3)
+        bgr0 = np.zeros((*rgb.shape[:-1], 4), dtype=np.uint8)
+        bgr0[..., :3] = rgb[..., ::-1]
+        control_path = folder / "independent-cfr-reference.mp4"
+        subprocess.run([
+            str(executable), "-v", "error", "-y", "-threads", "0",
+            "-filter_threads", "1",
+            "-f", "rawvideo", "-pixel_format", "bgr0",
+            "-video_size", f"{width}x{height}", "-framerate", str(fps),
+            "-i", "pipe:0", "-map", "0:v:0", "-an",
+            "-vf", (f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"),
+            "-fps_mode", "cfr", "-r", str(fps), "-c:v", "libx264",
+            "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",
+            "-t", f"{duration:.6f}", str(control_path),
+        ], input=bgr0.tobytes(), capture_output=True, check=True,
+           timeout=30, **hidden_process_kwargs())
+        control = subprocess.run([
+            str(executable), "-v", "error", "-i", str(control_path),
+            "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "rgb24",
+            "-f", "rawvideo", "pipe:1",
+        ], capture_output=True, check=True, timeout=30, **hidden_process_kwargs()).stdout
+        self.assertEqual(len(control), len(reference_rgb))
+        expected = np.frombuffer(control, dtype=np.uint8).reshape(-1, size)
         observed = np.frombuffer(video, dtype=np.uint8).reshape(-1, size)
-        frame_mae = np.mean(np.abs(expected.astype(np.int16) - observed.astype(np.int16)), axis=1)
-        self.assertLess(float(frame_mae.max()), 6.0)
+        original = rgb.reshape(-1, size)
+        mismatches = np.flatnonzero(np.any(expected != observed, axis=1))
+        # Exact decoded parity at the SAME index: no nearest-frame matching,
+        # no widening of the timing tolerance to cover compression artifacts.
+        if len(mismatches):
+            control_mae = np.mean(np.abs(original.astype(np.int16) - expected.astype(np.int16)), axis=1)
+            actual_mae = np.mean(np.abs(original.astype(np.int16) - observed.astype(np.int16)), axis=1)
+            delta = np.mean(np.abs(expected.astype(np.int16) - observed.astype(np.int16)), axis=1)
+            self.fail(
+                f"Final MP4 differs from independent CFR encode at {len(mismatches)} frames; "
+                f"first indices={mismatches[:20].tolist()}, "
+                f"max control/actual RGB MAE={control_mae.max():.4f}/{actual_mae.max():.4f}, "
+                f"max decoded control-to-output MAE={delta.max():.4f}"
+            )
         tail = range(round(2.75 * fps), round(3.15 * fps))
         self.assertGreater(len({sha256(video[i*size:(i+1)*size]).digest() for i in tail}), 2)
 
