@@ -1815,8 +1815,12 @@ class SourceItem(QGraphicsObject):
                 gradient.setColorAt(position, color)
             brush = QBrush(gradient)
         painter.save()
-        if self._line_spacing(flags):
-            # drawText has no line-spacing control; fill the spaced glyph path.
+        if source.source_type is SourceType.LYRICS or self._line_spacing(flags):
+            # Animated lyric rows have continuously changing fractional painter
+            # transforms. Shape at the logical font size and transform the
+            # vector outline instead of asking Qt's device glyph raster cache
+            # for a differently scaled/hinted glyph on every frame. Karaoke
+            # highlights already use this same outline geometry.
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.fillPath(self._text_layout_path(painter, rect, flags, text), brush)
         else:
