@@ -1822,7 +1822,14 @@ class SourceItem(QGraphicsObject):
             # for a differently scaled/hinted glyph on every frame. Karaoke
             # highlights already use this same outline geometry.
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.fillPath(self._text_layout_path(painter, rect, flags, text), brush)
+            path = self._text_layout_path(painter, rect, flags, text)
+            if source.source_type is SourceType.LYRICS and path.isEmpty() and text.strip():
+                # Some bitmap-only fonts expose no vector outline.
+                # Do not turn a previously visible lyric into a blank row.
+                painter.setPen(QPen(brush, 1.0))
+                painter.drawText(rect, flags, text)
+            else:
+                painter.fillPath(path, brush)
         else:
             painter.setPen(QPen(brush, 1.0))
             painter.drawText(rect, flags, text)
