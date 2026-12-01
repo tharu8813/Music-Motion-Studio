@@ -224,6 +224,32 @@ class LyricsRenderCacheTests(unittest.TestCase):
                 for index in reversed(order):
                     self.assertEqual(render(colors[index]), cold[index])
 
+    def test_fractional_glyph_outline_cache_is_independent_of_request_order(self):
+        item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=28))
+        image = QImage(240, 100, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter |
+                    Qt.TextFlag.TextSingleLine)
+        rects = (QRectF(10.0001, 5.0001, 180, 60),
+                 QRectF(10.0004, 5.0004, 180, 60))
+        try:
+            painter.setFont(item.text_font(28, 400))
+            paths = []
+            for rect in rects:
+                item._text_outline_path_key = None
+                paths.append(item._text_layout_path(painter, rect, flags, "Outline"))
+            self.assertFalse(paths[0].isEmpty())
+            self.assertNotEqual(paths[0].boundingRect(), paths[1].boundingRect())
+            for order in ((0, 1, 0), (1, 0, 1)):
+                item._text_outline_path_key = None
+                for index in order:
+                    actual = item._text_layout_path(painter, rects[index], flags, "Outline")
+                    self.assertEqual(actual.boundingRect(), paths[index].boundingRect())
+                    self.assertEqual(actual, paths[index])
+        finally:
+            painter.end()
+
     def test_oversized_blur_is_painted_without_retaining_it(self):
         item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=22))
         flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextSingleLine)
