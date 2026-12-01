@@ -439,10 +439,168 @@ class NativeLyricTailParityTests(unittest.TestCase):
                     self.assertGreater(len(set(actual[165:189])), 2)
                     self.assertEqual(project.to_dict(), before)
 
+    def multiband_fixture(self, root):
+        project, pcm = self.fixture(root)
+        lyric = project.sources[0]
+        lyric.z_index = 1
+        project.sources = [
+            Source(SourceType.SHAPE, "Opaque colored background",
+                   x=0, y=0, width=self.width, height=self.height,
+                   z_index=0, fill_color="#19345C"),
+            lyric,
+            Source(SourceType.SHAPE, "Translucent foreground",
+                   x=24, y=124, width=80, height=16, z_index=2,
+                   fill_color="#D05D25", opacity=.5),
+        ]
+        return project, pcm
+
+    def test_production_native_multiband_lyric_packets_match_independent_cfr_bands(self):
+        """Compare complete positioned straight-alpha planes, not only a composite."""
+        from hashlib import sha256
+        import numpy as np
+        from math import floor
+        from app.canvas.live_canvas import CanvasScene
+        from app.canvas.source_item import SourceItem
+        from app.preview.canvas_snapshot import CanvasSnapshot
+        from app.preview.native_canvas_layer_packets import (
+            DeferredNativeCanvasFrame, straight_bgra_bytes,
+        )
+        from app.renderer.export_timeline import ExportTimelinePlanner
+        from app.renderer.native_project_frames import produce_complete_project_frames
+        from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
+        from app.timeline.compiler import compile_playlist
+
+        executable = os.environ.get("PLAYLIST_CANVAS_TEST_FFMPEG")
+        if not executable:
+            self.skipTest("Set PLAYLIST_CANVAS_TEST_FFMPEG for production frame tests")
+        self.assertTrue(Path(executable).is_file())
+
+        def signature(pixels):
+            # Hidden RGB at zero alpha cannot contribute to a composite.
+            # Every nonzero alpha and visible color byte remains exact.
+            normalized = pixels.copy()
+            normalized[normalized[..., 3] == 0] = 0
+            return sha256(normalized.tobytes()).digest()
+
+        def position(layer):
+            pixels = np.frombuffer(layer.pixels, dtype=np.uint8).reshape(
+                layer.height, layer.width, 4)
+            self.assertEqual(layer.opacity, 1.0)
+            if layer.inverse_transform is None:
+                self.assertIn(layer.clip, (None, (0, 0, self.width, self.height)))
+                self.assertEqual((layer.width, layer.height), (self.width, self.height))
+                return pixels
+            # This fixture has no scaling, rotation or animated geometry.
+            # Only an exact integer compact-capture translation is valid.
+            self.assertEqual(layer.inverse_transform[:4], (1, 0, 0, 1))
+            x, y, right, bottom = layer.clip
+            self.assertEqual(layer.inverse_transform[4:], (-x, -y))
+            self.assertEqual((right-x, bottom-y), (layer.width, layer.height))
+            self.assertTrue(0 <= x < right <= self.width)
+            self.assertTrue(0 <= y < bottom <= self.height)
+            positioned = np.zeros((self.height, self.width, 4), dtype=np.uint8)
+            positioned[y:bottom, x:right] = pixels
+            return positioned
+
+        with TemporaryDirectory() as raw:
+            project, _pcm = self.multiband_fixture(Path(raw))
+            before = project.to_dict()
+            plan = compile_playlist(project.playlist, enabled_only=True)
+            bands = [(None, 0), (1, 1), (2, None)]
+            keys = ("base", "layer:0", "layer:1")
+            scene = CanvasScene()
+            scene.set_artboard_size(self.width, self.height)
+            scene.show_grid = False
+            for source in project.sources:
+                scene.addItem(SourceItem(Source.from_dict(source.to_dict())))
+            schedules = ExportTimelinePlanner.build_by_z_band(
+                project.playlist, project.sources, set(), bands, self.fps, plan,
+            )
+            expected = {}
+            try:
+                for index, (key, (z_min, z_max)) in enumerate(zip(keys, bands, strict=True)):
+                    signatures = []
+                    elapsed = 0.0
+                    for sample in schedules[key]:
+                        image = CanvasSnapshot.capture_track(
+                            scene, sample.track, sample.track_number, 1, sample.track_start_seconds,
+                            elapsed_seconds=sample.elapsed_seconds,
+                            timeline_seconds=sample.timeline_seconds,
+                            playlist_duration_seconds=self.duration,
+                            playlist_tracks=project.playlist,
+                            animation_phase=sample.animation_phase,
+                            animation_progress=sample.animation_progress,
+                            animation_phase_duration=sample.animation_phase_duration,
+                            keyframe_active=sample.keyframe_active, junction=sample.junction,
+                            compiled_plan=plan, z_min=z_min, z_max=z_max, transparent=index != 0,
+                        )
+                        pixels = np.frombuffer(straight_bgra_bytes(image), dtype=np.uint8).reshape(
+                            self.height, self.width, 4)
+                        elapsed += sample.duration_seconds
+                        target = max(1, floor(elapsed*self.fps+.5))
+                        signatures.extend([signature(pixels)] * (target-len(signatures)))
+                    self.assertEqual(len(signatures), round(self.duration*self.fps))
+                    expected[key] = signatures
+            finally:
+                scene.clear()
+            self.assertEqual(len(set(expected["base"])), 1)
+            self.assertEqual(len(set(expected["layer:1"])), 1)
+            self.assertGreater(len(set(expected["layer:0"][165:189])), 2)
+
+            for profile in ("standard", "automatic"):
+                with self.subTest(profile=profile):
+                    compact_frames = 0
+                    count = 0
+                    actual = {key: [] for key in keys}
+                    frames = produce_complete_project_frames(
+                        project, fps=self.fps, scale=1,
+                        prepared_audio=Path(project.playlist[0].file_path), ffmpeg=executable,
+                        optimizations=NativeGpuOptimizations.for_profile(profile),
+                    )
+                    try:
+                        for frame in frames:
+                            if isinstance(frame, DeferredNativeCanvasFrame):
+                                frame = frame.resolve()
+                            self.assertEqual((frame.width, frame.height), (self.width, self.height))
+                            self.assertEqual(tuple(layer.stream_key for layer in frame.layers), keys)
+                            for layer in frame.layers:
+                                positioned = position(layer)
+                                if layer.stream_key == "base":
+                                    self.assertTrue(np.all(positioned[..., 3] == 255))
+                                elif layer.stream_key == "layer:1":
+                                    # A visible, partially transparent foreground
+                                    # is mandatory, not just matching blank planes.
+                                    self.assertTrue(0 < int(positioned[130, 50, 3]) < 255)
+                                    self.assertEqual(int(positioned[0, 0, 3]), 0)
+                                actual[layer.stream_key].append(signature(positioned))
+                                if layer.width * layer.height < self.width * self.height:
+                                    compact_frames += 1
+                            count += 1
+                    finally:
+                        frames.close()
+                    self.assertEqual(count, round(self.duration*self.fps))
+                    for key in keys:
+                        different = [i for i, (a, b) in enumerate(
+                            zip(actual[key], expected[key], strict=True)) if a != b]
+                        self.assertFalse(different, f"{profile}/{key} mismatch at {different[:20]}")
+                    if profile == "automatic":
+                        self.assertGreater(compact_frames, 0, "Compact transport was not exercised")
+                    else:
+                        self.assertEqual(compact_frames, 0)
+                    self.assertEqual(project.to_dict(), before)
+
     @unittest.skipUnless(os.environ.get("PLAYLIST_CANVAS_TEST_NATIVE_GPU_EXE"),
                          "Explicit RTX hardware validation is not configured")
     def test_real_nvenc_final_lyric_mp4(self):
         """Never report hardware success from a mock or a software fallback."""
+        self._assert_real_nvenc_final_lyric_mp4(multiband=False)
+
+    @unittest.skipUnless(os.environ.get("PLAYLIST_CANVAS_TEST_NATIVE_GPU_EXE"),
+                         "Explicit RTX hardware validation is not configured")
+    def test_real_nvenc_multiband_lyric_mp4(self):
+        self._assert_real_nvenc_final_lyric_mp4(multiband=True)
+
+    def _assert_real_nvenc_final_lyric_mp4(self, *, multiband):
         import numpy as np
         from threading import Event, Timer
         from app.renderer.native_project_export import export_project_document
@@ -456,7 +614,7 @@ class NativeLyricTailParityTests(unittest.TestCase):
         self.assertTrue(executable.is_file())
         with TemporaryDirectory() as raw:
             root = Path(raw)
-            project, pcm = self.fixture(root)
+            project, pcm = (self.multiband_fixture(root) if multiband else self.fixture(root))
             before = project.to_dict()
             reference = self.reference(project)
             output = root / "native.mp4"
