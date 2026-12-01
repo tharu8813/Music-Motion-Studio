@@ -302,10 +302,14 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
                         if fps == 60:
                             self._assert_final_mp4_lyric_audio_sync(
                                 executable, Path(folder), result, decoded,
+                                scene, track, optimized,
                             )
             scene.clear()
 
-    def _assert_final_mp4_lyric_audio_sync(self, executable, folder, intermediate, reference_rgb):
+    def _assert_final_mp4_lyric_audio_sync(
+        self, executable, folder, intermediate, reference_rgb,
+        scene, lyric_track, optimized_samples,
+    ):
         """Exercise the production MP4 renderer with two known audio markers."""
         import subprocess
         import wave
@@ -428,6 +432,144 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
             self.assertGreater(len(group), 0)
             self.assertAlmostEqual(group[0] / 100, start, delta=.03)
             self.assertAlmostEqual((group[-1] + 1) / 100, stop, delta=.03)
+
+        from app.renderer.canvas_pipe import piped_export_supported
+        with self.subTest(route="live-cfr-pipe"):
+            if not piped_export_supported():
+                self.skipTest("Live Canvas pipe is unavailable.")
+            self._assert_live_pipe_lyric_parity(
+                executable, folder, track, settings, scene, lyric_track,
+                optimized_samples, reference_rgb, video, audio.tobytes(),
+            )
+
+    def _assert_live_pipe_lyric_parity(
+        self, executable, folder, audio_track, settings, scene, lyric_track,
+        optimized_samples, reference_rgb, reference_video, reference_audio,
+    ):
+        """Capture pruned lyric states and send them through the real bounded pipe."""
+        import subprocess
+        import threading
+        from app.renderer.canvas_pipe import PipedCanvasStream
+        from app.renderer.ffmpeg_renderer import FFmpegRenderer, PipedVideoInput
+        from app.renderer.native_export import RUST_BGR24_PIPE_ENV
+        from app.services.export_validation_service import validate_export_output
+        from app.utils.subprocess_utils import hidden_process_kwargs
+
+        fps = settings.fps
+        width, height = settings.output_width, settings.output_height
+        duration = lyric_track.duration_seconds
+        states = []
+        active = None
+
+        def stage(image, seconds, _key):
+            assert active is not None
+            states.append((image.copy(), seconds, active.cfr_target_frame_count))
+            return RenderFrame(image.copy(), seconds)
+
+        capturer = ExportCanvasCapturer(
+            scene, [lyric_track], duration, set(), [(None, None)],
+            stage, lambda: None, lambda *_: None, output_fps=fps,
+        )
+        pruned = list(iter_cfr_emitting_samples(optimized_samples, fps))
+        for active in pruned:
+            capturer.capture_stream(active, "base")
+        self.assertTrue(states)
+        # Isolate capture/target errors from transport/encoder errors. Expand
+        # stamped targets independently, before the live producer runs.
+        size = width * height * 3
+        expected_hashes = [
+            sha256(reference_rgb[i:i+size]).digest()
+            for i in range(0, len(reference_rgb), size)
+        ]
+        actual_hashes = []
+        for image, _seconds, target in states:
+            self.assertIsNotNone(target)
+            self.assertGreater(target, len(actual_hashes))
+            rgb = image.convertToFormat(QImage.Format.Format_RGB888)
+            self.assertEqual(rgb.bytesPerLine(), width * 3)
+            actual_hashes.extend([sha256(rgb.constBits()).digest()]
+                                 * (target - len(actual_hashes)))
+        self.assertEqual(len(actual_hashes), len(expected_hashes))
+        mismatches = [i for i, (actual, expected) in enumerate(
+            zip(actual_hashes, expected_hashes, strict=True)) if actual != expected]
+        self.assertFalse(mismatches, f"Pruned lyric capture differs at frames {mismatches[:20]}")
+
+        output = folder / "lyrics-live-pipe.mp4"
+        cancel = threading.Event()
+        errors = []
+        # Pin the ordinary BGR0 path; optional Rust BGR24/GPU delivery has
+        # its own compatibility requirements and is not validated here.
+        with patch.dict(os.environ, {RUST_BGR24_PIPE_ENV: "0"}):
+            stream = PipedCanvasStream(
+                folder, "lyric-parity", fps, preserve_alpha=False,
+                producer_cancel_event=cancel,
+            )
+            worker = None
+            watchdog = threading.Timer(60.0, cancel.set)
+            watchdog.daemon = True
+
+            def render():
+                try:
+                    FFmpegRenderer(executable).render(
+                        PipedVideoInput(tuple(stream.input_arguments()), duration,
+                                        width, height, fps),
+                        [audio_track], output, settings, cancel_event=cancel,
+                    )
+                except BaseException as error:
+                    errors.append(error)
+                    cancel.set()
+
+            def submit(state):
+                image, seconds, target = state
+                stream.submit(image, seconds, target_frame_count=target)
+
+            watchdog.start()
+            try:
+                submit(states[0])
+                worker = threading.Thread(target=render, daemon=True)
+                worker.start()
+                for state in states[1:]:
+                    submit(state)
+                result = stream.finish()
+                worker.join(timeout=60.0)
+                self.assertFalse(worker.is_alive(), "Live lyric FFmpeg did not exit")
+                self.assertFalse(errors, repr(errors))
+                self.assertEqual(result.frame_count, len(expected_hashes))
+                self.assertAlmostEqual(result.duration_seconds, duration)
+            finally:
+                watchdog.cancel()
+                cancel.set()
+                if worker is None or worker.is_alive() or errors:
+                    stream.cancel()
+                if worker is not None:
+                    worker.join(timeout=5.0)
+
+        validation = validate_export_output(
+            output, expected_width=width, expected_height=height,
+            expected_fps=fps, expected_duration_seconds=duration,
+            ffmpeg_executable=executable, require_audio=True,
+        )
+        self.assertTrue(validation.passed, (validation.error, validation.warnings))
+        self.assertEqual(validation.codec, "h264")
+        self.assertEqual(validation.frame_count, len(expected_hashes))
+
+        def decode(*arguments):
+            return subprocess.run(
+                [str(executable), "-v", "error", "-i", str(output), *arguments, "pipe:1"],
+                capture_output=True, check=True, timeout=30, **hidden_process_kwargs(),
+            ).stdout
+
+        video = decode("-map", "0:v:0", "-fps_mode", "passthrough",
+                       "-pix_fmt", "rgb24", "-f", "rawvideo")
+        self.assertEqual(len(video), len(reference_video))
+        mismatches = [
+            i // size for i in range(0, len(video), size)
+            if video[i:i+size] != reference_video[i:i+size]
+        ]
+        self.assertFalse(mismatches, f"Live MP4 differs at frames {mismatches[:20]}")
+        audio = decode("-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le")
+        self.assertEqual(len(audio), len(reference_audio))
+        self.assertEqual(sha256(audio).digest(), sha256(reference_audio).digest())
 
     def test_coalescing_preserves_half_frame_boundaries_after_duration_regrouping(self) -> None:
         """Equal pixels do not authorize moving a frame to another timestamp."""
