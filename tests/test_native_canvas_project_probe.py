@@ -296,5 +296,226 @@ class ProjectSoftwareH264ParityTests(unittest.TestCase):
             self.assertTrue(report["full_frame_lossy_parity_verified"])
 
 
+class NativeLyricTailParityTests(unittest.TestCase):
+    """Real production native frame clock in CI; real NVENC is explicit opt-in."""
+
+    fps = 60
+    duration = 3.4
+    width, height = 320, 180
+    rate = 48000
+    markers = ((.4, .6), (2.6, 2.7))
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def fixture(self, root):
+        import wave
+        import numpy as np
+
+        pcm = np.zeros(round(self.rate * self.duration), dtype="<i2")
+        for start, end in self.markers:
+            first, last = round(start*self.rate), round(end*self.rate)
+            t = np.arange(last-first, dtype=np.float64) / self.rate
+            pcm[first:last] = np.round(12000 * np.sin(2*np.pi*1000*t)).astype("<i2")
+        audio = root / "markers.wav"
+        with wave.open(str(audio), "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(self.rate)
+            writer.writeframes(pcm.tobytes())
+        lyrics = [
+            {"start": start, "end": end, "text": label, "format": "ttml",
+             "words": [{"start": start, "end": end, "text": label, "offset": 0}]}
+            for start, end, label in ((.2, 1.4, "First"), (1.4, 2.6, "Repeat"),
+                                      (2.6, 2.7, "Final"))
+        ]
+        # Single opaque canvas band isolates time ownership and the native
+        # encoder from independent alpha-compositing differences.
+        return ProjectDocument(
+            canvas=CanvasSettings(width=self.width, height=self.height),
+            settings=ProjectSettings(title="Native lyric tail regression"),
+            sources=[Source(
+                SourceType.LYRICS, "TTML", x=8, y=8, width=304, height=164,
+                font_size=26, fill_color="#FFFFFF",
+                subtitle_animation="cascade", subtitle_animation_duration=.6,
+                subtitle_flow_direction="up", subtitle_context_lines=1,
+                subtitle_next_lines=1, subtitle_intro_enabled=False,
+                subtitle_intro_midtrack=False, subtitle_karaoke_enabled=True,
+            )],
+            playlist=[PlaylistTrack(str(audio), "Markers",
+                                    duration_seconds=self.duration, lyrics=lyrics)],
+        ), pcm
+
+    def reference(self, project):
+        """Unpruned, uncached CanvasSnapshot captures expanded by CFR ownership."""
+        from math import floor
+        import numpy as np
+        from PySide6.QtGui import QImage
+        from app.canvas.live_canvas import CanvasScene
+        from app.canvas.source_item import SourceItem
+        from app.preview.canvas_snapshot import CanvasSnapshot
+        from app.renderer.export_timeline import ExportTimelinePlanner
+        from app.timeline.compiler import compile_playlist
+
+        plan = compile_playlist(project.playlist, enabled_only=True)
+        scene = CanvasScene()
+        scene.set_artboard_size(self.width, self.height)
+        scene.show_grid = False
+        for source in project.sources:
+            scene.addItem(SourceItem(Source.from_dict(source.to_dict())))
+        frames = []
+        elapsed = 0.0
+        try:
+            for sample in ExportTimelinePlanner.build(
+                project.playlist, project.sources, self.fps, plan,
+            ):
+                image = CanvasSnapshot.capture_track(
+                    scene, sample.track, sample.track_number, 1, sample.track_start_seconds,
+                    elapsed_seconds=sample.elapsed_seconds,
+                    timeline_seconds=sample.timeline_seconds,
+                    playlist_duration_seconds=self.duration,
+                    playlist_tracks=project.playlist,
+                    animation_phase=sample.animation_phase,
+                    animation_progress=sample.animation_progress,
+                    animation_phase_duration=sample.animation_phase_duration,
+                    keyframe_active=sample.keyframe_active, junction=sample.junction,
+                    compiled_plan=plan,
+                ).convertToFormat(QImage.Format.Format_RGB888)
+                self.assertEqual(image.bytesPerLine(), self.width * 3)
+                elapsed += sample.duration_seconds
+                target = max(1, floor(elapsed*self.fps+.5))
+                frames.extend([bytes(image.constBits())] * (target-len(frames)))
+        finally:
+            scene.clear()
+        self.assertEqual(len(frames), round(self.duration*self.fps))
+        self.assertGreater(len(set(frames[165:189])), 2)
+        return np.frombuffer(b"".join(frames), dtype=np.uint8).reshape(
+            -1, self.height, self.width, 3)
+
+    def test_production_native_lyric_packets_match_unpruned_canvas(self):
+        from app.renderer.native_project_frames import produce_complete_project_frames
+        from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
+        from app.preview.native_canvas_layer_packets import DeferredNativeCanvasFrame
+        from hashlib import sha256
+        import numpy as np
+
+        executable = os.environ.get("PLAYLIST_CANVAS_TEST_FFMPEG")
+        if not executable:
+            self.skipTest("Set PLAYLIST_CANVAS_TEST_FFMPEG for production frame tests")
+        self.assertTrue(Path(executable).is_file())
+        with TemporaryDirectory() as raw:
+            project, _pcm = self.fixture(Path(raw))
+            before = project.to_dict()
+            reference = self.reference(project)
+            hashes = [sha256(frame.tobytes()).digest() for frame in reference]
+            for profile in ("standard", "automatic"):
+                with self.subTest(profile=profile):
+                    frames = produce_complete_project_frames(
+                        project, fps=self.fps, scale=1,
+                        prepared_audio=Path(project.playlist[0].file_path),
+                        ffmpeg=executable,
+                        optimizations=NativeGpuOptimizations.for_profile(profile),
+                    )
+                    actual = []
+                    try:
+                        for frame in frames:
+                            if isinstance(frame, DeferredNativeCanvasFrame):
+                                frame = frame.resolve()
+                            self.assertEqual((frame.width, frame.height), (self.width, self.height))
+                            self.assertEqual(len(frame.layers), 1)
+                            layer = frame.layers[0]
+                            self.assertEqual(layer.stream_key, "base")
+                            bgra = np.frombuffer(layer.pixels, dtype=np.uint8).reshape(
+                                self.height, self.width, 4)
+                            self.assertTrue(np.all(bgra[..., 3] == 255))
+                            actual.append(sha256(bgra[..., 2::-1].tobytes()).digest())
+                    finally:
+                        frames.close()
+                    self.assertEqual(len(actual), len(hashes))
+                    different = [i for i, (a,b) in enumerate(zip(actual, hashes, strict=True))
+                                 if a != b]
+                    self.assertFalse(different, f"{profile} native frame mismatch: {different[:20]}")
+                    self.assertGreater(len(set(actual[165:189])), 2)
+                    self.assertEqual(project.to_dict(), before)
+
+    @unittest.skipUnless(os.environ.get("PLAYLIST_CANVAS_TEST_NATIVE_GPU_EXE"),
+                         "Explicit RTX hardware validation is not configured")
+    def test_real_nvenc_final_lyric_mp4(self):
+        """Never report hardware success from a mock or a software fallback."""
+        import numpy as np
+        from threading import Event, Timer
+        from app.renderer.native_project_export import export_project_document
+        from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
+        from app.services.export_validation_service import validate_export_output
+        from app.utils.subprocess_utils import hidden_process_kwargs
+
+        native = Path(os.environ["PLAYLIST_CANVAS_TEST_NATIVE_GPU_EXE"])
+        executable = Path(os.environ["PLAYLIST_CANVAS_TEST_FFMPEG"])
+        self.assertTrue(native.is_file())
+        self.assertTrue(executable.is_file())
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            project, pcm = self.fixture(root)
+            before = project.to_dict()
+            reference = self.reference(project)
+            output = root / "native.mp4"
+            cancel = Event()
+            watchdog = Timer(120, cancel.set)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                export_project_document(
+                    project, output, native_exe=native, ffmpeg=str(executable),
+                    fps=self.fps, scale=1, cancel_event=cancel,
+                    optimizations=NativeGpuOptimizations.for_profile("automatic"),
+                )
+            finally:
+                watchdog.cancel()
+            self.assertEqual(project.to_dict(), before)
+            result = validate_export_output(
+                output, expected_width=self.width, expected_height=self.height,
+                expected_fps=self.fps, expected_duration_seconds=self.duration,
+                ffmpeg_executable=executable, require_audio=True,
+            )
+            self.assertTrue(result.passed, (result.error, result.warnings))
+            self.assertEqual(result.codec, "h264")
+            self.assertEqual(result.frame_count, len(reference))
+
+            def decode(*args):
+                return subprocess.run(
+                    [str(executable), "-v", "error", "-i", str(output), *args, "pipe:1"],
+                    capture_output=True, check=True, timeout=30, **hidden_process_kwargs(),
+                ).stdout
+
+            raw_rgb = decode("-map", "0:v:0", "-fps_mode", "passthrough",
+                             "-pix_fmt", "rgb24", "-f", "rawvideo")
+            self.assertEqual(len(raw_rgb), reference.nbytes)
+            decoded = np.frombuffer(raw_rgb, dtype=np.uint8).reshape(reference.shape)
+            # Different lossy encoders are not byte-identical. Reuse the
+            # existing native GPU diagnostic's per-frame 5/20 RGB limits.
+            for index, (actual, expected) in enumerate(zip(decoded, reference, strict=True)):
+                delta = np.abs(actual.astype(np.int16) - expected.astype(np.int16))
+                self.assertLessEqual(float(delta.mean()), 5.0, f"RGB MAE at PTS {index}")
+                self.assertLessEqual(float(np.percentile(delta, 95)), 20.0,
+                                     f"RGB p95 at PTS {index}")
+            self.assertGreater(len({frame.tobytes() for frame in decoded[165:189]}), 2)
+            audio = np.frombuffer(
+                decode("-map", "0:a:0", "-ac", "1", "-ar", str(self.rate), "-f", "f32le"),
+                dtype="<f4",
+            )
+            self.assertTrue(np.isfinite(audio).all())
+            self.assertLessEqual(abs(len(audio)-len(pcm)), 2048)
+            block = self.rate//100
+            rms = np.sqrt(np.mean(audio[:len(audio)//block*block].reshape(-1, block)**2, axis=1))
+            active = np.flatnonzero(rms > .08)
+            groups = np.split(active, np.flatnonzero(np.diff(active)>1)+1)
+            self.assertEqual(len(groups), len(self.markers))
+            for group, (start, end) in zip(groups, self.markers, strict=True):
+                self.assertGreater(len(group), 0)
+                self.assertAlmostEqual(group[0]/100, start, delta=.03)
+                self.assertAlmostEqual((group[-1]+1)/100, end, delta=.03)
+
+
 if __name__ == "__main__":
     unittest.main()
