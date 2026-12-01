@@ -1441,7 +1441,10 @@ class SourceItem(QGraphicsObject):
                            font: QFont | None = None) -> tuple[QPixmap, float]:
         """Return a Gaussian-blurred lyric row and its logical margin."""
         font = font or self._lyric_fonts["current"]
-        key = (line, color.rgba(), round(radius * pixel_ratio, 2), content_width,
+        # Interpolated QColor values retain more precision than rgba()'s
+        # 8-bit channels. The blur reconstruction uses redF/greenF/blueF,
+        # so a rounded color key can make output depend on capture order.
+        key = (line, color.getRgbF(), round(radius * pixel_ratio, 2), content_width,
                line_height, pixel_ratio, int(flags), font.toString())
         cached = self._get_lyric_ghost(key)
         if cached is None:
@@ -1456,7 +1459,7 @@ class SourceItem(QGraphicsObject):
             cached = self._blurred_raster(
                 paint, QSizeF(content_width, line_height), radius, pixel_ratio, solid_color=color,
                 coverage_cache=self._lyric_coverage_cache,
-                coverage_key=(line, color.alpha(), round(radius * pixel_ratio, 2),
+                coverage_key=(line, color.alphaF(), round(radius * pixel_ratio, 2),
                               content_width, line_height, pixel_ratio, int(flags), font.toString()),
             )
             self._remember_lyric_ghost(key, cached)
@@ -1812,10 +1815,21 @@ class SourceItem(QGraphicsObject):
                 gradient.setColorAt(position, color)
             brush = QBrush(gradient)
         painter.save()
-        if self._line_spacing(flags):
-            # drawText has no line-spacing control; fill the spaced glyph path.
+        if source.source_type is SourceType.LYRICS or self._line_spacing(flags):
+            # Animated lyric rows have continuously changing fractional painter
+            # transforms. Shape at the logical font size and transform the
+            # vector outline instead of asking Qt's device glyph raster cache
+            # for a differently scaled/hinted glyph on every frame. Karaoke
+            # highlights already use this same outline geometry.
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.fillPath(self._text_layout_path(painter, rect, flags, text), brush)
+            path = self._text_layout_path(painter, rect, flags, text)
+            if source.source_type is SourceType.LYRICS and path.isEmpty() and text.strip():
+                # Some bitmap-only fonts expose no vector outline.
+                # Do not turn a previously visible lyric into a blank row.
+                painter.setPen(QPen(brush, 1.0))
+                painter.drawText(rect, flags, text)
+            else:
+                painter.fillPath(path, brush)
         else:
             painter.setPen(QPen(brush, 1.0))
             painter.drawText(rect, flags, text)
@@ -1856,7 +1870,7 @@ class SourceItem(QGraphicsObject):
         shadow_alpha = color.alphaF()
         color.setAlpha(255)
         # Position-independent: the raster is drawn at the path's own bounds.
-        key = (painter.font().key(), text, round(rect.width(), 3), round(rect.height(), 3),
+        key = (painter.font().key(), text, rect.width(), rect.height(),
                int(flags), color.rgba(), round(radius * pixel_ratio, 2), pixel_ratio, stroke,
                self._line_spacing(flags))
         cached = self._text_shadow_cache.get(key)
@@ -1891,8 +1905,11 @@ class SourceItem(QGraphicsObject):
             return QPainterPath()
         spacing = self._line_spacing(flags)
         cache_key = (
-            painter.font().key(), text, round(rect.left(), 3), round(rect.top(), 3),
-            round(rect.width(), 3), round(rect.height(), 3), str(flags), spacing,
+            # The cached path contains actual glyph coordinates. Rounding
+            # just the key (not the path) makes neighboring fractional
+            # positions reuse whichever outline was painted first.
+            painter.font().key(), text, rect.left(), rect.top(),
+            rect.width(), rect.height(), str(flags), spacing,
         )
         if cache_key == self._text_outline_path_key:
             return QPainterPath(self._text_outline_path)

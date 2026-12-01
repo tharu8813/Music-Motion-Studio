@@ -154,25 +154,33 @@ class ExportCanvasCapturer:
         """
         previous = None
         previous_key: tuple[object, ...] | None = None
+        # Preserve the input's cumulative floating-point clock at every
+        # retained boundary. A + (B + C) can round differently from
+        # (A + B) + C at a half-output-frame boundary, even when B and C
+        # paint identical pixels. Never shift ownership of a CFR picture.
+        input_seconds = 0.0
+        emitted_seconds = 0.0
         for index, sample in enumerate(samples):
             if wait_callback is not None and index % 256 == 0:
                 wait_callback()
                 self.ensure_not_cancelled()
             state_key = self._stream_state_key(sample, stream_key)
+            input_seconds += sample.duration_seconds
+            merged_duration = (previous.duration_seconds + sample.duration_seconds
+                               if previous is not None else sample.duration_seconds)
             if (
                 previous is not None
                 and state_key is not None
                 and previous_key is not None
                 and state_key == previous_key
+                and previous.cfr_target_frame_count is None
+                and sample.cfr_target_frame_count is None
+                and emitted_seconds + merged_duration == input_seconds
             ):
-                previous = replace(
-                    previous,
-                    duration_seconds=(
-                        previous.duration_seconds + sample.duration_seconds
-                    ),
-                )
+                previous = replace(previous, duration_seconds=merged_duration)
             else:
                 if previous is not None:
+                    emitted_seconds += previous.duration_seconds
                     yield previous
                 previous = sample
             previous_key = state_key

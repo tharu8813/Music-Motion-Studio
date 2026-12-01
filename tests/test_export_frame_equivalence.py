@@ -121,6 +121,225 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.application = QApplication.instance() or QApplication([])
 
+    def test_real_ffmpeg_preserves_optimized_lyric_tail_frames(self) -> None:
+        """Decode a real lossless diagnostic video and compare every CFR pixel."""
+        from pathlib import Path
+        import subprocess
+        from tempfile import TemporaryDirectory
+        from app.renderer.static_video_stream import (
+            DirectVideoEncodingProfile, StaticVideoStreamEncoder,
+        )
+        from app.utils.subprocess_utils import hidden_process_kwargs
+
+        configured = os.environ.get("PLAYLIST_CANVAS_TEST_FFMPEG", "").strip()
+        if not configured:
+            self.skipTest("Set PLAYLIST_CANVAS_TEST_FFMPEG for real lyric video checks.")
+        executable = Path(configured)
+        self.assertTrue(executable.is_file())
+        width, height = 192, 108
+        for direction in ("left", "up"):
+            scene = CanvasScene()
+            scene.set_artboard_size(width, height)
+            source = Source(
+                SourceType.LYRICS, "Lyrics", x=4, y=4, width=184, height=100,
+                font_size=20, subtitle_animation="cascade",
+                subtitle_animation_duration=.6, subtitle_flow_direction=direction,
+                subtitle_context_lines=1, subtitle_next_lines=1,
+                subtitle_intro_enabled=False, subtitle_intro_midtrack=False,
+                subtitle_karaoke_enabled=(direction == "up"),
+            )
+            scene.addItem(SourceItem(source))
+            lyrics = [
+                {"start": .2, "end": 1.4, "text": "First"},
+                {"start": 1.4, "end": 2.6, "text": "Repeat"},
+                {"start": 2.6, "end": 2.7, "text": "Final"},
+            ]
+            if direction == "up":
+                for cue in lyrics:
+                    cue["format"] = "ttml"
+                    cue["words"] = [{"start": cue["start"], "end": cue["end"],
+                                     "text": cue["text"], "offset": 0}]
+            track = PlaylistTrack("synthetic.wav", "Synthetic", duration_seconds=3.4, lyrics=lyrics)
+            for fps in (30, 60):
+                with self.subTest(direction=direction, fps=fps), TemporaryDirectory() as folder:
+                    samples = ExportTimelinePlanner.build([track], [source], fps)
+                    baseline = self._legacy_capture(
+                        scene, track, samples, [track], set(), (None, None),
+                        transparent=False,
+                    )
+                    reference = _expand_cfr_images(baseline, fps)
+                    self.assertEqual(len(reference), round(track.duration_seconds * fps))
+                    # Same uncoalesced timestamps in the opposite capture
+                    # order, with warmed caches. Distinguish history-dependent
+                    # raster output from frame selection/coalescing failures.
+                    reverse = self._legacy_capture(
+                        scene, track, list(reversed(samples)), [track], set(), (None, None),
+                        transparent=False,
+                    )
+                    different = [i for i, (first, second) in enumerate(
+                        zip(baseline, reversed(reverse), strict=True))
+                        if _pixel_signature(first.image) != _pixel_signature(second.image)]
+                    if different:
+                        # Compare each affected timestamp directly, with and
+                        # without application-level caches. Do not relax the
+                        # order-independence assertion or skip later checks.
+                        item = next(item for item in scene.items()
+                                    if isinstance(item, SourceItem))
+                        def clear_rasters():
+                            item._clear_lyric_ghost_cache()
+                            item._lyric_coverage_cache.clear()
+                            item._lyric_reveal_cache.clear()
+                            item._text_shadow_cache.clear()
+                            item._text_outline_path_key = None
+                            item._text_stroke_cache = None
+
+                        def clear_metrics():
+                            item._text_font_cache.clear()
+                            item._lyric_font_cache.clear()
+                            item._lyric_advance_cache.clear()
+                            item._lyric_wrap_cache.clear()
+                            item._lyric_height_cache = None
+
+                        def capture_one(sample):
+                            return _pixel_signature(CanvasSnapshot.capture_track(
+                                scene, sample.track, sample.track_number, 1, 0,
+                                elapsed_seconds=sample.elapsed_seconds,
+                                timeline_seconds=sample.timeline_seconds,
+                                playlist_duration_seconds=track.duration_seconds,
+                                playlist_tracks=[track],
+                            ))
+
+                        # Limit the diagnostic to representative failures;
+                        # never dump source images, text, or unbounded logs.
+                        selected = sorted(set(different[:4] + different[-4:]))
+                        evidence = []
+                        for index in selected:
+                            sample = samples[index]
+                            warm = capture_one(sample)
+                            clear_rasters()
+                            raster_cold = capture_one(sample)
+                            clear_rasters()
+                            clear_metrics()
+                            all_cold = capture_one(sample)
+                            evidence.append({
+                                "sample": index, "time": round(sample.elapsed_seconds, 9),
+                                "raster_reset_changes": warm != raster_cold,
+                                "metric_reset_changes": raster_cold != all_cold,
+                                "cold_matches_forward": all_cold == _pixel_signature(baseline[index].image),
+                                "cold_matches_reverse": all_cold == _pixel_signature(reverse[len(samples)-1-index].image),
+                            })
+                        self.fail(f"Capture-order pixel mismatch: {len(different)} samples; "
+                                  f"cache isolation: {evidence}")
+                    expected = bytearray()
+                    reference_hashes = []
+                    for image in reference:
+                        rgb = image.convertToFormat(QImage.Format.Format_RGB888)
+                        self.assertEqual(rgb.bytesPerLine(), width * 3)
+                        pixels = bytes(rgb.constBits())
+                        expected.extend(pixels)
+                        reference_hashes.append(sha256(pixels).digest())
+                    # A real FFV1 RGB diagnostic avoids lossy codec differences.
+                    # Use the production bounded writer and frame repetition.
+                    encoder = StaticVideoStreamEncoder(
+                        executable, Path(folder) / "lyrics.mkv", fps,
+                        direct_profile=DirectVideoEncodingProfile(
+                            width, height, "ffv1", pixel_format="bgr0"),
+                    )
+
+                    staged_hashes = []
+                    staged_seconds = 0.0
+
+                    def stage(image, seconds, _key):
+                        nonlocal staged_seconds
+                        staged_seconds += seconds
+                        target = max(1, floor(staged_seconds * fps + .5))
+                        rgb = image.convertToFormat(QImage.Format.Format_RGB888)
+                        signature = sha256(rgb.constBits()).digest()
+                        staged_hashes.extend([signature] * (target - len(staged_hashes)))
+                        encoder.submit(image, seconds)
+                        return RenderFrame(image.copy(), seconds)
+
+                    capturer = ExportCanvasCapturer(
+                        scene, [track], track.duration_seconds, set(), [(None, None)],
+                        stage, lambda: None, lambda *_: None, output_fps=fps,
+                    )
+                    try:
+                        optimized = capturer.coalesce_samples(samples, "base")
+                        self.assertLessEqual(len(optimized), len(samples))
+                        for sample in optimized:
+                            capturer.capture_stream(sample, "base")
+                        result = encoder.finish()
+                    except BaseException:
+                        encoder.cancel()
+                        raise
+                    self.assertEqual(result.frame_count, len(reference))
+                    self.assertAlmostEqual(result.duration_seconds, track.duration_seconds)
+                    self.assertEqual(len(staged_hashes), len(reference_hashes))
+                    mismatches = [i for i, (actual, wanted) in enumerate(
+                        zip(staged_hashes, reference_hashes)) if actual != wanted]
+                    self.assertFalse(mismatches, f"Pre-encode CFR pixel mismatch: frames {mismatches[:20]}")
+                    decoded = subprocess.run([
+                        str(executable), "-v", "error", "-i", str(result.path),
+                        "-map", "0:v:0", "-fps_mode", "passthrough",
+                        "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+                    ], capture_output=True, check=True, timeout=30, **hidden_process_kwargs()).stdout
+                    self.assertEqual(len(decoded), len(reference) * width * height * 3)
+                    size = width * height * 3
+                    decoded_hashes = [sha256(decoded[i:i+size]).digest()
+                                      for i in range(0, len(decoded), size)]
+                    mismatches = [i for i, (actual, wanted) in enumerate(
+                        zip(decoded_hashes, staged_hashes)) if actual != wanted]
+                    self.assertFalse(mismatches, f"Post-encode CFR pixel mismatch: frames {mismatches[:20]}")
+                    self.assertEqual(sha256(decoded).digest(), sha256(expected).digest())
+                    if direction == "up":
+                        # The brief final cue ends before its .6s scroll.
+                        # Require multiple different output pictures during the
+                        # post-cue release, not just identical repeated frames.
+                        size = width * height * 3
+                        tail = [sha256(decoded[i*size:(i+1)*size]).digest()
+                                for i in range(round(2.75*fps), round(3.15*fps))]
+                        self.assertGreater(len(set(tail)), 2)
+            scene.clear()
+
+    def test_coalescing_preserves_half_frame_boundaries_after_duration_regrouping(self) -> None:
+        """Equal pixels do not authorize moving a frame to another timestamp."""
+        scene = CanvasScene()
+        track = PlaylistTrack("clock.wav", "Clock", duration_seconds=1)
+        for fps, durations in ((30, (.001, .004, .045, .050)),
+                               (60, (.001, .002, .022, .025))):
+            with self.subTest(fps=fps):
+                samples = []
+                elapsed = 0.0
+                for duration in durations:
+                    samples.append(ExportFrameSample(track, 1, 0, duration, elapsed, elapsed))
+                    elapsed += duration
+                # B and C represent identical pixels. Their merged sum rounds
+                # across a half-frame boundary, unlike the original sum.
+                a, b, c, _d = durations
+                self.assertNotEqual(floor(((a+b)+c)*fps+.5),
+                                    floor((a+(b+c))*fps+.5))
+                capturer = ExportCanvasCapturer(
+                    scene, [track], elapsed, set(), [(None, None)],
+                    lambda image, seconds, _key: RenderFrame(image, seconds),
+                    lambda: None, lambda *_: None, output_fps=fps,
+                )
+                with patch.object(capturer, "_stream_state_key",
+                                  side_effect=[("A",), ("B",), ("B",), ("C",)]):
+                    actual = capturer.coalesce_samples(samples, "base")
+                self.assertEqual(actual, samples)
+
+                # Exact-boundary equal states must still coalesce.
+                exact = [replace(sample, duration_seconds=.125) for sample in samples]
+                with patch.object(capturer, "_stream_state_key",
+                                  side_effect=[("A",), ("B",), ("B",), ("C",)]):
+                    retained = capturer.coalesce_samples(exact, "base")
+                self.assertEqual(len(retained), 3)
+                self.assertEqual(retained[1].duration_seconds, .25)
+                stamped = [replace(sample, cfr_target_frame_count=i+1)
+                           for i, sample in enumerate(exact)]
+                with patch.object(capturer, "_stream_state_key", return_value=("same",)):
+                    self.assertEqual(capturer.coalesce_samples(stamped, "base"), stamped)
+
     def test_preview_can_paint_full_dirty_region_on_a_cached_base(self) -> None:
         scene = CanvasScene()
         scene.set_artboard_size(160, 90)

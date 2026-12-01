@@ -189,6 +189,102 @@ class LyricsRenderCacheTests(unittest.TestCase):
         again, _ = item._lyric_blur_pixmap("Text", color, 3, 100.1, 40.1, 2.0, flags)
         self.assertEqual(again.cacheKey(), first.cacheKey())
 
+    def test_interpolated_color_cache_preserves_precision_and_capture_order(self):
+        item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=28))
+        flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextSingleLine)
+        colors = (
+            QColor.fromRgbF(.5001, .25, .75, .7500),
+            QColor.fromRgbF(.5018, .25, .75, .7500),
+            QColor.fromRgbF(.5018, .25, .75, .7509),
+        )
+        self.assertEqual(len({color.rgba() for color in colors}), 1)
+        self.assertEqual(len({color.getRgbF() for color in colors}), 3)
+
+        def render(color):
+            pixmap, margin = item._lyric_blur_pixmap("Color gyp", color, 1.3, 190, 46, 1.0, flags)
+            return pixmap.toImage(), margin
+
+        def clear():
+            item._clear_lyric_ghost_cache()
+            item._lyric_coverage_cache.clear()
+
+        cold = []
+        for color in colors:
+            clear()
+            cold.append(render(color))
+        for order in ((0, 1, 2), (2, 1, 0), (1, 0, 2, 1)):
+            clear()
+            for index in order:
+                self.assertEqual(render(colors[index]), cold[index])
+            self.assertEqual(len(item._lyric_ghost_cache), 3)
+            # Two colors share exact alpha, but the third differs despite
+            # having the same 8-bit alpha representation.
+            self.assertEqual(len(item._lyric_coverage_cache), 2)
+            with patch.object(item, "_blurred_raster", side_effect=AssertionError("cache miss")):
+                for index in reversed(order):
+                    self.assertEqual(render(colors[index]), cold[index])
+
+    def test_fractional_glyph_outline_cache_is_independent_of_request_order(self):
+        item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=28))
+        image = QImage(240, 100, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter |
+                    Qt.TextFlag.TextSingleLine)
+        rects = (QRectF(10.0001, 5.0001, 180, 60),
+                 QRectF(10.0004, 5.0004, 180, 60))
+        try:
+            painter.setFont(item.text_font(28, 400))
+            paths = []
+            for rect in rects:
+                item._text_outline_path_key = None
+                paths.append(item._text_layout_path(painter, rect, flags, "Outline"))
+            self.assertFalse(paths[0].isEmpty())
+            self.assertNotEqual(paths[0].boundingRect(), paths[1].boundingRect())
+            for order in ((0, 1, 0), (1, 0, 1)):
+                item._text_outline_path_key = None
+                for index in order:
+                    actual = item._text_layout_path(painter, rects[index], flags, "Outline")
+                    self.assertEqual(actual.boundingRect(), paths[index].boundingRect())
+                    self.assertEqual(actual, paths[index])
+        finally:
+            painter.end()
+
+    def test_lyric_glyph_fill_is_stable_across_fractional_transform_order(self):
+        item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=28,
+                                 text_stroke_width=0))
+        rect = QRectF(10.125, 5.375, 180, 60)
+        flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter |
+                    Qt.TextFlag.TextSingleLine)
+        transforms = ((.001, .875), (.333, .891), (.667, .984), (.875, 1.01))
+
+        def render(index, reference=False):
+            image = QImage(240, 100, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            try:
+                shift, scale = transforms[index]
+                painter.translate(shift, .125)
+                painter.scale(scale, scale)
+                painter.setFont(item.text_font(28, 400))
+                painter.setPen(QColor("#ffe08a"))
+                if reference:
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    painter.fillPath(item._text_layout_path(painter, rect, flags, "가사 Final"),
+                                     painter.pen().brush())
+                else:
+                    item._draw_text(painter, rect, flags, "가사 Final")
+            finally:
+                painter.end()
+            return image
+
+        expected = [render(i, reference=True) for i in range(len(transforms))]
+        self.assertGreater(len({bytes(image.constBits()) for image in expected}), 1)
+        self.assertTrue(any(expected[0].constBits()))
+        for order in ((0, 1, 2, 3), (3, 2, 1, 0), (1, 3, 0, 2)):
+            for index in order:
+                self.assertEqual(render(index), expected[index])
+
     def test_oversized_blur_is_painted_without_retaining_it(self):
         item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=22))
         flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextSingleLine)
