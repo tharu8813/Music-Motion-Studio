@@ -241,6 +241,44 @@ class MotionDialogTests(TestCase):
             dialog.reject()
         self.assertEqual(self.source.to_dict(), original)
 
+    def test_ramped_motion_editor_uses_inverse_audio_clock_for_plain_edges(self):
+        from app.animation.custom_motion_render import CustomMotionRenderBinding
+        from app.timeline.render_plan import (
+            AudioRenderClip, AudioRenderPlan, CompiledRenderPlan,
+            TempoRamp, build_presentation_and_metadata,
+        )
+        track = self.tracks[0]
+        track.duration_seconds = 7.5
+        self.tracks = [track]
+        self.source.animation_in = self.source.animation_out = "custom"
+        self.source.animation_in_duration = .5
+        self.source.animation_out_duration = 3.5
+        self.source.custom_intro_keyframes = CustomMotion.default()
+        self.source.custom_outro_keyframes = CustomMotion.default(False)
+        clip = AudioRenderClip("a", track.id, 0, 0, 7.5,
+                               tempo_ramp=TempoRamp(2, 5.5, 2, steps=2))
+        presentation, metadata, duration = build_presentation_and_metadata((clip,))
+        plan = CompiledRenderPlan(AudioRenderPlan((clip,)), presentation, metadata, duration)
+        original = deepcopy(self.source.to_dict())
+        dialog = self.dialog("out", compiled_plan=plan)
+        binding = CustomMotionRenderBinding.build(dialog.draft_source(), plan)
+        # Source 4.0..7.5 crosses the 1.75x and 2x portions of the ramp.
+        for progress in (0, .25, .5, .9, .25):
+            dialog.seek(progress)
+            local, seconds, start = dialog.preview_clock(track, 0)
+            expected_local = 4+3.5*progress
+            expected_seconds = (3.4+(expected_local-3.75)/1.75
+                                if expected_local <= 5.5 else 4.4+(expected_local-5.5)/2)
+            self.assertAlmostEqual(local, expected_local, places=8)
+            self.assertAlmostEqual(seconds, expected_seconds, places=8)
+            self.assertEqual(start, 0)
+            self.assertAlmostEqual(binding.pose(seconds).opacity,
+                                   dialog.motion.at(progress).opacity, places=7)
+            self.assertAlmostEqual(dialog._media_clock_rate,
+                                   1/(1.75 if expected_local < 5.5 else 2))
+        dialog.reject()
+        self.assertEqual(self.source.to_dict(), original)
+
     def test_reactive_text_handles_follow_the_composited_pose(self):
         from app.animation.curves import music_reactive_pose
         self.scene.clear()

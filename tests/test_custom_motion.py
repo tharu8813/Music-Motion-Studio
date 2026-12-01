@@ -380,6 +380,73 @@ class MotionRenderTests(TestCase):
             self.assertAlmostEqual(xs.mean(), source.x+11.5+pose.dx, delta=1.5)
             self.assertAlmostEqual(ys.mean(), source.y+11.5+pose.dy, delta=1.5)
 
+    def test_ramped_plain_motion_and_mix_edges_keep_their_distinct_clocks(self):
+        from app.animation.custom_motion_render import motion_time
+        from app.timeline.models import TransitionType
+        from app.timeline.render_plan import (
+            AudioRenderClip, AudioRenderPlan, AudioRenderTransition,
+            CompiledRenderPlan, TempoRamp, build_presentation_and_metadata,
+        )
+        track = PlaylistTrack("a.wav", "A", duration_seconds=7.5)
+        incoming = PlaylistTrack("b.wav", "B", duration_seconds=1.5)
+        clip = AudioRenderClip("a", track.id, 0, 0, 7.5,
+                               tempo_ramp=TempoRamp(2, 5.5, 2, steps=2))
+        def plan_for(clips, transitions=()):
+            presentation, metadata, duration = build_presentation_and_metadata(clips)
+            return CompiledRenderPlan(AudioRenderPlan(clips, transitions),
+                                      presentation, metadata, duration)
+        plan = plan_for((clip,))
+        def source_at(t):
+            return (t if t <= 2 else 2+(t-2)*1.25 if t <= 3.4 else
+                    3.75+(t-3.4)*1.75 if t <= 4.4 else min(7.5, 5.5+(t-4.4)*2))
+        for intro, outro in ((3.5, 1.5), (.5, 3.5)):
+            with self.subTest(intro=intro, outro=outro):
+                source = Source(SourceType.SHAPE, "Ramp", opacity=.8,
+                    animation_in="custom", animation_out="custom",
+                    animation_in_duration=intro, animation_out_duration=outro,
+                    custom_intro_keyframes=CustomMotion.default(),
+                    custom_outro_keyframes=CustomMotion.default(False))
+                before = source.to_dict()
+                binding = KeyframeRenderBinding.build(source, plan)
+                window = binding.windows[0]
+                self.assertAlmostEqual(window[1], 5.4)
+                for entering in (True, False):
+                    for progress in (0, .25, .5, .9, 1, .2):
+                        seconds, screen_rate = motion_time(window, entering, progress)
+                        expected = progress*intro if entering else 7.5-outro+progress*outro
+                        self.assertAlmostEqual(source_at(seconds), expected, places=9)
+                        self.assertGreater(screen_rate, 0)
+                expression = binding.expression("opacity", "T")
+                frames = self.ffmpeg(["color=white:s=2x2:r=10:d=5.6"],
+                    f"[0:v]format=gbrp,geq=r='255*({expression})':g=0:b=0[out]",
+                    width=2, height=2, duration=5.6)
+                self.assertEqual(len(frames), 56)
+                for i, frame in enumerate(frames):
+                    local = source_at(i/10)
+                    if local < intro:
+                        pose = source.custom_intro_keyframes.at(local/intro)
+                    elif local >= 7.5-outro:
+                        pose = source.custom_outro_keyframes.at((local-7.5+outro)/outro)
+                    else:
+                        pose = source.custom_intro_keyframes.at(1)
+                    expected = source.opacity*pose.opacity
+                    self.assertAlmostEqual(binding.values(i/10)["opacity"], expected, places=8)
+                    self.assertAlmostEqual(float(frame[0, 0, 0]), expected*255, delta=2)
+                self.assertEqual(source.to_dict(), before)
+        # The exact same outgoing ramp must not change a fitted mix effect:
+        # its last 200ms belong to screen time, not accelerated source time.
+        mix = plan_for((clip, AudioRenderClip("b", incoming.id, 5, 0, 1.5)),
+                       (AudioRenderTransition("a", "b", 5, .4, TransitionType.EQUAL_POWER),))
+        source.animation_fit_mix = True
+        binding = KeyframeRenderBinding.build(source, mix)
+        self.assertAlmostEqual(binding.windows[0][1], 5.2)
+        self.assertAlmostEqual(binding.windows[0][3], .2)
+        self.assertAlmostEqual(binding.windows[1][2], .2)
+        for seconds, entering in ((5.1, False), (5.3, True)):
+            self.assertAlmostEqual(binding.pose(seconds).opacity,
+                binding.motion(entering).at(.5).opacity, places=8)
+        self.assertAlmostEqual(motion_time(binding.windows[0], False, .5)[0], 5.1)
+
     def test_custom_motion_follows_crossfade_ownership_and_fit_mix(self):
         from app.timeline.crossfade import compile_crossfade
         tracks = [PlaylistTrack("same.wav", str(i), duration_seconds=5) for i in range(2)]
