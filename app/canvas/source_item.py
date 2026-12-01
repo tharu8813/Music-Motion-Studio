@@ -1859,7 +1859,7 @@ class SourceItem(QGraphicsObject):
         shadow_alpha = color.alphaF()
         color.setAlpha(255)
         # Position-independent: the raster is drawn at the path's own bounds.
-        key = (painter.font().key(), text, round(rect.width(), 3), round(rect.height(), 3),
+        key = (painter.font().key(), text, rect.width(), rect.height(),
                int(flags), color.rgba(), round(radius * pixel_ratio, 2), pixel_ratio, stroke,
                self._line_spacing(flags))
         cached = self._text_shadow_cache.get(key)
@@ -1894,8 +1894,11 @@ class SourceItem(QGraphicsObject):
             return QPainterPath()
         spacing = self._line_spacing(flags)
         cache_key = (
-            painter.font().key(), text, round(rect.left(), 3), round(rect.top(), 3),
-            round(rect.width(), 3), round(rect.height(), 3), str(flags), spacing,
+            # The cached path contains actual glyph coordinates. Rounding
+            # just the key (not the path) makes neighboring fractional
+            # positions reuse whichever outline was painted first.
+            painter.font().key(), text, rect.left(), rect.top(),
+            rect.width(), rect.height(), str(flags), spacing,
         )
         if cache_key == self._text_outline_path_key:
             return QPainterPath(self._text_outline_path)
