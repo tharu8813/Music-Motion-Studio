@@ -170,10 +170,13 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
                     reference = _expand_cfr_images(baseline, fps)
                     self.assertEqual(len(reference), round(track.duration_seconds * fps))
                     expected = bytearray()
+                    reference_hashes = []
                     for image in reference:
                         rgb = image.convertToFormat(QImage.Format.Format_RGB888)
                         self.assertEqual(rgb.bytesPerLine(), width * 3)
-                        expected.extend(rgb.constBits())
+                        pixels = bytes(rgb.constBits())
+                        expected.extend(pixels)
+                        reference_hashes.append(sha256(pixels).digest())
                     # A real FFV1 RGB diagnostic avoids lossy codec differences.
                     # Use the production bounded writer and frame repetition.
                     encoder = StaticVideoStreamEncoder(
@@ -182,7 +185,16 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
                             width, height, "ffv1", pixel_format="bgr0"),
                     )
 
+                    staged_hashes = []
+                    staged_seconds = 0.0
+
                     def stage(image, seconds, _key):
+                        nonlocal staged_seconds
+                        staged_seconds += seconds
+                        target = max(1, floor(staged_seconds * fps + .5))
+                        rgb = image.convertToFormat(QImage.Format.Format_RGB888)
+                        signature = sha256(rgb.constBits()).digest()
+                        staged_hashes.extend([signature] * (target - len(staged_hashes)))
                         encoder.submit(image, seconds)
                         return RenderFrame(image.copy(), seconds)
 
@@ -201,11 +213,22 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
                         raise
                     self.assertEqual(result.frame_count, len(reference))
                     self.assertAlmostEqual(result.duration_seconds, track.duration_seconds)
+                    self.assertEqual(len(staged_hashes), len(reference_hashes))
+                    mismatches = [i for i, (actual, wanted) in enumerate(
+                        zip(staged_hashes, reference_hashes)) if actual != wanted]
+                    self.assertFalse(mismatches, f"Pre-encode CFR pixel mismatch: frames {mismatches[:20]}")
                     decoded = subprocess.run([
                         str(executable), "-v", "error", "-i", str(result.path),
-                        "-map", "0:v:0", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+                        "-map", "0:v:0", "-fps_mode", "passthrough",
+                        "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
                     ], capture_output=True, check=True, timeout=30, **hidden_process_kwargs()).stdout
                     self.assertEqual(len(decoded), len(reference) * width * height * 3)
+                    size = width * height * 3
+                    decoded_hashes = [sha256(decoded[i:i+size]).digest()
+                                      for i in range(0, len(decoded), size)]
+                    mismatches = [i for i, (actual, wanted) in enumerate(
+                        zip(decoded_hashes, staged_hashes)) if actual != wanted]
+                    self.assertFalse(mismatches, f"Post-encode CFR pixel mismatch: frames {mismatches[:20]}")
                     self.assertEqual(sha256(decoded).digest(), sha256(expected).digest())
                     if direction == "up":
                         # The brief final cue ends before its .6s scroll.
@@ -216,6 +239,45 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
                                 for i in range(round(2.75*fps), round(3.15*fps))]
                         self.assertGreater(len(set(tail)), 2)
             scene.clear()
+
+    def test_coalescing_preserves_half_frame_boundaries_after_duration_regrouping(self) -> None:
+        """Equal pixels do not authorize moving a frame to another timestamp."""
+        scene = CanvasScene()
+        track = PlaylistTrack("clock.wav", "Clock", duration_seconds=1)
+        for fps, durations in ((30, (.001, .004, .045, .050)),
+                               (60, (.001, .002, .022, .025))):
+            with self.subTest(fps=fps):
+                samples = []
+                elapsed = 0.0
+                for duration in durations:
+                    samples.append(ExportFrameSample(track, 1, 0, duration, elapsed, elapsed))
+                    elapsed += duration
+                # B and C represent identical pixels. Their merged sum rounds
+                # across a half-frame boundary, unlike the original sum.
+                a, b, c, _d = durations
+                self.assertNotEqual(floor(((a+b)+c)*fps+.5),
+                                    floor((a+(b+c))*fps+.5))
+                capturer = ExportCanvasCapturer(
+                    scene, [track], elapsed, set(), [(None, None)],
+                    lambda image, seconds, _key: RenderFrame(image, seconds),
+                    lambda: None, lambda *_: None, output_fps=fps,
+                )
+                with patch.object(capturer, "_stream_state_key",
+                                  side_effect=[("A",), ("B",), ("B",), ("C",)]):
+                    actual = capturer.coalesce_samples(samples, "base")
+                self.assertEqual(actual, samples)
+
+                # Exact-boundary equal states must still coalesce.
+                exact = [replace(sample, duration_seconds=.125) for sample in samples]
+                with patch.object(capturer, "_stream_state_key",
+                                  side_effect=[("A",), ("B",), ("B",), ("C",)]):
+                    retained = capturer.coalesce_samples(exact, "base")
+                self.assertEqual(len(retained), 3)
+                self.assertEqual(retained[1].duration_seconds, .25)
+                stamped = [replace(sample, cfr_target_frame_count=i+1)
+                           for i, sample in enumerate(exact)]
+                with patch.object(capturer, "_stream_state_key", return_value=("same",)):
+                    self.assertEqual(capturer.coalesce_samples(stamped, "base"), stamped)
 
     def test_preview_can_paint_full_dirty_region_on_a_cached_base(self) -> None:
         scene = CanvasScene()
