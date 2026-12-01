@@ -15,6 +15,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
+from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from app import __version__
@@ -382,11 +384,44 @@ class ManagedFFmpegInstaller:
         except (OSError, ValueError, json.JSONDecodeError) as error:
             raise FFmpegInstallError("Could not retrieve the FFmpeg release manifest.") from error
 
+    def _open_download(self, url: str, cancelled: threading.Event):
+        """Refresh expired GitHub release redirects without relaxing verification."""
+        original = urlsplit(url)
+        official_asset = (
+            original.scheme == "https" and original.netloc.lower() == "github.com"
+            and original.path.lower().startswith((
+                "/btbn/ffmpeg-builds/releases/download/",
+                "/ffmpeg-builds/ffmpeg-builds/releases/download/",
+            ))
+        )
+        for attempt in range(3):
+            self._raise_if_cancelled(cancelled)
+            headers = {"User-Agent": f"PlaylistCanvas/{__version__}"}
+            request_url = url
+            if attempt:
+                # Retry the original public asset, never the expired signed
+                # redirect. A unique query and no-cache headers avoid reusing
+                # a stale redirect cached by an intermediary.
+                query = original.query
+                query += ("&" if query else "") + "_playlistcanvas_retry=" + uuid.uuid4().hex
+                request_url = urlunsplit(original._replace(query=query))
+                headers.update({"Cache-Control": "no-cache", "Pragma": "no-cache"})
+            try:
+                return urlopen(Request(request_url, headers=headers), timeout=30)
+            except HTTPError as error:
+                # 618 jwt:expired is an upstream release-asset failure.
+                # Do not retry unrelated HTTP errors or change the asset/tag.
+                if not official_asset or error.code != 618 or attempt == 2:
+                    raise
+                error.close()
+                if cancelled.wait((1, 3)[attempt]):
+                    self._raise_if_cancelled(cancelled)
+        raise AssertionError("Unreachable FFmpeg download retry state")
+
     def _download_text(self, url: str, cancelled: threading.Event) -> str:
         self._raise_if_cancelled(cancelled)
-        request = Request(url, headers={"User-Agent": f"PlaylistCanvas/{__version__}"})
         try:
-            with urlopen(request, timeout=30) as response:
+            with self._open_download(url, cancelled) as response:
                 declared_length = self._content_length(response.headers.get("Content-Length"))
                 if declared_length > self.max_text_bytes:
                     raise FFmpegInstallError("The FFmpeg release manifest is unexpectedly large.")
@@ -400,9 +435,8 @@ class ManagedFFmpegInstaller:
 
     def _download_file(self, url: str, destination: Path, progress: ProgressCallback | None,
                        cancelled: threading.Event) -> None:
-        request = Request(url, headers={"User-Agent": f"PlaylistCanvas/{__version__}"})
         try:
-            with urlopen(request, timeout=30) as response, destination.open("wb") as stream:
+            with self._open_download(url, cancelled) as response, destination.open("wb") as stream:
                 length = self._content_length(response.headers.get("Content-Length"))
                 if length > self.max_archive_bytes:
                     raise FFmpegInstallError("The FFmpeg archive is unexpectedly large.")
