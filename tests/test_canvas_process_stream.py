@@ -614,6 +614,33 @@ class CanvasProcessStreamTests(unittest.TestCase):
             self.fail("Every animated band must be a live pipe")
 
         outputs = []
+        prepared_reference = None
+        incoming_id = None
+        preparation_digests = []
+
+        def decode_audio(path):
+            return subprocess.run([
+                str(executable), "-v", "error", "-i", str(path),
+                "-map", "0:a:0", "-ac", "1", "-ar", str(rate),
+                "-f", "f32le", "pipe:1",
+            ], capture_output=True, check=True, timeout=30,
+                **hidden_process_kwargs()).stdout
+
+        def verify_audio(audio):
+            samples = np.frombuffer(audio, dtype="<f4")
+            self.assertTrue(np.isfinite(samples).all())
+            self.assertLessEqual(abs(len(samples) - round(duration*rate)), 2048)
+            block = rate // 100
+            rms = np.sqrt(np.mean(
+                samples[:len(samples)//block*block].reshape(-1, block)**2, axis=1))
+            active = np.flatnonzero(rms > .08)
+            groups = np.split(active, np.flatnonzero(np.diff(active) > 1) + 1)
+            self.assertEqual(len(groups), len(markers))
+            for group, (first, last) in zip(groups, markers, strict=True):
+                self.assertGreater(len(group), 0)
+                self.assertAlmostEqual(group[0] / 100, first, delta=.03)
+                self.assertAlmostEqual((group[-1] + 1) / 100, last, delta=.03)
+
         with TemporaryDirectory(prefix="parallel-lyric-session-") as folder:
             root = Path(folder)
             audio_path = root / "markers.wav"
@@ -753,6 +780,13 @@ class CanvasProcessStreamTests(unittest.TestCase):
                                      {"start": 0.0, "end": .9, "text": "Incoming", "offset": 0},
                                  ]},
                             ])
+                        if ramped:
+                            # Both preparations and both Canvas routes must
+                            # describe the same immutable track identities.
+                            if incoming_id is None:
+                                incoming_id = incoming.id
+                            else:
+                                incoming.id = incoming_id
                         tracks.append(incoming)
                         before_track = track.to_dict()
                         before_incoming = incoming.to_dict()
@@ -839,6 +873,28 @@ class CanvasProcessStreamTests(unittest.TestCase):
                                     self.assertAlmostEqual(
                                         compiled.presentation.windows[0].source_at(boundary),
                                         ramp_source(boundary), places=9)
+                                    # Test both independent actual preparations
+                                    # for sample length and absolute marker
+                                    # timing. A fresh stretcher/normalization/
+                                    # AAC run is NOT the variable under test
+                                    # in a Canvas transport A/B comparison.
+                                    independent_audio = decode_audio(prepared)
+                                    verify_audio(independent_audio)
+                                    preparation_digests.append(sha256(independent_audio).hexdigest())
+                                    if prepared_reference is None:
+                                        prepared_reference = (
+                                            prepared, compiled, sha256(prepared.read_bytes()).digest(),
+                                        )
+                                    else:
+                                        reference_path, reference_plan, reference_digest = prepared_reference
+                                        self.assertEqual(compiled, reference_plan)
+                                        self.assertEqual(sha256(reference_path.read_bytes()).digest(),
+                                                         reference_digest)
+                                        self.assertNotEqual(prepared, reference_path)
+                                        # Keep exact decoded PCM parity: both
+                                        # real muxes receive the same prepared
+                                        # AAC and the same resolved plan.
+                                        prepared, compiled = reference_path, reference_plan
                         else:
                             self.assertEqual(compiled.presentation.track_at(boundary-1/fps), track.id)
                             self.assertEqual(compiled.presentation.track_at(boundary), incoming.id)
@@ -1056,27 +1112,22 @@ class CanvasProcessStreamTests(unittest.TestCase):
                             for frame in pictures
                         }
                         self.assertGreater(len(overlay_hashes), 2)
-                    audio = decode("-map", "0:a:0", "-ac", "1", "-ar", str(rate), "-f", "f32le")
-                    samples = np.frombuffer(audio, dtype="<f4")
-                    self.assertTrue(np.isfinite(samples).all())
-                    self.assertLessEqual(abs(len(samples) - round(duration*rate)), 2048)
-                    block = rate // 100
-                    rms = np.sqrt(np.mean(
-                        samples[:len(samples)//block*block].reshape(-1, block)**2, axis=1))
-                    active = np.flatnonzero(rms > .08)
-                    groups = np.split(active, np.flatnonzero(np.diff(active) > 1) + 1)
-                    self.assertEqual(len(groups), len(markers))
-                    for group, (first, last) in zip(groups, markers, strict=True):
-                        self.assertGreater(len(group), 0)
-                        self.assertAlmostEqual(group[0] / 100, first, delta=.03)
-                        self.assertAlmostEqual((group[-1] + 1) / 100, last, delta=.03)
+                    audio = decode_audio(output)
+                    verify_audio(audio)
+                    if ramped:
+                        reference_path, _, reference_digest = prepared_reference
+                        self.assertEqual(prepared, reference_path)
+                        self.assertEqual(sha256(reference_path.read_bytes()).digest(), reference_digest)
                     outputs.append((hashes, sha256(audio).digest()))
 
         self.assertEqual(len(outputs), 2)
         different = [i for i, (serial, parallel) in enumerate(
             zip(outputs[0][0], outputs[1][0], strict=True)) if serial != parallel]
         self.assertFalse(different, f"{routes[1][0]} final MP4 differs at frames {different[:20]}")
-        self.assertEqual(outputs[0][1], outputs[1][1])
+        if ramped:
+            self.assertEqual(len(preparation_digests), 2)
+        self.assertEqual(outputs[0][1], outputs[1][1],
+                         f"Final mux PCM differs; independent prepared PCM hashes: {preparation_digests}")
 
 
 if __name__ == '__main__':
