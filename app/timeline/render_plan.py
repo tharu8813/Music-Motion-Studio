@@ -201,6 +201,16 @@ class PresentationWindow:
     timeline_end: float
     source_time_at_start: float = 0.0
     playback_rate: float = 1.0
+    # A ramped clip carries the exact audio clock, rather than approximating
+    # the entire window with its initial playback rate. Ordinary windows keep
+    # the lightweight affine representation and their existing equality.
+    tempo_clip: AudioRenderClip | None = None
+
+    def source_at(self, global_seconds: float) -> float:
+        clamped = min(max(global_seconds, self.timeline_start), self.timeline_end)
+        if self.tempo_clip is not None:
+            return self.tempo_clip.source_at(clamped)
+        return self.source_time_at_start + (clamped - self.timeline_start) * self.playback_rate
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,8 +250,7 @@ class PresentationPlan:
         window = self._window_at(global_seconds)
         if window is None:
             return None
-        clamped = min(max(global_seconds, window.timeline_start), window.timeline_end)
-        return window.source_time_at_start + (clamped - window.timeline_start) * window.playback_rate
+        return window.source_at(global_seconds)
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,9 +389,8 @@ def build_presentation_and_metadata(
             timeline_start=clip.timeline_start,
             timeline_end=clip.timeline_end,
             source_time_at_start=clip.source_in,
-            # ponytail: visuals ignore a tail TempoRamp (a few % over its last bars, only
-            # until the next owner takes over); map through clip.source_at if lyrics need it.
             playback_rate=clip.playback_rate,
+            tempo_clip=clip if clip.tempo_ramp is not None else None,
         )
         for clip in clips
     )
