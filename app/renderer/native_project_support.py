@@ -219,9 +219,7 @@ def resolve_project_frame(
         if entry is None:
             raise TimelineValidationError("Compiled presentation references missing playlist track")
         track, number, intro, outro = entry
-    elapsed = window.source_time_at_start + (
-        global_seconds - window.timeline_start
-    ) * window.playback_rate
+    elapsed = window.source_at(global_seconds)
     if elapsed < -1e-9 or elapsed >= track.duration_seconds + 1e-9:
         raise TimelineValidationError("Compiled track elapsed time outside source duration")
     phase = None
