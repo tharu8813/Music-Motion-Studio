@@ -496,8 +496,16 @@ class CanvasProcessStreamTests(unittest.TestCase):
         """Exercise a real imported word-timed cue after a long empty interval."""
         self._assert_lyric_session_mp4_parity(reduced_overlay=False, imported_gap=True)
 
+    @unittest.skipUnless(os.environ.get('PLAYLIST_CANVAS_TEST_FFMPEG') and piped_export_supported(),
+                         'Real FFmpeg pipe test is opt-in')
+    def test_gapless_lyric_handoff_matches_serial_final_mp4(self):
+        """Audio-derived track boundary interrupts a still-moving final lyric."""
+        self._assert_lyric_session_mp4_parity(
+            reduced_overlay=False, imported_gap=True, gapless=True,
+        )
+
     def _assert_lyric_session_mp4_parity(
-        self, *, reduced_overlay, native_transport=False, imported_gap=False,
+        self, *, reduced_overlay, native_transport=False, imported_gap=False, gapless=False,
     ):
         import wave
         from hashlib import sha256
@@ -513,7 +521,11 @@ class CanvasProcessStreamTests(unittest.TestCase):
 
         executable = Path(os.environ["PLAYLIST_CANVAS_TEST_FFMPEG"])
         self.assertTrue(executable.is_file())
-        fps, duration, width, height = 60, 6.0, 192, 108
+        fps, duration, width, height = 60, 7.0 if gapless else 6.0, 192, 108
+        boundary = 5.5
+        if gapless:
+            self.assertTrue(imported_gap)
+            self.assertFalse(reduced_overlay or native_transport)
         settings = RenderSettings(fps=fps, output_width=width, output_height=height)
         bands = ([(None, 0), (1, 1), (2, None)] if reduced_overlay
                  else [(None, 0), (1, None)])
@@ -526,7 +538,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
             routes = (("full-rate", True, False, False), ("reduced-rate", True, True, False))
         else:
             routes = (("serial", False, False, False), ("parallel", True, False, False))
-        markers = ((.4, .6), (5.2, 5.3))
+        markers = ((.4, .6), (5.2, 5.3), (5.6, 5.8)) if gapless else ((.4, .6), (5.2, 5.3))
         rate = 48000
 
         def unexpected_staging(*_args):
@@ -541,11 +553,20 @@ class CanvasProcessStreamTests(unittest.TestCase):
                 first, last = round(start * rate), round(stop * rate)
                 t = np.arange(last - first, dtype=np.float64) / rate
                 pcm[first:last] = np.round(12000 * np.sin(2 * np.pi * 1000 * t)).astype("<i2")
-            with wave.open(str(audio_path), "wb") as audio:
-                audio.setnchannels(1)
-                audio.setsampwidth(2)
-                audio.setframerate(rate)
-                audio.writeframes(pcm.tobytes())
+            def write_audio(path, samples):
+                with wave.open(str(path), "wb") as audio:
+                    audio.setnchannels(1)
+                    audio.setsampwidth(2)
+                    audio.setframerate(rate)
+                    audio.writeframes(samples.tobytes())
+
+            if gapless:
+                cut = round(boundary*rate)
+                incoming_path = root / "incoming.wav"
+                write_audio(audio_path, pcm[:cut])
+                write_audio(incoming_path, pcm[cut:])
+            else:
+                write_audio(audio_path, pcm)
 
             if imported_gap:
                 from app.services.lyrics_service import LyricsService
@@ -646,9 +667,57 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     else:
                         track = PlaylistTrack(str(audio_path), "Timing markers",
                                               duration_seconds=duration, lyrics=lyrics)
+                    directory = root / route
+                    directory.mkdir()
+                    renderer = FFmpegRenderer(executable)
+                    cancel = threading.Event()
+                    tracks = [track]
+                    compiled = prepared = None
+                    if gapless:
+                        # Deliberately stale, slightly overlong stored durations.
+                        # The real audio preparation must resolve the boundary
+                        # from decoded samples, not the editable track metadata.
+                        track.duration_seconds = boundary + .03
+                        incoming = PlaylistTrack(str(incoming_path), "Incoming",
+                            duration_seconds=duration-boundary+.03, lyrics=[
+                                {"start": 0.0, "end": .9, "text": "Incoming",
+                                 "format": "ttml", "words": [
+                                     {"start": 0.0, "end": .9, "text": "Incoming", "offset": 0},
+                                 ]},
+                            ])
+                        tracks.append(incoming)
+                        before_track = track.to_dict()
+                        before_incoming = incoming.to_dict()
+                        audio_work = directory / "prepared"
+                        audio_work.mkdir()
+                        resolved = []
+                        prepared = renderer.prepare_playlist_audio(
+                            tracks, audio_work, settings,
+                            cancel_event=cancel, plan_callback=resolved.append,
+                        )
+                        self.assertEqual(len(resolved), 1)
+                        compiled = resolved[0]
+                        self.assertAlmostEqual(compiled.duration_seconds, duration, places=9)
+                        self.assertAlmostEqual(compiled.audio.clips[1].timeline_start, boundary, places=9)
+                        self.assertAlmostEqual(compiled.presentation.windows[1].timeline_start,
+                                               boundary, places=9)
+                        self.assertEqual(compiled.presentation.track_at(boundary-1/fps), track.id)
+                        self.assertEqual(compiled.presentation.track_at(boundary), incoming.id)
+                        self.assertAlmostEqual(compiled.presentation.local_time(boundary), 0.0)
                     schedules = ExportTimelinePlanner.build_by_z_band(
-                        [track], sources, set(), bands, fps, lazy=True,
+                        tracks, sources, set(), bands, fps, compiled, lazy=True,
                     )
+                    if gapless:
+                        from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
+                        # Require actual CFR ownership in both independently
+                        # scheduled bands at the corrected audio boundary.
+                        for key, schedule in schedules.items():
+                            owners = []
+                            for sample in iter_cfr_emitting_samples(schedule, fps):
+                                owners.extend([sample.track.id] *
+                                              (sample.cfr_target_frame_count-len(owners)))
+                            self.assertEqual(owners, [track.id]*round(boundary*fps)
+                                + [incoming.id]*round((duration-boundary)*fps), key)
                     if reduced_overlay:
                         from app.renderer.cfr_sample_pruning import uniform_cfr_frame_step
                         # Inject an explicitly uniform source schedule, not a
@@ -662,18 +731,14 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         schedules["layer:1"] = overlay_samples
                     plan = ExportPlan(
                         bands, set(), False, True, schedules,
-                        fps, duration, use_piped_visuals=True,
+                        fps, duration, use_piped_visuals=True, compiled_plan=compiled,
                     )
-                    directory = root / route
-                    directory.mkdir()
                     output = directory / "lyrics.mp4"
-                    cancel = threading.Event()
                     errors = []
                     workers = []
                     drained = {}
                     started = []
                     encoder = None
-                    renderer = FFmpegRenderer(executable)
 
                     class RecordingStream(CanvasProcessStream):
                         def __init__(self, *args, **kwargs):
@@ -703,9 +768,10 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         def render():
                             try:
                                 renderer.render(
-                                    artifacts.frames, [track], output, settings,
+                                    artifacts.frames, tracks, output, settings,
                                     static_layers=artifacts.static_layers,
-                                    cancel_event=cancel,
+                                    cancel_event=cancel, compiled_plan=compiled,
+                                    prepared_audio_path=prepared,
                                 )
                             except BaseException as error:
                                 errors.append(error)
@@ -716,7 +782,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
 
                     session = ExportSession(
                         scene=scene, renderer=renderer, plan=plan,
-                        render_settings=settings, active_tracks=[track],
+                        render_settings=settings, active_tracks=tracks,
                         stream_root=directory, preparation_cancel=cancel, korean=False,
                         staging=PngStaging(unexpected_staging, unexpected_staging,
                                            unexpected_staging, lambda: None, lambda: 0, 2),
@@ -767,6 +833,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         self.assertEqual(session._pipes, {})
                         if imported_gap:
                             self.assertEqual(track.to_dict(), before_track)
+                        if gapless:
+                            self.assertEqual(incoming.to_dict(), before_incoming)
                     finally:
                         watchdog.cancel()
                         cancel.set()
@@ -801,7 +869,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     # independently moving progress bar must not satisfy it.
                     pictures = np.frombuffer(video, dtype=np.uint8).reshape(-1, height, width, 3)
                     tail_hashes = {sha256(frame[4:88, 8:184].tobytes()).digest()
-                                   for frame in pictures[round(5.35*fps):round(5.75*fps)]}
+                                   for frame in pictures[round(5.35*fps):
+                                                          round((boundary if gapless else 5.75)*fps)]}
                     self.assertGreater(len(tail_hashes), 2)
                     if imported_gap:
                         # Contrast a settled gap frame with the final cue and
@@ -809,6 +878,12 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         gap = pictures[round(4.0*fps), 4:88, 8:184]
                         active = pictures[round(5.25*fps), 4:88, 8:184]
                         self.assertFalse(np.array_equal(gap, active))
+                    if gapless:
+                        # The outgoing scroll must not persist on the incoming
+                        # track. Compare actual pictures on either side of the cut.
+                        before_cut = pictures[round(boundary*fps)-1, 4:88, 8:184]
+                        after_cut = pictures[round(boundary*fps), 4:88, 8:184]
+                        self.assertFalse(np.array_equal(before_cut, after_cut))
                     if native_transport:
                         # The opaque progress band contains non-neutral colors,
                         # so swapping red and blue cannot pass on a grey fixture.

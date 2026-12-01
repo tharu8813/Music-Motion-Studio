@@ -464,5 +464,47 @@ class ExportTimelinePlannerTests(unittest.TestCase):
         ))
 
 
+    def test_compiled_global_rounding_does_not_emit_zero_duration_samples(self):
+        from dataclasses import replace
+        from math import nextafter
+        from unittest.mock import patch
+        from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
+        from app.timeline.compiler import compile_playlist
+
+        first = PlaylistTrack("first.wav", "First", duration_seconds=5.53)
+        second = PlaylistTrack("second.wav", "Second", duration_seconds=1.53)
+        tracks = [first, second]
+        plan = compile_playlist([
+            replace(first, duration_seconds=5.5),
+            replace(second, duration_seconds=1.5),
+        ])
+        left, right = nextafter(.05, 0.0), .05
+        self.assertLess(left, right)
+        self.assertEqual(5.5 + left, 5.5 + right)
+        # Include a genuinely representable short interval as well: the
+        # repair must not drop positive spans just because they are tiny.
+        after = .0501
+
+        def sample_points(track, *_args, **_kwargs):
+            if track.id == first.id:
+                return iter((0.0, track.duration_seconds))
+            return iter((0.0, left, right, after, track.duration_seconds))
+
+        with patch.object(ExportTimelinePlanner, "_stable_sample_points",
+                          side_effect=sample_points):
+            samples = ExportTimelinePlanner.build(tracks, [], 60, plan)
+        self.assertEqual(len(samples), 4)
+        self.assertTrue(all(sample.duration_seconds > 0 for sample in samples))
+        self.assertAlmostEqual(sum(sample.duration_seconds for sample in samples), 7.0, places=12)
+        incoming = [sample for sample in samples if sample.track.id == second.id]
+        self.assertEqual(len(incoming), 3)
+        self.assertAlmostEqual(incoming[1].duration_seconds, .0001, places=12)
+        owners = []
+        for sample in iter_cfr_emitting_samples(samples, 60):
+            owners.extend([sample.track.id] * (sample.cfr_target_frame_count-len(owners)))
+        self.assertEqual(owners, [first.id]*330 + [second.id]*90)
+        self.assertEqual([track.duration_seconds for track in tracks], [5.53, 1.53])
+
+
 if __name__ == "__main__":
     unittest.main()
