@@ -490,7 +490,15 @@ class CanvasProcessStreamTests(unittest.TestCase):
                              bytes((3, 51, 231, 19, 77, 9, 213, 7, 88, 5, 201, 43)))
         self._assert_lyric_session_mp4_parity(reduced_overlay=True, native_transport=True)
 
-    def _assert_lyric_session_mp4_parity(self, *, reduced_overlay, native_transport=False):
+    @unittest.skipUnless(os.environ.get('PLAYLIST_CANVAS_TEST_FFMPEG') and piped_export_supported(),
+                         'Real FFmpeg pipe test is opt-in')
+    def test_imported_ttml_gap_and_short_final_words_match_parallel_mp4(self):
+        """Exercise a real imported word-timed cue after a long empty interval."""
+        self._assert_lyric_session_mp4_parity(reduced_overlay=False, imported_gap=True)
+
+    def _assert_lyric_session_mp4_parity(
+        self, *, reduced_overlay, native_transport=False, imported_gap=False,
+    ):
         import wave
         from hashlib import sha256
         import numpy as np
@@ -539,6 +547,54 @@ class CanvasProcessStreamTests(unittest.TestCase):
                 audio.setframerate(rate)
                 audio.writeframes(pcm.tobytes())
 
+            if imported_gap:
+                from app.services.lyrics_service import LyricsService
+                from app.preview.frame_state import resolve_lyrics_cue_state
+                # Deliberately synthetic Apple-style TTML, never the user's
+                # actual lyrics or project. Times are absolute in this profile.
+                lyric_path = root / "gap.ttml"
+                lyric_path.write_text(
+                    '<tt xmlns="http://www.w3.org/ns/ttml" '
+                    'xmlns:i="http://itunes.apple.com/lyric-ttml-extensions" i:timing="Word">'
+                    '<body><div><p begin="0.2s" end="1.4s">'
+                    '<span begin="0.2s" end="1.4s">처음</span></p>'
+                    '<p begin="1.4s" end="2.0s">'
+                    '<span begin="1.4s" end="2.0s">다시</span></p>'
+                    '<p begin="5.2s" end="5.3s">'
+                    '<span begin="5.2s" end="5.23s">마지막</span> '
+                    '<span begin="5.23s" end="5.26s">한</span> '
+                    '<span begin="5.26s" end="5.3s">줄</span></p>'
+                    '</div></body></tt>', encoding="utf-8",
+                )
+                imported = LyricsService.load(lyric_path)
+                self.assertEqual([(cue["start"], cue["end"]) for cue in imported],
+                                 [(.2, 1.4), (1.4, 2.0), (5.2, 5.3)])
+                self.assertEqual(imported[-1]["text"], "마지막 한 줄")
+                self.assertEqual(
+                    [(word["start"], word["end"], word["offset"]) for word in imported[-1]["words"]],
+                    [(5.2, 5.23, 0), (5.23, 5.26, 4), (5.26, 5.3, 6)],
+                )
+                fixture_track = PlaylistTrack(str(audio_path), "Imported timing markers",
+                    duration_seconds=duration, lyrics_path=str(lyric_path), lyrics=imported)
+                restored = PlaylistTrack.from_dict(fixture_track.to_dict())
+                self.assertEqual(restored.lyrics, imported)
+
+                def state(seconds):
+                    return resolve_lyrics_cue_state(
+                        restored, seconds, 0, 0, "cascade", .6, whole_lines=True,
+                    )
+
+                self.assertEqual(state(4.0).active_cue_indices, ())
+                self.assertEqual(state(4.0).held_cue_indices, (1,))
+                self.assertEqual(state(5.199).held_cue_indices, (1,))
+                self.assertEqual(state(5.2).active_cue_indices, (2,))
+                self.assertEqual(state(5.25).active_cue_indices, (2,))
+                self.assertEqual(state(5.301).held_cue_indices, (2,))
+                # Resolve the same active state before and after a reverse seek.
+                active_state = state(5.25)
+                state(5.8)
+                state(4.0)
+                self.assertEqual(state(5.25), active_state)
             for route, parallel, low_rate, rust_bgr24 in routes:
                 with self.subTest(route=route):
                     scene = CanvasScene()
@@ -575,8 +631,21 @@ class CanvasProcessStreamTests(unittest.TestCase):
                                                   (1.5, 5.2, "Repeat"),
                                                   (5.2, 5.3, "Final"))
                     ]
-                    track = PlaylistTrack(str(audio_path), "Timing markers",
-                                          duration_seconds=duration, lyrics=lyrics)
+                    if imported_gap:
+                        track = PlaylistTrack.from_dict(restored.to_dict())
+                        before_track = track.to_dict()
+                        # Both word and scroll clocks are checked independently
+                        # of the renderer and the FFmpeg frame hashes.
+                        from app.preview.frame_state import resolve_lyrics_word_reveal
+                        source = sources[1]
+                        reveals = [resolve_lyrics_word_reveal(
+                            track, source, seconds, state(seconds), None,
+                        ) for seconds in (5.215, 5.245, 5.28)]
+                        self.assertEqual([len(value) for value in reveals], [1, 1, 1])
+                        self.assertTrue(0 < reveals[0][0] < reveals[1][0] < reveals[2][0])
+                    else:
+                        track = PlaylistTrack(str(audio_path), "Timing markers",
+                                              duration_seconds=duration, lyrics=lyrics)
                     schedules = ExportTimelinePlanner.build_by_z_band(
                         [track], sources, set(), bands, fps, lazy=True,
                     )
@@ -696,6 +765,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
                                 {"base": 1, "layer:0": 1, "layer:1": 5 if low_rate else 1},
                             )
                         self.assertEqual(session._pipes, {})
+                        if imported_gap:
+                            self.assertEqual(track.to_dict(), before_track)
                     finally:
                         watchdog.cancel()
                         cancel.set()
@@ -732,6 +803,12 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     tail_hashes = {sha256(frame[4:88, 8:184].tobytes()).digest()
                                    for frame in pictures[round(5.35*fps):round(5.75*fps)]}
                     self.assertGreater(len(tail_hashes), 2)
+                    if imported_gap:
+                        # Contrast a settled gap frame with the final cue and
+                        # release interval; exclude the moving progress bar.
+                        gap = pictures[round(4.0*fps), 4:88, 8:184]
+                        active = pictures[round(5.25*fps), 4:88, 8:184]
+                        self.assertFalse(np.array_equal(gap, active))
                     if native_transport:
                         # The opaque progress band contains non-neutral colors,
                         # so swapping red and blue cannot pass on a grey fixture.
