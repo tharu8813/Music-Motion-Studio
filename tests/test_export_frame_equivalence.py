@@ -169,6 +169,17 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
                     )
                     reference = _expand_cfr_images(baseline, fps)
                     self.assertEqual(len(reference), round(track.duration_seconds * fps))
+                    # Same uncoalesced timestamps in the opposite capture
+                    # order, with warmed caches. Distinguish history-dependent
+                    # raster output from frame selection/coalescing failures.
+                    reverse = self._legacy_capture(
+                        scene, track, list(reversed(samples)), [track], set(), (None, None),
+                        transparent=False,
+                    )
+                    different = [i for i, (first, second) in enumerate(
+                        zip(baseline, reversed(reverse), strict=True))
+                        if _pixel_signature(first.image) != _pixel_signature(second.image)]
+                    self.assertFalse(different, f"Capture-order pixel mismatch: samples {different[:20]}")
                     expected = bytearray()
                     reference_hashes = []
                     for image in reference:
