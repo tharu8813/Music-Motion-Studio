@@ -15,7 +15,7 @@ def keyframe_windows(plan):
         window = plan.presentation.windows[segment.window_index]
         result.append(replace(window, timeline_start=segment.start,
             timeline_end=min(segment.end, window.timeline_end),
-            source_time_at_start=window.source_time_at_start + (segment.start - window.timeline_start) * window.playback_rate))
+            source_time_at_start=window.source_at(segment.start)))
     return tuple(result)
 
 
@@ -46,7 +46,7 @@ class KeyframeRenderBinding:
             else None
         )
         return evaluate(self.source, seconds, window.track_id if window else "",
-                        window.source_time_at_start + (seconds - window.timeline_start) * window.playback_rate if window else None)
+                        window.source_at(seconds) if window else None)
 
     def expression(self, name, clock="t"):
         source, animation = self.source, self.source.keyframes
@@ -61,7 +61,7 @@ class KeyframeRenderBinding:
         for window in self.windows:
             if animation.mode == "single_track" and window.track_id != animation.target_track_id:
                 continue
-            local = f"({window.source_time_at_start:.17g}+({clock}-{window.timeline_start:.17g})*{window.playback_rate:.17g})"
+            local = window_clock_expression(window, clock)
             points = animation.curves(window.track_id).get(name, [])
             if not points:
                 continue
@@ -74,6 +74,35 @@ class KeyframeRenderBinding:
             middle = (low + high + 1) // 2
             return f"if(lt({clock},{entries[middle][0].timeline_start:.17g}),{tree(low,middle-1)},{tree(middle,high)})"
         return tree(0, len(entries) - 1) if entries else base
+
+
+def window_clock_expression(window, clock):
+    """Piecewise source clock with a balanced FFmpeg expression.
+
+    Keep one clipped window per track for editor/preview lookup. Only the
+    clock expression is split, and only where an audio rate actually changes.
+    This avoids resetting local keys at a tempo segment boundary.
+    """
+    clip = window.tempo_clip
+    if clip is None:
+        return f"({window.source_time_at_start:.17g}+({clock}-{window.timeline_start:.17g})*{window.playback_rate:.17g})"
+    pieces = []
+    position = clip.timeline_start
+    for source_start, source_end, rate in clip.rate_segments():
+        stop = position + (source_end-source_start)/rate
+        left, right = max(position, window.timeline_start), min(stop, window.timeline_end)
+        if right > left:
+            anchor = source_start + (left-position)*rate
+            pieces.append((left, f"({anchor:.17g}+({clock}-{left:.17g})*{rate:.17g})"))
+        position = stop
+    if not pieces:
+        return f"{window.source_time_at_start:.17g}"
+    def tree(low, high):
+        if low == high:
+            return pieces[low][1]
+        middle = (low+high+1)//2
+        return f"if(lt({clock},{pieces[middle][0]:.17g}),{tree(low,middle-1)},{tree(middle,high)})"
+    return tree(0, len(pieces)-1)
 
 
 def curve_expression(points, clock, base):
