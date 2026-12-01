@@ -897,8 +897,7 @@ class ExportPreviewDialog(QDialog):
             indexes[window.track_id] if indexes is not None
             else next(i for i, track in enumerate(self.tracks) if track.id == window.track_id)
         )
-        clamped = min(max(playlist_seconds, window.timeline_start), window.timeline_end)
-        elapsed = window.source_time_at_start + (clamped - window.timeline_start) * window.playback_rate
+        elapsed = window.source_at(playlist_seconds)
         return (
             (index, self.tracks[index], elapsed, window.timeline_start),
             segment_junction(segment, playlist_seconds),
