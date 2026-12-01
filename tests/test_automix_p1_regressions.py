@@ -71,6 +71,91 @@ class MixTimingTests(unittest.TestCase):
             metadata_path = renderer._write_export_ffmetadata(Path(directory), tracks, ExportMetadata(), Path('out.mp4'), plan)
             self.assertIn('START=44000', metadata_path.read_text(encoding='utf-8'))
 
+    def test_ramped_outgoing_lyric_clock_matches_audio_and_visual_handoff(self):
+        from app.models.project import ProjectDocument
+        from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
+        from app.renderer.native_project_support import resolve_project_frame
+        from app.timeline.models import TransitionType
+        from app.timeline.render_plan import AudioRenderTransition, TempoRamp, visual_segments
+
+        tracks = [_track("a", 7.5), _track("b", 1.5)]
+        tracks[0].lyrics = [
+            {"start": .2, "end": 2.0, "text": "First", "format": "ttml"},
+            {"start": 6.9, "end": 7.0, "text": "Final", "format": "ttml",
+             "words": [{"start": 6.9, "end": 7.0, "text": "Final", "offset": 0}]},
+        ]
+        tracks[1].lyrics = [{"start": 0.0, "end": 1.0, "text": "Incoming", "format": "ttml"}]
+        before = [track.to_dict() for track in tracks]
+        # Independent clock: 2s at 1x, 1.4s at 1.25x, 1s at 1.75x,
+        # then 1s at 2x. The outgoing song remains visually owned until
+        # the middle of its final 400ms audio overlap.
+        clips = (
+            AudioRenderClip("a", "a", 0, 0, 7.5, tempo_ramp=TempoRamp(2, 5.5, 2, steps=2)),
+            AudioRenderClip("b", "b", 5.0, 0, 1.5),
+        )
+        transition = AudioRenderTransition("a", "b", 5.0, .4, TransitionType.EQUAL_POWER)
+        presentation, metadata, duration = build_presentation_and_metadata(clips)
+        plan = CompiledRenderPlan(AudioRenderPlan(clips, (transition,)), presentation, metadata, duration)
+        self.assertAlmostEqual(clips[0].timeline_end, 5.4)
+        self.assertAlmostEqual(visual_segments(plan)[0].end, 5.2)
+        self.assertAlmostEqual(duration, 6.5)
+
+        def outgoing_source(seconds):
+            if seconds <= 2:
+                return seconds
+            if seconds <= 3.4:
+                return 2+(seconds-2)*1.25
+            if seconds <= 4.4:
+                return 3.75+(seconds-3.4)*1.75
+            return 5.5+(seconds-4.4)*2
+
+        lyrics = Source(SourceType.LYRICS, "TTML", subtitle_animation="cascade",
+                        subtitle_animation_duration=.6, subtitle_karaoke_enabled=True,
+                        subtitle_intro_enabled=False, subtitle_intro_midtrack=False)
+        progress = Source(SourceType.PROGRESS_BAR, "Progress", z_index=0)
+        lyrics.z_index = 1
+        sources = [progress, lyrics]
+        project = ProjectDocument(playlist=tracks, sources=sources)
+        preview = SimpleNamespace(tracks=tracks, _compiled_plan=plan)
+        for seconds in (0.0, 2.0, 2.7, 3.4, 4.0, 4.4, 5.1, 5.15, 5.19,
+                        5.2, 5.5, 6.4, 3.4, 5.1):
+            with self.subTest(seconds=seconds):
+                wanted = outgoing_source(seconds) if seconds < 5.2 else seconds-5.0
+                owner = "a" if seconds < 5.2 else "b"
+                (index, track, elapsed, _start), junction = ExportPreviewDialog._visual_track_at(preview, seconds)
+                self.assertEqual(track.id, owner)
+                self.assertAlmostEqual(elapsed, wanted, places=9)
+                self.assertEqual(index, 0 if owner == "a" else 1)
+                native = resolve_project_frame(project, seconds, plan=plan)
+                self.assertEqual(native["track"].id, owner)
+                self.assertAlmostEqual(native["track_elapsed_seconds"], wanted, places=9)
+        # Audio-start ownership remains distinct from the visual handoff.
+        self.assertEqual(presentation.track_at(5.1), "b")
+        self.assertAlmostEqual(presentation.local_time(4.0), outgoing_source(4.0))
+        self.assertAlmostEqual(presentation.windows[0].source_at(100), 7.5)
+        self.assertAlmostEqual(presentation.windows[0].source_at(-1), 0)
+        for fps in (30, 60):
+            schedules = ExportTimelinePlanner.build_by_z_band(
+                tracks, sources, set(), [(None, 0), (1, None)], fps, plan,
+            )
+            for key, samples in schedules.items():
+                with self.subTest(fps=fps, band=key):
+                    self.assertTrue(all(sample.duration_seconds > 0 for sample in samples))
+                    self.assertAlmostEqual(sum(sample.duration_seconds for sample in samples), duration, places=9)
+                    owners = []
+                    for sample in iter_cfr_emitting_samples(samples, fps):
+                        wanted = (outgoing_source(sample.timeline_seconds)
+                                  if sample.track.id == "a" else sample.timeline_seconds-5.0)
+                        self.assertAlmostEqual(sample.elapsed_seconds, wanted, places=8)
+                        owners.extend([sample.track.id] *
+                                      (sample.cfr_target_frame_count-len(owners)))
+                    self.assertEqual(owners, ["a"]*round(5.2*fps) + ["b"]*round(1.3*fps))
+            self.assertTrue(any(
+                sample.track.id == "a" and 6.9 <= sample.elapsed_seconds < 7.0
+                for sample in schedules["layer:0"]
+            ), "Short final lyric disappeared from the ramped schedule")
+        self.assertEqual([track.to_dict() for track in tracks], before)
+
     def test_preview_does_not_mute_at_the_old_sequential_gap(self):
         tracks = [_track('a', 60), _track('b', 60), _track('c', 60, start=125)]
         analyses = {t.id: _analysis(t.id, 120, 60, meter_confidence=.3) for t in tracks}
