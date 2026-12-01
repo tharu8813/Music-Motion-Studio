@@ -179,7 +179,57 @@ class ExportFrameEquivalenceTests(unittest.TestCase):
                     different = [i for i, (first, second) in enumerate(
                         zip(baseline, reversed(reverse), strict=True))
                         if _pixel_signature(first.image) != _pixel_signature(second.image)]
-                    self.assertFalse(different, f"Capture-order pixel mismatch: samples {different[:20]}")
+                    if different:
+                        # Compare each affected timestamp directly, with and
+                        # without application-level caches. Do not relax the
+                        # order-independence assertion or skip later checks.
+                        item = next(item for item in scene.items()
+                                    if isinstance(item, SourceItem))
+                        def clear_rasters():
+                            item._clear_lyric_ghost_cache()
+                            item._lyric_coverage_cache.clear()
+                            item._lyric_reveal_cache.clear()
+                            item._text_shadow_cache.clear()
+                            item._text_outline_path_key = None
+                            item._text_stroke_cache = None
+
+                        def clear_metrics():
+                            item._text_font_cache.clear()
+                            item._lyric_font_cache.clear()
+                            item._lyric_advance_cache.clear()
+                            item._lyric_wrap_cache.clear()
+                            item._lyric_height_cache = None
+
+                        def capture_one(sample):
+                            return _pixel_signature(CanvasSnapshot.capture_track(
+                                scene, sample.track, sample.track_number, 1, 0,
+                                elapsed_seconds=sample.elapsed_seconds,
+                                timeline_seconds=sample.timeline_seconds,
+                                playlist_duration_seconds=track.duration_seconds,
+                                playlist_tracks=[track],
+                            ))
+
+                        # Limit the diagnostic to representative failures;
+                        # never dump source images, text, or unbounded logs.
+                        selected = sorted(set(different[:4] + different[-4:]))
+                        evidence = []
+                        for index in selected:
+                            sample = samples[index]
+                            warm = capture_one(sample)
+                            clear_rasters()
+                            raster_cold = capture_one(sample)
+                            clear_rasters()
+                            clear_metrics()
+                            all_cold = capture_one(sample)
+                            evidence.append({
+                                "sample": index, "time": round(sample.elapsed_seconds, 9),
+                                "raster_reset_changes": warm != raster_cold,
+                                "metric_reset_changes": raster_cold != all_cold,
+                                "cold_matches_forward": all_cold == _pixel_signature(baseline[index].image),
+                                "cold_matches_reverse": all_cold == _pixel_signature(reverse[len(samples)-1-index].image),
+                            })
+                        self.fail(f"Capture-order pixel mismatch: {len(different)} samples; "
+                                  f"cache isolation: {evidence}")
                     expected = bytearray()
                     reference_hashes = []
                     for image in reference:
