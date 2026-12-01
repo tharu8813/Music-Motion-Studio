@@ -641,7 +641,12 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     self.assertEqual(len(video), size * round(duration * fps))
                     hashes = [sha256(video[i:i+size]).digest()
                               for i in range(0, len(video), size)]
-                    self.assertGreater(len(set(hashes[round(5.35*fps):round(5.75*fps)])), 2)
+                    # Only the lyric region counts for release motion; the
+                    # independently moving progress bar must not satisfy it.
+                    pictures = np.frombuffer(video, dtype=np.uint8).reshape(-1, height, width, 3)
+                    tail_hashes = {sha256(frame[4:88, 8:184].tobytes()).digest()
+                                   for frame in pictures[round(5.35*fps):round(5.75*fps)]}
+                    self.assertGreater(len(tail_hashes), 2)
                     audio = decode("-map", "0:a:0", "-ac", "1", "-ar", str(rate), "-f", "f32le")
                     samples = np.frombuffer(audio, dtype="<f4")
                     self.assertTrue(np.isfinite(samples).all())
