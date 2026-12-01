@@ -189,6 +189,41 @@ class LyricsRenderCacheTests(unittest.TestCase):
         again, _ = item._lyric_blur_pixmap("Text", color, 3, 100.1, 40.1, 2.0, flags)
         self.assertEqual(again.cacheKey(), first.cacheKey())
 
+    def test_interpolated_color_cache_preserves_precision_and_capture_order(self):
+        item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=28))
+        flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextSingleLine)
+        colors = (
+            QColor.fromRgbF(.5001, .25, .75, .7500),
+            QColor.fromRgbF(.5018, .25, .75, .7500),
+            QColor.fromRgbF(.5018, .25, .75, .7509),
+        )
+        self.assertEqual(len({color.rgba() for color in colors}), 1)
+        self.assertEqual(len({color.getRgbF() for color in colors}), 3)
+
+        def render(color):
+            pixmap, margin = item._lyric_blur_pixmap("Color gyp", color, 1.3, 190, 46, 1.0, flags)
+            return pixmap.toImage(), margin
+
+        def clear():
+            item._clear_lyric_ghost_cache()
+            item._lyric_coverage_cache.clear()
+
+        cold = []
+        for color in colors:
+            clear()
+            cold.append(render(color))
+        for order in ((0, 1, 2), (2, 1, 0), (1, 0, 2, 1)):
+            clear()
+            for index in order:
+                self.assertEqual(render(colors[index]), cold[index])
+            self.assertEqual(len(item._lyric_ghost_cache), 3)
+            # Two colors share exact alpha, but the third differs despite
+            # having the same 8-bit alpha representation.
+            self.assertEqual(len(item._lyric_coverage_cache), 2)
+            with patch.object(item, "_blurred_raster", side_effect=AssertionError("cache miss")):
+                for index in reversed(order):
+                    self.assertEqual(render(colors[index]), cold[index])
+
     def test_oversized_blur_is_painted_without_retaining_it(self):
         item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=22))
         flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextSingleLine)
