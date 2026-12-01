@@ -462,6 +462,15 @@ class CanvasProcessStreamTests(unittest.TestCase):
                          'Real FFmpeg pipe test is opt-in')
     def test_parallel_lyric_session_matches_serial_final_mp4(self):
         """Exercise actual session scheduling, spawned bands and the final MP4."""
+        self._assert_lyric_session_mp4_parity(reduced_overlay=False)
+
+    @unittest.skipUnless(os.environ.get('PLAYLIST_CANVAS_TEST_FFMPEG') and piped_export_supported(),
+                         'Real FFmpeg pipe test is opt-in')
+    def test_low_rate_overlay_session_matches_full_rate_lyric_mp4(self):
+        """A proven 12-FPS overlay must retain 60-FPS output picture ownership."""
+        self._assert_lyric_session_mp4_parity(reduced_overlay=True)
+
+    def _assert_lyric_session_mp4_parity(self, *, reduced_overlay):
         import wave
         from hashlib import sha256
         import numpy as np
@@ -478,12 +487,18 @@ class CanvasProcessStreamTests(unittest.TestCase):
         self.assertTrue(executable.is_file())
         fps, duration, width, height = 60, 6.0, 192, 108
         settings = RenderSettings(fps=fps, output_width=width, output_height=height)
-        bands = [(None, 0), (1, None)]
+        bands = ([(None, 0), (1, 1), (2, None)] if reduced_overlay
+                 else [(None, 0), (1, None)])
+        # Keep the lyric band at full rate. Only the separate progress overlay
+        # gets a uniform held-picture schedule: 72 pictures, five repeats each.
+        routes = (("full-rate", True, False), ("reduced-rate", True, True)) if reduced_overlay else (
+            ("serial", False, False), ("parallel", True, False),
+        )
         markers = ((.4, .6), (5.2, 5.3))
         rate = 48000
 
         def unexpected_staging(*_args):
-            self.fail("Both animated bands must be live pipes")
+            self.fail("Every animated band must be a live pipe")
 
         outputs = []
         with TemporaryDirectory(prefix="parallel-lyric-session-") as folder:
@@ -500,8 +515,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
                 audio.setframerate(rate)
                 audio.writeframes(pcm.tobytes())
 
-            for parallel in (False, True):
-                with self.subTest(parallel=parallel):
+            for route, parallel, low_rate in routes:
+                with self.subTest(route=route):
                     scene = CanvasScene()
                     scene.set_artboard_size(width, height)
                     sources = [
@@ -517,6 +532,11 @@ class CanvasProcessStreamTests(unittest.TestCase):
                                subtitle_intro_midtrack=False,
                                subtitle_karaoke_enabled=True),
                     ]
+                    if reduced_overlay:
+                        sources.append(Source(
+                            SourceType.PROGRESS_BAR, "Uniform low-rate overlay",
+                            x=8, y=102, width=176, height=4, z_index=2,
+                        ))
                     for source in sources:
                         scene.addItem(SourceItem(source))
                     lyrics = [
@@ -528,19 +548,31 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     ]
                     track = PlaylistTrack(str(audio_path), "Timing markers",
                                           duration_seconds=duration, lyrics=lyrics)
+                    schedules = ExportTimelinePlanner.build_by_z_band(
+                        [track], sources, set(), bands, fps, lazy=True,
+                    )
+                    if reduced_overlay:
+                        from app.renderer.cfr_sample_pruning import uniform_cfr_frame_step
+                        # Inject an explicitly uniform source schedule, not a
+                        # mocked transport decision. ExportSession must still
+                        # prove cadence after its real state coalescer.
+                        overlay_samples = [
+                            ExportFrameSample(track, 1, 0.0, 1/12, i/12, i/12)
+                            for i in range(round(duration * 12))
+                        ]
+                        self.assertEqual(uniform_cfr_frame_step(overlay_samples, fps), 5)
+                        schedules["layer:1"] = overlay_samples
                     plan = ExportPlan(
-                        bands, set(), False, True,
-                        ExportTimelinePlanner.build_by_z_band(
-                            [track], sources, set(), bands, fps, lazy=True,
-                        ),
+                        bands, set(), False, True, schedules,
                         fps, duration, use_piped_visuals=True,
                     )
-                    directory = root / ("parallel" if parallel else "serial")
+                    directory = root / route
                     directory.mkdir()
                     output = directory / "lyrics.mp4"
                     cancel = threading.Event()
                     errors = []
                     workers = []
+                    drained = {}
                     started = []
                     encoder = None
                     renderer = FFmpegRenderer(executable)
@@ -550,13 +582,19 @@ class CanvasProcessStreamTests(unittest.TestCase):
                             super().__init__(*args, **kwargs)
                             workers.append(self)
 
+                        def finish(self):
+                            result = super().finish()
+                            drained[self.stream_key] = result
+                            return result
+
                     def start(artifacts):
                         nonlocal encoder
                         self.assertIsInstance(artifacts.frames, PipedVideoInput)
-                        self.assertEqual(len(artifacts.static_layers), 1)
-                        self.assertIsInstance(artifacts.static_layers[0], PipedStaticOverlayLayer)
+                        self.assertEqual(len(artifacts.static_layers), len(bands)-1)
                         self.assertEqual(artifacts.frames.fps, fps)
-                        self.assertEqual(artifacts.static_layers[0].video.fps, fps)
+                        for index, layer in enumerate(artifacts.static_layers):
+                            self.assertIsInstance(layer, PipedStaticOverlayLayer)
+                            self.assertEqual(layer.video.fps, 12 if low_rate and index == 1 else fps)
                         started.append(artifacts)
 
                         def render():
@@ -595,7 +633,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
                             patch("app.preview.canvas_process_stream.os.cpu_count", return_value=8),
                             patch.dict(os.environ, {
                                 "PLAYLIST_CANVAS_DISABLE_CFR_SAMPLE_PRUNING": "0",
-                                "PLAYLIST_CANVAS_DISABLE_LOW_FPS_OVERLAY_PIPE": "1",
+                                "PLAYLIST_CANVAS_ENABLE_LOW_FPS_OVERLAY_PIPE": "1" if low_rate else "0",
+                                "PLAYLIST_CANVAS_DISABLE_LOW_FPS_OVERLAY_PIPE": "0" if low_rate else "1",
                                 "PLAYLIST_CANVAS_RUST_BGR24_PIPE": "0",
                             }),
                         ):
@@ -608,8 +647,17 @@ class CanvasProcessStreamTests(unittest.TestCase):
                             encoder.join(timeout=45)
                             self.assertFalse(encoder.is_alive(), "Final encoder did not finish")
                             self.assertFalse(errors, repr(errors))
-                        self.assertEqual(len(workers), 2 if parallel else 0)
+                        self.assertEqual(len(workers), len(bands) if parallel else 0)
                         self.assertTrue(all(not worker._process.is_alive() for worker in workers))
+                        if reduced_overlay:
+                            self.assertEqual(set(drained), {"base", "layer:0", "layer:1"})
+                            self.assertEqual(drained["layer:1"].frame_count,
+                                             round(duration * (12 if low_rate else fps)))
+                            self.assertAlmostEqual(drained["layer:1"].duration_seconds, duration)
+                            self.assertEqual(
+                                {worker.stream_key: worker.pipe_frame_step for worker in workers},
+                                {"base": 1, "layer:0": 1, "layer:1": 5 if low_rate else 1},
+                            )
                         self.assertEqual(session._pipes, {})
                     finally:
                         watchdog.cancel()
@@ -647,6 +695,14 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     tail_hashes = {sha256(frame[4:88, 8:184].tobytes()).digest()
                                    for frame in pictures[round(5.35*fps):round(5.75*fps)]}
                     self.assertGreater(len(tail_hashes), 2)
+                    if reduced_overlay:
+                        # The small third band must be visible and change,
+                        # rather than silently disappearing in both routes.
+                        overlay_hashes = {
+                            sha256(frame[102:106, 8:184].tobytes()).digest()
+                            for frame in pictures
+                        }
+                        self.assertGreater(len(overlay_hashes), 2)
                     audio = decode("-map", "0:a:0", "-ac", "1", "-ar", str(rate), "-f", "f32le")
                     samples = np.frombuffer(audio, dtype="<f4")
                     self.assertTrue(np.isfinite(samples).all())
@@ -666,7 +722,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
         self.assertEqual(len(outputs), 2)
         different = [i for i, (serial, parallel) in enumerate(
             zip(outputs[0][0], outputs[1][0], strict=True)) if serial != parallel]
-        self.assertFalse(different, f"Parallel final MP4 differs at frames {different[:20]}")
+        self.assertFalse(different, f"{routes[1][0]} final MP4 differs at frames {different[:20]}")
         self.assertEqual(outputs[0][1], outputs[1][1])
 
 
