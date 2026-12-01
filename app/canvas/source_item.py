@@ -1441,7 +1441,10 @@ class SourceItem(QGraphicsObject):
                            font: QFont | None = None) -> tuple[QPixmap, float]:
         """Return a Gaussian-blurred lyric row and its logical margin."""
         font = font or self._lyric_fonts["current"]
-        key = (line, color.rgba(), round(radius * pixel_ratio, 2), content_width,
+        # Interpolated QColor values retain more precision than rgba()'s
+        # 8-bit channels. The blur reconstruction uses redF/greenF/blueF,
+        # so a rounded color key can make output depend on capture order.
+        key = (line, color.getRgbF(), round(radius * pixel_ratio, 2), content_width,
                line_height, pixel_ratio, int(flags), font.toString())
         cached = self._get_lyric_ghost(key)
         if cached is None:
@@ -1456,7 +1459,7 @@ class SourceItem(QGraphicsObject):
             cached = self._blurred_raster(
                 paint, QSizeF(content_width, line_height), radius, pixel_ratio, solid_color=color,
                 coverage_cache=self._lyric_coverage_cache,
-                coverage_key=(line, color.alpha(), round(radius * pixel_ratio, 2),
+                coverage_key=(line, color.alphaF(), round(radius * pixel_ratio, 2),
                               content_width, line_height, pixel_ratio, int(flags), font.toString()),
             )
             self._remember_lyric_ghost(key, cached)
