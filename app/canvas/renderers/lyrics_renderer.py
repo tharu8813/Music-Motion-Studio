@@ -913,7 +913,7 @@ def _paint_karaoke_effects(
 def _paint_lyric_halo(item, painter, row, key, path, color, ratio, radius, left, right, lift, opacity):
     if right - left <= 0.01:
         return
-    glow_key = ("karaoke glow", key, left, right, color.rgba(), radius, ratio)
+    glow_key = ("karaoke glow", key, left, right, color.getRgbF(), radius, ratio)
     cached = item._get_lyric_ghost(glow_key)
     if cached is None:
 
