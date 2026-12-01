@@ -458,5 +458,217 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         reader.communicate()
 
 
+    @unittest.skipUnless(os.environ.get('PLAYLIST_CANVAS_TEST_FFMPEG') and piped_export_supported(),
+                         'Real FFmpeg pipe test is opt-in')
+    def test_parallel_lyric_session_matches_serial_final_mp4(self):
+        """Exercise actual session scheduling, spawned bands and the final MP4."""
+        import wave
+        from hashlib import sha256
+        import numpy as np
+        from app.preview import export_session as session_module
+        from app.preview.export_plan import ExportPlan
+        from app.preview.export_session import ExportSession, PngStaging
+        from app.renderer.export_timeline import ExportTimelinePlanner
+        from app.renderer.ffmpeg_renderer import (
+            FFmpegRenderer, PipedStaticOverlayLayer, PipedVideoInput, RenderSettings,
+        )
+        from app.services.export_validation_service import validate_export_output
+
+        executable = Path(os.environ["PLAYLIST_CANVAS_TEST_FFMPEG"])
+        self.assertTrue(executable.is_file())
+        fps, duration, width, height = 60, 6.0, 192, 108
+        settings = RenderSettings(fps=fps, output_width=width, output_height=height)
+        bands = [(None, 0), (1, None)]
+        markers = ((.4, .6), (5.2, 5.3))
+        rate = 48000
+
+        def unexpected_staging(*_args):
+            self.fail("Both animated bands must be live pipes")
+
+        outputs = []
+        with TemporaryDirectory(prefix="parallel-lyric-session-") as folder:
+            root = Path(folder)
+            audio_path = root / "markers.wav"
+            pcm = np.zeros(round(rate * duration), dtype="<i2")
+            for start, stop in markers:
+                first, last = round(start * rate), round(stop * rate)
+                t = np.arange(last - first, dtype=np.float64) / rate
+                pcm[first:last] = np.round(12000 * np.sin(2 * np.pi * 1000 * t)).astype("<i2")
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(rate)
+                audio.writeframes(pcm.tobytes())
+
+            for parallel in (False, True):
+                with self.subTest(parallel=parallel):
+                    scene = CanvasScene()
+                    scene.set_artboard_size(width, height)
+                    sources = [
+                        Source(SourceType.PROGRESS_BAR, "Moving base", x=8, y=92,
+                               width=176, height=8, z_index=0),
+                        Source(SourceType.LYRICS, "TTML alpha band", x=8, y=4,
+                               width=176, height=84, font_size=18, z_index=1,
+                               subtitle_animation="cascade",
+                               subtitle_animation_duration=.6,
+                               subtitle_flow_direction="up",
+                               subtitle_context_lines=1, subtitle_next_lines=1,
+                               subtitle_intro_enabled=False,
+                               subtitle_intro_midtrack=False,
+                               subtitle_karaoke_enabled=True),
+                    ]
+                    for source in sources:
+                        scene.addItem(SourceItem(source))
+                    lyrics = [
+                        {"start": start, "end": end, "text": label, "format": "ttml",
+                         "words": [{"start": start, "end": end, "text": label, "offset": 0}]}
+                        for start, end, label in ((.2, 1.5, "First"),
+                                                  (1.5, 5.2, "Repeat"),
+                                                  (5.2, 5.3, "Final"))
+                    ]
+                    track = PlaylistTrack(str(audio_path), "Timing markers",
+                                          duration_seconds=duration, lyrics=lyrics)
+                    plan = ExportPlan(
+                        bands, set(), False, True,
+                        ExportTimelinePlanner.build_by_z_band(
+                            [track], sources, set(), bands, fps, lazy=True,
+                        ),
+                        fps, duration, use_piped_visuals=True,
+                    )
+                    directory = root / ("parallel" if parallel else "serial")
+                    directory.mkdir()
+                    output = directory / "lyrics.mp4"
+                    cancel = threading.Event()
+                    errors = []
+                    workers = []
+                    started = []
+                    encoder = None
+                    renderer = FFmpegRenderer(executable)
+
+                    class RecordingStream(CanvasProcessStream):
+                        def __init__(self, *args, **kwargs):
+                            super().__init__(*args, **kwargs)
+                            workers.append(self)
+
+                    def start(artifacts):
+                        nonlocal encoder
+                        self.assertIsInstance(artifacts.frames, PipedVideoInput)
+                        self.assertEqual(len(artifacts.static_layers), 1)
+                        self.assertIsInstance(artifacts.static_layers[0], PipedStaticOverlayLayer)
+                        self.assertEqual(artifacts.frames.fps, fps)
+                        self.assertEqual(artifacts.static_layers[0].video.fps, fps)
+                        started.append(artifacts)
+
+                        def render():
+                            try:
+                                renderer.render(
+                                    artifacts.frames, [track], output, settings,
+                                    static_layers=artifacts.static_layers,
+                                    cancel_event=cancel,
+                                )
+                            except BaseException as error:
+                                errors.append(error)
+                                cancel.set()
+
+                        encoder = threading.Thread(target=render, daemon=True)
+                        encoder.start()
+
+                    session = ExportSession(
+                        scene=scene, renderer=renderer, plan=plan,
+                        render_settings=settings, active_tracks=[track],
+                        stream_root=directory, preparation_cancel=cancel, korean=False,
+                        staging=PngStaging(unexpected_staging, unexpected_staging,
+                                           unexpected_staging, lambda: None, lambda: 0, 2),
+                        layer_worker_count=lambda _: 2, report_progress=lambda *_: None,
+                        pump_ui=self.application.processEvents,
+                    )
+                    # Force only the CPU-count eligibility input, not the
+                    # actual worker selection. Serial is the comparison route.
+                    selector = (parallel_canvas_supported if parallel else lambda *_: False)
+                    watchdog = threading.Timer(90, cancel.set)
+                    watchdog.daemon = True
+                    watchdog.start()
+                    try:
+                        with (
+                            patch.object(session_module, "CanvasProcessStream", RecordingStream),
+                            patch.object(session_module, "parallel_canvas_supported", selector),
+                            patch("app.preview.canvas_process_stream.os.cpu_count", return_value=8),
+                            patch.dict(os.environ, {
+                                "PLAYLIST_CANVAS_DISABLE_CFR_SAMPLE_PRUNING": "0",
+                                "PLAYLIST_CANVAS_DISABLE_LOW_FPS_OVERLAY_PIPE": "1",
+                                "PLAYLIST_CANVAS_RUST_BGR24_PIPE": "0",
+                            }),
+                        ):
+                            artifacts = session.run_piped(
+                                start, lambda: repr(errors[0]) if errors else None,
+                            )
+                            self.assertIsNotNone(artifacts)
+                            self.assertEqual(len(started), 1)
+                            self.assertIsNotNone(encoder)
+                            encoder.join(timeout=45)
+                            self.assertFalse(encoder.is_alive(), "Final encoder did not finish")
+                            self.assertFalse(errors, repr(errors))
+                        self.assertEqual(len(workers), 2 if parallel else 0)
+                        self.assertTrue(all(not worker._process.is_alive() for worker in workers))
+                        self.assertEqual(session._pipes, {})
+                    finally:
+                        watchdog.cancel()
+                        cancel.set()
+                        session.cancel_streams()
+                        if encoder is not None:
+                            encoder.join(timeout=5)
+                        scene.clear()
+
+                    validation = validate_export_output(
+                        output, expected_width=width, expected_height=height,
+                        expected_fps=fps, expected_duration_seconds=duration,
+                        ffmpeg_executable=executable, require_audio=True,
+                    )
+                    self.assertTrue(validation.passed, (validation.error, validation.warnings))
+                    self.assertEqual(validation.codec, "h264")
+                    self.assertEqual(validation.frame_count, round(duration * fps))
+
+                    def decode(*arguments):
+                        return subprocess.run([
+                            str(executable), "-v", "error", "-i", str(output),
+                            *arguments, "pipe:1",
+                        ], capture_output=True, check=True, timeout=30,
+                           **hidden_process_kwargs()).stdout
+
+                    video = decode("-map", "0:v:0", "-fps_mode", "passthrough",
+                                   "-pix_fmt", "rgb24", "-f", "rawvideo")
+                    size = width * height * 3
+                    self.assertEqual(len(video), size * round(duration * fps))
+                    hashes = [sha256(video[i:i+size]).digest()
+                              for i in range(0, len(video), size)]
+                    # Only the lyric region counts for release motion; the
+                    # independently moving progress bar must not satisfy it.
+                    pictures = np.frombuffer(video, dtype=np.uint8).reshape(-1, height, width, 3)
+                    tail_hashes = {sha256(frame[4:88, 8:184].tobytes()).digest()
+                                   for frame in pictures[round(5.35*fps):round(5.75*fps)]}
+                    self.assertGreater(len(tail_hashes), 2)
+                    audio = decode("-map", "0:a:0", "-ac", "1", "-ar", str(rate), "-f", "f32le")
+                    samples = np.frombuffer(audio, dtype="<f4")
+                    self.assertTrue(np.isfinite(samples).all())
+                    self.assertLessEqual(abs(len(samples) - len(pcm)), 2048)
+                    block = rate // 100
+                    rms = np.sqrt(np.mean(
+                        samples[:len(samples)//block*block].reshape(-1, block)**2, axis=1))
+                    active = np.flatnonzero(rms > .08)
+                    groups = np.split(active, np.flatnonzero(np.diff(active) > 1) + 1)
+                    self.assertEqual(len(groups), len(markers))
+                    for group, (first, last) in zip(groups, markers, strict=True):
+                        self.assertGreater(len(group), 0)
+                        self.assertAlmostEqual(group[0] / 100, first, delta=.03)
+                        self.assertAlmostEqual((group[-1] + 1) / 100, last, delta=.03)
+                    outputs.append((hashes, sha256(audio).digest()))
+
+        self.assertEqual(len(outputs), 2)
+        different = [i for i, (serial, parallel) in enumerate(
+            zip(outputs[0][0], outputs[1][0], strict=True)) if serial != parallel]
+        self.assertFalse(different, f"Parallel final MP4 differs at frames {different[:20]}")
+        self.assertEqual(outputs[0][1], outputs[1][1])
+
+
 if __name__ == '__main__':
     unittest.main()
