@@ -470,7 +470,27 @@ class CanvasProcessStreamTests(unittest.TestCase):
         """A proven 12-FPS overlay must retain 60-FPS output picture ownership."""
         self._assert_lyric_session_mp4_parity(reduced_overlay=True)
 
-    def _assert_lyric_session_mp4_parity(self, *, reduced_overlay):
+    @unittest.skipUnless(os.environ.get('PLAYLIST_CANVAS_TEST_FFMPEG') and piped_export_supported(),
+                         'Real FFmpeg pipe test is opt-in')
+    def test_rust_bgr24_parallel_lyric_session_matches_bgr0_mp4(self):
+        """Exercise the opaque native transport with live RGBA lyric/12-FPS bands."""
+        import importlib.util
+        from app.renderer.native_export import RUST_BGR24_PIPE_ENV, native_bgr24_packer
+
+        if importlib.util.find_spec("music_motion_native") is None:
+            self.skipTest("Optional Rust extension not installed")
+        with patch.dict(os.environ, {RUST_BGR24_PIPE_ENV: "1"}):
+            packer = native_bgr24_packer()
+            self.assertIsNotNone(packer, "Installed Rust packer did not activate")
+            # Test the real extension directly on a multi-row, non-grey RGB32
+            # buffer with distinct channel values and ignored fourth bytes.
+            pixels = bytes((3, 51, 231, 255, 19, 77, 9, 0,
+                            213, 7, 88, 127, 5, 201, 43, 255))
+            self.assertEqual(packer(memoryview(pixels), 2, 2),
+                             bytes((3, 51, 231, 19, 77, 9, 213, 7, 88, 5, 201, 43)))
+        self._assert_lyric_session_mp4_parity(reduced_overlay=True, native_transport=True)
+
+    def _assert_lyric_session_mp4_parity(self, *, reduced_overlay, native_transport=False):
         import wave
         from hashlib import sha256
         import numpy as np
@@ -491,9 +511,13 @@ class CanvasProcessStreamTests(unittest.TestCase):
                  else [(None, 0), (1, None)])
         # Keep the lyric band at full rate. Only the separate progress overlay
         # gets a uniform held-picture schedule: 72 pictures, five repeats each.
-        routes = (("full-rate", True, False), ("reduced-rate", True, True)) if reduced_overlay else (
-            ("serial", False, False), ("parallel", True, False),
-        )
+        if native_transport:
+            self.assertTrue(reduced_overlay)
+            routes = (("bgr0", True, True, False), ("rust-bgr24", True, True, True))
+        elif reduced_overlay:
+            routes = (("full-rate", True, False, False), ("reduced-rate", True, True, False))
+        else:
+            routes = (("serial", False, False, False), ("parallel", True, False, False))
         markers = ((.4, .6), (5.2, 5.3))
         rate = 48000
 
@@ -515,7 +539,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
                 audio.setframerate(rate)
                 audio.writeframes(pcm.tobytes())
 
-            for route, parallel, low_rate in routes:
+            for route, parallel, low_rate, rust_bgr24 in routes:
                 with self.subTest(route=route):
                     scene = CanvasScene()
                     scene.set_artboard_size(width, height)
@@ -532,6 +556,11 @@ class CanvasProcessStreamTests(unittest.TestCase):
                                subtitle_intro_midtrack=False,
                                subtitle_karaoke_enabled=True),
                     ]
+                    if native_transport:
+                        # Exercise distinct B/G/R channels throughout the
+                        # opaque band, not only a grey/black background.
+                        sources[0].fill_color = "#D35A19"
+                        sources[0].progress_track_color = "#194CB3"
                     if reduced_overlay:
                         sources.append(Source(
                             SourceType.PROGRESS_BAR, "Uniform low-rate overlay",
@@ -592,9 +621,14 @@ class CanvasProcessStreamTests(unittest.TestCase):
                         self.assertIsInstance(artifacts.frames, PipedVideoInput)
                         self.assertEqual(len(artifacts.static_layers), len(bands)-1)
                         self.assertEqual(artifacts.frames.fps, fps)
+                        base_args = artifacts.frames.input_arguments
+                        self.assertEqual(base_args[base_args.index("-pix_fmt") + 1],
+                                         "bgr24" if rust_bgr24 else "bgr0")
                         for index, layer in enumerate(artifacts.static_layers):
                             self.assertIsInstance(layer, PipedStaticOverlayLayer)
                             self.assertEqual(layer.video.fps, 12 if low_rate and index == 1 else fps)
+                            layer_args = layer.video.input_arguments
+                            self.assertEqual(layer_args[layer_args.index("-pix_fmt") + 1], "rgba")
                         started.append(artifacts)
 
                         def render():
@@ -635,7 +669,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
                                 "PLAYLIST_CANVAS_DISABLE_CFR_SAMPLE_PRUNING": "0",
                                 "PLAYLIST_CANVAS_ENABLE_LOW_FPS_OVERLAY_PIPE": "1" if low_rate else "0",
                                 "PLAYLIST_CANVAS_DISABLE_LOW_FPS_OVERLAY_PIPE": "0" if low_rate else "1",
-                                "PLAYLIST_CANVAS_RUST_BGR24_PIPE": "0",
+                                "PLAYLIST_CANVAS_RUST_BGR24_PIPE": "1" if rust_bgr24 else "0",
                             }),
                         ):
                             artifacts = session.run_piped(
@@ -654,6 +688,9 @@ class CanvasProcessStreamTests(unittest.TestCase):
                             self.assertEqual(drained["layer:1"].frame_count,
                                              round(duration * (12 if low_rate else fps)))
                             self.assertAlmostEqual(drained["layer:1"].duration_seconds, duration)
+                            if native_transport:
+                                self.assertEqual(drained["base"].frame_count, round(duration * fps))
+                                self.assertAlmostEqual(drained["base"].duration_seconds, duration)
                             self.assertEqual(
                                 {worker.stream_key: worker.pipe_frame_step for worker in workers},
                                 {"base": 1, "layer:0": 1, "layer:1": 5 if low_rate else 1},
@@ -695,6 +732,12 @@ class CanvasProcessStreamTests(unittest.TestCase):
                     tail_hashes = {sha256(frame[4:88, 8:184].tobytes()).digest()
                                    for frame in pictures[round(5.35*fps):round(5.75*fps)]}
                     self.assertGreater(len(tail_hashes), 2)
+                    if native_transport:
+                        # The opaque progress band contains non-neutral colors,
+                        # so swapping red and blue cannot pass on a grey fixture.
+                        base_pixels = pictures[:, 92:100, 8:184].astype(np.int16)
+                        self.assertGreater(int(np.max(np.abs(
+                            base_pixels[..., 0] - base_pixels[..., 2]))), 30)
                     if reduced_overlay:
                         # The small third band must be visible and change,
                         # rather than silently disappearing in both routes.
