@@ -250,6 +250,41 @@ class LyricsRenderCacheTests(unittest.TestCase):
         finally:
             painter.end()
 
+    def test_lyric_glyph_fill_is_stable_across_fractional_transform_order(self):
+        item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=28,
+                                 text_stroke_width=0))
+        rect = QRectF(10.125, 5.375, 180, 60)
+        flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter |
+                    Qt.TextFlag.TextSingleLine)
+        transforms = ((.001, .875), (.333, .891), (.667, .984), (.875, 1.01))
+
+        def render(index, reference=False):
+            image = QImage(240, 100, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            try:
+                shift, scale = transforms[index]
+                painter.translate(shift, .125)
+                painter.scale(scale, scale)
+                painter.setFont(item.text_font(28, 400))
+                painter.setPen(QColor("#ffe08a"))
+                if reference:
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    painter.fillPath(item._text_layout_path(painter, rect, flags, "가사 Final"),
+                                     painter.pen().brush())
+                else:
+                    item._draw_text(painter, rect, flags, "가사 Final")
+            finally:
+                painter.end()
+            return image
+
+        expected = [render(i, reference=True) for i in range(len(transforms))]
+        self.assertGreater(len({bytes(image.constBits()) for image in expected}), 1)
+        self.assertTrue(any(expected[0].constBits()))
+        for order in ((0, 1, 2, 3), (3, 2, 1, 0), (1, 3, 0, 2)):
+            for index in order:
+                self.assertEqual(render(index), expected[index])
+
     def test_oversized_blur_is_painted_without_retaining_it(self):
         item = SourceItem(Source(SourceType.LYRICS, "Lyrics", font_size=22))
         flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextSingleLine)
