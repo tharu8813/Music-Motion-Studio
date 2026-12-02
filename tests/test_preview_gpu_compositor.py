@@ -324,12 +324,18 @@ class GpuCompositorOptimizationTests(unittest.TestCase):
 
     def test_advanced_final_lyric_tail_updates_ordered_preview_layers(self):
         from app.dialogs.export_preview_dialog import TIMELINE_SCALE
+        from app.preview.frame_state import resolve_lyrics_cue_state
 
         scene = CanvasScene()
         scene.set_artboard_size(320, 180)
         source = Source(
             SourceType.LYRICS, "Final cue", x=12, y=8, width=296, height=164,
-            z_index=1, font_size=24, fill_color="#FFFFFF",
+            # Lyrics paint fill_color as the card background and outline_color
+            # as glyph ink. White on white makes motion invisible to pixel A/B.
+            z_index=1, font_size=24, fill_color="#00000000", outline_color="#FFFFFF",
+            subtitle_previous_blur=0, subtitle_previous_distance_fade=0,
+            subtitle_next_distance_fade=0, subtitle_glow_radius=0,
+            subtitle_glow_strength=0,
             subtitle_animation="none", subtitle_karaoke_enabled=False,
             subtitle_context_lines=0, subtitle_next_lines=0,
             subtitle_intro_enabled=False,
@@ -338,6 +344,8 @@ class GpuCompositorOptimizationTests(unittest.TestCase):
                 "subtitle_animation": "cascade",
                 "subtitle_animation_duration": .6,
                 "subtitle_flow_direction": "up",
+                "subtitle_motion_easing": "linear",
+                "subtitle_stagger": 0,
                 "subtitle_context_lines": 1,
                 "subtitle_next_lines": 1,
             },
@@ -380,8 +388,30 @@ class GpuCompositorOptimizationTests(unittest.TestCase):
             painter.end()
             return key, assembled
 
+        # Independently check the effective cue clock before checking pixels.
+        effective = source.resolved_lyrics()
+        self.assertEqual(effective.subtitle_animation, "cascade")
+        self.assertFalse(effective.subtitle_karaoke_enabled)
+        for seconds in (5.35, 5.48):
+            state = resolve_lyrics_cue_state(
+                track, seconds, track.lyrics_timing_offset_seconds,
+                effective.subtitle_timing_offset, effective.subtitle_animation,
+                effective.subtitle_animation_duration,
+                whole_lines=effective.subtitle_karaoke_enabled,
+            )
+            self.assertEqual(state.cue_index, 2)
+            self.assertIsNone(state.active_cue_index)
+            self.assertTrue(state.transitioning)
+            self.assertAlmostEqual(state.transition_progress, (seconds-5.2)/.6)
         first_key, first = render(5.35)
         second_key, second = render(5.48)
+        for image in (first, second):
+            # Fail explicitly if the fixture paints no distinguishable glyphs.
+            # The dark opaque backdrop has red=16, unlike white lyric ink.
+            self.assertTrue(any(image.pixelColor(x, y).red() > 100
+                                for y in range(12, 168)
+                                for x in range(20, 300)),
+                            "No visible lyric ink against the dark backdrop")
         self.assertNotEqual(first_key, second_key)
         self.assertNotEqual(first, second)
         self.assertEqual(render(5.35), (first_key, first))
