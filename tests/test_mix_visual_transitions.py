@@ -194,6 +194,8 @@ class MixVisualTransitionTests(unittest.TestCase):
             AudioRenderTransition("a", "b", 5.2, .2, TransitionType.EQUAL_POWER),
         )), presentation, metadata, duration)
         before_tracks = [deepcopy(track.to_dict()) for track in tracks]
+        handoff = visual_segments(plan)[1].start
+        self.assertAlmostEqual(handoff, 5.3, places=9)
 
         def independent_source_time(t):
             if t <= 2:
@@ -231,8 +233,8 @@ class MixVisualTransitionTests(unittest.TestCase):
 
                 def preview_image(t):
                     (index, track, local, start), junction = ExportPreviewDialog._visual_track_at(preview, t)
-                    self.assertEqual(track.id, "a" if t < 5.3 else "b")
-                    expected = independent_source_time(t) if t < 5.3 else t-5.2
+                    self.assertEqual(track.id, "a" if t < handoff else "b")
+                    expected = independent_source_time(t) if t < handoff else t-5.2
                     self.assertAlmostEqual(local, expected, places=8)
                     phase, progress, length = ExportPreviewDialog._frame_animation_state(preview, track, local, junction)
                     return ExportPreviewDialog._capture_flat_preview(
@@ -257,7 +259,7 @@ class MixVisualTransitionTests(unittest.TestCase):
                                 continue
                             # Compare the actual export evaluation timestamp,
                             # not the nominal CFR PTS of a held sparse sample.
-                            self.assertEqual(sample.track.id, "a" if t < 5.3 else "b")
+                            self.assertEqual(sample.track.id, "a" if t < handoff else "b")
                             image = capturer.capture(sample).image
                             self.assertEqual(preview_image(t), image, (fps, direction, t))
                             expected_frames[t] = image.copy()
