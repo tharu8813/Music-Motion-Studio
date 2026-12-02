@@ -167,6 +167,118 @@ class MixVisualTransitionTests(unittest.TestCase):
         # Audio transport still switches when b starts playing.
         self.assertEqual(ExportPreviewDialog._track_at(preview, 53.0)[1].id, "b")
 
+    def test_ramped_final_ttml_preview_pixels_match_scheduled_export_after_seeks(self):
+        from copy import deepcopy
+        from app.canvas.live_canvas import CanvasScene
+        from app.canvas.source_item import SourceItem
+        from app.preview.export_canvas_capture import ExportCanvasCapturer
+        from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
+        from app.renderer.ffmpeg_renderer import RenderFrame
+        from app.timeline.render_plan import TempoRamp
+
+        tracks = [_track("a", 5.855), _track("b", 1.5)]
+        tracks[0].lyrics = [
+            {"start": start, "end": end, "text": title, "format": "ttml",
+             "words": [{"start": start, "end": end, "text": title, "offset": 0}]}
+            for start, end, title in ((.2, 1.4, "처음"), (1.4, 2, "다시"), (5.2, 5.3, "마지막"))
+        ]
+        tracks[1].lyrics = [
+            {"start": 0, "end": .9, "text": "Incoming", "format": "ttml",
+             "words": [{"start": 0, "end": .9, "text": "Incoming", "offset": 0}]}
+        ]
+        clips = (AudioRenderClip("a", "a", 0, 0, 5.855,
+                                 tempo_ramp=TempoRamp(2, 4.415, 1.2, steps=2)),
+                 AudioRenderClip("b", "b", 5.2, 0, 1.5))
+        presentation, metadata, duration = build_presentation_and_metadata(clips)
+        plan = CompiledRenderPlan(AudioRenderPlan(clips, (
+            AudioRenderTransition("a", "b", 5.2, .2, TransitionType.EQUAL_POWER),
+        )), presentation, metadata, duration)
+        before_tracks = [deepcopy(track.to_dict()) for track in tracks]
+
+        def independent_source_time(t):
+            if t <= 2:
+                return t
+            if t <= 3.15:
+                return 2 + (t-2)*1.05
+            if t <= 4.2:
+                return 3.2075 + (t-3.15)*1.15
+            return 4.415 + (t-4.2)*1.2
+
+        for direction in ("up", "left"):
+            with self.subTest(direction=direction):
+                source = Source(SourceType.LYRICS, "TTML", x=8, y=4, width=176, height=100,
+                    font_size=18, subtitle_animation="cascade", subtitle_animation_duration=.6,
+                    subtitle_flow_direction=direction, subtitle_context_lines=1,
+                    subtitle_next_lines=1, subtitle_intro_enabled=False, subtitle_intro_midtrack=False,
+                    subtitle_karaoke_enabled=True)
+                saved = deepcopy(source.to_dict())
+                def make_scene():
+                    scene = CanvasScene()
+                    scene.set_artboard_size(192, 108)
+                    scene.artboard_color = scene.artboard_border_color = QColor("#000000")
+                    scene.addItem(SourceItem(Source.from_dict(saved)))
+                    return scene
+
+                preview_scene, export_scene = make_scene(), make_scene()
+                preview = SimpleNamespace(
+                    tracks=tracks, scene=preview_scene, _compiled_plan=plan,
+                    _active_render_scale=1.0, _cached_source_items=tuple(preview_scene.items()),
+                    _music_reaction_levels=lambda *_: None, _track_tempo=lambda *_: None,
+                    _playlist_duration=lambda: duration,
+                )
+                preview._animation_state = lambda track, elapsed: ExportPreviewDialog._animation_state(preview, track, elapsed)
+                preview._keyframes_active_at = lambda t: ExportPreviewDialog._keyframes_active_at(preview, t)
+
+                def preview_image(t):
+                    (index, track, local, start), junction = ExportPreviewDialog._visual_track_at(preview, t)
+                    self.assertEqual(track.id, "a" if t < 5.3 else "b")
+                    expected = independent_source_time(t) if t < 5.3 else t-5.2
+                    self.assertAlmostEqual(local, expected, places=8)
+                    phase, progress, length = ExportPreviewDialog._frame_animation_state(preview, track, local, junction)
+                    return ExportPreviewDialog._capture_flat_preview(
+                        preview, track, index, start, local, phase, progress, length,
+                        junction, frozenset(), t, 0.0,
+                    )
+
+                for fps in (30, 60):
+                    with self.subTest(fps=fps):
+                        samples = ExportTimelinePlanner.build(tracks, [source], fps, plan)
+                        capturer = ExportCanvasCapturer(
+                            export_scene, tracks, duration, set(), [(None, None)],
+                            lambda image, seconds, key: RenderFrame(image, seconds),
+                            lambda: None, lambda *_: None, compiled_plan=plan,
+                        )
+                        owners, expected_frames, tail_images = [], {}, []
+                        for sample in iter_cfr_emitting_samples(samples, fps):
+                            owners.extend([sample.track.id] *
+                                          (sample.cfr_target_frame_count-len(owners)))
+                            t = sample.timeline_seconds
+                            if not (4.7 <= t < 5.3 or 5.3 <= t < 5.6 or 2.5 <= t < 3.2):
+                                continue
+                            # Compare the actual export evaluation timestamp,
+                            # not the nominal CFR PTS of a held sparse sample.
+                            self.assertEqual(sample.track.id, "a" if t < 5.3 else "b")
+                            image = capturer.capture(sample).image
+                            self.assertEqual(preview_image(t), image, (fps, direction, t))
+                            expected_frames[t] = image.copy()
+                            if sample.track.id == "a" and 5.31 < sample.elapsed_seconds < 5.7:
+                                tail_images.append(image.copy())
+                        self.assertEqual(owners, ["a"]*round(5.3*fps) + ["b"]*round(1.4*fps))
+                        self.assertGreater(len(expected_frames), 10)
+                        self.assertGreater(len(tail_images), 2)
+                        self.assertTrue(any(image != tail_images[0] for image in tail_images[1:]))
+                        # Seek backwards and jump repeatedly across the handoff
+                        # using the same preview scene, not a fresh render model.
+                        for t in sorted(expected_frames, reverse=True):
+                            self.assertEqual(preview_image(t), expected_frames[t], (fps, direction, t))
+                        for t in (min(expected_frames), max(expected_frames), min(expected_frames)):
+                            self.assertEqual(preview_image(t), expected_frames[t])
+                self.assertEqual(source.to_dict(), saved)
+                for scene in (preview_scene, export_scene):
+                    self.assertEqual(scene.items()[0].source.to_dict(), saved)
+                    scene.clear()
+        self.assertEqual([track.to_dict() for track in tracks], before_tracks)
+
     def test_inspector_shows_mix_rows_only_while_the_project_mixes(self) -> None:
         store = SourceStore()
         source = _fading_text()
