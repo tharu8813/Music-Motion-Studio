@@ -267,6 +267,157 @@ class GpuCompositorOptimizationTests(unittest.TestCase):
         self.assertNotEqual(first, key(4.0))
         self.assertEqual(first, key(1.0))
 
+    def test_advanced_lyric_overrides_control_preview_cadence(self):
+        scene = CanvasScene()
+        scene.set_artboard_size(320, 180)
+        source = Source(
+            SourceType.LYRICS, "Advanced lyrics", width=280, height=160,
+            subtitle_animation="none", subtitle_karaoke_enabled=False,
+            subtitle_context_lines=0, subtitle_next_lines=0,
+            subtitle_intro_enabled=False, subtitle_intro_midtrack=False,
+            subtitle_advanced_settings={
+                "subtitle_animation": "cascade",
+                "subtitle_animation_duration": .6,
+                "subtitle_context_lines": 1,
+                "subtitle_next_lines": 1,
+                "subtitle_intro_enabled": True,
+            },
+        )
+        scene.addItem(SourceItem(source))
+        track = PlaylistTrack("", "Preview", duration_seconds=7, lyrics=[
+            {"start": .2, "end": 1.4, "text": "First", "format": "ttml"},
+            {"start": 1.4, "end": 2., "text": "Again", "format": "ttml"},
+            {"start": 5.2, "end": 5.3, "text": "Final", "format": "ttml"},
+        ])
+        preview = ExportPreviewDialog(scene, [track], Translator(), preferred_backend="cpu")
+        self.addCleanup(preview.deleteLater)
+        self.addCleanup(preview._stop_preview)
+
+        def key(seconds):
+            return preview._preview_composition_key(
+                track, None, frozenset({source.id}), frozenset(), seconds,
+                elapsed=seconds, ordered_canvas=True, video_z_banded=False,
+            )
+
+        for categories in ([], ["motion"], ["layout"], ["intro"], ["motion", "layout"], []):
+            with self.subTest(categories=categories):
+                source.subtitle_advanced_categories = categories
+                before = source.to_dict()
+                preview._invalidate_source_partitions()
+                preview._refresh_source_partitions()
+                self.assertEqual(source.id in preview._cached_step_lyric_ids, not categories)
+                if categories:
+                    self.assertNotEqual(key(5.22), key(5.28))
+                    self.assertNotEqual(key(5.38), key(5.48))
+                else:
+                    self.assertEqual(key(5.22), key(5.28))
+                    self.assertEqual(key(5.38), key(5.48))
+                self.assertEqual(source.to_dict(), before)
+        # The effective static settings may also override animated basics.
+        source.subtitle_animation = "cascade"
+        source.subtitle_advanced_categories = ["motion"]
+        source.subtitle_advanced_settings = {"subtitle_animation": "none"}
+        preview._invalidate_source_partitions()
+        preview._refresh_source_partitions()
+        self.assertIn(source.id, preview._cached_step_lyric_ids)
+        self.assertEqual(key(5.22), key(5.28))
+
+    def test_advanced_final_lyric_tail_updates_ordered_preview_layers(self):
+        from app.dialogs.export_preview_dialog import TIMELINE_SCALE
+        from app.preview.frame_state import resolve_lyrics_cue_state
+
+        scene = CanvasScene()
+        scene.set_artboard_size(320, 180)
+        source = Source(
+            SourceType.LYRICS, "Final cue", x=12, y=8, width=296, height=164,
+            # Lyrics paint fill_color as the card background and outline_color
+            # as glyph ink. White on white makes motion invisible to pixel A/B.
+            z_index=1, font_size=24, fill_color="#00000000", outline_color="#FFFFFF",
+            subtitle_previous_blur=0, subtitle_previous_distance_fade=0,
+            subtitle_next_distance_fade=0, subtitle_glow_radius=0,
+            subtitle_glow_strength=0,
+            subtitle_animation="none", subtitle_karaoke_enabled=False,
+            subtitle_context_lines=0, subtitle_next_lines=0,
+            subtitle_intro_enabled=False,
+            subtitle_advanced_categories=["motion", "layout"],
+            subtitle_advanced_settings={
+                "subtitle_animation": "cascade",
+                "subtitle_animation_duration": .6,
+                "subtitle_flow_direction": "up",
+                "subtitle_motion_easing": "linear",
+                "subtitle_stagger": 0,
+                "subtitle_context_lines": 1,
+                "subtitle_next_lines": 1,
+            },
+        )
+        scene.addItem(SourceItem(Source(
+            SourceType.SHAPE, "Backdrop", width=320, height=180,
+            z_index=0, fill_color="#102030",
+        )))
+        scene.addItem(SourceItem(source))
+        track = PlaylistTrack("", "Preview", duration_seconds=7, lyrics=[
+            {"start": .2, "end": 1.4, "text": "First", "format": "ttml"},
+            {"start": 1.4, "end": 2., "text": "Again", "format": "ttml"},
+            {"start": 5.2, "end": 5.3, "text": "Final", "format": "ttml"},
+        ])
+        before = source.to_dict()
+        with patch("app.dialogs.export_preview_dialog.load_preview_quality", return_value="quality"):
+            preview = ExportPreviewDialog(scene, [track], Translator(), preferred_backend="cpu")
+        self.addCleanup(preview.deleteLater)
+        self.addCleanup(preview._stop_preview)
+        preview._refresh_source_partitions()
+        self.assertNotIn(source.id, preview._cached_step_lyric_ids)
+
+        def render(seconds):
+            old = preview.timeline.blockSignals(True)
+            try:
+                preview.timeline.setValue(round(seconds * TIMELINE_SCALE))
+            finally:
+                preview.timeline.blockSignals(old)
+            key = preview._preview_composition_key(
+                track, None, frozenset({source.id}), frozenset(), seconds,
+                elapsed=seconds, ordered_canvas=True, video_z_banded=False,
+            )
+            layers = preview._ordered_canvas_gpu_layers(track, 0, seconds, 0., frozenset())
+            self.assertGreaterEqual(len(layers), 2)
+            assembled = QImage(320, 180, QImage.Format.Format_ARGB32_Premultiplied)
+            assembled.fill(0)
+            painter = QPainter(assembled)
+            for layer in layers:
+                painter.drawImage(layer.target, layer.image)
+            painter.end()
+            return key, assembled
+
+        # Independently check the effective cue clock before checking pixels.
+        effective = source.resolved_lyrics()
+        self.assertEqual(effective.subtitle_animation, "cascade")
+        self.assertFalse(effective.subtitle_karaoke_enabled)
+        for seconds in (5.35, 5.48):
+            state = resolve_lyrics_cue_state(
+                track, seconds, track.lyrics_timing_offset_seconds,
+                effective.subtitle_timing_offset, effective.subtitle_animation,
+                effective.subtitle_animation_duration,
+                whole_lines=effective.subtitle_karaoke_enabled,
+            )
+            self.assertEqual(state.cue_index, 2)
+            self.assertIsNone(state.active_cue_index)
+            self.assertTrue(state.transitioning)
+            self.assertAlmostEqual(state.transition_progress, (seconds-5.2)/.6)
+        first_key, first = render(5.35)
+        second_key, second = render(5.48)
+        for image in (first, second):
+            # Fail explicitly if the fixture paints no distinguishable glyphs.
+            # The dark opaque backdrop has red=16, unlike white lyric ink.
+            self.assertTrue(any(image.pixelColor(x, y).red() > 100
+                                for y in range(12, 168)
+                                for x in range(20, 300)),
+                            "No visible lyric ink against the dark backdrop")
+        self.assertNotEqual(first_key, second_key)
+        self.assertNotEqual(first, second)
+        self.assertEqual(render(5.35), (first_key, first))
+        self.assertEqual(render(5.48), (second_key, second))
+        self.assertEqual(source.to_dict(), before)
+
     def test_ordered_canvas_does_not_paint_separate_video_twice(self):
         scene = CanvasScene()
         scene.set_artboard_size(320, 180)
