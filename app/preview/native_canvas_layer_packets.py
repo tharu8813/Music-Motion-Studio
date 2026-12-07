@@ -488,6 +488,14 @@ def capture_native_canvas_track_frame(
         if cached is not None:
             layers.append(cached)
             continue
+        if (index == 1 and raster_cache is not None and band_state is not None
+                and raster_cache.background_items):
+            backdrop = raster_cache.ambient_background_layer(
+                scene, key, band_state, layers[0].width, layers[0].height,
+            )
+            if backdrop is not None:
+                layers.append(backdrop)
+                continue
         if index and raster_cache is not None and band_state is not None and raster_cache.cover_items:
             sample = band_state[0]
             cover = raster_cache.cover_motion_layer(

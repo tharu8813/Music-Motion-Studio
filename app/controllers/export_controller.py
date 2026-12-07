@@ -1601,12 +1601,12 @@ class ExportOrchestrator:
                             window, "GPU 내보내기를 사용할 수 없음" if korean else "GPU export unavailable",
                             (
                                 "선택한 설정이나 영상 소스로 Rust GPU 내보내기를 시작할 수 없습니다.\n"
-                                "NVIDIA 드라이버, 다른 프로그램의 GPU 인코딩 사용 여부, "
+                                "그래픽 드라이버(NVIDIA·AMD·Intel), 다른 프로그램의 GPU 인코딩 사용 여부, "
                                 "선택한 출력 설정 및 영상 소스를 확인해 주세요.\n\n"
                                 "FFmpeg 방식으로 내보내기를 계속합니다."
                             ) if korean else (
                                 "Rust GPU export could not start with the selected settings or video sources.\n"
-                                "Check the NVIDIA driver, other applications using GPU encoding, "
+                                "Check the graphics driver (NVIDIA, AMD or Intel), other applications using GPU encoding, "
                                 "the selected output settings, and video sources.\n\n"
                                 "Continuing with FFmpeg export."
                             ),

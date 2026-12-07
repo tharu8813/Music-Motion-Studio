@@ -184,6 +184,19 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
         fractions = [fraction for _, fraction, _ in events if fraction is not None]
         self.assertEqual(fractions, sorted(fractions))
 
+    def test_ffmpeg_encoded_report_requires_one_readback_per_frame(self):
+        # AMD/Intel GPUs: composited on the GPU, encoded by FFmpeg from NV12.
+        frames = math.ceil(1.0 * 30 - 1e-9)
+        ffmpeg = {"video_encoder": "ffmpeg:h264_qsv", "nvenc_output_synchronously_completed": False,
+                  "gpu_nv12_to_cpu_readbacks": frames}
+        with TemporaryDirectory() as temp:
+            result, _renderer, _params = self._call(Path(temp), report_update=ffmpeg)
+            self.assertEqual(result.output_path, Path(temp) / "final.mp4")
+        for diff in ({"gpu_nv12_to_cpu_readbacks": frames - 1}, {"video_encoder": "vaapi"},
+                     {"video_encoder": "nvenc"}):
+            with self.subTest(diff=diff), TemporaryDirectory() as temp, self.assertRaises(RenderError):
+                self._call(Path(temp), report_update={**ffmpeg, **diff})
+
     def test_diagnostic_report_is_strictly_rejected(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

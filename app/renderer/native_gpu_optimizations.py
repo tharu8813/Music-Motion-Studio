@@ -47,6 +47,9 @@ class NativeGpuOptimizations:
     # Shared-map transport only: the Rust receiver acknowledges a packet once
     # its planes are owned, overlapping the next write with upload/encode.
     early_packet_ack: bool = False
+    # Album-art ambient backdrop: send only its small colour field and let
+    # the GPU perform the upscale and bass zoom (no full-frame CPU raster).
+    gpu_ambient_background: bool = False
 
     @classmethod
     def for_profile(cls, profile: str) -> "NativeGpuOptimizations":
@@ -73,5 +76,6 @@ class NativeGpuOptimizations:
                 gpu_video=automatic,
                 canvas_workers=-1 if automatic else 0,
                 early_packet_ack=automatic,
+                gpu_ambient_background=automatic,
             )
         raise ValueError(f"Unknown native GPU optimization profile: {profile!r}")

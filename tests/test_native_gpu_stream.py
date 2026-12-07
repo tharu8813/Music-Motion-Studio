@@ -87,6 +87,7 @@ class NativeGpuPreflightTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0], [
                 "worker.exe", "--probe", "1", "--width", "1920", "--height", "1080",
                 "--fps", "60", "--slots", "2", "--nvenc-preset", "p5", "--nvenc-cq", "19",
+                "--encoder", "nvenc",
             ])
             self.assertIs(run.call_args.kwargs["cancel_event"], cancel)
             with self.assertRaisesRegex(NativeGpuPreflightError, "particle drawing"):
@@ -104,6 +105,55 @@ class NativeGpuPreflightTests(unittest.TestCase):
             run.return_value.stdout = b'{"status":"ready","adapter_luid":true}'
             with self.assertRaises(NativeGpuPreflightError):
                 probe_native_gpu(Path("worker.exe"), settings, cancel_event=cancel)
+
+    def test_gpu_without_nvenc_is_probed_again_with_an_ffmpeg_encoder(self):
+        settings = RenderSettings(output_width=1280, output_height=720, fps=30)
+        nvenc_failure = subprocess.CompletedProcess([], 1, b"", b"GPU adapter 7 has no NVENC")
+        ready = subprocess.CompletedProcess(
+            [], 0, b'{"status":"ready","adapter_luid":7,"video_encoder":"ffmpeg:h264_qsv",'
+                   b'"adapter_name":"Intel(R) UHD Graphics"}', b"",
+        )
+        extra = ["--ffmpeg", "ffmpeg.exe", "--ffmpeg-encoder-args", '["-c:v","h264_qsv"]']
+        encoder = {}
+        with patch("app.renderer.native_gpu_stream.run_probe", side_effect=[nvenc_failure, ready]) as run,              patch("app.renderer.native_ffmpeg_encoder.ffmpeg_encoder_arguments", return_value=extra) as choose:
+            self.assertEqual(probe_native_gpu(Path("worker.exe"), settings, cancel_event=Event(),
+                                             ffmpeg="ffmpeg.exe", encoder=encoder), 7)
+        self.assertEqual(run.call_args_list[0].args[0][-2:], ["--encoder", "nvenc"])
+        self.assertEqual(run.call_args_list[1].args[0][-6:], [*extra, "--encoder", "ffmpeg"])
+        self.assertEqual(choose.call_args.kwargs, {"width": 1280, "height": 720, "fps": 30})
+        self.assertEqual(encoder["arguments"], (*extra, "--encoder", "ffmpeg"))
+        self.assertEqual(encoder["name"], "ffmpeg:h264_qsv")
+        # Without an FFmpeg executable the NVENC failure is reported unchanged.
+        with patch("app.renderer.native_gpu_stream.run_probe", return_value=nvenc_failure):
+            with self.assertRaisesRegex(NativeGpuPreflightError, "no NVENC"):
+                probe_native_gpu(Path("worker.exe"), settings, cancel_event=Event())
+        # Both failures are reported when the FFmpeg path cannot start either.
+        failure = subprocess.CompletedProcess([], 1, b"", b"FFmpeg encoder failed")
+        with patch("app.renderer.native_gpu_stream.run_probe", side_effect=[nvenc_failure, failure]),              patch("app.renderer.native_ffmpeg_encoder.ffmpeg_encoder_arguments", return_value=extra):
+            with self.assertRaisesRegex(NativeGpuPreflightError, "(?s)no NVENC.*FFmpeg encoder failed"):
+                probe_native_gpu(Path("worker.exe"), settings, cancel_event=Event(), ffmpeg="ffmpeg.exe")
+
+    def test_ffmpeg_encoder_choice_prefers_hardware_and_falls_back_to_x264(self):
+        from app.renderer import native_ffmpeg_encoder as choice
+        choice._select.cache_clear()
+        tried = []
+
+        def works(_ffmpeg, arguments):
+            tried.append(arguments[1])
+            return arguments[1] in {"h264_mf", "libx264"}
+
+        with patch.object(choice, "_works", side_effect=works):
+            arguments = choice.ffmpeg_encoder_arguments("ffmpeg.exe", 0, width=1920, height=1080, fps=60)
+        self.assertEqual(tried, ["h264_qsv", "h264_amf", "h264_mf"])
+        self.assertEqual(arguments[:3], ["--ffmpeg", "ffmpeg.exe", "--ffmpeg-encoder-args"])
+        selected = json.loads(arguments[3])
+        self.assertEqual(selected[:2], ["-c:v", "h264_mf"])
+        self.assertEqual(selected[selected.index("-b:v") + 1], str(1920 * 1080 * 60 * 15 // 100))
+        self.assertIn("-bf", selected)
+        choice._select.cache_clear()
+        with patch.object(choice, "_works", return_value=False), self.assertRaises(RuntimeError):
+            choice.ffmpeg_encoder_arguments("ffmpeg.exe")
+        choice._select.cache_clear()
 
     def test_probe_timeout_fails_and_cancellation_stays_cancellation(self):
         for cause, error in (

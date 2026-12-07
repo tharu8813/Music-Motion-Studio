@@ -208,8 +208,10 @@ def _export_project_document(
         )
     )
     capabilities = {} if required_schema >= 4 or query_radial else None
+    encoder: dict = {}
     adapter_luid = probe_native_gpu(
         executable, settings, cancel_event=cancel, required_canvas_schema=required_schema,
+        ffmpeg=str(renderer.executable), encoder=encoder,
         **({"capabilities": capabilities} if capabilities is not None else {}),
         **({"video_sources": tuple(video_sources.values())} if video_sources else {}),
         **({"query_radial": True} if query_radial else {}),
@@ -337,6 +339,7 @@ def _export_project_document(
                 mux_progress_callback=mux_progress_callback,
                 optimizations=optimizations,
                 adapter_luid=adapter_luid,
+                encoder_arguments=tuple(encoder.get("arguments", ())),
                 **({"video_sources": tuple(video_sources.values())} if video_sources else {}),
                 storage_path_callback=storage_path_callback,
                 staging_job_id=job_id,

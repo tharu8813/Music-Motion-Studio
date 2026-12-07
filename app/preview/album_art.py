@@ -262,24 +262,14 @@ def _render_ambient_field(palette: _Palette, width: int, height: int,
     return image
 
 
-def create_cached_ambient_background(audio_path: str | Path, width: int, height: int,
-                                     blur_radius: float = 24.0,
-                                     cover_path: str | Path = "",
-                                     phase: float = 0.0, *,
-                                     motion: float = 1.0,
-                                     brightness: float = 0.0,
-                                     contrast: float = 0.0) -> QPixmap:
-    """Return the ambient backdrop for one instant, reusing cached work.
-
-    Palette extraction is cached per artwork; the drifting field is cached per
-    quantised ``phase`` step so paused playback and repeated frames are free.
-    ``brightness``/``contrast`` (the source's image filters) are applied to the
-    small field before the upscale: the same look for a fraction of the pixels.
-    """
+def _ambient_field_request(audio_path: str | Path, width: int, height: int,
+                           blur_radius: float, cover_path: str | Path,
+                           phase: float, motion: float):
+    """Resolve the cached-field arguments shared by preview and GPU export."""
     audio = Path(audio_path)
     override = Path(cover_path) if cover_path else None
     if width <= 0 or height <= 0:
-        return QPixmap()
+        return None
     source_path = ""
     direct_image = False
     stat = None
@@ -294,12 +284,12 @@ def create_cached_ambient_background(audio_path: str | Path, width: int, height:
     except OSError:
         pass
     if not source_path or stat is None:
-        return QPixmap()
+        return None
     palette = _cached_ambient_palette(
         source_path, direct_image, stat.st_mtime_ns, stat.st_size,
     )
     if not palette:
-        return QPixmap()
+        return None
     width = max(1, int(width))
     height = max(1, int(height))
     field_scale = min(1.0, _AMBIENT_FIELD_LONG_EDGE / max(width, height))
@@ -309,11 +299,66 @@ def create_cached_ambient_background(audio_path: str | Path, width: int, height:
         max(0.0, float(phase)) * max(0.0, min(3.0, float(motion)))
         * AMBIENT_FLOW_HZ
     )
-    scaled = _cached_ambient_scaled(
-        palette, small_w, small_h, round(max(0.0, blur_radius) * 10),
-        phase_step, width, height, float(brightness), float(contrast),
+    return palette, small_w, small_h, round(max(0.0, blur_radius) * 10), phase_step, width, height
+
+
+def create_cached_ambient_background(audio_path: str | Path, width: int, height: int,
+                                     blur_radius: float = 24.0,
+                                     cover_path: str | Path = "",
+                                     phase: float = 0.0, *,
+                                     motion: float = 1.0,
+                                     brightness: float = 0.0,
+                                     contrast: float = 0.0) -> QPixmap:
+    """Return the ambient backdrop for one instant, reusing cached work.
+
+    Palette extraction is cached per artwork; the drifting field is cached per
+    quantised ``phase`` step so paused playback and repeated frames are free.
+    ``brightness``/``contrast`` (the source's image filters) are applied to the
+    small field before the upscale: the same look for a fraction of the pixels.
+    """
+    request = _ambient_field_request(
+        audio_path, width, height, blur_radius, cover_path, phase, motion,
     )
+    if request is None:
+        return QPixmap()
+    scaled = _cached_ambient_scaled(*request, float(brightness), float(contrast))
     return QPixmap.fromImage(scaled) if not scaled.isNull() else QPixmap()
+
+
+def create_cached_ambient_field(audio_path: str | Path, width: int, height: int,
+                                blur_radius: float = 24.0,
+                                cover_path: str | Path = "",
+                                phase: float = 0.0, *,
+                                motion: float = 1.0,
+                                brightness: float = 0.0,
+                                contrast: float = 0.0) -> tuple[QImage, tuple] | None:
+    """Return the small filtered colour field before its full-size upscale.
+
+    The native GPU exporter uploads only this field and lets the compositor
+    perform the upscale and bass zoom. The second value identifies the field
+    so unchanged phase steps keep their resident GPU texture.
+    """
+    request = _ambient_field_request(
+        audio_path, width, height, blur_radius, cover_path, phase, motion,
+    )
+    if request is None:
+        return None
+    field = _cached_ambient_filtered_field(*request[:5], float(brightness), float(contrast))
+    return (field, (*request[:5], float(brightness), float(contrast))) if not field.isNull() else None
+
+
+@lru_cache(maxsize=4)
+def _cached_ambient_filtered_field(
+    palette: _Palette, small_width: int, small_height: int,
+    blur_radius_tenths: int, phase_step: int,
+    brightness: float = 0.0, contrast: float = 0.0,
+) -> QImage:
+    field = _cached_ambient_field(
+        palette, small_width, small_height, blur_radius_tenths, phase_step,
+    )
+    if field.isNull() or not (brightness or contrast):
+        return field
+    return apply_color_filters(field, brightness=brightness, contrast=contrast)
 
 
 @lru_cache(maxsize=4)

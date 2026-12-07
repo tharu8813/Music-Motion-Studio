@@ -49,6 +49,10 @@ LOGGER = logging.getLogger(__name__)
 _SHARED_PLANE_MIN_BYTES = 64 * 1024
 _SLOTS_PER_WORKER = 3
 _MAX_WORKERS = 8
+# Automatic mode stops here. With backgrounds, particles and visualizers drawn
+# by the GPU, a 20-thread RTX PC reaches ~104 FPS with 4 workers and the same
+# with 8 while CPU load rises from ~38% to ~58%: more workers only add heat.
+_AUTOMATIC_MAX_WORKERS = 4
 # Shared-memory slots for all workers must fit this fraction of free RAM.
 _MEMORY_FRACTION = 0.25
 # A parallel start costs one Qt/PySide import per worker (~1-2 s). Shorter
@@ -137,7 +141,7 @@ def choose_canvas_worker_count(
     cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 1)
     if requested < 0:
         # Leave cores for the parent sender, the Rust receiver and Windows.
-        workers = min(_MAX_WORKERS, (cpus - 4) // 2)
+        workers = min(_AUTOMATIC_MAX_WORKERS, (cpus - 4) // 2)
     else:
         workers = min(requested, _MAX_WORKERS, max(1, cpus - 1))
     memory = available_memory if available_memory is not None else _available_memory_bytes()

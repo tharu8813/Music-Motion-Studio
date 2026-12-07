@@ -43,6 +43,17 @@ if TYPE_CHECKING:
 PRODUCTION_NATIVE_SCOPE = "production_complete_playlist"
 
 
+def _encoder_completed(report: dict, total_frames: int) -> bool:
+    """NVENC encodes GPU surfaces in place; the FFmpeg encoder used on GPUs
+    without NVENC reads every composited NV12 frame back exactly once."""
+    encoder = report.get("video_encoder", "nvenc")
+    if encoder == "nvenc":
+        return (report.get("nvenc_output_synchronously_completed") is True
+                and report.get("gpu_nv12_to_cpu_readbacks") == 0)
+    return (isinstance(encoder, str) and encoder.startswith("ffmpeg:")
+            and report.get("gpu_nv12_to_cpu_readbacks") == total_frames)
+
+
 def _load_native_production_report(
     report_path: Path, *, video_path: Path, width: int, height: int,
     fps: int, total_frames: int, duration_seconds: float,
@@ -64,8 +75,7 @@ def _load_native_production_report(
             or report.get("production_export_changed") is not True
             or report.get("status") != "measured"
             or report.get("d3d11_alpha_composition_on_gpu") is not True
-            or report.get("nvenc_output_synchronously_completed") is not True
-            or report.get("gpu_nv12_to_cpu_readbacks") != 0
+            or not _encoder_completed(report, total_frames)
             or report.get("source") != "real_qt_canvas_snapshot_cpu_raster_packets"
             or report.get("resolution") != [width, height]
             or report.get("fps") != fps

@@ -64,14 +64,65 @@ def _encoding_arguments(width, height, fps, slots, preset, cq) -> list[str]:
     return args
 
 
+_FORCE_ENCODER_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_ENCODER"
+_COMPOSITOR_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_COMPOSITOR"
+
+
 def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event: Event,
                      required_canvas_schema: int = 2, capabilities: dict | None = None,
-                     video_sources=(), query_radial: bool = False) -> int:
-    """Open the requested GPU pipeline and return its Windows adapter identity."""
+                     video_sources=(), query_radial: bool = False,
+                     ffmpeg: str | Path | None = None, encoder: dict | None = None) -> int:
+    """Open the requested GPU pipeline and return its Windows adapter identity.
+
+    NVENC (NVIDIA) is tried first. When it cannot be used and ``ffmpeg`` is
+    given, the probe is repeated with an FFmpeg H.264 encoder so AMD/Intel
+    GPUs can still composite natively; the chosen worker options are stored
+    in ``encoder["arguments"]`` for the export itself.
+    """
+    try:
+        # Developer diagnostic: exercise the AMD/Intel path on an NVIDIA PC.
+        if ffmpeg is not None and os.environ.get(_FORCE_ENCODER_ENVIRONMENT, "").strip().lower() == "ffmpeg":
+            raise NativeGpuPreflightError("NVENC skipped by developer override.")
+        return _probe_native_gpu(
+            executable, settings, cancel_event=cancel_event,
+            required_canvas_schema=required_canvas_schema, capabilities=capabilities,
+            video_sources=video_sources, query_radial=query_radial, extra=(),
+            encoder=encoder,
+        )
+    except NativeGpuPreflightError as nvenc_error:
+        if ffmpeg is None:
+            raise
+        from app.renderer.native_ffmpeg_encoder import ffmpeg_encoder_arguments
+        try:
+            extra = ffmpeg_encoder_arguments(
+                ffmpeg, settings.native_nvenc_cq, width=settings.output_width,
+                height=settings.output_height, fps=settings.fps,
+            )
+        except RuntimeError as error:
+            raise NativeGpuPreflightError(f"{nvenc_error}\n{error}") from error
+        try:
+            adapter = _probe_native_gpu(
+                executable, settings, cancel_event=cancel_event,
+                required_canvas_schema=required_canvas_schema, capabilities=capabilities,
+                video_sources=video_sources, query_radial=query_radial,
+                extra=(*extra, "--encoder", "ffmpeg"), encoder=encoder,
+            )
+        except NativeGpuPreflightError as error:
+            raise NativeGpuPreflightError(f"{nvenc_error}\n{error}") from error
+        if encoder is not None:
+            encoder["arguments"] = (*extra, "--encoder", "ffmpeg")
+        return adapter
+
+
+def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event: Event,
+                      required_canvas_schema: int, capabilities: dict | None,
+                      video_sources, query_radial: bool, extra, encoder: dict | None) -> int:
     arguments = [str(executable), "--probe", "1", *_encoding_arguments(
         settings.output_width, settings.output_height, settings.fps, _DEFAULT_FRAME_SLOTS,
         settings.native_nvenc_preset, settings.native_nvenc_cq,
-    )]
+    ), *extra]
+    if not extra:
+        arguments.extend(("--encoder", "nvenc"))
     for source in video_sources:
         arguments.extend(("--video-source", str(source.path)))
     try:
@@ -88,6 +139,9 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
     try:
         report = json.loads(result.stdout)
         adapter = report["adapter_luid"]
+        if encoder is not None:
+            encoder["name"] = report.get("video_encoder", "nvenc")
+            encoder["adapter_name"] = report.get("adapter_name", "")
         if report["status"] == "ready" and type(adapter) is int and 0 <= adapter < 2**64:
             if required_canvas_schema not in report.get("canvas_packet_schemas", (1, 2)):
                 if required_canvas_schema == 5:
@@ -180,6 +234,7 @@ def stream_native_canvas_h264(
     native_nvenc_cq: int = 0,
     adapter_luid: int | None = None,
     video_sources=(),
+    encoder_arguments: tuple[str, ...] = (),
     encoder_flush_callback: Callable[[], None] | None = None,
     staging_job_id: str | None = None,
 ) -> dict:
@@ -241,6 +296,9 @@ def stream_native_canvas_h264(
         ]
         if adapter_luid is not None:
             args.extend(("--adapter-luid", str(adapter_luid)))
+        args.extend(encoder_arguments)
+        if os.environ.get(_COMPOSITOR_ENVIRONMENT, "").strip().lower() == "shader":
+            args.extend(("--compositor", "shader"))
         for source in video_sources:
             args.extend(("--video-source", str(source.path)))
         shared_packets: list[mmap.mmap] = []
@@ -727,6 +785,7 @@ def render_native_gpu_playlist(
     adapter_luid: int | None = None,
     video_sources=(),
     staging_job_id: str | None = None,
+    encoder_arguments: tuple[str, ...] = (),
 ) -> RenderResult:
     """Full native production hand-off: lazy frames -> H264 -> final AAC MP4.
 
@@ -758,6 +817,7 @@ def render_native_gpu_playlist(
             native_nvenc_preset=settings.native_nvenc_preset,
             native_nvenc_cq=settings.native_nvenc_cq,
             adapter_luid=adapter_luid,
+            encoder_arguments=encoder_arguments,
             encoder_flush_callback=report_encoder_flush,
             staging_job_id=job_id,
             **({"video_sources": video_sources} if video_sources else {}),

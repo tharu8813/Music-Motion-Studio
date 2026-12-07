@@ -291,7 +291,7 @@ class GpuUiTests(unittest.TestCase):
             self.app.processEvents()
             retry.assert_called_once_with(self.options)
         self.assertIn("Rust GPU", notice.call_args.args[2])
-        self.assertIn("NVIDIA 드라이버", notice.call_args.args[2])
+        self.assertIn("그래픽 드라이버(NVIDIA·AMD·Intel)", notice.call_args.args[2])
         self.assertIn("FFmpeg", notice.call_args.args[2])
         self.assertNotIn("driver rejected resolution", notice.call_args.args[2])
         question.assert_not_called()

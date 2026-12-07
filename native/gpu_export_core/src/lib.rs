@@ -24,6 +24,12 @@ pub mod d3d11_bgra_video;
 pub mod d3d11_affine;
 
 #[cfg(windows)]
+pub mod d3d11_flatten;
+
+#[cfg(windows)]
+pub mod d3d11_ffmpeg_encoder;
+
+#[cfg(windows)]
 mod d3d11_sprites;
 
 #[cfg(windows)]

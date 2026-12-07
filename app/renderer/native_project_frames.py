@@ -35,7 +35,9 @@ from app.renderer.native_project_support import (
 from app.timeline.compiler import compile_playlist
 from app.services.lyrics_intro_service import prepare_instrumental_spans
 from app.services.track_tempo_service import prepare_track_tempos
-from app.renderer.native_layer_cache import NativeRasterCache, split_gpu_cover_bands, split_resident_bands
+from app.renderer.native_layer_cache import (
+    NativeRasterCache, split_gpu_background_bands, split_gpu_cover_bands, split_resident_bands,
+)
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_text_layers import split_gpu_text_bands
 from app.renderer.native_project_video import NativeVideoSource
@@ -241,7 +243,11 @@ def produce_complete_project_frames(
         stack = split_resident_bands(scene, stack, plan.duration_seconds, layer_limit=layer_limit)
         schedule_bands = stack.bands
         schedule_owners = range(len(schedule_bands))
-        if optimizations is not None and optimizations.gpu_album_cover_motion and len(stack.order) < layer_limit:
+        background_split = False
+        if optimizations is not None and optimizations.gpu_ambient_background and len(stack.order) < layer_limit:
+            stack, schedule_owners, background_split = split_gpu_background_bands(scene, stack)
+        if (not background_split and optimizations is not None
+                and optimizations.gpu_album_cover_motion and len(stack.order) < layer_limit):
             stack, schedule_owners = split_gpu_cover_bands(scene, stack)
         if optimizations is not None and optimizations.gpu_text:
             stack, schedule_owners = split_gpu_text_bands(
@@ -402,6 +408,9 @@ def produce_complete_project_frames(
                     gpu_album_cover_frames=raster_cache.cover_motion_frames,
                     gpu_album_cover_texture_captures=raster_cache.cover_texture_captures,
                     gpu_album_cover_texture_bytes=raster_cache.cover_texture_bytes,
+                    gpu_ambient_background_frames=raster_cache.background_frames,
+                    gpu_ambient_background_uploads=raster_cache.background_texture_uploads,
+                    gpu_ambient_background_fallback_frames=raster_cache.background_fallback_frames,
                     gpu_text_frames=raster_cache.text.frames,
                     gpu_text_fallbacks=raster_cache.text.fallbacks,
                     gpu_text_tile_renders=raster_cache.text.tile_renders,

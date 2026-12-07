@@ -114,6 +114,8 @@ mod windows_export {
     };
     use music_motion_gpu_core::d3d11_frame_pool::NativeNv12FramePool;
     use music_motion_gpu_core::d3d11_nvenc_registration::NativeNvencRegistrationSession;
+    use music_motion_gpu_core::d3d11_ffmpeg_encoder::FfmpegPipeEncoder;
+    use music_motion_gpu_core::d3d11_flatten::CanvasLayerFlattener;
     use music_motion_gpu_core::qt_canvas_packet::{load_qt_canvas_packet, CanvasPacketFrame, VideoRequest, CANVAS_PACKET_SCHEMAS};
     use music_motion_gpu_core::canvas_stream::{
         read_frame, read_frame_reuse, read_frame_adaptive, read_frame_adaptive_slice, read_frame_parallel,
@@ -139,7 +141,7 @@ mod windows_export {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, ID3D11RenderTargetView};
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
     };
     use windows::Win32::System::Memory::{
         MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
@@ -173,6 +175,22 @@ mod windows_export {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum EncoderMode {
+        /// NVENC on NVIDIA; otherwise (or if NVENC cannot open) FFmpeg.
+        Auto,
+        Nvenc,
+        Ffmpeg,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum CompositorMode {
+        /// One video processor blit when the driver can blend every layer,
+        /// otherwise the shader compositor.
+        Auto,
+        Shader,
+    }
+
     #[derive(Clone, Copy)]
     struct EncoderOptions {
         width: u32,
@@ -182,6 +200,15 @@ mod windows_export {
         nvenc_preset: u8,
         nvenc_cq: u8,
         adapter_luid: Option<u64>,
+        encoder: EncoderMode,
+        compositor: CompositorMode,
+    }
+
+    /// FFmpeg executable plus the output options selecting its H.264 encoder.
+    #[derive(Clone)]
+    struct FfmpegEncoderConfig {
+        executable: PathBuf,
+        arguments: Vec<String>,
     }
 
     struct Options {
@@ -203,10 +230,11 @@ mod windows_export {
         shared_packet_slots: usize,
         shared_packet_capacity: usize,
         video_sources: Vec<PathBuf>,
+        ffmpeg: Option<FfmpegEncoderConfig>,
     }
 
     enum Command {
-        Probe(EncoderOptions, Vec<PathBuf>),
+        Probe(EncoderOptions, Vec<PathBuf>, Option<FfmpegEncoderConfig>),
         Export(Options),
     }
 
@@ -232,6 +260,10 @@ mod windows_export {
         let mut adapter_luid = None;
         let mut probe = false;
         let mut video_sources = Vec::new();
+        let mut encoder = EncoderMode::Auto;
+        let mut compositor = CompositorMode::Auto;
+        let mut ffmpeg_path = None;
+        let mut ffmpeg_arguments: Option<Vec<String>> = None;
         while let Some(option) = arguments.next() {
             let value = arguments.next()
                 .ok_or_else(|| format!("Missing value for {option}"))?;
@@ -271,6 +303,22 @@ mod windows_export {
                 },
                 "--nvenc-cq" => nvenc_cq = value.parse::<u8>().ok()
                     .filter(|cq| *cq <= 51).ok_or("NVENC quality must be between 0 and 51")?,
+                "--encoder" => encoder = match value.as_str() {
+                    "auto" => EncoderMode::Auto,
+                    "nvenc" => EncoderMode::Nvenc,
+                    "ffmpeg" => EncoderMode::Ffmpeg,
+                    _ => return Err("Encoder must be auto, nvenc or ffmpeg".into()),
+                },
+                "--compositor" => compositor = match value.as_str() {
+                    "auto" => CompositorMode::Auto,
+                    "shader" => CompositorMode::Shader,
+                    _ => return Err("Compositor must be auto or shader".into()),
+                },
+                "--ffmpeg" => ffmpeg_path = Some(PathBuf::from(value)),
+                "--ffmpeg-encoder-args" => ffmpeg_arguments = Some(
+                    serde_json::from_str::<Vec<String>>(&value)
+                        .map_err(|_| "FFmpeg encoder arguments must be a JSON string array")?,
+                ),
                 "--input-format" => match value.as_str() {
                     "binary-v1" => binary = true,
                     "binary-v2" => { binary = true; binary_v2 = true; },
@@ -289,7 +337,17 @@ mod windows_export {
             nvenc_preset,
             nvenc_cq,
             adapter_luid,
+            encoder,
+            compositor,
         };
+        let ffmpeg = match (ffmpeg_path, ffmpeg_arguments) {
+            (Some(executable), Some(arguments)) => Some(FfmpegEncoderConfig { executable, arguments }),
+            (None, None) => None,
+            _ => return Err("--ffmpeg and --ffmpeg-encoder-args must be given together".into()),
+        };
+        if encoding.encoder == EncoderMode::Ffmpeg && ffmpeg.is_none() {
+            return Err("The FFmpeg encoder needs --ffmpeg and --ffmpeg-encoder-args".into());
+        }
         if encoding.width < 64 || encoding.width > 3840
             || encoding.height < 64 || encoding.height > 2160
             || encoding.width % 2 != 0 || encoding.height % 2 != 0
@@ -301,7 +359,7 @@ mod windows_export {
             return Err("Invalid native export FPS".into());
         }
         if probe {
-            return Ok(Command::Probe(encoding, video_sources));
+            return Ok(Command::Probe(encoding, video_sources, ffmpeg));
         }
         let options = Options {
             encoding,
@@ -318,6 +376,7 @@ mod windows_export {
             shared_packet_slots,
             shared_packet_capacity,
             video_sources,
+            ffmpeg,
         };
         FrameClock::new(options.frames, encoding.fps, options.seconds)?;
         if options.shared_packet_map.is_some() && !options.binary {
@@ -347,9 +406,24 @@ mod windows_export {
         Ok(Command::Export(options))
     }
 
+    enum VideoEncoder {
+        Nvenc(NativeNvencRegistrationSession),
+        Ffmpeg(FfmpegPipeEncoder),
+    }
+
+    impl VideoEncoder {
+        fn name(&self) -> String {
+            match self {
+                Self::Nvenc(_) => "nvenc".into(),
+                Self::Ffmpeg(encoder) => format!("ffmpeg:{}", encoder.codec),
+            }
+        }
+    }
+
     struct EncoderResources {
-        encoder: NativeNvencRegistrationSession,
+        encoder: VideoEncoder,
         affine: AffineLayerRenderer,
+        flattener: CanvasLayerFlattener,
         processor: NativeBgraNv12VideoProcessor,
         pool: NativeNv12FramePool,
         adapter_luid: u64,
@@ -364,14 +438,12 @@ mod windows_export {
         last_pts: Option<i64>,
     }
 
-    fn open_encoder(options: EncoderOptions) -> Result<EncoderResources, String> {
+    /// Hardware adapters in preference order: NVIDIA first (NVENC), then
+    /// other GPUs by dedicated video memory (discrete before integrated).
+    fn hardware_adapters(selected: Option<u64>) -> Result<Vec<(IDXGIAdapter1, u32, u64)>, String> {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
             .map_err(|e| format!("Cannot enumerate DXGI adapters: {e}"))?;
-        let mut last_error = if options.adapter_luid.is_some() {
-            "The selected NVIDIA GPU is no longer available".to_owned()
-        } else {
-            "No hardware NVIDIA GPU was found".to_owned()
-        };
+        let mut adapters = Vec::new();
         for index in 0.. {
             let adapter = match unsafe { factory.EnumAdapters1(index) } {
                 Ok(adapter) => adapter,
@@ -382,29 +454,64 @@ mod windows_export {
                 .map_err(|e| format!("Cannot identify DXGI adapter {index}: {e}"))?;
             let luid = (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
                 | u64::from(desc.AdapterLuid.LowPart);
-            if desc.VendorId != 0x10de || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
-                || options.adapter_luid.is_some_and(|selected| selected != luid)
+            // 0x1414 = Microsoft Basic Render Driver (software).
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || desc.VendorId == 0x1414
+                || selected.is_some_and(|wanted| wanted != luid)
             {
                 continue;
             }
+            adapters.push((adapter, desc.VendorId, luid, desc.DedicatedVideoMemory));
+        }
+        adapters.sort_by_key(|(_, vendor, _, memory)| (*vendor != NVIDIA_VENDOR_ID, std::cmp::Reverse(*memory)));
+        Ok(adapters.into_iter().map(|(adapter, vendor, luid, _)| (adapter, vendor, luid)).collect())
+    }
+
+    const NVIDIA_VENDOR_ID: u32 = 0x10de;
+
+    fn open_encoder(options: EncoderOptions, ffmpeg: Option<&FfmpegEncoderConfig>) -> Result<EncoderResources, String> {
+        let adapters = hardware_adapters(options.adapter_luid)?;
+        let mut errors = Vec::new();
+        for (adapter, vendor, luid) in adapters {
             let opened: Result<EncoderResources, String> = (|| {
                 let adapter = adapter.cast().map_err(|e| format!("Cannot open DXGI adapter: {e}"))?;
                 let pool = NativeNv12FramePool::new_for_adapter(
                     options.width, options.height, options.slots, Some(&adapter),
                 )?;
-                let encoder = NativeNvencRegistrationSession::new_for_pool_with_encoding(
-                    &pool, options.fps, options.nvenc_preset, options.nvenc_cq,
-                )?;
+                let nvenc = if vendor == NVIDIA_VENDOR_ID && options.encoder != EncoderMode::Ffmpeg {
+                    Some(NativeNvencRegistrationSession::new_for_pool_with_encoding(
+                        &pool, options.fps, options.nvenc_preset, options.nvenc_cq,
+                    ))
+                } else {
+                    None
+                };
+                let encoder = match (nvenc, ffmpeg) {
+                    (Some(Ok(session)), _) => VideoEncoder::Nvenc(session),
+                    (Some(Err(error)), Some(config)) if options.encoder == EncoderMode::Auto => {
+                        eprintln!("NVENC unavailable ({error}); using FFmpeg H.264 encoding");
+                        VideoEncoder::Ffmpeg(FfmpegPipeEncoder::new(&pool, options.fps, &config.executable, &config.arguments)?)
+                    }
+                    (Some(Err(error)), _) => return Err(error),
+                    (None, Some(config)) if options.encoder != EncoderMode::Nvenc => VideoEncoder::Ffmpeg(
+                        FfmpegPipeEncoder::new(&pool, options.fps, &config.executable, &config.arguments)?,
+                    ),
+                    (None, _) => return Err("This GPU has no NVENC and no FFmpeg encoder was configured".into()),
+                };
                 let processor = NativeBgraNv12VideoProcessor::new_for_pool(&pool)?;
                 let affine = AffineLayerRenderer::new(&pool)?;
-                Ok(EncoderResources { encoder, affine, processor, pool, adapter_luid: luid })
+                let flattener = CanvasLayerFlattener::new(&pool)?;
+                Ok(EncoderResources { encoder, affine, flattener, processor, pool, adapter_luid: luid })
             })();
             match opened {
                 Ok(resources) => return Ok(resources),
-                Err(error) => last_error = format!("NVIDIA adapter {luid} could not start: {error}"),
+                Err(error) => errors.push(format!("GPU adapter {luid} (vendor {vendor:04x}) could not start: {error}")),
             }
         }
-        Err(last_error)
+        Err(if errors.is_empty() {
+            if options.adapter_luid.is_some() { "The selected GPU is no longer available".to_owned() }
+            else { "No hardware GPU with Direct3D 11 was found".to_owned() }
+        } else {
+            errors.join("; ")
+        })
     }
 
     // Both paths are in the same canonical parent, including Windows
@@ -531,7 +638,7 @@ mod windows_export {
 
     fn consume(
         pool: &mut NativeNv12FramePool,
-        encoder: &mut NativeNvencRegistrationSession,
+        encoder: &mut VideoEncoder,
         pending: &mut VecDeque<(usize, i64)>,
         writer: &mut StagedVideo,
         packet: &mut Vec<u8>,
@@ -545,13 +652,23 @@ mod windows_export {
         )?;
         timings.gpu_wait += waiting.elapsed().as_secs_f64();
         let encoding = Instant::now();
-        let actual_pts = encoder.encode_gpu_complete_frame_into(&ready, packet)?;
+        let actual_pts = match encoder {
+            VideoEncoder::Nvenc(session) => session.encode_gpu_complete_frame_into(&ready, packet)?,
+            VideoEncoder::Ffmpeg(pipe) => {
+                // Raw NV12 frames are consumed in order, so the frame's PTS is its index.
+                pipe.encode(&ready.texture)?;
+                expected_pts as u64
+            }
+        };
         timings.nvenc += encoding.elapsed().as_secs_f64();
         if actual_pts != expected_pts as u64 {
             return Err("NVENC picture presentation timestamp mismatch".into());
         }
         let writing = Instant::now();
-        writer.write_packet(packet)?;
+        match encoder {
+            VideoEncoder::Nvenc(_) => writer.write_packet(packet)?,
+            VideoEncoder::Ffmpeg(pipe) => pipe.drain(&mut |bytes| writer.write_packet(bytes))?,
+        }
         timings.h264_write += writing.elapsed().as_secs_f64();
         clock.confirm_encoded(actual_pts)?;
         drop(ready);
@@ -823,8 +940,9 @@ mod windows_export {
         let started = Instant::now();
         let EncoderOptions { width, height, fps, slots, nvenc_preset, nvenc_cq, .. } = options.encoding;
         let mut clock = FrameClock::new(options.frames, fps, options.seconds)?;
-        let EncoderResources { mut pool, processor, mut affine, mut encoder, adapter_luid } =
-            open_encoder(options.encoding)?;
+        let EncoderResources { mut pool, processor, mut affine, mut flattener, mut encoder, adapter_luid } =
+            open_encoder(options.encoding, options.ffmpeg.as_ref())?;
+        let mut processor_composited_frames = 0u64;
         let stdin = io::stdin();
         let mut writer = StagedVideo::open(&options.video)?;
         let mut source = if options.early_packet_ack {
@@ -927,7 +1045,19 @@ mod windows_export {
                 };
                 layers.push(NativeCanvasBgraLayer { texture, opacity: source.composition_opacity() });
             }
-            let slot = pool.queue_gpu_canvas_layers(&processor, &layers, pts)?;
+            let slot = if options.encoding.compositor == CompositorMode::Auto
+                && processor.can_blend_streams(layers.len())
+            {
+                processor_composited_frames += 1;
+                pool.queue_gpu_canvas_layers(&processor, &layers, pts)?
+            } else {
+                let ordered: Vec<(&ID3D11Texture2D, f32)> = layers.iter()
+                    .map(|layer| (layer.texture, layer.opacity)).collect();
+                let flat = flattener.flatten(&ordered)?;
+                pool.queue_gpu_canvas_layers(
+                    &processor, &[NativeCanvasBgraLayer { texture: flat, opacity: 1.0 }], pts,
+                )?
+            };
             timings.gpu_submit += submit_started.elapsed().as_secs_f64();
             pending.push_back((slot, pts));
             // Keep an actual maximum of ONE decoded CPU packet in memory.
@@ -979,19 +1109,29 @@ mod windows_export {
             verify_wait_seconds = wait;
             verifier_threads = threads;
         }
+        let encoded_frames = match &mut encoder {
+            VideoEncoder::Nvenc(session) => session.successful_map_count() as u64,
+            VideoEncoder::Ffmpeg(pipe) => {
+                let finishing = Instant::now();
+                pipe.finish(&mut |bytes| writer.write_packet(bytes))?;
+                timings.h264_write += finishing.elapsed().as_secs_f64();
+                pipe.frames
+            }
+        };
         clock.finish()?;
         resident.clear();
         affine.clear();
-        if pool.completed_count() != options.frames
-            || encoder.successful_map_count() != options.frames as usize
-        {
+        if pool.completed_count() != options.frames || encoded_frames != options.frames {
             return Err("Native D3D11/NVENC completion counters did not match".into());
         }
         let bytes = writer.bytes_written;
         let publishing = Instant::now();
         let h264_sha256 = writer.publish()?;
         let h264_publish_seconds = publishing.elapsed().as_secs_f64();
-        let nvenc = encoder.encode_timings();
+        let nvenc = match &encoder {
+            VideoEncoder::Nvenc(session) => Some(session.encode_timings()),
+            VideoEncoder::Ffmpeg(_) => None,
+        };
         let stage_seconds = json!({
             "d3d11_upload_and_submit": timings.gpu_submit,
             "d3d11_completion_wait": timings.gpu_wait,
@@ -1007,7 +1147,16 @@ mod windows_export {
             "production_export_changed": true,
             "source": "real_qt_canvas_snapshot_cpu_raster_packets",
             "adapter_name": adapter,
-            "nvenc_api_version": encoder.negotiated_api_version(),
+            "nvenc_api_version": match &encoder {
+                VideoEncoder::Nvenc(session) => json!(session.negotiated_api_version()),
+                VideoEncoder::Ffmpeg(_) => Value::Null,
+            },
+            "video_encoder": encoder.name(),
+            "canvas_compositor": {
+                "video_processor_frames": processor_composited_frames,
+                "shader_frames": flattener.frames,
+                "shader_layer_draws": flattener.layer_draws,
+            },
             "resolution": [width, height],
             "fps": fps,
             "adapter_luid": adapter_luid,
@@ -1023,8 +1172,11 @@ mod windows_export {
             "d3d11_exact_roi_gpu_copies": affine.exact_roi_copies,
             "affine_output_textures": {"allocations":affine.allocations,"releases":affine.releases,"peak_bytes":affine.peak_output_bytes},
             "canvas_packet_schemas": CANVAS_PACKET_SCHEMAS,
-            "gpu_nv12_to_cpu_readbacks": 0,
-            "nvenc_output_synchronously_completed": true,
+            "gpu_nv12_to_cpu_readbacks": match &encoder {
+                VideoEncoder::Ffmpeg(pipe) => pipe.frames,
+                VideoEncoder::Nvenc(_) => 0,
+            },
+            "nvenc_output_synchronously_completed": matches!(encoder, VideoEncoder::Nvenc(_)),
             "qt_canvas_rasterized_on_cpu": true,
             "native_gpu_text_painting_implemented": affine.text_layers_drawn > 0,
             "max_pending_gpu_slots": slots,
@@ -1065,6 +1217,14 @@ mod windows_export {
             "cpu_readbacks": 0,
             "decode_and_submit_seconds": video_decode_seconds,
         });
+        if let VideoEncoder::Ffmpeg(pipe) = &encoder {
+            result["ffmpeg_encoder_diagnostics"] = json!({
+                "codec": pipe.codec,
+                "nv12_readback_seconds": pipe.readback_seconds,
+                "pipe_write_seconds": pipe.pipe_write_seconds,
+            });
+        }
+        if let (Some(nvenc), VideoEncoder::Nvenc(session)) = (nvenc, &encoder) {
         result["nvenc_stage_diagnostics"] = json!({
             "prepare_and_map_seconds": nvenc.prepare_and_map_seconds,
             "submit_seconds": nvenc.submit_seconds,
@@ -1075,9 +1235,10 @@ mod windows_export {
             "lock_busy_retries": nvenc.lock_busy_retries,
             "copied_bitstream_bytes": nvenc.copied_bitstream_bytes,
             "reusable_packet_capacity_bytes": packet.capacity(),
-            "lock_mode": encoder.bitstream_lock_mode().as_str(),
+            "lock_mode": session.bitstream_lock_mode().as_str(),
             "timing_scope": "host_wall_substages_of_nvenc_encode_lock_includes_driver_wait"
         });
+        }
         result["nvenc_encoding"] = json!({
             "preset": format!("p{nvenc_preset}"),
             "cq": nvenc_cq,
@@ -1215,7 +1376,10 @@ mod windows_export {
 
     #[cfg(test)]
     mod reference_lifetime_tests {
-        use super::{needs_previous_packet, parse_options, read_shared_length, Command, SHARED_PACKET_CAPACITY};
+        use super::{
+            needs_previous_packet, parse_options, read_shared_length, Command, CompositorMode,
+            EncoderMode, SHARED_PACKET_CAPACITY,
+        };
 
         #[test]
         fn probe_requires_encoding_settings_but_no_timeline_or_output() {
@@ -1224,14 +1388,35 @@ mod windows_export {
                 "--nvenc-preset", "p5", "--nvenc-cq", "19",
                 "--adapter-luid", "4294967297",
             ];
-            let Command::Probe(encoding, paths) = parse_options(args.iter().map(|arg| arg.to_string())).unwrap()
+            let Command::Probe(encoding, paths, ffmpeg) = parse_options(args.iter().map(|arg| arg.to_string())).unwrap()
                 else { panic!("expected probe mode") };
             assert_eq!((encoding.width, encoding.height, encoding.fps), (1920, 1080, 60));
             assert_eq!((encoding.nvenc_preset, encoding.nvenc_cq), (5, 19));
             assert_eq!(encoding.adapter_luid, Some(4294967297));
-            assert!(paths.is_empty());
+            assert_eq!((encoding.encoder, encoding.compositor), (EncoderMode::Auto, CompositorMode::Auto));
+            assert!(paths.is_empty() && ffmpeg.is_none());
             args[3] = "1921";
             assert!(parse_options(args.iter().map(|arg| arg.to_string())).is_err());
+        }
+
+        #[test]
+        fn ffmpeg_encoder_options_are_validated_together() {
+            let base = ["--probe", "1", "--width", "1280", "--height", "720", "--fps", "30"];
+            let parse = |extra: &[&str]| parse_options(
+                base.iter().chain(extra).map(|arg| arg.to_string()),
+            );
+            let Ok(Command::Probe(encoding, _, Some(ffmpeg))) = parse(&[
+                "--encoder", "ffmpeg", "--compositor", "shader", "--ffmpeg", "ffmpeg.exe",
+                "--ffmpeg-encoder-args", r#"["-c:v","h264_qsv"]"#,
+            ]) else { panic!("expected an FFmpeg probe") };
+            assert_eq!((encoding.encoder, encoding.compositor), (EncoderMode::Ffmpeg, CompositorMode::Shader));
+            assert_eq!(ffmpeg.arguments, ["-c:v", "h264_qsv"]);
+            // FFmpeg encoding needs both the executable and its arguments.
+            assert!(parse(&["--encoder", "ffmpeg"]).is_err());
+            assert!(parse(&["--ffmpeg", "ffmpeg.exe"]).is_err());
+            assert!(parse(&["--ffmpeg", "ffmpeg.exe", "--ffmpeg-encoder-args", "-c:v"]).is_err());
+            assert!(parse(&["--encoder", "vaapi"]).is_err());
+            assert!(parse(&["--compositor", "cpu"]).is_err());
         }
 
         #[test]
@@ -1254,8 +1439,8 @@ mod windows_export {
 
     pub fn run() -> Result<(), String> {
         let report = match parse_options(env::args().skip(1))? {
-            Command::Probe(options, paths) => {
-                let resources = open_encoder(options)?;
+            Command::Probe(options, paths, ffmpeg) => {
+                let resources = open_encoder(options, ffmpeg.as_ref())?;
                 if !paths.is_empty() {
                     let runtime = VideoDecodeRuntime::new(&resources.pool)?;
                     for path in &paths {
@@ -1267,7 +1452,12 @@ mod windows_export {
                     "adapter_luid": resources.adapter_luid,
                     "adapter_name": resources.pool.adapter_name(),
                     "canvas_packet_schemas": CANVAS_PACKET_SCHEMAS,
-                    "canvas_layer_limit": resources.processor.canvas_layer_limit()?,
+                    // The shader compositor blends any number of layers, so the
+                    // packet format's eight layers are always available.
+                    "canvas_layer_limit": 8,
+                    "video_processor_layer_limit": resources.processor.canvas_layer_limit()?,
+                    "video_encoder": resources.encoder.name(),
+                    "adapter_vendor_id": resources.pool.adapter_vendor_id(),
                 })
             }
             Command::Export(options) => export(options)?,

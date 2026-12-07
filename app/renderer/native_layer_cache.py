@@ -3,7 +3,9 @@ from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from math import ceil, floor, inf, isclose, nextafter
 from threading import BoundedSemaphore, Lock
+from PySide6.QtCore import QPointF
 from PySide6.QtGui import QImage, QTransform
+import numpy as np
 from time import monotonic
 import os
 
@@ -12,6 +14,7 @@ from app.animation.custom_motion import source_motion
 from app.animation.keyframes import evaluate as evaluate_keyframes
 from app.canvas.source_item import SourceItem
 from app.models.source import SourceType
+from app.preview.album_art import create_cached_ambient_field
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.frame_state import resolve_edge_animation
 from app.preview.native_canvas_layer_packets import (
@@ -95,6 +98,47 @@ def split_gpu_cover_bands(scene, stack):
     return replace(stack, bands=bands, order=order), (0, *owners)
 
 
+def _gpu_ambient_background(item, artboard):
+    """An album-art ambient backdrop whose only per-frame change is its field
+    and bass zoom: the GPU can upscale and zoom the small field directly."""
+    source = item.source
+    return (
+        source.source_type is SourceType.BACKGROUND
+        and source.background_mode == "album_art" and source.background_ambient
+        and source.opacity == 1.0 and source.scale == 1.0 and source.rotation == 0
+        and source.border_radius == 0 and source.frame_width == 0 and source.outline_width == 0
+        and source.blur == 0 and not source.shadow.enabled
+        and not (source.flip_horizontal or source.flip_vertical)
+        and source.image_fit_mode in {"cover", "stretch"} and source.mask_shape == "none"
+        and source.animation_in == source.animation_out == source.loop_motion == "none"
+        and source.timeline_start == source.timeline_duration == 0
+        and not (source.keyframes.animated or source.uses_personal_color)
+        and isclose(item.x(), artboard.left()) and isclose(item.y(), artboard.top())
+        and isclose(source.width, artboard.width()) and isclose(source.height, artboard.height())
+    )
+
+
+def split_gpu_background_bands(scene, stack):
+    """Move a lone ambient backdrop out of the base onto a GPU-zoomed layer."""
+    lower, upper = stack.bands[0]
+    base = [
+        item for item in scene.items()
+        if isinstance(item, SourceItem) and item.isVisible() and item.source.visible
+        and (lower is None or item.source.z_index >= lower)
+        and (upper is None or item.source.z_index <= upper)
+    ]
+    owners = tuple(range(len(stack.bands)))
+    if (len(base) != 1 or not _gpu_ambient_background(base[0], scene.artboard_rect)
+            or len(stack.order) >= MAX_NATIVE_CANVAS_LAYERS):
+        return stack, owners, False
+    z = base[0].source.z_index
+    bands = ((lower, nextafter(float(z), -inf)), (z, upper), *stack.bands[1:])
+    order = (("canvas", 0),) + tuple(
+        (kind, index + 1 if kind == "canvas" else index) for kind, index in stack.order
+    )
+    return replace(stack, bands=bands, order=order), (0, *owners), True
+
+
 class NativeRasterCache:
     """Own invariant planes or the latest scheduled plane per Canvas band.
 
@@ -140,6 +184,17 @@ class NativeRasterCache:
             if optimizations is not None and optimizations.gpu_album_cover_motion else {}
         )
         self.cover_textures: dict[str, tuple[tuple, NativeCanvasBgraLayer]] = {}
+        self.background_items = (
+            {f"layer:{index - 1}": items[0]
+             for index, items in enumerate(self.band_source_items)
+             if index == 1 and len(items) == 1 and not self.band_source_items[0]
+             and _gpu_ambient_background(items[0], scene.artboard_rect)}
+            if optimizations is not None and optimizations.gpu_ambient_background else {}
+        )
+        self.background_textures: dict[str, tuple[tuple, NativeCanvasBgraLayer]] = {}
+        self.background_frames = 0
+        self.background_texture_uploads = 0
+        self.background_fallback_frames = 0
         self.cover_motion_frames = 0
         self.cover_texture_captures = 0
         self.cover_texture_bytes = 0
@@ -470,6 +525,101 @@ class NativeRasterCache:
             clip = (0, 0, width, height)
         self.cover_motion_frames += 1
         return replace(texture, inverse_transform=inverse, clip=clip)
+
+    def ambient_background_layer(self, scene, key, band_state, width, height):
+        """The small ambient field plus the exact Qt item mapping as a GPU affine.
+
+        Returns None (normal Qt capture) while a track cross-fade is blending
+        two backdrops or when the artwork has no palette.
+        """
+        item = self.background_items.get(key)
+        if item is None:
+            return None
+        sample, bass = band_state[0], band_state[1]
+        source = item.source
+        screen_elapsed = (
+            sample.junction.visual_elapsed
+            if sample.junction is not None and sample.junction.visual_elapsed is not None
+            else sample.elapsed_seconds
+        )
+        if (source.background_track_transition and sample.track_number >= 2
+                and screen_elapsed < max(0.05, source.background_track_transition_seconds)):
+            self.background_fallback_frames += 1
+            return None
+        motion = max(0.0, min(3.0, source.background_ambient_motion))
+        result = create_cached_ambient_field(
+            sample.track.file_path, max(1, round(source.width)), max(1, round(source.height)),
+            source.background_ambient_blur, sample.track.cover_path,
+            phase=max(0.0, sample.timeline_seconds), motion=motion,
+            brightness=source.brightness, contrast=source.contrast,
+        )
+        if result is None:
+            self.background_fallback_frames += 1
+            return None
+        field, identity = result
+        cached = self.background_textures.get(key)
+        if cached is None or cached[0] != identity:
+            started = monotonic()
+            bgra = np.frombuffer(
+                straight_bgra_bytes(field), dtype=np.uint8,
+            ).reshape(field.height(), field.width(), 4)
+            # One replicated border texel: the shader reads zero outside the
+            # texture, Qt's smooth upscale clamps to the edge texel instead.
+            padded = np.pad(bgra, ((1, 1), (1, 1), (0, 0)), mode="edge")
+            texture = NativeCanvasBgraLayer(
+                key, field.width() + 2, field.height() + 2, padded.tobytes(),
+                clip=(0, 0, width, height),
+            )
+            self.qt_canvas_inline_bgra_seconds += monotonic() - started
+            change = len(texture.pixels) - (len(cached[1].pixels) if cached is not None else 0)
+            self.background_textures[key] = (identity, texture)
+            self.background_texture_uploads += 1
+            self.retained_bytes += change
+            self.peak_retained_bytes = max(self.peak_retained_bytes, self.retained_bytes)
+        else:
+            texture = cached[1]
+        artboard = scene.artboard_rect
+        level = max(0.0, min(1.0, float(bass))) if source.background_bass_reactive else 0.0
+        bass_scale = 1.0 + level * source.background_bass_strength
+        # Apply the same pose CanvasSnapshot applies, then read Qt's own
+        # item-to-scene mapping (it scales about the item's centre origin).
+        original_pos, original_scale = item.pos(), item.scale()
+        suppressed = item._suppress_position_sync
+        item._suppress_position_sync = True
+        try:
+            item.setScale(original_scale * bass_scale)
+            item.setPos(original_pos.x() - source.width * (bass_scale - 1.0) * 0.5,
+                        original_pos.y() - source.height * (bass_scale - 1.0) * 0.5)
+            to_local, invertible = item.sceneTransform().inverted()
+        finally:
+            item.setScale(original_scale)
+            item.setPos(original_pos)
+            item._suppress_position_sync = suppressed
+        if not invertible:
+            return None
+        fw, fh = field.width(), field.height()
+        rect_w, rect_h = source.width, source.height
+        target = (0.0, 0.0, rect_w, rect_h)
+        if source.image_fit_mode == "cover":
+            pixmap_w, pixmap_h = max(1, round(source.width)), max(1, round(source.height))
+            ratio = pixmap_w / max(1, pixmap_h)
+            if ratio > rect_w / max(1, rect_h):
+                target = (rect_w / 2 - rect_h * ratio / 2, 0.0, rect_h * ratio, rect_h)
+            else:
+                target = (0.0, rect_h / 2 - rect_w / ratio / 2, rect_w, rect_w / ratio)
+        sx, sy = width / artboard.width(), height / artboard.height()
+
+        def texel(vx, vy):
+            local = to_local.map(QPointF(artboard.left() + vx / sx, artboard.top() + vy / sy))
+            return (1.0 + (local.x() - target[0]) * fw / target[2],
+                    1.0 + (local.y() - target[1]) * fh / target[3])
+
+        ox, oy = texel(0.0, 0.0)
+        xx, xy = texel(1.0, 0.0)
+        yx, yy = texel(0.0, 1.0)
+        self.background_frames += 1
+        return replace(texture, inverse_transform=(xx - ox, xy - oy, yx - ox, yy - oy, ox, oy),
+                       clip=(0, 0, width, height))
 
     def record_band_capture(self, key, metrics, elapsed):
         """Account for a completed Qt Canvas capture, not BGRA conversion.

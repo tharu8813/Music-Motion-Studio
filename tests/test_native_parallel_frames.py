@@ -37,7 +37,7 @@ class WorkerCountTests(unittest.TestCase):
             return parallel.choose_canvas_worker_count(requested, **options)
 
     def test_automatic_leaves_cores_for_sender_receiver_and_system(self):
-        self.assertEqual(self.choose(cpu_count=20), 8)
+        self.assertEqual(self.choose(cpu_count=20), parallel._AUTOMATIC_MAX_WORKERS)
         self.assertEqual(self.choose(cpu_count=12), 4)
         self.assertEqual(self.choose(cpu_count=8), 2)
         # Fewer than two workers would only add process overhead.
@@ -64,7 +64,8 @@ class WorkerCountTests(unittest.TestCase):
         with patch.dict(os.environ, {parallel._ENVIRONMENT_OVERRIDE: "5"}):
             self.assertEqual(parallel.choose_canvas_worker_count(0, **options), 5)
         with patch.dict(os.environ, {parallel._ENVIRONMENT_OVERRIDE: "many"}):
-            self.assertEqual(parallel.choose_canvas_worker_count(-1, **options), 8)
+            self.assertEqual(parallel.choose_canvas_worker_count(-1, **options),
+                             parallel._AUTOMATIC_MAX_WORKERS)
 
     def test_automatic_profile_enables_workers_and_early_ack_only(self):
         automatic = NativeGpuOptimizations.for_profile("automatic")
