@@ -37,9 +37,11 @@ def supports_native_radial(overlay: VisualizerOverlay, width: int, height: int) 
 
 def radial_layers(overlay: VisualizerOverlay, levels: np.ndarray, start: int, fps: int,
                   windows: Sequence[tuple[float, ...]], cancel: Event, *,
-                  output_size: tuple[int, int]) -> Iterator[NativeCanvasRadialLayer]:
+                  output_size: tuple[int, int], step: int = 1) -> Iterator[NativeCanvasRadialLayer]:
     if start < 0 or (start > 0 and start >= len(levels)):
         raise ValueError("Requested overlay start frame exceeds the analyzed audio")
+    if type(step) is not int or step < 1:
+        raise ValueError("Overlay frame step must be a positive integer")
     if cancel.is_set():
         raise RenderCancelledError("Native GPU export was cancelled.")
     count = max(4, min(96, int(overlay.bar_count)))
@@ -57,7 +59,7 @@ def radial_layers(overlay: VisualizerOverlay, levels: np.ndarray, start: int, fp
     base_color = QColor(overlay.color).rgba()
     track_colors = tuple(QColor(color).rgba() for color in overlay.personal_colors)
     opacity = round(255 * max(0.0, min(1.0, overlay.opacity))) / 255
-    for frame in range(start, len(processed)):
+    for frame in range(start, len(processed), step):
         if cancel.is_set():
             raise RenderCancelledError("Native GPU export was cancelled.")
         seconds = frame / fps

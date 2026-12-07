@@ -144,9 +144,12 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
     refs = reuse_state.pixel_refs if reuse_state is not None else {}
     cached = []
     hash_costs = timings.setdefault("sha256_layer_cost", {}) if timings is not None else None
-    for layer in frame.layers:
+    precomputed = getattr(frame, "layer_digests", None) or (None,) * len(frame.layers)
+    for layer, known_digest in zip(frame.layers, precomputed, strict=True):
         prior_pixel = refs.get(layer.stream_key)
-        digest = None
+        digest = known_digest
+        if known_digest is not None:
+            _metric(timings, "sha256_precomputed_bytes", len(layer.pixels))
         bucket = None
         if hash_costs is not None:
             bucket = hash_costs.setdefault(layer.stream_key, {
@@ -158,7 +161,7 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
             })
             bucket["planes"] += 1
             bucket["source_bytes"] += len(layer.pixels)
-        if prior_pixel is not None and isinstance(layer.pixels, bytes):
+        if digest is None and prior_pixel is not None and isinstance(layer.pixels, bytes):
             if prior_pixel[0] is layer.pixels:
                 digest = prior_pixel[1]
                 if bucket is not None:

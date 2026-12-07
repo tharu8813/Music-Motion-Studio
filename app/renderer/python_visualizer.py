@@ -781,7 +781,7 @@ class PythonVisualizerRenderer:
         progress_callback: Callable[[float, int, int], None] | None,
         stereo_levels: tuple[np.ndarray, np.ndarray] | None = None,
         track_windows: Sequence[tuple[float, ...]] = (),
-        *, start_frame: int = 0,
+        *, start_frame: int = 0, frame_step: int = 1,
     ) -> Iterator[QImage]:
         """Share exactly the same drawing, timing and alpha on both output paths.
 
@@ -811,10 +811,14 @@ class PythonVisualizerRenderer:
         if (type(start_frame) is not int or start_frame < 0
                 or (start_frame > 0 and start_frame >= len(processed_levels))):
             raise ValueError("Requested overlay start frame exceeds the analyzed audio")
+        if type(frame_step) is not int or frame_step < 1:
+            raise ValueError("Overlay frame step must be a positive integer")
         frame_buffer = QImage()
         colored_overlay = overlay
         colored_track_index = -2
-        for frame_index in range(start_frame, len(processed_levels)):
+        # Parallel native producers render every Nth frame. Every value used
+        # below is indexed by the absolute frame, so a stride is exact.
+        for frame_index in range(start_frame, len(processed_levels), frame_step):
             selected = processed_levels[frame_index]
             if cancel_event.is_set():
                 raise PythonVisualizerError("Rendering was cancelled.")

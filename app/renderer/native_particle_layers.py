@@ -27,15 +27,18 @@ def supports_native_particles(overlay: VisualizerOverlay, width: int, height: in
 
 def particle_layers(
     overlay: VisualizerOverlay, start: int, end: int, fps: int, cancel: Event,
+    step: int = 1,
 ) -> Iterator[NativeCanvasParticleLayer]:
     if start < 0 or (start > 0 and start >= end):
         raise ValueError("Requested overlay start frame exceeds the analyzed audio")
+    if type(step) is not int or step < 1:
+        raise ValueError("Overlay frame step must be a positive integer")
     clip = (overlay.x, overlay.y, overlay.x + overlay.width, overlay.y + overlay.height)
     colors = tuple(QColor(value).rgb() & 0xFFFFFF for value in (overlay.color, overlay.particle_secondary_color))
     glow = max(0.0, min(1.0, overlay.particle_glow))
     # Match the Qt painter's 8-bit DestinationIn opacity on the complete layer.
     opacity = round(255 * max(0.0, min(1.0, overlay.opacity))) / 255
-    for frame in range(start, end):
+    for frame in range(start, end, step):
         if cancel.is_set():
             raise RenderCancelledError("Native GPU export was cancelled.")
         sprites = bytearray()

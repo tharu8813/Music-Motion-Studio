@@ -10,6 +10,7 @@
 //!
 //! Qt still rasterizes text and effect layers on CPU. This is the GPU
 //! composition/encode backend, not a native replacement for Qt painting.
+#![recursion_limit = "256"]
 
 use std::io::BufRead;
 
@@ -114,7 +115,12 @@ mod windows_export {
     use music_motion_gpu_core::d3d11_frame_pool::NativeNv12FramePool;
     use music_motion_gpu_core::d3d11_nvenc_registration::NativeNvencRegistrationSession;
     use music_motion_gpu_core::qt_canvas_packet::{load_qt_canvas_packet, CanvasPacketFrame, VideoRequest, CANVAS_PACKET_SCHEMAS};
-    use music_motion_gpu_core::canvas_stream::{read_frame, read_frame_reuse, read_frame_adaptive, read_frame_adaptive_slice, read_frame_parallel};
+    use music_motion_gpu_core::canvas_stream::{
+        read_frame, read_frame_reuse, read_frame_adaptive, read_frame_adaptive_slice, read_frame_parallel,
+        read_frame_detached, read_frame_detached_slice, DetachedPreviousPlanes,
+    };
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread::JoinHandle;
     use music_motion_gpu_core::resident_layer_cache::ResidentLayerCache;
     use music_motion_gpu_core::d3d11_affine::AffineLayerRenderer;
     use music_motion_gpu_core::d3d11_video_source::{GpuVideoSource, VideoDecodeRuntime};
@@ -141,14 +147,17 @@ mod windows_export {
     };
 
     const SHARED_PACKET_CAPACITY: usize = 32 * 1024 * 1024;
+    // Eight full 3840x2160 BGRA planes plus the bounded manifest/header.
+    const MAX_SHARED_PACKET_CAPACITY: usize = 3840 * 2160 * 4 * 8 + 2 * 1024 * 1024;
+    const MAX_SHARED_PACKET_SLOTS: usize = 4;
 
     struct SharedPacketMap(MEMORY_MAPPED_VIEW_ADDRESS);
 
     impl SharedPacketMap {
-        fn open(name: &str) -> Result<Self, String> {
+        fn open(name: &str, capacity: usize) -> Result<Self, String> {
             let handle = unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, &HSTRING::from(name)) }
                 .map_err(|e| format!("Cannot open shared Canvas packet mapping: {e}"))?;
-            let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, SHARED_PACKET_CAPACITY) };
+            let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, capacity) };
             let map_error = view.Value.is_null().then(io::Error::last_os_error);
             let _ = unsafe { CloseHandle(handle) };
             if let Some(error) = map_error {
@@ -186,6 +195,13 @@ mod windows_export {
         binary_v3: bool,
         shared_packet_map: Option<String>,
         parallel_packet_validation: bool,
+        /// Shared-map only: acknowledge a packet once its planes are owned,
+        /// so the producer writes the next packet during upload and encode.
+        early_packet_ack: bool,
+        /// Rotating shared views `<map>.<n>` so the producer writes frame N+1
+        /// while the reader thread decodes frame N. 1 keeps the single view.
+        shared_packet_slots: usize,
+        shared_packet_capacity: usize,
         video_sources: Vec<PathBuf>,
     }
 
@@ -208,6 +224,9 @@ mod windows_export {
         let mut binary_v3 = false;
         let mut shared_packet_map = None;
         let mut parallel_packet_validation = false;
+        let mut early_packet_ack = false;
+        let mut shared_packet_slots = 1usize;
+        let mut shared_packet_capacity = SHARED_PACKET_CAPACITY;
         let mut nvenc_preset = 3;
         let mut nvenc_cq = 0;
         let mut adapter_luid = None;
@@ -237,6 +256,13 @@ mod windows_export {
                 "--output" => report = Some(PathBuf::from(value)),
                 "--shared-packet-map" => shared_packet_map = Some(value),
                 "--parallel-packet-validation" if value == "1" => parallel_packet_validation = true,
+                "--early-packet-ack" if value == "1" => early_packet_ack = true,
+                "--shared-packet-slots" => shared_packet_slots = value.parse::<usize>().ok()
+                    .filter(|n| (1..=MAX_SHARED_PACKET_SLOTS).contains(n))
+                    .ok_or("Shared Canvas packet slots must be 1..4")?,
+                "--shared-packet-capacity" => shared_packet_capacity = value.parse::<usize>().ok()
+                    .filter(|n| (SHARED_PACKET_CAPACITY..=MAX_SHARED_PACKET_CAPACITY).contains(n))
+                    .ok_or("Invalid shared Canvas packet capacity")?,
                 "--nvenc-preset" => nvenc_preset = match value.as_str() {
                     "p1" => 1,
                     "p3" => 3,
@@ -288,11 +314,21 @@ mod windows_export {
             binary_v3,
             shared_packet_map,
             parallel_packet_validation,
+            early_packet_ack,
+            shared_packet_slots,
+            shared_packet_capacity,
             video_sources,
         };
         FrameClock::new(options.frames, encoding.fps, options.seconds)?;
         if options.shared_packet_map.is_some() && !options.binary {
             return Err("Shared Canvas packets require a binary input format".into());
+        }
+        if options.early_packet_ack && (options.shared_packet_map.is_none()
+            || !(options.binary_v2 || options.binary_v3)) {
+            return Err("Early packet acknowledgement requires a shared binary-v2/v3 Canvas packet map".into());
+        }
+        if options.shared_packet_slots > 1 && !options.early_packet_ack {
+            return Err("Multiple shared Canvas packet slots require the pipelined reader".into());
         }
         if options.parallel_packet_validation && !(options.binary_v2 || options.binary_v3) {
             return Err("Parallel Canvas validation requires binary-v2 or binary-v3 input".into());
@@ -540,7 +576,12 @@ mod windows_export {
         else { read_frame(input, index) }
     }
 
+    #[cfg(test)]
     fn read_shared_length(input: &mut impl Read) -> Result<Option<usize>, String> {
+        read_shared_length_with(input, SHARED_PACKET_CAPACITY)
+    }
+
+    fn read_shared_length_with(input: &mut impl Read, capacity: usize) -> Result<Option<usize>, String> {
         let mut length = [0u8; 4];
         loop {
             match input.read(&mut length[..1]) {
@@ -552,7 +593,7 @@ mod windows_export {
         }
         input.read_exact(&mut length[1..]).map_err(|e| format!("Truncated shared packet length: {e}"))?;
         let length = u32::from_le_bytes(length) as usize;
-        if length > SHARED_PACKET_CAPACITY {
+        if length > capacity {
             return Err("Shared Canvas packet exceeds mapping capacity".into());
         }
         Ok(Some(length))
@@ -565,7 +606,7 @@ mod windows_export {
         timings: &mut StageTimings,
     ) -> Result<Option<CanvasPacketFrame>, String> {
         if let Some(mapping) = mapping {
-            let Some(length) = read_shared_length(input)? else { return Ok(None); };
+            let Some(length) = read_shared_length_with(input, options.shared_packet_capacity)? else { return Ok(None); };
             if length == 0 {
                 return read_binary_frame(input, index, previous, options)?
                     .map(Some).ok_or_else(|| "Missing inline Canvas packet".into());
@@ -592,6 +633,192 @@ mod windows_export {
             .map(|name| load_qt_canvas_packet(Path::new(&name))).transpose()
     }
 
+    fn shared_slot_names(options: &Options) -> Vec<String> {
+        let name = options.shared_packet_map.clone().unwrap_or_default();
+        if options.shared_packet_slots <= 1 {
+            vec![name]
+        } else {
+            (0..options.shared_packet_slots).map(|slot| format!("{name}.{slot}")).collect()
+        }
+    }
+
+    /// Threads that check SHA-256 of decoded frames while the reader copies
+    /// the next packets. One plane's hash is sequential, so consecutive
+    /// frames are verified concurrently instead.
+    fn verifier_threads() -> usize {
+        std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4))
+    }
+
+    type VerifiedFrame = Receiver<Result<CanvasPacketFrame, String>>;
+
+    /// Reader thread: owns stdin and the shared views, copies every packet
+    /// into owned planes with structural validation, acknowledges it (freeing
+    /// its view for the producer) and queues its SHA-256 check on a verifier
+    /// thread. The GPU/NVENC thread receives frames strictly in order and
+    /// only after their verification succeeded; any failure ends the export
+    /// before the frame is used.
+    struct PipelinedInput {
+        frames: Receiver<Result<VerifiedFrame, String>>,
+        recycle: Sender<Vec<Vec<u8>>>,
+        reader: Option<JoinHandle<(f64, u64)>>,
+        verifiers: Vec<JoinHandle<()>>,
+        verify_wait_seconds: f64,
+    }
+
+    impl PipelinedInput {
+        fn spawn(options: &Options) -> Result<Self, String> {
+            let names = shared_slot_names(options);
+            let capacity = options.shared_packet_capacity;
+            let expected = options.frames;
+            let version = if options.binary_v3 { 3 } else { 2 };
+            let threads = verifier_threads();
+            // Bounded: at most `threads + 1` decoded frames wait for the GPU.
+            let (sender, frames) = mpsc::sync_channel::<Result<VerifiedFrame, String>>(threads + 1);
+            let (recycle, recycled) = mpsc::channel::<Vec<Vec<u8>>>();
+            let mut jobs = Vec::with_capacity(threads);
+            let mut verifiers = Vec::with_capacity(threads);
+            for worker in 0..threads {
+                let (job_sender, job_receiver) =
+                    mpsc::channel::<(CanvasPacketFrame, mpsc::SyncSender<Result<CanvasPacketFrame, String>>)>();
+                jobs.push(job_sender);
+                verifiers.push(std::thread::Builder::new()
+                    .name(format!("mms-canvas-verify-{worker}"))
+                    .spawn(move || {
+                        for (mut frame, reply) in job_receiver {
+                            let _ = reply.send(frame.verify_deferred().map(|()| frame));
+                        }
+                    })
+                    .map_err(|e| format!("Cannot start Canvas verifier thread: {e}"))?);
+            }
+            let reader = std::thread::Builder::new().name("mms-canvas-reader".into()).spawn(move || {
+                let mut decode_seconds = 0.0;
+                let mut pool_misses = 0u64;
+                let outcome = (|| -> Result<(), String> {
+                    let maps = names.iter().map(|name| SharedPacketMap::open(name, capacity))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let stdin = io::stdin();
+                    let mut input = stdin.lock();
+                    let mut previous = DetachedPreviousPlanes::new();
+                    for index in 0..=expected {
+                        for buffers in recycled.try_iter() {
+                            for buffer in buffers { previous.give_back(buffer); }
+                        }
+                        let length = read_shared_length_with(&mut input, capacity)?;
+                        let started = Instant::now();
+                        let frame = match length {
+                            None => None,
+                            Some(0) => Some(read_frame_detached(&mut input, index, &mut previous, version)?
+                                .ok_or("Missing inline Canvas packet")?),
+                            Some(length) => {
+                                let map = &maps[index as usize % maps.len()];
+                                // The producer wrote this view before publishing
+                                // its length and will not touch it before our ACK.
+                                let mut packet = unsafe {
+                                    std::slice::from_raw_parts(map.0.Value.cast::<u8>(), length)
+                                };
+                                let decoded = read_frame_detached_slice(&mut packet, index, &mut previous, version)?;
+                                if !packet.is_empty() || decoded.is_none() {
+                                    return Err("Shared Canvas packet length does not match the frame".into());
+                                }
+                                decoded
+                            }
+                        };
+                        decode_seconds += started.elapsed().as_secs_f64();
+                        let Some(frame) = frame else {
+                            return if index < expected {
+                                Err("Native Canvas source ended before the full playlist".into())
+                            } else { Ok(()) };
+                        };
+                        if index == expected {
+                            return Err("More Canvas packets supplied than compiled playlist frames".into());
+                        }
+                        // The next frame's references are checked against these
+                        // claimed digests; a mismatch here fails this frame's
+                        // verification, which the GPU thread sees first.
+                        previous.record(&frame);
+                        pool_misses = previous.pool_misses;
+                        acknowledge(index)?;
+                        let (reply, verified) = mpsc::sync_channel(1);
+                        jobs[index as usize % jobs.len()].send((frame, reply))
+                            .map_err(|_| "Canvas verifier thread stopped".to_string())?;
+                        if sender.send(Ok(verified)).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    Ok(())
+                })();
+                drop(jobs);
+                if let Err(error) = outcome {
+                    let _ = sender.send(Err(error));
+                }
+                (decode_seconds, pool_misses)
+            }).map_err(|e| format!("Cannot start Canvas reader thread: {e}"))?;
+            Ok(Self { frames, recycle, reader: Some(reader), verifiers, verify_wait_seconds: 0.0 })
+        }
+
+        fn next(&mut self, previous: Option<&mut CanvasPacketFrame>) -> Result<Option<CanvasPacketFrame>, String> {
+            let verified = match self.frames.recv() {
+                Ok(Ok(verified)) => verified,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(None),
+            };
+            let started = Instant::now();
+            let mut frame = verified.recv()
+                .map_err(|_| "Canvas verifier thread stopped".to_string())??;
+            self.verify_wait_seconds += started.elapsed().as_secs_f64();
+            if !frame.is_verified() {
+                return Err("Unverified Canvas frame reached the GPU thread".into());
+            }
+            let mut previous = previous;
+            frame.adopt_previous_pixels(previous.as_deref_mut())?;
+            if let Some(old) = previous {
+                let buffers = old.take_plane_buffers();
+                if !buffers.is_empty() {
+                    let _ = self.recycle.send(buffers);
+                }
+            }
+            Ok(Some(frame))
+        }
+
+        /// Join every thread; returns (reader decode seconds, GPU-side
+        /// seconds spent waiting for verification, verifier thread count,
+        /// changed large planes that needed a fresh allocation).
+        fn finish(&mut self) -> (f64, f64, usize, u64) {
+            let (decode, misses) = self.reader.take().and_then(|reader| reader.join().ok())
+                .unwrap_or((0.0, 0));
+            let threads = self.verifiers.len();
+            for verifier in self.verifiers.drain(..) {
+                let _ = verifier.join();
+            }
+            (decode, self.verify_wait_seconds, threads, misses)
+        }
+    }
+
+    enum InputSource<'a> {
+        Direct { input: std::io::StdinLock<'a>, mapping: Option<SharedPacketMap> },
+        Pipelined(PipelinedInput),
+    }
+
+    impl InputSource<'_> {
+        fn next(&mut self, index: u64, previous: Option<&mut CanvasPacketFrame>, options: &Options,
+                timings: &mut StageTimings) -> Result<Option<CanvasPacketFrame>, String> {
+            match self {
+                InputSource::Direct { input, mapping } =>
+                    next_input_frame(input, index, previous, options, mapping.as_ref(), timings),
+                InputSource::Pipelined(pipe) => pipe.next(previous),
+            }
+        }
+    }
+
+    /// Tell the producer frame `pts` may be released. Without early ACK this
+    /// follows texture upload and GPU submission; with it, owned decoding.
+    fn acknowledge(pts: u64) -> Result<(), String> {
+        let mut output = io::stdout().lock();
+        writeln!(output, "MMS_FRAME_ACCEPTED {}", pts)
+            .and_then(|_| output.flush())
+            .map_err(|e| format!("Native frame acceptance channel closed: {e}"))
+    }
+
     fn export(options: Options) -> Result<Value, String> {
         let started = Instant::now();
         let EncoderOptions { width, height, fps, slots, nvenc_preset, nvenc_cq, .. } = options.encoding;
@@ -599,17 +826,23 @@ mod windows_export {
         let EncoderResources { mut pool, processor, mut affine, mut encoder, adapter_luid } =
             open_encoder(options.encoding)?;
         let stdin = io::stdin();
-        let mut input = stdin.lock();
         let mut writer = StagedVideo::open(&options.video)?;
-        let mapping = options.shared_packet_map.as_deref().map(SharedPacketMap::open).transpose()?;
-        let mapping = mapping.as_ref();
+        let mut source = if options.early_packet_ack {
+            InputSource::Pipelined(PipelinedInput::spawn(&options)?)
+        } else {
+            InputSource::Direct {
+                input: stdin.lock(),
+                mapping: options.shared_packet_map.as_deref()
+                    .map(|name| SharedPacketMap::open(name, options.shared_packet_capacity)).transpose()?,
+            }
+        };
 
         // The named helper below returns an owned packet, with no lifetime
         // tied to its previous-frame input borrow. v1 never retains frames.
         let mut transfer_seconds = 0.0;
         let mut timings = StageTimings::default();
         let transfer_started = Instant::now();
-        let frame = next_input_frame(&mut input, 0, None, &options, mapping, &mut timings)?
+        let frame = source.next(0, None, &options, &mut timings)?
             .ok_or("Native producer closed without any Canvas frames")?;
         transfer_seconds += transfer_started.elapsed().as_secs_f64();
         if (frame.width, frame.height) != (width, height) {
@@ -708,18 +941,15 @@ mod windows_export {
             // THIS frame's bytes (or legacy files) only after
             // native loading, texture upload and GPU submission completed.
             // A parent waiting for this line will not stage a whole video.
-            {
-                let mut output = io::stdout().lock();
-                writeln!(output, "MMS_FRAME_ACCEPTED {}", pts)
-                    .and_then(|_| output.flush())
-                    .map_err(|e| format!("Native frame acceptance channel closed: {e}"))?;
+            if !options.early_packet_ack {
+                acknowledge(pts as u64)?;
             }
             if clock.submitted == clock.expected {
                 let unexpected = if needs_previous_packet(options.binary_v2, options.binary_v3) {
-                    next_input_frame(&mut input, clock.submitted, Some(&mut current), &options, mapping, &mut timings)?
+                    source.next(clock.submitted, Some(&mut current), &options, &mut timings)?
                 } else {
                     drop(current);
-                    next_input_frame(&mut input, clock.submitted, None, &options, mapping, &mut timings)?
+                    source.next(clock.submitted, None, &options, &mut timings)?
                 };
                 if unexpected.is_some() {
                     return Err("More Canvas packets supplied than compiled playlist frames".into());
@@ -728,16 +958,26 @@ mod windows_export {
             }
             let transfer_started = Instant::now();
             let next = if needs_previous_packet(options.binary_v2, options.binary_v3) {
-                next_input_frame(&mut input, clock.submitted, Some(&mut current), &options, mapping, &mut timings)?
+                source.next(clock.submitted, Some(&mut current), &options, &mut timings)?
             } else {
                 drop(current);
-                next_input_frame(&mut input, clock.submitted, None, &options, mapping, &mut timings)?
+                source.next(clock.submitted, None, &options, &mut timings)?
             };
             current = next.ok_or("Native Canvas source ended before the full playlist")?;
             transfer_seconds += transfer_started.elapsed().as_secs_f64();
         }
         while !pending.is_empty() {
             consume(&mut pool, &mut encoder, &mut pending, &mut writer, &mut packet, &mut clock, &mut timings)?;
+        }
+        let mut verify_wait_seconds = 0.0;
+        let mut verifier_threads = 0usize;
+        let mut reader_allocations = 0u64;
+        if let InputSource::Pipelined(pipe) = &mut source {
+            let (decode, wait, threads, misses) = pipe.finish();
+            reader_allocations = misses;
+            timings.shared_packet_decode += decode;
+            verify_wait_seconds = wait;
+            verifier_threads = threads;
         }
         clock.finish()?;
         resident.clear();
@@ -792,6 +1032,12 @@ mod windows_export {
             "frame_receive_seconds": transfer_seconds,
             "native_stage_seconds": stage_seconds,
             "parallel_packet_validation": options.parallel_packet_validation,
+            "early_packet_ack": options.early_packet_ack,
+            "pipelined_packet_reader": options.early_packet_ack,
+            "shared_packet_slots": options.shared_packet_slots,
+            "packet_verifier_threads": verifier_threads,
+            "packet_verify_wait_seconds": verify_wait_seconds,
+            "packet_reader_plane_allocations": reader_allocations,
             "bgra_disk_bytes": if options.binary { Some(0u64) } else { None },
             "resident_layer_cache": {
                 "allocations": resident.counters.allocations,

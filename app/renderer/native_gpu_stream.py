@@ -48,6 +48,11 @@ class NativeGpuPreflightError(RenderError):
     """The native worker cannot start an encoder with the selected settings."""
 
 
+# Shared views the pipelined Rust reader rotates through. Two lets the
+# producer write frame N+1 while frame N is decoded and validated.
+_PIPELINED_PACKET_SLOTS = 2
+
+
 def _encoding_arguments(width, height, fps, slots, preset, cq) -> list[str]:
     if preset not in NATIVE_NVENC_PRESETS or type(cq) is not int or not 0 <= cq <= 51:
         raise NativeGpuPreflightError("Invalid Rust GPU NVENC preset or quality value.")
@@ -238,19 +243,36 @@ def stream_native_canvas_h264(
             args.extend(("--adapter-luid", str(adapter_luid)))
         for source in video_sources:
             args.extend(("--video-source", str(source.path)))
-        shared_packet = None
+        shared_packets: list[mmap.mmap] = []
         if reuse_enabled and optimizations is not None and optimizations.parallel_packet_validation:
             args.extend(("--parallel-packet-validation", "1"))
         if optimizations is not None and optimizations.shared_packet_transport:
             mapping_name = f"Local\\MMS-Canvas-{uuid4().hex}"
+            # The pipelined Rust reader (early ACK) owns decoded planes before
+            # acknowledging, so the producer may fill another view meanwhile.
+            # Views are sized for a complete uncompressed frame; only pages
+            # actually written are committed by Windows.
+            pipelined_reader = bool(optimizations.early_packet_ack and reuse_enabled)
+            slot_count = _PIPELINED_PACKET_SLOTS if pipelined_reader else 1
+            capacity = (max(SHARED_PACKET_CAPACITY, width * height * 4 * 8 + (1 << 20))
+                        if pipelined_reader else SHARED_PACKET_CAPACITY)
             try:
-                shared_packet = resources.enter_context(
-                    mmap.mmap(-1, SHARED_PACKET_CAPACITY, tagname=mapping_name),
-                )
+                for slot in range(slot_count):
+                    shared_packets.append(resources.enter_context(mmap.mmap(
+                        -1, capacity,
+                        tagname=mapping_name if slot_count == 1 else f"{mapping_name}.{slot}",
+                    )))
             except OSError:
                 logging.getLogger(__name__).warning("Shared Canvas packet mapping unavailable; using the pipe")
+                shared_packets = []
             else:
                 args.extend(("--shared-packet-map", mapping_name))
+                if pipelined_reader:
+                    args.extend(("--early-packet-ack", "1",
+                                 "--shared-packet-slots", str(slot_count),
+                                 "--shared-packet-capacity", str(capacity)))
+        # Frames that may be written before the oldest is acknowledged.
+        outstanding_limit = max(1, len(shared_packets))
         try:
             worker = subprocess.Popen(
                 args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -324,7 +346,7 @@ def stream_native_canvas_h264(
                 worker.stdin, resolved, index, reuse_state=reuse_state,
                 timings=frame_write_timings, compress_planes=compress,
                 v3_wire=compressed_transport, executor=packet_executor,
-                shared_packet=shared_packet,
+                shared_packet=shared_packets[index % len(shared_packets)] if shared_packets else None,
                 reuse_equal_pixels=bool(optimizations is not None and optimizations.reuse_equal_pixels),
             )
             if compression_budget is not None:
@@ -376,9 +398,23 @@ def stream_native_canvas_h264(
             frame_ack_wait_seconds += ack_elapsed
             transport_seconds += frame_elapsed
             pending = None
-            if progress_callback is not None:
+            # With several shared views the sender of frame N consumed the
+            # acknowledgement of frame N - K before overwriting its view.
+            acknowledged = (accepted_index - outstanding_limit if outstanding_limit > 1
+                            else accepted_index)
+            if progress_callback is not None and acknowledged >= 0:
                 # Maintain the original callback's caller-thread affinity.
-                progress_callback(accepted_index + 1, expected_frames)
+                progress_callback(acknowledged + 1, expected_frames)
+
+        def drain_outstanding_acknowledgements() -> None:
+            """Accept the final K frames whose ACKs no sender consumed."""
+            nonlocal frame_ack_wait_seconds
+            for index in range(max(0, expected_frames - outstanding_limit), expected_frames):
+                started = monotonic()
+                _frame_acknowledgement(events, worker, index, cancel, acknowledgement_timeout)
+                frame_ack_wait_seconds += monotonic() - started
+                if progress_callback is not None:
+                    progress_callback(index + 1, expected_frames)
 
         try:
             source = iter(frames)
@@ -424,6 +460,23 @@ def stream_native_canvas_h264(
                                 frame.resolve() if isinstance(frame, DeferredNativeCanvasFrame)
                                 else frame
                             )
+                            if outstanding_limit > 1:
+                                # Rotating views: free this frame's view first,
+                                # then write without waiting for its own ACK.
+                                ack_index = index - outstanding_limit
+                                ack_started = monotonic()
+                                if ack_index >= 0:
+                                    _frame_acknowledgement(
+                                        events, worker, ack_index, cancel, acknowledgement_timeout,
+                                    )
+                                ack_elapsed = monotonic() - ack_started
+                                write_started = monotonic()
+                                written_bytes = send_packet(resolved, index)
+                                done = monotonic()
+                                completion.put((
+                                    written_bytes, done - write_started, ack_elapsed, done - started,
+                                ))
+                                return
                             written_bytes = send_packet(resolved, index)
                             wrote_at = monotonic()
                             _frame_acknowledgement(
@@ -492,6 +545,8 @@ def stream_native_canvas_h264(
                     progress_callback(index + 1, expected_frames)
             if overlap_enabled:
                 finish_pending()
+                if outstanding_limit > 1:
+                    drain_outstanding_acknowledgements()
             # The final progress callback runs on the caller thread and may
             # request cancellation. Do not advance to encoder finalization.
             if cancel.is_set():
@@ -575,7 +630,8 @@ def stream_native_canvas_h264(
                 frame_sha256_equality_seconds=frame_write_timings.get("sha256_equality_seconds", 0.0),
                 frame_pipe_syswrite_seconds=frame_write_timings.get("pipe_syswrite_seconds", 0.0),
                 frame_pipe_syswrite_calls=frame_write_timings.get("pipe_syswrite_calls", 0),
-                frame_shared_packet_enabled=shared_packet is not None,
+                frame_shared_packet_enabled=bool(shared_packets),
+                frame_shared_packet_slots=len(shared_packets),
                 frame_shared_packet_bytes=frame_write_timings.get("shared_packet_bytes", 0),
                 frame_shared_packet_frames=frame_write_timings.get("shared_packet_frames", 0),
                 frame_shared_packet_write_seconds=frame_write_timings.get("shared_packet_write_seconds", 0.0),

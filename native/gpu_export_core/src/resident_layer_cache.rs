@@ -130,7 +130,7 @@ mod tests {
                 stream_key: key.to_string(), opacity: 1.0, pixels,
                 geometry: LayerGeometry::identity(2, 2), particle_sprites: false, radial_segments: false, text_quads: Vec::new(), video: None, validated_sha256,
             }
-        }).collect() }
+        }).collect(), unverified: Vec::new() }
     }
     #[test]
     fn repeats_skip_upload_and_opacity_and_z_order_are_not_pixel_identity() {
@@ -230,7 +230,7 @@ mod tests {
             test_layer("base", 1.0, [32, 64, 96, 255]),
             test_layer("layer:0", 0.5, [160, 32, 64, 96]),
             test_layer("layer:1", 0.8, [16, 192, 80, 128]),
-        ] };
+        ], unverified: Vec::new() };
         let start = Instant::now();
         for index in 0..60 {
             if index == 20 {

@@ -6,6 +6,8 @@ directly. No editor scenes or source models are mutated or passed to workers.
 """
 from copy import deepcopy
 from dataclasses import replace
+import logging
+import math
 from time import monotonic
 from pathlib import Path
 import sys
@@ -21,6 +23,12 @@ from app.renderer.ffmpeg_renderer import (
 )
 from app.renderer.native_gpu_stream import NativeGpuPreflightError, probe_native_gpu, render_native_gpu_playlist
 from app.renderer.native_project_frames import produce_complete_project_frames, _check_cancel
+from app.renderer.native_parallel_frames import (
+    ParallelCanvasStartupError, ParallelProjectFrameSource, choose_canvas_worker_count,
+)
+from app.renderer.native_dynamic_layers import prepare_project_frame_audio
+from app.services.lyrics_intro_service import prepare_instrumental_spans
+from app.services.track_tempo_service import prepare_track_tempos
 from app.renderer.native_dynamic_layers import build_dynamic_stack
 from app.renderer.native_project_support import validate_project_for_gpu_capture
 from app.renderer.native_text_layers import supports_gpu_text
@@ -30,6 +38,48 @@ from app.timeline.compiler import compile_playlist
 
 
 NATIVE_EXECUTABLE = "d3d11_qt_canvas_stream_export.exe"
+LOGGER = logging.getLogger(__name__)
+
+
+class _ParallelFramesWithFallback:
+    """Use parallel Canvas workers; before the first frame, fall back in-process.
+
+    A worker start-up failure (spawn error, missing font environment, pickling)
+    must not fail the Rust GPU export. Once a parallel frame was delivered the
+    stream cannot switch producers, so later failures propagate unchanged.
+    """
+
+    def __init__(self, parallel, make_serial):
+        self._parallel = parallel
+        self._make_serial = make_serial
+        self._active = parallel
+        self.fallback_reason = None
+
+    @property
+    def raster_counters(self):
+        counters = getattr(self._active, "raster_counters", None)
+        return counters if counters is not None else {}
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._active is self._parallel:
+            try:
+                return next(self._parallel)
+            except ParallelCanvasStartupError as error:
+                LOGGER.warning("Parallel Canvas workers unavailable, using one Qt producer: %s", error)
+                self.fallback_reason = str(error)
+                self._parallel.close()
+                self._active = iter(self._make_serial())
+        return next(self._active)
+
+    def close(self):
+        self._parallel.close()
+        if self._active is not self._parallel:
+            close = getattr(self._active, "close", None)
+            if callable(close):
+                close()
 
 
 def _require_developer_runtime():
@@ -220,18 +270,65 @@ def _export_project_document(
                         frame_source.video_sources = video_sources
             if preparation_progress_callback is not None:
                 preparation_progress_callback("Preparing visual frames", 1.0, "Analyzing audio for Canvas effects")
-            if frames is None:
-                frames = produce_complete_project_frames(
-                    project, fps=fps, scale=scale, prepared_audio=audio,
-                    ffmpeg=str(renderer.executable), cancel_event=cancel,
-                    raster_counters=raster_counters,
-                    optimizations=optimizations,
-                    video_sources=video_sources,
-                    **({"compiled_plan": plan} if gapless else {}),
-                )
+            total_frames = math.ceil(plan.duration_seconds * fps - 1e-9)
+            worker_count = choose_canvas_worker_count(
+                optimizations.canvas_workers if optimizations is not None else 0,
+                total_frames=total_frames, fps=fps,
+                width=settings.output_width, height=settings.output_height,
+                layer_count=(optimizations.canvas_layer_limit if optimizations is not None else 8),
+            )
+            serial_frames = frames
+            if serial_frames is None:
+                def serial_frames_factory():
+                    return produce_complete_project_frames(
+                        project, fps=fps, scale=scale, prepared_audio=audio,
+                        ffmpeg=str(renderer.executable), cancel_event=cancel,
+                        raster_counters=raster_counters,
+                        optimizations=optimizations,
+                        video_sources=video_sources,
+                        **({"compiled_plan": plan} if gapless else {}),
+                    )
+                if not worker_count:
+                    frames = serial_frames_factory()
             else:
                 frames.prepare(audio, str(renderer.executable),
                                **({"resolved_project": project, "compiled_plan": plan} if gapless else {}))
+
+                def serial_frames_factory():
+                    return serial_frames
+            if worker_count:
+                if serial_frames is not None:
+                    # The GUI bridge already analyzed audio on this worker.
+                    track_tempos = serial_frames._track_tempos
+                    instrumental = serial_frames._instrumental_by_track
+                    analysis = serial_frames._analysis
+                else:
+                    track_tempos = prepare_track_tempos(
+                        tracks, project.sources, str(renderer.executable), cancel,
+                    )
+                    instrumental = prepare_instrumental_spans(
+                        tracks,
+                        (s for s in project.sources if s.visible and s.source_type is SourceType.LYRICS),
+                        lambda: _check_cancel(cancel),
+                    )
+                    analysis = prepare_project_frame_audio(
+                        project, plan, fps=fps, scale=scale, prepared_audio=audio,
+                        ffmpeg=str(renderer.executable), cancel_event=cancel,
+                    )
+                try:
+                    parallel = ParallelProjectFrameSource(
+                        project, fps=fps, scale=scale, worker_count=worker_count,
+                        total_frames=total_frames, prepared_audio=audio,
+                        ffmpeg=str(renderer.executable), analysis=analysis,
+                        instrumental_by_track=instrumental, track_tempos=track_tempos,
+                        optimizations=optimizations, video_sources=video_sources,
+                        compiled_plan=plan if gapless else None, cancel_event=cancel,
+                    )
+                except ParallelCanvasStartupError as error:
+                    LOGGER.warning("Parallel Canvas workers unavailable, using one Qt producer: %s", error)
+                    frames = serial_frames_factory()
+                else:
+                    frames = _ParallelFramesWithFallback(parallel, serial_frames_factory)
             result = render_native_gpu_playlist(
                 renderer, frames, executable=executable, tracks=tracks,
                 compiled_plan=plan, prepared_audio_path=audio,
@@ -247,6 +344,10 @@ def _export_project_document(
                     artist=project.settings.author, comment=project.settings.description),
             )
             report = dict(result.native_report or {})
+            if isinstance(frames, _ParallelFramesWithFallback):
+                raster_counters = frames.raster_counters
+                if frames.fallback_reason is not None:
+                    report["parallel_canvas_fallback"] = frames.fallback_reason
             report.update(raster_cache=dict(raster_counters), audio_prepare_seconds=audio_seconds,
                           completed_wall_seconds=monotonic() - started)
             return replace(result, native_report=report)

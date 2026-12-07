@@ -60,6 +60,19 @@ impl CanvasPacketLayer {
         (std::mem::take(&mut self.pixels), self.validated_sha256)
     }
 
+    /// Exact BGRA/sprite byte length this layer's geometry requires.
+    pub(crate) fn expected_plane_bytes(&self) -> usize {
+        if self.video.is_some() { 0 } else {
+            self.geometry.width as usize * self.geometry.height as usize * 4
+        }
+    }
+
+    /// A pipelined reader validated this plane's digest against the
+    /// previous frame but left its pixels with the GPU thread that owns them.
+    pub(crate) fn awaits_previous_pixels(&self) -> bool {
+        self.pixels.is_empty() && self.expected_plane_bytes() > 0
+    }
+
     pub fn composition_opacity(&self) -> f32 {
         if self.particle_sprites || self.radial_segments { 1.0 } else { self.opacity }
     }
@@ -167,11 +180,73 @@ fn geometry(entry: &Value, schema: u64, width: u32, height: u32, base: bool) -> 
     Ok(g)
 }
 
+/// When a parser checks each plane's SHA-256 (and the opaque base).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verification {
+    /// On the parsing thread, plane by plane.
+    Sequential,
+    /// On the parsing thread with independent planes on scoped threads.
+    Parallel,
+    /// Recorded in `CanvasPacketFrame::unverified`; the frame must pass
+    /// `verify_deferred` before any consumer may use its pixels.
+    Deferred,
+}
+
 #[derive(Debug)]
 pub struct CanvasPacketFrame {
     pub width: u32,
     pub height: u32,
     pub layers: Vec<CanvasPacketLayer>,
+    /// Layers whose claimed SHA-256 (held in `validated_sha256`) has not been
+    /// checked against their pixels yet. Empty for every non-deferred parse.
+    pub(crate) unverified: Vec<usize>,
+}
+
+impl CanvasPacketFrame {
+    /// True once every plane's SHA-256 has been checked against its pixels.
+    pub fn is_verified(&self) -> bool {
+        self.unverified.is_empty()
+    }
+
+    /// Check every deferred plane exactly like the sequential parser does:
+    /// full SHA-256 of the owned bytes and a fully opaque base.
+    pub fn verify_deferred(&mut self) -> Result<(), String> {
+        for &index in &self.unverified {
+            let layer = &self.layers[index];
+            verify_layer_bytes(&layer.pixels, &layer.validated_sha256, index)?;
+        }
+        self.unverified.clear();
+        Ok(())
+    }
+
+    /// Move planes a pipelined reader marked as unchanged out of the
+    /// immediately preceding frame. The digest was validated by the reader
+    /// against the same previous plane, so only identity is rechecked here.
+    pub fn adopt_previous_pixels(&mut self, previous: Option<&mut CanvasPacketFrame>) -> Result<(), String> {
+        let mut previous = previous;
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            if !layer.awaits_previous_pixels() {
+                continue;
+            }
+            let old = previous.as_deref_mut().and_then(|frame| frame.layers.get_mut(index))
+                .ok_or("Pipelined Canvas plane has no previous frame")?;
+            if old.validated_sha256 != layer.validated_sha256
+                || old.pixels.len() != layer.expected_plane_bytes()
+                || old.stream_key != layer.stream_key {
+                return Err("Pipelined Canvas plane does not match its previous frame".into());
+            }
+            layer.pixels = std::mem::take(&mut old.pixels);
+        }
+        Ok(())
+    }
+
+    /// Release every remaining owned plane allocation for recycling.
+    pub fn take_plane_buffers(&mut self) -> Vec<Vec<u8>> {
+        self.layers.iter_mut()
+            .map(|layer| std::mem::take(&mut layer.pixels))
+            .filter(|pixels| pixels.capacity() > 0)
+            .collect()
+    }
 }
 
 fn positive_dimension(value: &Value, key: &str, max: u32) -> Result<u32, String> {
@@ -207,7 +282,7 @@ pub fn parse_qt_canvas_packet(
     parse_qt_canvas_packet_value(&root, false, plane)
 }
 
-fn verify_layer(pixels: &[u8], digest: &str, index: usize) -> Result<[u8; 32], String> {
+pub(crate) fn verify_layer(pixels: &[u8], digest: &str, index: usize) -> Result<[u8; 32], String> {
     let actual = Sha256::digest(pixels);
     if !digest.eq_ignore_ascii_case(&format!("{actual:x}")) {
         return Err(format!("Canvas layer {index} checksum mismatch"));
@@ -216,6 +291,27 @@ fn verify_layer(pixels: &[u8], digest: &str, index: usize) -> Result<[u8; 32], S
         return Err("Qt Canvas base must be fully opaque".into());
     }
     Ok(actual.into())
+}
+
+fn verify_layer_bytes(pixels: &[u8], expected: &[u8; 32], index: usize) -> Result<(), String> {
+    if Sha256::digest(pixels).as_slice() != expected {
+        return Err(format!("Canvas layer {index} checksum mismatch"));
+    }
+    if index == 0 && pixels.chunks_exact(4).any(|px| px[3] != 255) {
+        return Err("Qt Canvas base must be fully opaque".into());
+    }
+    Ok(())
+}
+
+/// Decode a syntax-checked 64-digit hex SHA-256.
+fn digest_bytes(digest: &str) -> [u8; 32] {
+    let nibble = |ch: u8| match ch {
+        b'0'..=b'9' => ch - b'0',
+        b'a'..=b'f' => ch - b'a' + 10,
+        _ => ch - b'A' + 10,
+    };
+    let bytes = digest.as_bytes();
+    std::array::from_fn(|i| nibble(bytes[2 * i]) << 4 | nibble(bytes[2 * i + 1]))
 }
 
 fn verify_layer_batch(
@@ -230,7 +326,43 @@ fn verify_layer_batch(
     Ok(())
 }
 
+/// Verify every large unvalidated plane on its own scoped thread. SHA-256 of
+/// one plane is inherently sequential, so per-plane parallelism bounds the
+/// frame's validation latency by its largest plane instead of half the frame.
 fn verify_layers_in_parallel(layers: &mut [CanvasPacketLayer], items: &[Value]) -> Result<(), String> {
+    const LARGE: usize = 1024 * 1024;
+    let large = layers.iter()
+        .filter(|layer| layer.validated_sha256 == [0; 32] && layer.pixels.len() >= LARGE)
+        .count();
+    if large >= 3 {
+        let mut digests = Vec::with_capacity(layers.len());
+        for item in items {
+            digests.push(item["sha256"].as_str().ok_or("Layer SHA-256 missing")?);
+        }
+        let checked = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (index, (layer, digest)) in layers.iter().zip(&digests).enumerate() {
+                if layer.validated_sha256 != [0; 32] || layer.pixels.len() < LARGE {
+                    continue;
+                }
+                let pixels: &[u8] = &layer.pixels;
+                let digest: &str = digest;
+                // A failed spawn leaves the plane for the sequential pass below.
+                if let Ok(worker) = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || verify_layer(pixels, digest, index)) {
+                    workers.push((index, worker));
+                }
+            }
+            workers.into_iter().map(|(index, worker)| (index, worker.join()
+                .unwrap_or_else(|_| Err("Canvas validation worker panicked".into()))))
+                .collect::<Vec<_>>()
+        });
+        for (index, result) in checked {
+            layers[index].validated_sha256 = result?;
+        }
+        // Small and spawn-failed planes are validated on this thread.
+        return verify_layer_batch(layers, items, 0);
+    }
     let total = layers.iter().map(|layer| layer.pixels.len()).sum::<usize>();
     let (index, left_bytes) = layers.iter().scan(0, |sum, layer| {
         *sum += layer.pixels.len();
@@ -263,11 +395,12 @@ fn verify_layers_in_parallel(layers: &mut [CanvasPacketLayer], items: &[Value]) 
 pub(crate) fn parse_qt_canvas_packet_value(
     root: &Value, parallel: bool, mut plane: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
 ) -> Result<CanvasPacketFrame, String> {
-    parse_qt_canvas_packet_with_refs(root, parallel, |name, size| Ok((plane(name, size)?, None)))
+    let verification = if parallel { Verification::Parallel } else { Verification::Sequential };
+    parse_qt_canvas_packet_with_refs(root, verification, |name, size| Ok((plane(name, size)?, None)))
 }
 
 pub(crate) fn parse_qt_canvas_packet_with_refs(
-    root: &Value, parallel: bool,
+    root: &Value, verification: Verification,
     mut plane: impl FnMut(&str, usize) -> Result<(Vec<u8>, Option<[u8; 32]>), String>,
 ) -> Result<CanvasPacketFrame, String> {
     let schema = root["schema"].as_u64().ok_or("Canvas schema missing")?;
@@ -295,8 +428,11 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
     if root["native_gpu_alpha_composition_required"] != (items.len() > 1) {
         return Err("Canvas alpha-composition manifest flag contradicts layer count".into());
     }
-    let parallel = parallel && items.len() > 1 && plane_bytes >= 1024 * 1024;
+    let deferred_verification = verification == Verification::Deferred;
+    let parallel = verification == Verification::Parallel
+        && items.len() > 1 && plane_bytes >= 1024 * 1024;
     let mut layers = Vec::with_capacity(items.len());
+    let mut unverified = Vec::new();
     for (i, entry) in items.iter().enumerate() {
         if entry["z_order"].as_u64() != Some(i as u64) {
             return Err(format!("Layer {i} is out of expected Z order"));
@@ -382,7 +518,9 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
             return Err("Canvas layer SHA-256 has invalid syntax".into());
         }
         let (pixels, previous_digest) = plane(name, plane_bytes)?;
-        if pixels.len() != plane_bytes {
+        // Only a digest-verified previous-frame reference may defer its bytes.
+        let deferred = previous_digest.is_some() && pixels.is_empty() && plane_bytes > 0;
+        if !deferred && pixels.len() != plane_bytes {
             return Err(format!("Canvas layer {i} has unexpected byte count"));
         }
         if particle_sprites {
@@ -416,6 +554,10 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 return Err(format!("Canvas layer {i} checksum mismatch"));
             }
             previous_digest
+        } else if deferred_verification {
+            // Claimed digest only; `verify_deferred` checks it before use.
+            unverified.push(i);
+            digest_bytes(digest)
         } else if parallel {
             [0; 32]
         } else {
@@ -436,7 +578,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
     if parallel {
         verify_layers_in_parallel(&mut layers, items)?;
     }
-    Ok(CanvasPacketFrame { width, height, layers })
+    Ok(CanvasPacketFrame { width, height, layers, unverified })
 }
 
 #[cfg(test)]

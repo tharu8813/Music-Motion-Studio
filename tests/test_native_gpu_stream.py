@@ -145,7 +145,12 @@ count = int(flags["--expected-frames"])
 output = Path(flags["--video-output"])
 report = Path(flags["--output"])
 mapping_name = flags.get("--shared-packet-map")
-mapping = mmap.mmap(-1, 32 * 1024 * 1024, tagname=mapping_name) if mapping_name else None
+slots = int(flags.get("--shared-packet-slots", "1"))
+capacity = int(flags.get("--shared-packet-capacity", str(32 * 1024 * 1024)))
+# Several slots rotate by frame index as <name>.0, <name>.1, ...
+mappings = ([mmap.mmap(-1, capacity, tagname=mapping_name if slots == 1 else f"{mapping_name}.{slot}")
+             for slot in range(slots)] if mapping_name else [])
+mapping = mappings[0] if mappings else None
 input_stream = sys.stdin.buffer
 def exact(n):
     result = bytearray()
@@ -163,7 +168,7 @@ for index in range(count):
         input_stream = sys.stdin.buffer
         length, = struct.unpack("<I", exact(4))
         if length:
-            input_stream = io.BytesIO(mapping[:length])
+            input_stream = io.BytesIO(mappings[index % len(mappings)][:length])
     magic, version, pts, metadata, payload = struct.unpack("<4sIQIQ", exact(28))
     assert (magic, version, pts) == (b"MMSB", expected_version, index)
     data = json.loads(exact(metadata))

@@ -41,6 +41,12 @@ class NativeGpuOptimizations:
     # Exact bytes equality before SHA-256; developer P1 A/B only until timed.
     reuse_equal_pixels: bool = False
     gpu_radial: bool = False
+    # Qt Canvas worker processes painting interleaved frames in parallel:
+    # 0 = in-process producer, -1 = automatic count, N = explicit count.
+    canvas_workers: int = 0
+    # Shared-map transport only: the Rust receiver acknowledges a packet once
+    # its planes are owned, overlapping the next write with upload/encode.
+    early_packet_ack: bool = False
 
     @classmethod
     def for_profile(cls, profile: str) -> "NativeGpuOptimizations":
@@ -65,5 +71,7 @@ class NativeGpuOptimizations:
                 gpu_particles=automatic,
                 gpu_radial=automatic,
                 gpu_video=automatic,
+                canvas_workers=-1 if automatic else 0,
+                early_packet_ack=automatic,
             )
         raise ValueError(f"Unknown native GPU optimization profile: {profile!r}")

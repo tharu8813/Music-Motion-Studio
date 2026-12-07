@@ -106,6 +106,7 @@ def export_complete_project(
     gpu_video: bool | None = None,
     gpu_trim_transparent_bands: bool = False,
     gpu_reuse_equal_pixels: bool = False,
+    gpu_canvas_workers: int | None = None,
 ) -> Path:
     """Run actual complete GPU encoding + MP4 mux with the existing soundtrack."""
     source = Path(project_path)
@@ -158,6 +159,12 @@ def export_complete_project(
             raise ValueError("--gpu-reuse-equal-pixels requires --gpu-profile automatic")
         # Preserve the sender and receiver SHA-256 protocol, and gate on RTX wall time.
         optimizations = replace(optimizations, reuse_equal_pixels=True)
+    if gpu_canvas_workers is not None:
+        if gpu_profile != "automatic":
+            raise ValueError("--gpu-canvas-workers requires --gpu-profile automatic")
+        if gpu_canvas_workers < -1:
+            raise ValueError("--gpu-canvas-workers must be -1 (automatic), 0 (off) or a count")
+        optimizations = replace(optimizations, canvas_workers=gpu_canvas_workers)
     started = monotonic()
     project = ProjectService.load(source)
     if smoke_seconds is not None:
@@ -250,6 +257,10 @@ def main(argv: list[str] | None = None) -> int:
         "--gpu-reuse-equal-pixels", action="store_true",
         help="Developer A/B only: reuse SHA-256 for exactly identical immutable BGRA layers",
     )
+    parser.add_argument(
+        "--gpu-canvas-workers", type=int, default=None,
+        help="Developer A/B: Qt Canvas worker processes (-1 automatic, 0 single in-process producer)",
+    )
     parser.add_argument("--report", type=Path, default=None, help="Preserve developer diagnostics outside temporary staging")
     parser.add_argument(
         "--smoke-seconds", type=float, default=None,
@@ -276,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
             gpu_video=args.gpu_video,
             gpu_trim_transparent_bands=args.gpu_trim_transparent_bands,
             gpu_reuse_equal_pixels=args.gpu_reuse_equal_pixels,
+            gpu_canvas_workers=args.gpu_canvas_workers,
         )
     except Exception as exc:
         if report_destination is not None:

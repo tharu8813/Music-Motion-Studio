@@ -1,0 +1,201 @@
+"""Parallel Qt Canvas production: worker sizing, exact strided overlays, and
+the zero-copy shared-memory handoff to the native transport."""
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from collections import deque
+from dataclasses import replace
+import hashlib
+from multiprocessing import shared_memory
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PySide6.QtWidgets import QApplication
+
+from app.preview.native_canvas_layer_packets import NativeCanvasBgraLayer, NativeCanvasFrame
+from app.renderer import native_parallel_frames as parallel
+from app.renderer.ffmpeg_renderer import VisualizerOverlay
+from app.renderer.native_frame_transport import FrameReuseState, frame_chunks
+from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
+from app.renderer.native_particle_layers import particle_layers
+from app.renderer.native_radial_layers import radial_layers
+from app.renderer.python_visualizer import PythonVisualizerRenderer
+
+
+GIB = 1 << 30
+
+
+class WorkerCountTests(unittest.TestCase):
+    def choose(self, requested=-1, **overrides):
+        options = dict(total_frames=60 * 60, fps=60, width=1920, height=1080, layer_count=4,
+                       cpu_count=20, available_memory=32 * GIB)
+        options.update(overrides)
+        with patch.dict(os.environ, {parallel._ENVIRONMENT_OVERRIDE: ""}):
+            return parallel.choose_canvas_worker_count(requested, **options)
+
+    def test_automatic_leaves_cores_for_sender_receiver_and_system(self):
+        self.assertEqual(self.choose(cpu_count=20), 8)
+        self.assertEqual(self.choose(cpu_count=12), 4)
+        self.assertEqual(self.choose(cpu_count=8), 2)
+        # Fewer than two workers would only add process overhead.
+        self.assertEqual(self.choose(cpu_count=6), 0)
+
+    def test_off_short_exports_and_explicit_counts(self):
+        self.assertEqual(self.choose(0), 0)
+        self.assertEqual(self.choose(total_frames=60), 0, "short exports stay in-process")
+        self.assertEqual(self.choose(3), 3)
+        self.assertEqual(self.choose(64), parallel._MAX_WORKERS)
+        self.assertEqual(self.choose(1), 0)
+
+    def test_memory_budget_limits_workers(self):
+        per_worker = parallel._SLOTS_PER_WORKER * 1920 * 1080 * 4 * 4
+        budget = int(3 * per_worker / parallel._MEMORY_FRACTION) + 1
+        self.assertEqual(self.choose(available_memory=budget), 3)
+        self.assertEqual(self.choose(available_memory=per_worker), 0)
+
+    def test_environment_override_wins_and_invalid_values_are_ignored(self):
+        options = dict(total_frames=3600, fps=60, width=640, height=360, layer_count=1,
+                       cpu_count=20, available_memory=32 * GIB)
+        with patch.dict(os.environ, {parallel._ENVIRONMENT_OVERRIDE: "0"}):
+            self.assertEqual(parallel.choose_canvas_worker_count(-1, **options), 0)
+        with patch.dict(os.environ, {parallel._ENVIRONMENT_OVERRIDE: "5"}):
+            self.assertEqual(parallel.choose_canvas_worker_count(0, **options), 5)
+        with patch.dict(os.environ, {parallel._ENVIRONMENT_OVERRIDE: "many"}):
+            self.assertEqual(parallel.choose_canvas_worker_count(-1, **options), 8)
+
+    def test_automatic_profile_enables_workers_and_early_ack_only(self):
+        automatic = NativeGpuOptimizations.for_profile("automatic")
+        self.assertEqual((automatic.canvas_workers, automatic.early_packet_ack), (-1, True))
+        for profile in ("standard", "accelerated", "cpu_parallel"):
+            options = NativeGpuOptimizations.for_profile(profile)
+            self.assertEqual((options.canvas_workers, options.early_packet_ack), (0, False))
+
+
+class StridedOverlayTests(unittest.TestCase):
+    """Worker k renders frames k, k+K, ...; each must equal the serial frame."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_particle_layers_with_step_match_every_serial_frame(self):
+        overlay = VisualizerOverlay(4, 6, 120, 80, "bars", "#e0603a", kind="particles",
+                                    density=40, particle_min_size=2, particle_max_size=8)
+        serial = list(particle_layers(overlay, 0, 24, 60, Event()))
+        for start, step in ((0, 3), (2, 3), (5, 4)):
+            with self.subTest(start=start, step=step):
+                strided = list(particle_layers(overlay, start, 24, 60, Event(), step))
+                self.assertEqual(strided, serial[start::step])
+
+    def test_radial_layers_with_step_match_every_serial_frame(self):
+        overlay = VisualizerOverlay(10, 10, 160, 120, "radial", "#E0603A", bar_count=48,
+                                    line_width=4.0, personal_colors=("#F5D0FE", "#1AD6FE"))
+        levels = np.tile(np.linspace(0.1, 0.9, 48, dtype=np.float32), (30, 1))
+        levels[10:20] *= 0.4
+        windows = ((0.0, 0.5), (0.5, 1.0))
+        serial = list(radial_layers(overlay, levels, 0, 30, windows, Event(), output_size=(256, 192)))
+        for start, step in ((0, 2), (1, 4), (7, 5)):
+            with self.subTest(start=start, step=step):
+                strided = list(radial_layers(overlay, levels, start, 30, windows, Event(),
+                                             output_size=(256, 192), step=step))
+                self.assertEqual(strided, serial[start::step])
+
+    def test_python_visualizer_layer_frames_with_step_match_serial_frames(self):
+        renderer = PythonVisualizerRenderer(Path("ffmpeg"))
+        levels = np.full((40, 24), 0.05, dtype=np.float32)
+        levels[8:20, :8] = 0.8
+        stereo = (np.linspace(0.1, 0.9, 40, dtype=np.float32),
+                  np.linspace(0.9, 0.1, 40, dtype=np.float32))
+        windows = ((0.0, 0.8), (0.8, 1.4))
+        for kind in ("visualizer", "waveform", "level_meter"):
+            overlay = VisualizerOverlay(x=0, y=0, width=96, height=48, style="bars",
+                                        color="#FFFFFF", kind=kind)
+            serial = [bytes(image.constBits()) for image in renderer._layer_frames(
+                overlay, levels, 30, Event(), None, stereo, windows)]
+            for start, step in ((0, 3), (4, 3)):
+                with self.subTest(kind=kind, start=start, step=step):
+                    strided = [bytes(image.constBits()) for image in renderer._layer_frames(
+                        overlay, levels, 30, Event(), None, stereo, windows,
+                        start_frame=start, frame_step=step)]
+                    self.assertEqual(strided, serial[start::step])
+        with self.assertRaises(ValueError):
+            next(renderer._layer_frames(overlay, levels, 30, Event(), None, stereo, windows,
+                                        frame_step=0))
+
+
+def _layer(key, pixel, width=4, height=4):
+    return NativeCanvasBgraLayer(key, width, height, bytes(pixel) * width * height)
+
+
+class DigestHandoffTests(unittest.TestCase):
+    def test_frame_validates_precomputed_digests(self):
+        base, top = _layer("base", (1, 2, 3, 255)), _layer("layer:0", (4, 5, 6, 128))
+        digest = hashlib.sha256(base.pixels).hexdigest()
+        NativeCanvasFrame(4, 4, (base, top), 2, layer_digests=(digest, None))
+        for invalid in ((digest,), (digest, "short"), (digest, 7)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                NativeCanvasFrame(4, 4, (base, top), 2, layer_digests=invalid)
+
+    def test_precomputed_digests_produce_identical_wire_bytes(self):
+        frames = [
+            (_layer("base", (1, 2, 3, 255)), _layer("layer:0", (4, 5, 6, 128))),
+            (_layer("base", (1, 2, 3, 255)), _layer("layer:0", (9, 9, 9, 64))),
+            (_layer("base", (7, 7, 7, 255)), _layer("layer:0", (9, 9, 9, 64))),
+        ]
+        for v3 in (False, True):
+            computed_state, precomputed_state, stats = FrameReuseState(), FrameReuseState(), {}
+            for index, layers in enumerate(frames):
+                with self.subTest(v3=v3, frame=index):
+                    plain = NativeCanvasFrame(4, 4, layers, 2)
+                    # The parallel source hands over shared-memory views, not bytes.
+                    views = tuple(replace(layer, pixels=memoryview(bytearray(layer.pixels)))
+                                  for layer in layers)
+                    digests = tuple(hashlib.sha256(layer.pixels).hexdigest() for layer in layers)
+                    known = NativeCanvasFrame(4, 4, views, 2, layer_digests=digests)
+                    expected = b"".join(bytes(chunk) for chunk in frame_chunks(
+                        plain, index, reuse_state=computed_state, v3_wire=v3))
+                    actual = b"".join(bytes(chunk) for chunk in frame_chunks(
+                        known, index, reuse_state=precomputed_state, v3_wire=v3, timings=stats))
+                    self.assertEqual(actual, expected)
+            self.assertGreater(stats["sha256_precomputed_bytes"], 0)
+
+
+class SharedSlotLifetimeTests(unittest.TestCase):
+    def source(self):
+        source = parallel.ParallelProjectFrameSource.__new__(parallel.ParallelProjectFrameSource)
+        source._unreleased = deque()
+        return source
+
+    def test_slots_return_only_after_the_transport_finished_writing(self):
+        source = self.source()
+        released = []
+        worker = NS(releases=NS(put=released.append))
+        for index in range(6):
+            source._unreleased.append((index, worker, f"slot-{index}"))
+            source._release_written(index)
+            # Frames N-1 and N may still be read by the sender threads.
+            self.assertEqual(released, [f"slot-{i}" for i in range(index - 1)])
+
+    def test_shared_handles_close_once_views_are_gone(self):
+        memory = shared_memory.SharedMemory(create=True, size=4096)
+        try:
+            view = memory.buf[0:16]
+            parallel._close_shared_view(memory)
+            self.assertIn(memory, parallel._PENDING_CLOSE)
+            view.release()
+            other = shared_memory.SharedMemory(create=True, size=4096)
+            try:
+                parallel._close_shared_view(other)
+                self.assertNotIn(memory, parallel._PENDING_CLOSE)
+                self.assertNotIn(other, parallel._PENDING_CLOSE)
+            finally:
+                other.unlink()
+        finally:
+            memory.unlink()
+
+
+if __name__ == "__main__":
+    unittest.main()

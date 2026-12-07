@@ -250,6 +250,7 @@ def real_audio_dynamic_frames(
     analysis: PreparedProjectFrameAudio | None = None,
     gpu_particles: bool = False,
     gpu_radial: bool = False,
+    frame_step: int = 1,
 ) -> Iterator[tuple[list[object], list[Iterator[QImage | NativeCanvasParticleLayer | NativeCanvasRadialLayer]], str]]:
     """Decode the *real* normalized playlist mix and create export painter streams.
 
@@ -299,16 +300,16 @@ def real_audio_dynamic_frames(
             source_levels = waveform if overlay.kind == "waveform" else levels
             source_levels = source_levels if source_levels is not None else levels
             if gpu_particles and supports_native_particles(overlay, width, height):
-                streams.append(particle_layers(overlay, start_frame, len(source_levels), fps, cancel))
+                streams.append(particle_layers(overlay, start_frame, len(source_levels), fps, cancel, frame_step))
                 continue
             if gpu_radial and supports_native_radial(overlay, width, height):
                 streams.append(radial_layers(overlay, source_levels, start_frame, fps, windows, cancel,
-                                             output_size=(width, height)))
+                                             output_size=(width, height), step=frame_step))
                 continue
             stream = analyzer._layer_frames(
                 overlay, source_levels,
                 fps, cancel, None, stereo, windows,
-                start_frame=start_frame,
+                start_frame=start_frame, frame_step=frame_step,
             )
             streams.append(stream)
         try:

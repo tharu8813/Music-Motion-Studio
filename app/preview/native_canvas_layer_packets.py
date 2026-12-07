@@ -146,10 +146,19 @@ class NativeCanvasFrame:
     height: int
     layers: tuple[NativeCanvasBgraLayer, ...]
     schema: int = 1
+    # Optional SHA-256 hex digests of each layer's exact pixels, computed by
+    # the parallel Canvas worker that produced them. The Rust receiver still
+    # validates every reconstructed plane against the digest it is sent.
+    layer_digests: tuple[str | None, ...] | None = None
 
     def __post_init__(self) -> None:
         if not 1 <= len(self.layers) <= MAX_NATIVE_CANVAS_LAYERS:
             raise ValueError("Native Canvas supports 1..8 GPU layer streams")
+        if self.layer_digests is not None and (
+                len(self.layer_digests) != len(self.layers)
+                or any(digest is not None and (type(digest) is not str or len(digest) != 64)
+                       for digest in self.layer_digests)):
+            raise ValueError("Native Canvas layer digests must match the layers")
         if self.width < 2 or self.height < 2 or self.width % 2 or self.height % 2:
             raise ValueError("Native Canvas export requires even dimensions >=2")
         if self.width > _MAX_DIMENSION[0] or self.height > _MAX_DIMENSION[1]:

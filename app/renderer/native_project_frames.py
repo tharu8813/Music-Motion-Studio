@@ -177,12 +177,19 @@ def produce_complete_project_frames(
     optimizations: NativeGpuOptimizations | None = None,
     video_sources: dict[str, NativeVideoSource] | None = None,
     compiled_plan=None,
+    frame_start: int = 0,
+    frame_step: int = 1,
 ) -> Iterator[NativeCanvasFrame]:
     """Yield *every* playlist CFR frame lazily in true source Z order.
 
     Unlike the diagnostic project probe, this function does not create
     reference PNGs, packet JSONs, an in-memory frame array or a 30-frame
     cap. The Rust transport takes each completed packet one at a time.
+
+    ``frame_start``/``frame_step`` select the frames ``start, start+step, ...``
+    for parallel Canvas worker processes. Every frame is evaluated from its
+    absolute timeline position, so a strided producer yields exactly the
+    same packets as the matching frames of a sequential producer.
     """
     app = QApplication.instance()
     if app is None or QThread.currentThread() != app.thread():
@@ -191,6 +198,9 @@ def produce_complete_project_frames(
     project = deepcopy(project)
     if not isinstance(fps, int) or isinstance(fps, bool) or not 1 <= fps <= 120:
         raise TimelineValidationError("Full native export FPS must be 1..120")
+    if (type(frame_start) is not int or frame_start < 0
+            or type(frame_step) is not int or frame_step < 1):
+        raise TimelineValidationError("Native frame start/step must be non-negative/positive integers")
     _check_cancel(cancel)
     gpu_video = bool(video_sources)
     validate_project_for_gpu_capture(project, scale=scale, source_policy="dynamic-audio", gpu_video=gpu_video)
@@ -254,7 +264,8 @@ def produce_complete_project_frames(
         with ExitStack() as resources:
             overlays, dynamic_streams, _origin = resources.enter_context(
                 real_audio_dynamic_frames(
-                    project, plan, fps=fps, scale=scale, start_seconds=0.0,
+                    project, plan, fps=fps, scale=scale, start_seconds=frame_start / fps,
+                    frame_step=frame_step,
                     prepared_audio=prepared_audio, ffmpeg=ffmpeg, cancel_event=cancel, analysis=analysis,
                     gpu_particles=optimizations is not None and optimizations.gpu_particles,
                     gpu_radial=optimizations is not None and optimizations.gpu_radial,
@@ -267,8 +278,10 @@ def produce_complete_project_frames(
                 project, tracks, fps=fps, ffmpeg=ffmpeg, cancel_event=cancel,
             ) if reactive else {}
             total_frames = math.ceil(plan.duration_seconds * fps - 1e-9)
+            if frame_start >= total_frames:
+                raise TimelineValidationError("Native frame start exceeds the playlist")
             band_states = [None] * len(band_schedules)
-            for frame_index in range(total_frames):
+            for frame_index in range(frame_start, total_frames, frame_step):
                 _check_cancel(cancel)
                 state = resolve_project_frame(
                     project, frame_index / fps, plan=plan, frame_lookup=frame_lookup,
