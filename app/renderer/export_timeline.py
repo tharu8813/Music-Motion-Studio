@@ -509,7 +509,8 @@ class ExportTimelinePlanner:
             bass_steps = max(1, round(stable * animation_fps))
             ranges.append(ExportTimelinePlanner._sample_range(intro, stable, bass_steps))
 
-        if any(source.loop_motion != "none" or source.keyframes.animated for source in sources):
+        if any(source.loop_motion != "none" or source.keyframes.animated or source.spins_disc
+               for source in sources):
             # Looping idle motion never rests, so sample it at the output rate.
             loop_steps = max(1, round(stable * animation_fps))
             ranges.append(ExportTimelinePlanner._sample_range(intro, stable, loop_steps))

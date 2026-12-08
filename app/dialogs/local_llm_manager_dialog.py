@@ -67,13 +67,15 @@ class LocalLLMManagerDialog(QDialog):
         self.setMinimumSize(600, 420)
         self.setObjectName("localLLMManagerDialog")
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 18, 20, 16)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         panel = QWidget()
         scroll.setWidget(panel)
         outer.addWidget(scroll)
         root = QVBoxLayout(panel)
-        root.setContentsMargins(22, 20, 22, 20)
+        root.setContentsMargins(0, 0, 8, 0)
         title = QLabel(self.windowTitle())
         title.setObjectName("dialogTitle")
         root.addWidget(title)
@@ -81,9 +83,10 @@ class LocalLLMManagerDialog(QDialog):
             "설치된 모델을 선택하거나 새 모델을 설치하세요.",
             "Choose an installed model or install a new one."))
         note.setWordWrap(True)
+        note.setObjectName("dialogSubtitle")
         root.addWidget(note)
         self.engine_state = QLabel(self.tr_text("로컬 AI 연결을 확인하는 중…", "Checking the local AI connection…"))
-        self.engine_state.setObjectName("panelTitle")
+        self.engine_state.setObjectName("sectionTitle")
         root.addWidget(self.engine_state)
         self.runtime_note = QLabel(self.tr_text(
             "처음이라면 ‘실행 구성요소 자동 설치·시작’을 누르세요. 공식 Ollama Windows x64 파일(수 GB)을 검증해 앱 전용 폴더에 설치합니다. 이미 실행 중인 Ollama는 그대로 사용합니다.",

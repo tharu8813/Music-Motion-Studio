@@ -28,7 +28,7 @@ DESIGN_FAMILIES = {
     "track_list_style": (SourceType.TRACK_LIST, "track_list", "compact",
                           ("spotlight", "outline", "stripes")),
     "album_frame_style": (SourceType.ALBUM_COVER, "album_frame", "rounded",
-                           ("vinyl", "filmstrip")),
+                           ("vinyl", "filmstrip", "cd")),
 }
 
 
@@ -157,7 +157,7 @@ class ElementDesignCollectionTests(unittest.TestCase):
 
     def test_album_framing_preserves_square_source_and_cover_content(self) -> None:
         source = self.source(SourceType.ALBUM_COVER)
-        for style in ("vinyl", "filmstrip"):
+        for style in ("vinyl", "filmstrip", "cd"):
             with self.subTest(style=style):
                 source.album_frame_style = style
                 image = self.render(source, use_artwork=True)

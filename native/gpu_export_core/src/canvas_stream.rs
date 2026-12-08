@@ -1,7 +1,170 @@
 //! MMSB v1: little-endian <4sI Q I Q>, JSON metadata then ordered BGRA planes.
 //! One frame in flight; ACK follows upload/submission, never just pipe receipt.
 use std::io::Read;
-use crate::qt_canvas_packet::{parse_qt_canvas_packet, parse_qt_canvas_packet_with_refs, CanvasPacketFrame, MAX_FRAME_BYTES, MAX_LAYERS};
+use crate::qt_canvas_packet::{
+    parse_qt_canvas_packet, parse_qt_canvas_packet_with_refs, CanvasPacketFrame, Verification,
+    MAX_FRAME_BYTES, MAX_LAYERS,
+};
+
+fn verification(parallel: bool) -> Verification {
+    if parallel { Verification::Parallel } else { Verification::Sequential }
+}
+
+/// Where a binary-v2/v3 previous-plane reference is resolved.
+pub(crate) trait PreviousPlanes {
+    /// Validate that plane `index` may reference the previous frame and
+    /// return its bytes (or an empty deferred plane) with the validated digest.
+    fn reuse(&mut self, index: usize, key: &str, kind: Option<&str>,
+             width: u64, height: u64, size: usize) -> Result<(Vec<u8>, [u8; 32]), String>;
+    /// An allocation of exactly `size` bytes that may be overwritten.
+    fn recycle(&mut self, index: usize, size: usize) -> Option<Vec<u8>>;
+}
+
+impl PreviousPlanes for Option<&mut CanvasPacketFrame> {
+    fn reuse(&mut self, index: usize, key: &str, kind: Option<&str>,
+             width: u64, height: u64, size: usize) -> Result<(Vec<u8>, [u8; 32]), String> {
+        let old = self.as_deref_mut().and_then(|p| p.layers.get_mut(index))
+            .ok_or("Binary-v2 reused a plane without a previous matching frame")?;
+        // Same key/order, dimensions and pixels. Opacity and transform may
+        // change independently, and must come from the new manifest.
+        if old.stream_key != key || old.kind() != kind
+            || old.geometry.width as u64 != width || old.geometry.height as u64 != height
+            || old.pixels.len() != size {
+            return Err("Binary-v2 previous layer key or geometry mismatch".into());
+        }
+        // The preceding frame has already been fully submitted to the
+        // GPU before the worker reads this frame. Ownership transfer
+        // avoids a second BGRA allocation and hash; the shared parser
+        // compares the incoming hash with the original validated one.
+        Ok(old.take_validated_pixels())
+    }
+
+    fn recycle(&mut self, index: usize, size: usize) -> Option<Vec<u8>> {
+        // The preceding packet is exclusively owned after GPU submission.
+        self.as_deref_mut()
+            .and_then(|p| p.layers.get_mut(index))
+            .filter(|old| old.pixels.len() == size)
+            .map(|old| std::mem::take(&mut old.pixels))
+    }
+}
+
+struct PlaneSummary {
+    key: String,
+    kind: Option<&'static str>,
+    width: u64,
+    height: u64,
+    size: usize,
+    digest: [u8; 32],
+    // Small planes (sprites, radial bars) are content-validated by the
+    // parser, so the reader keeps its own copy instead of deferring them.
+    small: Option<Vec<u8>>,
+}
+
+/// Previous-frame metadata for a reader thread whose decoded frames are
+/// owned by a separate GPU thread. Large unchanged planes are returned as
+/// empty, digest-verified deferrals and moved by `adopt_previous_pixels`.
+#[derive(Default)]
+pub struct DetachedPreviousPlanes {
+    planes: Vec<PlaneSummary>,
+    pool: Vec<Vec<u8>>,
+    /// Changed large planes that needed a fresh allocation (page faults).
+    pub pool_misses: u64,
+}
+
+impl DetachedPreviousPlanes {
+    const SMALL_PLANE: usize = 256 * 1024;
+    const POOL_LIMIT: usize = 24;
+
+    pub fn new() -> Self { Self::default() }
+
+    /// Remember the frame just decoded as the reference for the next one.
+    pub fn record(&mut self, frame: &CanvasPacketFrame) {
+        self.planes = frame.layers.iter().map(|layer| {
+            let size = layer.expected_plane_bytes();
+            PlaneSummary {
+                key: layer.stream_key.clone(),
+                kind: layer.kind(),
+                width: layer.geometry.width as u64,
+                height: layer.geometry.height as u64,
+                size,
+                digest: layer.validated_sha256,
+                small: (size < Self::SMALL_PLANE && layer.pixels.len() == size)
+                    .then(|| layer.pixels.clone()),
+            }
+        }).collect();
+    }
+
+    /// Accept a plane allocation the GPU thread no longer needs.
+    pub fn give_back(&mut self, buffer: Vec<u8>) {
+        if buffer.capacity() >= Self::SMALL_PLANE && self.pool.len() < Self::POOL_LIMIT {
+            self.pool.push(buffer);
+        }
+    }
+}
+
+impl PreviousPlanes for &mut DetachedPreviousPlanes {
+    fn reuse(&mut self, index: usize, key: &str, kind: Option<&str>,
+             width: u64, height: u64, size: usize) -> Result<(Vec<u8>, [u8; 32]), String> {
+        let old = self.planes.get(index)
+            .ok_or("Binary-v2 reused a plane without a previous matching frame")?;
+        if old.key != key || old.kind != kind || old.width != width
+            || old.height != height || old.size != size {
+            return Err("Binary-v2 previous layer key or geometry mismatch".into());
+        }
+        Ok((old.small.clone().unwrap_or_default(), old.digest))
+    }
+
+    fn recycle(&mut self, _index: usize, size: usize) -> Option<Vec<u8>> {
+        let found = self.pool.iter().position(|buffer| buffer.len() == size);
+        if found.is_none() && size >= DetachedPreviousPlanes::SMALL_PLANE {
+            self.pool_misses += 1;
+        }
+        Some(self.pool.swap_remove(found?))
+    }
+}
+
+/// Decode a shared-memory packet for a pipelined reader thread. Unchanged
+/// large planes come back deferred (see `CanvasPacketFrame::adopt_previous_pixels`)
+/// and changed planes come back with `Verification::Deferred`: the caller
+/// must run `CanvasPacketFrame::verify_deferred` before using any pixels.
+/// Copying is all this does per plane, so the shared view is released fast.
+pub fn read_frame_detached_slice(
+    reader: &mut &[u8], index: u64, previous: &mut DetachedPreviousPlanes, expected_version: u32,
+) -> Result<Option<CanvasPacketFrame>, String> {
+    read_frame_with_refs_impl::<true, _, _>(
+        reader, index, previous, expected_version, Verification::Deferred, decode_lz4_slice,
+    )
+}
+
+/// Inline (pipe) counterpart of `read_frame_detached_slice`.
+pub fn read_frame_detached(
+    reader: &mut impl Read, index: u64, previous: &mut DetachedPreviousPlanes, expected_version: u32,
+) -> Result<Option<CanvasPacketFrame>, String> {
+    read_frame_with_refs_impl::<true, _, _>(
+        reader, index, previous, expected_version, Verification::Deferred, decode_lz4_read,
+    )
+}
+
+fn decode_lz4_slice(reader: &mut &[u8], _: &mut Vec<u8>, encoded_size: usize, pixels: &mut [u8])
+    -> Result<usize, String> {
+    let input = *reader;
+    if input.len() < encoded_size {
+        return Err("Truncated binary-v3 compressed plane".into());
+    }
+    let (encoded, rest) = input.split_at(encoded_size);
+    *reader = rest;
+    lz4_flex::block::decompress_into(encoded, pixels)
+        .map_err(|e| format!("Invalid binary-v3 LZ4 payload: {e}"))
+}
+
+fn decode_lz4_read(reader: &mut impl Read, scratch: &mut Vec<u8>, encoded_size: usize, pixels: &mut [u8])
+    -> Result<usize, String> {
+    scratch.resize(encoded_size, 0);
+    reader.read_exact(scratch)
+        .map_err(|e| format!("Truncated binary-v3 compressed plane: {e}"))?;
+    lz4_flex::block::decompress_into(scratch, pixels)
+        .map_err(|e| format!("Invalid binary-v3 LZ4 payload: {e}"))
+}
 
 pub fn read_frame(reader: &mut impl Read, index: u64) -> Result<Option<CanvasPacketFrame>, String> {
     let mut header = [0u8; 28];
@@ -71,19 +234,7 @@ pub fn read_frame_parallel(
 pub fn read_frame_adaptive_slice(
     reader: &mut &[u8], index: u64, previous: Option<&mut CanvasPacketFrame>, parallel: bool,
 ) -> Result<Option<CanvasPacketFrame>, String> {
-    read_frame_with_refs_impl::<true, _>(
-        reader, index, previous, 3, parallel,
-        |reader, _, encoded_size, pixels| {
-            let input = *reader;
-            if input.len() < encoded_size {
-                return Err("Truncated binary-v3 compressed plane".into());
-            }
-            let (encoded, rest) = input.split_at(encoded_size);
-            *reader = rest;
-            lz4_flex::block::decompress_into(encoded, pixels)
-                .map_err(|e| format!("Invalid binary-v3 LZ4 payload: {e}"))
-        },
-    )
+    read_frame_with_refs_impl::<true, _, _>(reader, index, previous, 3, verification(parallel), decode_lz4_slice)
 }
 
 fn read_frame_with_refs<const RECYCLE_CHANGED: bool>(
@@ -91,21 +242,14 @@ fn read_frame_with_refs<const RECYCLE_CHANGED: bool>(
     expected_version: u32,
     parallel: bool,
 ) -> Result<Option<CanvasPacketFrame>, String> {
-    read_frame_with_refs_impl::<RECYCLE_CHANGED, _>(
-        reader, index, previous, expected_version, parallel,
-        |reader, scratch, encoded_size, pixels| {
-            scratch.resize(encoded_size, 0);
-            reader.read_exact(scratch)
-                .map_err(|e| format!("Truncated binary-v3 compressed plane: {e}"))?;
-            lz4_flex::block::decompress_into(scratch, pixels)
-                .map_err(|e| format!("Invalid binary-v3 LZ4 payload: {e}"))
-        },
+    read_frame_with_refs_impl::<RECYCLE_CHANGED, _, _>(
+        reader, index, previous, expected_version, verification(parallel), decode_lz4_read,
     )
 }
 
-fn read_frame_with_refs_impl<const RECYCLE_CHANGED: bool, R: Read>(
-    reader: &mut R, index: u64, previous: Option<&mut CanvasPacketFrame>,
-    expected_version: u32, parallel: bool,
+fn read_frame_with_refs_impl<const RECYCLE_CHANGED: bool, R: Read, P: PreviousPlanes>(
+    reader: &mut R, index: u64, previous: P,
+    expected_version: u32, verification: Verification,
     mut decode_lz4: impl FnMut(&mut R, &mut Vec<u8>, usize, &mut [u8]) -> Result<usize, String>,
 ) -> Result<Option<CanvasPacketFrame>, String> {
     let mut header = [0u8; 28];
@@ -147,7 +291,7 @@ fn read_frame_with_refs_impl<const RECYCLE_CHANGED: bool, R: Read>(
     // Reuse one frame-local compressed scratch allocation across layers.
     // No compressed data is retained by the returned frame or next packet.
     let mut encoded_scratch = Vec::new();
-    let frame = parse_qt_canvas_packet_with_refs(&root, parallel, |_, size| {
+    let frame = parse_qt_canvas_packet_with_refs(&root, verification, |_, size| {
         let i = layer_index;
         layer_index += 1;
         // v3 checks encoded lengths, algorithms and the total payload before
@@ -166,24 +310,12 @@ fn read_frame_with_refs_impl<const RECYCLE_CHANGED: bool, R: Read>(
             if expected_version == 3 && (encoded_size != 0 || algorithm != "previous") {
                 return Err("Binary-v3 reused plane must not carry any encoded bytes".into());
             }
-            let old = previous.as_deref_mut().and_then(|p| p.layers.get_mut(i))
-                .ok_or("Binary-v2 reused a plane without a previous matching frame")?;
-            // Same key/order, dimensions and pixels. Opacity and transform may
-            // change independently, and must come from the new manifest.
-            if old.stream_key != layers[i]["stream_key"].as_str().unwrap_or("")
-                || old.kind() != layers[i]["kind"].as_str()
-                || old.geometry.width as u64 !=
-                    layers[i]["width"].as_u64().unwrap_or(root["width"].as_u64().unwrap_or(0))
-                || old.geometry.height as u64 !=
-                    layers[i]["height"].as_u64().unwrap_or(root["height"].as_u64().unwrap_or(0))
-                || old.pixels.len() != size {
-                return Err("Binary-v2 previous layer key or geometry mismatch".into());
-            }
-            // The preceding frame has already been fully submitted to the
-            // GPU before the worker reads this frame. Ownership transfer
-            // avoids a second BGRA allocation and hash; the shared parser
-            // compares the incoming hash with the original validated one.
-            let (pixels, digest) = old.take_validated_pixels();
+            let (pixels, digest) = previous.reuse(
+                i, layers[i]["stream_key"].as_str().unwrap_or(""), layers[i]["kind"].as_str(),
+                layers[i]["width"].as_u64().unwrap_or(root["width"].as_u64().unwrap_or(0)),
+                layers[i]["height"].as_u64().unwrap_or(root["height"].as_u64().unwrap_or(0)),
+                size,
+            )?;
             Ok((pixels, Some(digest)))
         } else {
             if expected_version == 3 && !matches!(algorithm, "lz4" | "raw") {
@@ -204,11 +336,7 @@ fn read_frame_with_refs_impl<const RECYCLE_CHANGED: bool, R: Read>(
             // byte; a short decode is rejected even if old bytes remain.
             // No spare pool, resize, unsafe writes or inherited digest.
             let mut pixels = if RECYCLE_CHANGED {
-                previous.as_deref_mut()
-                    .and_then(|p| p.layers.get_mut(i))
-                    .filter(|old| old.pixels.len() == size)
-                    .map(|old| std::mem::take(&mut old.pixels))
-                    .unwrap_or_else(|| vec![0; size])
+                previous.recycle(i, size).unwrap_or_else(|| vec![0; size])
             } else {
                 // Test-only baseline: production entry points always select true.
                 vec![0; size]
@@ -614,6 +742,100 @@ mod tests {
         h.extend(1u32.to_le_bytes()); h.extend(0u64.to_le_bytes());
         h.extend(65537u32.to_le_bytes()); h.extend(16u64.to_le_bytes());
         assert!(read_frame(&mut &h[..], 0).is_err());
+    }
+
+    fn packet_v2_sized(index: u64, reuse: bool, width: u64, height: u64,
+                       pixels: &[u8], claimed_pixels: &[u8]) -> Vec<u8> {
+        let size = width * height * 4;
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "schema":1,"format":"mms_canvas_bgra_layers_v1",
+            "pixel_format":"BGRA8_STRAIGHT", "coordinate_origin":"top_left",
+            "width":width, "height":height,
+            "qt_canvas_rasterized_on_cpu":true, "production_export_changed":false,
+            "native_gpu_alpha_composition_required":false,
+            "reuse_previous_frame":[reuse],
+            "layers":[{"file":"layer-0.bgra","stream_key":"base","z_order":0,
+                "opacity":1,"bytes":size,
+                "sha256":format!("{:x}",Sha256::digest(claimed_pixels))}]
+        })).unwrap();
+        let mut wire = Vec::from(&b"MMSB"[..]);
+        wire.extend(2u32.to_le_bytes());
+        wire.extend(index.to_le_bytes());
+        wire.extend((metadata.len() as u32).to_le_bytes());
+        wire.extend((if reuse {0} else {pixels.len() as u64}).to_le_bytes());
+        wire.extend(metadata);
+        if !reuse {wire.extend(pixels);}
+        wire
+    }
+
+    #[test]
+    fn detached_reader_defers_sha256_until_verified() {
+        let pixels = [9u8, 8, 7, 255].repeat(4);
+        let wire = packet_v2(0, false, &pixels, &pixels);
+        let mut previous = DetachedPreviousPlanes::new();
+        let mut frame = read_frame_detached_slice(&mut &wire[..], 0, &mut previous, 2)
+            .unwrap().unwrap();
+        assert!(!frame.is_verified(), "changed planes must await verification");
+        frame.verify_deferred().unwrap();
+        assert!(frame.is_verified());
+        assert_eq!(frame.layers[0].pixels, pixels);
+        assert_eq!(frame.layers[0].validated_sha256, <[u8; 32]>::from(Sha256::digest(&pixels)));
+        // The pipe variant behaves identically.
+        let mut previous = DetachedPreviousPlanes::new();
+        let mut piped = read_frame_detached(&mut wire.as_slice(), 0, &mut previous, 2)
+            .unwrap().unwrap();
+        assert!(!piped.is_verified());
+        piped.verify_deferred().unwrap();
+    }
+
+    #[test]
+    fn deferred_verification_rejects_tampered_and_translucent_base() {
+        let pixels = [9u8, 8, 7, 255].repeat(4);
+        let mut tampered = pixels.clone();
+        tampered[0] ^= 1;
+        let wire = packet_v2(0, false, &tampered, &pixels);
+        let mut frame = read_frame_detached_slice(&mut &wire[..], 0, &mut DetachedPreviousPlanes::new(), 2)
+            .unwrap().unwrap();
+        assert!(frame.verify_deferred().unwrap_err().contains("checksum mismatch"));
+        assert!(!frame.is_verified(), "a failed frame must stay unverified");
+
+        let translucent = [9u8, 8, 7, 254].repeat(4);
+        let wire = packet_v2(0, false, &translucent, &translucent);
+        let mut frame = read_frame_detached_slice(&mut &wire[..], 0, &mut DetachedPreviousPlanes::new(), 2)
+            .unwrap().unwrap();
+        assert!(frame.verify_deferred().unwrap_err().contains("opaque"));
+    }
+
+    #[test]
+    fn detached_reader_moves_unchanged_large_planes_from_previous_frame() {
+        let (width, height) = (512u64, 256u64);
+        let pixels = [3u8, 5, 7, 255].repeat((width * height) as usize);
+        let mut previous = DetachedPreviousPlanes::new();
+        let first_wire = packet_v2_sized(0, false, width, height, &pixels, &pixels);
+        let mut first = read_frame_detached_slice(&mut &first_wire[..], 0, &mut previous, 2)
+            .unwrap().unwrap();
+        first.verify_deferred().unwrap();
+        previous.record(&first);
+
+        let second_wire = packet_v2_sized(1, true, width, height, &[], &pixels);
+        let mut second = read_frame_detached_slice(&mut &second_wire[..], 1, &mut previous, 2)
+            .unwrap().unwrap();
+        // Unchanged large plane: no copy, already digest-checked against frame 0.
+        assert!(second.is_verified());
+        assert!(second.layers[0].awaits_previous_pixels());
+        second.adopt_previous_pixels(Some(&mut first)).unwrap();
+        assert_eq!(second.layers[0].pixels, pixels);
+        assert!(first.layers[0].pixels.is_empty(), "pixels move, they are not copied");
+
+        // A reference whose claimed digest differs from the recorded plane fails.
+        let mut other = pixels.clone();
+        other[0] ^= 1;
+        let forged = packet_v2_sized(1, true, width, height, &[], &other);
+        assert!(read_frame_detached_slice(&mut &forged[..], 1, &mut previous, 2).is_err());
+        // Adoption refuses a missing previous frame.
+        let mut stray = read_frame_detached_slice(&mut &second_wire[..], 1, &mut previous, 2)
+            .unwrap().unwrap();
+        assert!(stray.adopt_previous_pixels(None).is_err());
     }
 }
 

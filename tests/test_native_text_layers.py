@@ -187,8 +187,9 @@ class NativeTextLayerTests(unittest.TestCase):
                         subtitle_intro_enabled=False, subtitle_intro_midtrack=False,
                         subtitle_context_lines=1, subtitle_next_lines=1)
         project.sources = [title, lyrics]
+        # The paint recorder would take over bands gpu_text leaves to Qt.
         options = replace(NativeGpuOptimizations.for_profile("automatic"),
-                          gpu_text=enabled, canvas_layer_limit=layer_limit)
+                          gpu_text=enabled, gpu_paint_recorder=False, canvas_layer_limit=layer_limit)
         iterator = produce_complete_project_frames(
             project, fps=12, scale=scale, prepared_audio=audio, ffmpeg=None,
             raster_counters=counters, optimizations=options,
@@ -207,7 +208,10 @@ class NativeTextLayerTests(unittest.TestCase):
         self.assertGreater(counters["gpu_text_frames"], 20)
         self.assertLess(counters["gpu_text_atlases_built"], counters["gpu_text_frames"])
         self.assertTrue(all(isinstance(frames[i].layers[1], NativeCanvasTextLayer) for i in (2, 6, 14, 18)))
-        self.assertGreater(len({frames[i].layers[1].quads for i in (2, 3, 4, 5)}), 1)
+        # Animation changes either the placement or, for exact device-grid
+        # tiles, the rastered glyph pixels themselves.
+        self.assertGreater(len({(frames[i].layers[1].quads, bytes(frames[i].layers[1].pixels))
+                                for i in (2, 3, 4, 5)}), 1)
         self.assertNotEqual(frames[3].layers[1].pixels, frames[15].layers[1].pixels)
         transport = FrameReuseState()
         for i, frame in enumerate(frames):

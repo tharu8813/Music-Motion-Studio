@@ -87,6 +87,7 @@ class NativeGpuPreflightTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0], [
                 "worker.exe", "--probe", "1", "--width", "1920", "--height", "1080",
                 "--fps", "60", "--slots", "2", "--nvenc-preset", "p5", "--nvenc-cq", "19",
+                "--encoder", "nvenc",
             ])
             self.assertIs(run.call_args.kwargs["cancel_event"], cancel)
             with self.assertRaisesRegex(NativeGpuPreflightError, "particle drawing"):
@@ -104,6 +105,55 @@ class NativeGpuPreflightTests(unittest.TestCase):
             run.return_value.stdout = b'{"status":"ready","adapter_luid":true}'
             with self.assertRaises(NativeGpuPreflightError):
                 probe_native_gpu(Path("worker.exe"), settings, cancel_event=cancel)
+
+    def test_gpu_without_nvenc_is_probed_again_with_an_ffmpeg_encoder(self):
+        settings = RenderSettings(output_width=1280, output_height=720, fps=30)
+        nvenc_failure = subprocess.CompletedProcess([], 1, b"", b"GPU adapter 7 has no NVENC")
+        ready = subprocess.CompletedProcess(
+            [], 0, b'{"status":"ready","adapter_luid":7,"video_encoder":"ffmpeg:h264_qsv",'
+                   b'"adapter_name":"Intel(R) UHD Graphics"}', b"",
+        )
+        extra = ["--ffmpeg", "ffmpeg.exe", "--ffmpeg-encoder-args", '["-c:v","h264_qsv"]']
+        encoder = {}
+        with patch("app.renderer.native_gpu_stream.run_probe", side_effect=[nvenc_failure, ready]) as run,              patch("app.renderer.native_ffmpeg_encoder.ffmpeg_encoder_arguments", return_value=extra) as choose:
+            self.assertEqual(probe_native_gpu(Path("worker.exe"), settings, cancel_event=Event(),
+                                             ffmpeg="ffmpeg.exe", encoder=encoder), 7)
+        self.assertEqual(run.call_args_list[0].args[0][-2:], ["--encoder", "nvenc"])
+        self.assertEqual(run.call_args_list[1].args[0][-6:], [*extra, "--encoder", "ffmpeg"])
+        self.assertEqual(choose.call_args.kwargs, {"width": 1280, "height": 720, "fps": 30})
+        self.assertEqual(encoder["arguments"], (*extra, "--encoder", "ffmpeg"))
+        self.assertEqual(encoder["name"], "ffmpeg:h264_qsv")
+        # Without an FFmpeg executable the NVENC failure is reported unchanged.
+        with patch("app.renderer.native_gpu_stream.run_probe", return_value=nvenc_failure):
+            with self.assertRaisesRegex(NativeGpuPreflightError, "no NVENC"):
+                probe_native_gpu(Path("worker.exe"), settings, cancel_event=Event())
+        # Both failures are reported when the FFmpeg path cannot start either.
+        failure = subprocess.CompletedProcess([], 1, b"", b"FFmpeg encoder failed")
+        with patch("app.renderer.native_gpu_stream.run_probe", side_effect=[nvenc_failure, failure]),              patch("app.renderer.native_ffmpeg_encoder.ffmpeg_encoder_arguments", return_value=extra):
+            with self.assertRaisesRegex(NativeGpuPreflightError, "(?s)no NVENC.*FFmpeg encoder failed"):
+                probe_native_gpu(Path("worker.exe"), settings, cancel_event=Event(), ffmpeg="ffmpeg.exe")
+
+    def test_ffmpeg_encoder_choice_prefers_hardware_and_falls_back_to_x264(self):
+        from app.renderer import native_ffmpeg_encoder as choice
+        choice._select.cache_clear()
+        tried = []
+
+        def works(_ffmpeg, arguments):
+            tried.append(arguments[1])
+            return arguments[1] in {"h264_mf", "libx264"}
+
+        with patch.object(choice, "_works", side_effect=works):
+            arguments = choice.ffmpeg_encoder_arguments("ffmpeg.exe", 0, width=1920, height=1080, fps=60)
+        self.assertEqual(tried, ["h264_qsv", "h264_amf", "h264_mf"])
+        self.assertEqual(arguments[:3], ["--ffmpeg", "ffmpeg.exe", "--ffmpeg-encoder-args"])
+        selected = json.loads(arguments[3])
+        self.assertEqual(selected[:2], ["-c:v", "h264_mf"])
+        self.assertEqual(selected[selected.index("-b:v") + 1], str(1920 * 1080 * 60 * 15 // 100))
+        self.assertIn("-bf", selected)
+        choice._select.cache_clear()
+        with patch.object(choice, "_works", return_value=False), self.assertRaises(RuntimeError):
+            choice.ffmpeg_encoder_arguments("ffmpeg.exe")
+        choice._select.cache_clear()
 
     def test_probe_timeout_fails_and_cancellation_stays_cancellation(self):
         for cause, error in (
@@ -133,6 +183,7 @@ import mmap
 import struct
 import os
 import hashlib
+import zlib
 from pathlib import Path
 import sys
 try:
@@ -145,7 +196,12 @@ count = int(flags["--expected-frames"])
 output = Path(flags["--video-output"])
 report = Path(flags["--output"])
 mapping_name = flags.get("--shared-packet-map")
-mapping = mmap.mmap(-1, 32 * 1024 * 1024, tagname=mapping_name) if mapping_name else None
+slots = int(flags.get("--shared-packet-slots", "1"))
+capacity = int(flags.get("--shared-packet-capacity", str(32 * 1024 * 1024)))
+# Several slots rotate by frame index as <name>.0, <name>.1, ...
+mappings = ([mmap.mmap(-1, capacity, tagname=mapping_name if slots == 1 else f"{mapping_name}.{slot}")
+             for slot in range(slots)] if mapping_name else [])
+mapping = mappings[0] if mappings else None
 input_stream = sys.stdin.buffer
 def exact(n):
     result = bytearray()
@@ -163,7 +219,7 @@ for index in range(count):
         input_stream = sys.stdin.buffer
         length, = struct.unpack("<I", exact(4))
         if length:
-            input_stream = io.BytesIO(mapping[:length])
+            input_stream = io.BytesIO(mappings[index % len(mappings)][:length])
     magic, version, pts, metadata, payload = struct.unpack("<4sIQIQ", exact(28))
     assert (magic, version, pts) == (b"MMSB", expected_version, index)
     data = json.loads(exact(metadata))
@@ -201,7 +257,15 @@ for index in range(count):
                 pixels = encoded
             total += len(encoded)
         assert len(pixels) == layer["bytes"]
-        assert hashlib.sha256(pixels).hexdigest() == layer["sha256"], (key, index)
+        if data.get("digest_mode") == "crc32q":
+            v = memoryview(pixels)
+            n = len(v)
+            q1, q2 = n >> 2, n >> 1
+            q3 = q2 + q1
+            digest = "".join(f"{zlib.crc32(p) & 0xFFFFFFFF:08x}" for p in (v[:q1], v[q1:q2], v[q2:q3], v[q3:]))
+            assert digest == layer["crc32q"], (key, index)
+        else:
+            assert hashlib.sha256(pixels).hexdigest() == layer["sha256"], (key, index)
         new[key] = (dims, pixels)
     assert total == payload
     previous = new
@@ -879,6 +943,63 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
             self.assertEqual(
                 finalizer.call_args.kwargs["ffprobe"], root / "ffprobe.exe",
             )
+
+    def test_frame_chunks_serializes_premultiplied_and_blocks_cross_mode_reuse(self):
+        from app.renderer.native_frame_transport import FrameReuseState, frame_chunks
+
+        base = NativeCanvasBgraLayer("base", 2, 2, b"\x00\x00\x00\xff" * 4)
+        overlay_bytes = b"\x20\x40\x60\x80" * 4
+        state = FrameReuseState()
+
+        frame0 = NativeCanvasFrame(2, 2, (
+            base,
+            NativeCanvasBgraLayer("layer:0", 2, 2, overlay_bytes, premultiplied=True),
+        ))
+        chunks0 = list(frame_chunks(frame0, 0, reuse_state=state))
+        meta0 = json.loads(chunks0[1])
+        self.assertTrue(meta0["layers"][1]["premultiplied"])
+        self.assertEqual(meta0["reuse_previous_frame"], [False, False])
+
+        frame1 = NativeCanvasFrame(2, 2, (
+            base,
+            NativeCanvasBgraLayer("layer:0", 2, 2, overlay_bytes, premultiplied=False),
+        ))
+        chunks1 = list(frame_chunks(frame1, 1, reuse_state=state))
+        meta1 = json.loads(chunks1[1])
+        self.assertNotIn("premultiplied", meta1["layers"][1])
+        self.assertEqual(meta1["reuse_previous_frame"], [True, False])
+
+    def test_fast_plane_digest_and_crc32q_frame_chunks(self):
+        import zlib
+        from app.renderer.native_frame_transport import (
+            FrameReuseState, fast_plane_digest, frame_chunks,
+        )
+
+        self.assertEqual(fast_plane_digest(b""), "00000000" * 4)
+        sample = b"123456789" * 100
+        q1 = len(sample) >> 2
+        q2 = len(sample) >> 1
+        q3 = q2 + q1
+        expected = "".join(
+            f"{zlib.crc32(part) & 0xFFFFFFFF:08x}"
+            for part in (sample[:q1], sample[q1:q2], sample[q2:q3], sample[q3:])
+        )
+        self.assertEqual(fast_plane_digest(sample), expected)
+
+        base = NativeCanvasBgraLayer("base", 2, 2, b"\x00\x00\x00\xff" * 4)
+        overlay = NativeCanvasBgraLayer("layer:0", 2, 2, b"\x11\x22\x33\x80" * 4)
+        state = FrameReuseState()
+        frame = NativeCanvasFrame(2, 2, (base, overlay))
+
+        chunks0 = list(frame_chunks(frame, 0, reuse_state=state, digest_mode="crc32q"))
+        meta0 = json.loads(chunks0[1])
+        self.assertEqual(meta0["digest_mode"], "crc32q")
+        self.assertEqual(len(meta0["layers"][0]["crc32q"]), 32)
+        self.assertNotIn("sha256", meta0["layers"][0])
+
+        chunks1 = list(frame_chunks(frame, 1, reuse_state=state, digest_mode="crc32q"))
+        meta1 = json.loads(chunks1[1])
+        self.assertEqual(meta1["reuse_previous_frame"], [True, True])
 
 
 if __name__ == "__main__":

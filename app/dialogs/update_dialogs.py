@@ -58,7 +58,7 @@ class UpdateAvailableDialog(QDialog):
                 f"새 버전 {release.version}을 사용할 수 있습니다."
                 if korean else f"Music Motion Studio {release.version} is available."
             )
-        title.setObjectName("panelTitle")
+        title.setObjectName("dialogTitle")
         title.setWordWrap(True)
         versions = QLabel(
             (
@@ -71,7 +71,7 @@ class UpdateAvailableDialog(QDialog):
                 if korean else f"Current {current_version}  →  Latest {release.version}"
             )
         )
-        versions.setObjectName("mutedLabel")
+        versions.setObjectName("dialogSubtitle")
         heading = QLabel(
             (
                 "이번 버전의 변경 사항" if korean else "What changed in this version"
@@ -79,7 +79,7 @@ class UpdateAvailableDialog(QDialog):
             if up_to_date else
             ("최신 릴리즈 내용" if korean else "Latest release notes")
         )
-        heading.setObjectName("panelTitle")
+        heading.setObjectName("sectionTitle")
         self.notes = QTextBrowser()
         self.notes.setOpenExternalLinks(True)
         dark = self.notes.palette().base().color().lightness() < 128
@@ -123,7 +123,7 @@ class UpdateAvailableDialog(QDialog):
                 if korean else
                 "This release has no SHA-256-verifiable Music Motion Studio Setup asset."
             )
-            warning.setObjectName("warningLabel")
+            warning.setObjectName("warningCallout")
             warning.setWordWrap(True)
             layout.addWidget(warning)
         layout.addWidget(self.buttons)
@@ -148,7 +148,8 @@ class UpdateDownloadDialog(QDialog):
             f"Music Motion Studio {release.version} Setup 다운로드 중"
             if korean else f"Downloading Music Motion Studio {release.version} Setup"
         )
-        self.title.setObjectName("panelTitle")
+        self.title.setObjectName("dialogTitle")
+        self.title.setWordWrap(True)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.percent = QLabel("0%")
@@ -158,7 +159,7 @@ class UpdateDownloadDialog(QDialog):
             if korean else "Downloading and verifying Setup. Your workspace will be backed up before automatic installation and restart."
         )
         self.detail.setWordWrap(True)
-        self.detail.setObjectName("mutedLabel")
+        self.detail.setObjectName("dialogSubtitle")
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.cancel_button = self.buttons.button(QDialogButtonBox.StandardButton.Cancel)
         self.cancel_button.setText("취소" if korean else "Cancel")

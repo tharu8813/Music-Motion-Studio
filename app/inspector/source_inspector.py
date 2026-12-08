@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 from PySide6.QtCore import Qt, QSettings, Signal
 from PySide6.QtGui import QColor, QFontDatabase
@@ -54,6 +55,7 @@ from app.animation.curves import ANIMATION_CHOICES
 from app.inspector.editors.base import MotionSection, TypographySection, shows_mask
 from app.inspector.editors.lyrics_editor import LyricsSection
 from app.inspector.editors.now_playing_editor import NowPlayingSection
+from app.inspector.editors.album_cover_editor import AlbumDiscSection
 from app.inspector.editors.particle_overlay_editor import ParticleSection
 from app.inspector.editors.track_list_editor import TrackListSection
 from app.models.source import SHAPE_KINDS, TEXT_SOURCE_TYPES, Source, SourceType
@@ -169,6 +171,10 @@ class SourceInspector(QScrollArea):
         self._slider_hosts: dict[QWidget, QWidget] = {}
         self._linked_sliders: dict[QWidget, QSlider] = {}
         self._field_visibility: dict[str, bool] = {}
+        # Field keys whose widget visibility waits for the outermost
+        # _batched_field_visibility block to end; None outside a batch.
+        self._deferred_field_visibility: set[str] | None = None
+        self._field_visibility_batch_depth = 0
         self.setMinimumWidth(290)
         # Only category bodies scroll. Height-for-width on the outer form
         # otherwise expands the entire panel and moves its navigation away.
@@ -372,9 +378,10 @@ class SourceInspector(QScrollArea):
         for label, value in (
             ("Rounded", "rounded"), ("Circle", "circle"),
             ("Polaroid", "polaroid"), ("Glass", "glass"),
-            ("Vinyl", "vinyl"), ("Filmstrip", "filmstrip"),
+            ("Vinyl", "vinyl"), ("Filmstrip", "filmstrip"), ("CD player", "cd"),
         ):
             self.album_frame_combo.addItem(label, value)
+        self.album_disc = AlbumDiscSection(self._spin, self._color_button)
         self.track_list = TrackListSection(self._spin, self._color_button)
         self.now_playing = NowPlayingSection(self._spin)
         self.lyrics = LyricsSection(self._spin, self._color_button)
@@ -429,6 +436,7 @@ class SourceInspector(QScrollArea):
             content_form, "visualizer_center_cover", self.visualizer_center_cover_button,
         )
         self._add_labeled_row(content_form, "album_frame", self.album_frame_combo)
+        self.album_disc.add_rows(self._add_labeled_row, content_form)
         self.track_list.add_rows(self._add_labeled_row, content_form)
         self.now_playing.add_rows(self._add_labeled_row, content_form)
         self.lyrics_output_note = QLabel()
@@ -614,7 +622,7 @@ class SourceInspector(QScrollArea):
             self.progress_track_color_button,
             *(widget for key, widget in self.visualizer.widgets.items()
               if key not in VisualizerSection.EARLY_KEYS),
-            self.album_frame_combo,
+            self.album_frame_combo, *self.album_disc.widgets.values(),
             *self.track_list.widgets.values(),
             *self.now_playing.widgets.values(),
             *self.lyrics.widgets.values(),
@@ -793,6 +801,7 @@ class SourceInspector(QScrollArea):
             "visualizer_": VisualizerSection.FAMILY,
             "track_list_": TrackListSection.FAMILY,
             "now_playing_": NowPlayingSection.FAMILY,
+            "album_disc_": AlbumDiscSection.FAMILY,
             "subtitle_": LyricsSection.FAMILY,
             "level_meter_": LevelMeterSection.FAMILY,
             "particle_": ParticleSection.FAMILY,
@@ -811,6 +820,7 @@ class SourceInspector(QScrollArea):
             **VisualizerSection.HELP,
             **TrackListSection.HELP,
             **NowPlayingSection.HELP,
+            **AlbumDiscSection.HELP,
             **LyricsSection.HELP,
             **LevelMeterSection.HELP,
             **ParticleSection.HELP,
@@ -890,8 +900,35 @@ class SourceInspector(QScrollArea):
 
     def _set_field_visible(self, key: str, visible: bool) -> None:
         self._field_visibility[key] = bool(visible)
+        if self._deferred_field_visibility is not None:
+            self._deferred_field_visibility.add(key)
+            return
         self._form_labels[key].setVisible(visible)
         self._field_hosts[key].setVisible(visible)
+
+    @contextmanager
+    def _batched_field_visibility(self) -> Iterator[None]:
+        """Apply only each field's final visibility when the outermost block ends.
+
+        Per-type editors hide every type-specific row and then show their own,
+        and multi-selection repeats that pass per source. Hiding the row that
+        holds keyboard focus, even momentarily, makes Qt move focus to the next
+        widget and the category QScrollArea scroll to it, so the panel jumped
+        while a property was being edited.
+        """
+        self._field_visibility_batch_depth += 1
+        if self._deferred_field_visibility is None:
+            self._deferred_field_visibility = set()
+        try:
+            yield
+        finally:
+            self._field_visibility_batch_depth -= 1
+            if self._field_visibility_batch_depth == 0:
+                keys, self._deferred_field_visibility = self._deferred_field_visibility, None
+                for key in keys:
+                    visible = self._field_visibility[key]
+                    self._form_labels[key].setVisible(visible)
+                    self._field_hosts[key].setVisible(visible)
 
     @staticmethod
     def _uses_primary_text_color(source: Source) -> bool:
@@ -1051,13 +1088,14 @@ class SourceInspector(QScrollArea):
 
     def _update_source_specific_fields(self, source: Source | None) -> None:
         """Dispatch type-specific editing through the registered legacy adapter."""
-        if source is None:
-            self._update_legacy_source_specific_fields(None)
-            return
-        inspector = source_registry.get(source.source_type).inspector
-        if inspector is None:
-            raise RuntimeError(f"No inspector registered for {source.source_type.value}")
-        inspector(self, source)
+        with self._batched_field_visibility():
+            if source is None:
+                self._update_legacy_source_specific_fields(None)
+                return
+            inspector = source_registry.get(source.source_type).inspector
+            if inspector is None:
+                raise RuntimeError(f"No inspector registered for {source.source_type.value}")
+            inspector(self, source)
 
     def _update_legacy_source_specific_fields(self, source: Source | None) -> None:
         source_type = source.source_type if source else None
@@ -1138,6 +1176,11 @@ class SourceInspector(QScrollArea):
         self._set_field_visible("progress_mode", source_type is SourceType.PROGRESS_BAR)
         self._set_field_visible("progress_knob", source_type is SourceType.PROGRESS_BAR)
         self._set_field_visible("album_frame", source_type is SourceType.ALBUM_COVER)
+        for key in self.album_disc.widgets:
+            self._set_field_visible(
+                key, source_type is SourceType.ALBUM_COVER and source is not None
+                and source.album_frame_style == "cd",
+            )
         for key in (
             "track_list_count", "track_list_style", "track_list_window",
             "track_list_show_number", "track_list_show_artist",
@@ -1354,6 +1397,8 @@ class SourceInspector(QScrollArea):
             lambda _index: self._update("progress_mode", self.progress_mode_combo.currentData())
         )
         self.album_frame_combo.currentIndexChanged.connect(lambda _index: self._update("album_frame_style", self.album_frame_combo.currentData()))
+        self.album_disc.connect(self._update, choose_color=self._choose_color,
+                                apply_mixed_checkbox=self._apply_mixed_checkbox)
         self.track_list.connect(
             self._update, choose_color=self._choose_color,
             apply_mixed_checkbox=self._apply_mixed_checkbox,
@@ -1918,6 +1963,7 @@ class SourceInspector(QScrollArea):
         labels.update(LevelMeterSection.LABELS)
         labels.update(TrackListSection.LABELS)
         labels.update(NowPlayingSection.LABELS)
+        labels.update(AlbumDiscSection.LABELS)
         labels.update(ParticleSection.LABELS)
         labels.update(TypographySection.LABELS)
         labels.update(MotionSection.LABELS)
@@ -1936,6 +1982,7 @@ class SourceInspector(QScrollArea):
             **ParticleSection.SECTION_TITLES,
             **LyricsSection.SECTION_TITLES,
             **NowPlayingSection.SECTION_TITLES,
+            **AlbumDiscSection.SECTION_TITLES,
             **MotionSection.SECTION_TITLES,
         }
         for (_category, section), group in self._sections.items():
@@ -2008,6 +2055,7 @@ class SourceInspector(QScrollArea):
         )
         self.track_list.retranslate(korean)
         self.now_playing.retranslate(korean)
+        self.album_disc.retranslate(korean)
         self.lyrics.retranslate(korean)
         self.lyrics_transition_button.setText(
             "자막 전환 설정…" if korean else "Subtitle transition settings…"
@@ -2034,6 +2082,10 @@ class SourceInspector(QScrollArea):
             else ("Style default", "None", "Circle", "Bar")
         ):
             self.progress_knob_combo.setItemText(index, label)
+        for index, label in enumerate(
+            ("현재 곡", "전체 영상") if korean else ("Current track", "Whole video")
+        ):
+            self.progress_mode_combo.setItemText(index, label)
         for combo, labels_ko, labels_en in (
             (
                 self.progress_style_combo,
@@ -2044,8 +2096,8 @@ class SourceInspector(QScrollArea):
             ),
             (
                 self.album_frame_combo,
-                ("둥근형", "원형", "폴라로이드", "글래스", "바이닐", "필름스트립"),
-                ("Rounded", "Circle", "Polaroid", "Glass", "Vinyl", "Filmstrip"),
+                ("둥근형", "원형", "폴라로이드", "글래스", "바이닐", "필름스트립", "CD 플레이어"),
+                ("Rounded", "Circle", "Polaroid", "Glass", "Vinyl", "Filmstrip", "CD player"),
             ),
         ):
             for index, text in enumerate(labels_ko if korean else labels_en):
@@ -2317,6 +2369,7 @@ class SourceInspector(QScrollArea):
             self.progress_value_spin.setValue(source.progress_value)
             self.progress_mode_combo.setCurrentIndex(max(0, self.progress_mode_combo.findData(source.progress_mode)))
             self.album_frame_combo.setCurrentIndex(max(0, self.album_frame_combo.findData(source.album_frame_style)))
+            self.album_disc.fill(source, set_color=self._set_color_button)
             self.track_list.fill(source, set_color=self._set_color_button)
             self.now_playing.fill(source)
             self.lyrics.fill(source, set_color=self._set_color_button)

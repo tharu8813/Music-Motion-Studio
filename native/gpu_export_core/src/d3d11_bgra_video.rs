@@ -27,10 +27,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
     ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
     ID3D11VideoProcessorInputView,
-    ID3D11VideoContext, ID3D11VideoProcessor,
+    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoProcessor,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL,
     DXGI_SAMPLE_DESC,
 };
@@ -107,6 +108,10 @@ pub struct NativeBgraNv12VideoProcessor {
     context: ID3D11DeviceContext,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
+    // Explicit color spaces when the OS exposes them: drivers otherwise pick
+    // their own default matrix/range (NVIDIA: full-range BT.709, which the
+    // encoders declare; others commonly default to studio-range BT.601).
+    video_context1: Option<ID3D11VideoContext1>,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     output: ID3D11Texture2D,
@@ -116,6 +121,12 @@ pub struct NativeBgraNv12VideoProcessor {
 }
 
 impl NativeBgraNv12VideoProcessor {
+    /// Whether one video processor blit can blend these many alpha layers.
+    pub fn can_blend_streams(&self, count: usize) -> bool {
+        if count <= 1 { return true; }
+        self.canvas_layer_limit().map(|limit| count <= limit as usize).unwrap_or(false)
+    }
+
     pub fn canvas_layer_limit(&self) -> Result<u32, String> {
         let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
         unsafe { self.enumerator.GetVideoProcessorCaps(&mut caps) }
@@ -190,10 +201,28 @@ impl NativeBgraNv12VideoProcessor {
             )
         }.map_err(|e| format!("Cannot create NV12 video output view: {e}"))?;
         let output_view = output_view.ok_or("Missing NV12 video output view")?;
+        let video_context1: Option<ID3D11VideoContext1> = video_context.cast().ok();
+        if let Some(context1) = &video_context1 {
+            unsafe {
+                context1.VideoProcessorSetOutputColorSpace1(
+                    &processor, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+                );
+            }
+        }
         Ok(Self {
-            device, context, video_device, video_context, enumerator,
+            device, context, video_device, video_context, video_context1, enumerator,
             processor, output, output_view, width, height,
         })
+    }
+
+    fn set_input_color_space(&self, stream: u32) {
+        if let Some(context1) = &self.video_context1 {
+            unsafe {
+                context1.VideoProcessorSetStreamColorSpace1(
+                    &self.processor, stream, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+            }
+        }
     }
 
     /// Bind flags used by the synthetic BGRA input texture.
@@ -296,6 +325,7 @@ impl NativeBgraNv12VideoProcessor {
         // D3D11_VIDEO_PROCESSOR_STREAM's COM field is ManuallyDrop; release
         // its additional reference after the blit. The original input_view
         // stays alive until after VideoProcessorBlt.
+        self.set_input_color_space(0);
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: BOOL(1),
             pInputSurface: ManuallyDrop::new(Some(input_view.clone())),
@@ -393,6 +423,7 @@ impl NativeBgraNv12VideoProcessor {
                     &self.processor, index as u32, index > 0, layer.opacity,
                 );
             }
+            self.set_input_color_space(index as u32);
         }
         // D3D11_VIDEO_PROCESSOR_STREAM contains ManuallyDrop COM fields:
         // explicitly drop each extra cloned reference after VideoProcessorBlt.

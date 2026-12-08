@@ -3,6 +3,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from threading import Event, Lock, current_thread, enumerate as active_threads
 from unittest.mock import patch
@@ -824,8 +825,8 @@ class RasterCacheTests(unittest.TestCase):
              "words": [{"start": 0.7, "end": 1.7, "text": "둘째 줄"}]},
         ]
         bands = ((None, 0), (2, None))
-        automatic = NativeRasterCache(self.scene, bands, 2,
-                                      optimizations=NativeGpuOptimizations.for_profile("automatic"))
+        automatic = NativeRasterCache(self.scene, bands, 2, optimizations=replace(
+            NativeGpuOptimizations.for_profile("automatic"), gpu_paint_recorder=False))
         self.addCleanup(automatic.clear)
         optimizations = NativeGpuOptimizations(
             partial_bands=True, compact_bands=True, trim_transparent_bands=True,
@@ -839,7 +840,17 @@ class RasterCacheTests(unittest.TestCase):
                 automatic_frame = self.capture(bands, elapsed, automatic)
                 if isinstance(automatic_frame, DeferredNativeCanvasFrame):
                     automatic_frame = automatic_frame.resolve()
-                self.assertEqual(automatic_frame.layers[1], original)
+                auto_layer = automatic_frame.layers[1]
+                self.assertTrue(auto_layer.premultiplied)
+                self.assertEqual(
+                    (auto_layer.width, auto_layer.height, auto_layer.clip, auto_layer.inverse_transform),
+                    (original.width, original.height, original.clip, original.inverse_transform),
+                )
+                premul_img = QImage(
+                    bytes(auto_layer.pixels), auto_layer.width, auto_layer.height,
+                    auto_layer.width * 4, QImage.Format.Format_ARGB32_Premultiplied,
+                )
+                self.assertEqual(straight_bgra_bytes(premul_img), bytes(original.pixels))
                 compact = self.capture(bands, elapsed, cache).layers[1]
                 self.assert_compact_layer_pixels(compact, original)
         self.assertEqual(cache.partial_band_captures, 0)

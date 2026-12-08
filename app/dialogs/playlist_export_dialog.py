@@ -140,7 +140,7 @@ class PlaylistExportDialog(QDialog):
 
     def _description(self) -> QLabel:
         self._description_label = QLabel()
-        self._description_label.setObjectName("mutedLabel")
+        self._description_label.setObjectName("dialogSubtitle")
         self._description_label.setWordWrap(True)
         return self._description_label
 

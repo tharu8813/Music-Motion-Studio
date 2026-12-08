@@ -35,7 +35,9 @@ from app.renderer.native_project_support import (
 from app.timeline.compiler import compile_playlist
 from app.services.lyrics_intro_service import prepare_instrumental_spans
 from app.services.track_tempo_service import prepare_track_tempos
-from app.renderer.native_layer_cache import NativeRasterCache, split_gpu_cover_bands, split_resident_bands
+from app.renderer.native_layer_cache import (
+    NativeRasterCache, split_gpu_background_bands, split_gpu_cover_bands, split_resident_bands,
+)
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_text_layers import split_gpu_text_bands
 from app.renderer.native_project_video import NativeVideoSource
@@ -177,12 +179,19 @@ def produce_complete_project_frames(
     optimizations: NativeGpuOptimizations | None = None,
     video_sources: dict[str, NativeVideoSource] | None = None,
     compiled_plan=None,
+    frame_start: int = 0,
+    frame_step: int = 1,
 ) -> Iterator[NativeCanvasFrame]:
     """Yield *every* playlist CFR frame lazily in true source Z order.
 
     Unlike the diagnostic project probe, this function does not create
     reference PNGs, packet JSONs, an in-memory frame array or a 30-frame
     cap. The Rust transport takes each completed packet one at a time.
+
+    ``frame_start``/``frame_step`` select the frames ``start, start+step, ...``
+    for parallel Canvas worker processes. Every frame is evaluated from its
+    absolute timeline position, so a strided producer yields exactly the
+    same packets as the matching frames of a sequential producer.
     """
     app = QApplication.instance()
     if app is None or QThread.currentThread() != app.thread():
@@ -191,6 +200,9 @@ def produce_complete_project_frames(
     project = deepcopy(project)
     if not isinstance(fps, int) or isinstance(fps, bool) or not 1 <= fps <= 120:
         raise TimelineValidationError("Full native export FPS must be 1..120")
+    if (type(frame_start) is not int or frame_start < 0
+            or type(frame_step) is not int or frame_step < 1):
+        raise TimelineValidationError("Native frame start/step must be non-negative/positive integers")
     _check_cancel(cancel)
     gpu_video = bool(video_sources)
     validate_project_for_gpu_capture(project, scale=scale, source_policy="dynamic-audio", gpu_video=gpu_video)
@@ -231,7 +243,11 @@ def produce_complete_project_frames(
         stack = split_resident_bands(scene, stack, plan.duration_seconds, layer_limit=layer_limit)
         schedule_bands = stack.bands
         schedule_owners = range(len(schedule_bands))
-        if optimizations is not None and optimizations.gpu_album_cover_motion and len(stack.order) < layer_limit:
+        background_split = False
+        if optimizations is not None and optimizations.gpu_ambient_background and len(stack.order) < layer_limit:
+            stack, schedule_owners, background_split = split_gpu_background_bands(scene, stack)
+        if (not background_split and optimizations is not None
+                and optimizations.gpu_album_cover_motion and len(stack.order) < layer_limit):
             stack, schedule_owners = split_gpu_cover_bands(scene, stack)
         if optimizations is not None and optimizations.gpu_text:
             stack, schedule_owners = split_gpu_text_bands(
@@ -254,10 +270,13 @@ def produce_complete_project_frames(
         with ExitStack() as resources:
             overlays, dynamic_streams, _origin = resources.enter_context(
                 real_audio_dynamic_frames(
-                    project, plan, fps=fps, scale=scale, start_seconds=0.0,
+                    project, plan, fps=fps, scale=scale, start_seconds=frame_start / fps,
+                    frame_step=frame_step,
                     prepared_audio=prepared_audio, ffmpeg=ffmpeg, cancel_event=cancel, analysis=analysis,
                     gpu_particles=optimizations is not None and optimizations.gpu_particles,
                     gpu_radial=optimizations is not None and optimizations.gpu_radial,
+                    gpu_bars=optimizations is not None and optimizations.gpu_bars,
+                    gpu_unpremultiply=optimizations is not None and optimizations.gpu_unpremultiply,
                 )
             )
             video_sources = video_sources or {}
@@ -267,8 +286,10 @@ def produce_complete_project_frames(
                 project, tracks, fps=fps, ffmpeg=ffmpeg, cancel_event=cancel,
             ) if reactive else {}
             total_frames = math.ceil(plan.duration_seconds * fps - 1e-9)
+            if frame_start >= total_frames:
+                raise TimelineValidationError("Native frame start exceeds the playlist")
             band_states = [None] * len(band_schedules)
-            for frame_index in range(total_frames):
+            for frame_index in range(frame_start, total_frames, frame_step):
                 _check_cancel(cancel)
                 state = resolve_project_frame(
                     project, frame_index / fps, plan=plan, frame_lookup=frame_lookup,
@@ -389,6 +410,9 @@ def produce_complete_project_frames(
                     gpu_album_cover_frames=raster_cache.cover_motion_frames,
                     gpu_album_cover_texture_captures=raster_cache.cover_texture_captures,
                     gpu_album_cover_texture_bytes=raster_cache.cover_texture_bytes,
+                    gpu_ambient_background_frames=raster_cache.background_frames,
+                    gpu_ambient_background_uploads=raster_cache.background_texture_uploads,
+                    gpu_ambient_background_fallback_frames=raster_cache.background_fallback_frames,
                     gpu_text_frames=raster_cache.text.frames,
                     gpu_text_fallbacks=raster_cache.text.fallbacks,
                     gpu_text_tile_renders=raster_cache.text.tile_renders,
@@ -401,6 +425,18 @@ def produce_complete_project_frames(
                     gpu_text_atlas_evictions=raster_cache.text.atlas_evictions,
                     gpu_text_peak_tile_bytes=raster_cache.text.peak_tile_bytes,
                     gpu_text_peak_atlas_bytes=raster_cache.text.peak_atlas_bytes,
+                    gpu_paint_recorder_bands=len(raster_cache.recorder.bands),
+                    gpu_paint_recorder_frames=raster_cache.recorder.frames,
+                    gpu_paint_recorder_fallbacks=raster_cache.recorder.fallbacks,
+                    gpu_paint_recorder_fallback_reasons=dict(raster_cache.recorder.fallback_reasons),
+                    gpu_paint_recorder_primitives=raster_cache.recorder.primitives,
+                    gpu_paint_recorder_merged_runs=raster_cache.recorder.merged_runs,
+                    gpu_paint_recorder_tile_renders=raster_cache.recorder.cache.tile_renders,
+                    gpu_paint_recorder_tile_hits=raster_cache.recorder.cache.tile_hits,
+                    gpu_paint_recorder_atlas_rebuilds=raster_cache.recorder.atlas_rebuilds,
+                    gpu_paint_recorder_atlas_inserts=raster_cache.recorder.atlas_inserts,
+                    gpu_paint_recorder_atlas_slot_reuses=raster_cache.recorder.atlas_slot_reuses,
+                    gpu_paint_recorder_atlas_patch_bytes=raster_cache.recorder.atlas_patch_bytes,
                     cpu_parallel_bgra_enabled=raster_cache.parallel_bgra_enabled,
                     cpu_parallel_bgra_submissions=raster_cache.parallel_bgra_submissions,
                     cpu_parallel_bgra_peak_workers=raster_cache.parallel_bgra_peak_workers,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from importlib import metadata
 from types import SimpleNamespace
 from pathlib import Path
@@ -84,17 +85,94 @@ class RustPrerequisiteTests(unittest.TestCase):
             req.ensure_gpu_export_worker()
             run.assert_not_called()
 
-    def test_existing_gpu_worker_skips_cargo(self):
+    @staticmethod
+    def _crate(root: Path) -> Path:
+        """A minimal fake GPU crate: manifest, lockfile and one source file."""
+        (root / "src").mkdir()
+        (root / "Cargo.toml").write_bytes(b"[package]\nname = \"worker\"\n")
+        (root / "Cargo.lock").write_bytes(b"version = 4\n")
+        (root / "src" / "main.rs").write_bytes(b"fn main() {}\n")
+        return root / "Cargo.toml"
+
+    def _worker(self, directory, build=None):
+        """Patch the worker paths into a temp crate; return (exe, run mock)."""
+        root = Path(directory)
+        manifest = self._crate(root)
+        executable = root / "worker.exe"
+
+        def default_build(*args, **kwargs):
+            executable.write_bytes(b"built")
+        stack = ExitStack()
+        stack.enter_context(patch.object(req.sys, "platform", "win32"))
+        stack.enter_context(patch.object(req, "GPU_EXPORT_MANIFEST", manifest))
+        stack.enter_context(patch.object(req, "GPU_EXPORT_EXECUTABLE", executable))
+        run = stack.enter_context(patch.object(req.subprocess, "run", side_effect=build or default_build))
+        self.addCleanup(stack.close)
+        return root, executable, run
+
+    def test_current_gpu_worker_skips_cargo(self):
         with TemporaryDirectory() as directory:
-            executable = Path(directory) / "worker.exe"
-            executable.touch()
-            with (
-                patch.object(req.sys, "platform", "win32"),
-                patch.object(req, "GPU_EXPORT_EXECUTABLE", executable),
-                patch.object(req.subprocess, "run") as run,
+            _, executable, run = self._worker(directory)
+            req.ensure_gpu_export_worker()
+            self.assertEqual(run.call_count, 1)
+            self.assertTrue(req.gpu_export_worker_is_current())
+            req.ensure_gpu_export_worker()
+            self.assertEqual(run.call_count, 1)
+
+    def test_existing_worker_without_source_stamp_is_rebuilt_once(self):
+        # A worker from before stamps existed, or built by hand with cargo,
+        # cannot be proven current: Cargo runs (a no-op if it was) and stamps.
+        with TemporaryDirectory() as directory:
+            _, executable, run = self._worker(directory)
+            executable.write_bytes(b"older")
+            self.assertFalse(req.gpu_export_worker_is_current())
+            req.ensure_gpu_export_worker()
+            req.ensure_gpu_export_worker()
+            self.assertEqual(run.call_count, 1)
+
+    def test_changed_rust_shader_or_manifest_rebuilds_stale_worker(self):
+        with TemporaryDirectory() as directory:
+            root, _, run = self._worker(directory)
+            req.ensure_gpu_export_worker()
+            for path, content in (
+                (root / "src" / "main.rs", b"fn main() { println!(); }\n"),
+                (root / "src" / "shader.wgsl", b"// new shader\n"),
+                (root / "Cargo.lock", b"version = 4\n# bumped\n"),
             ):
+                with self.subTest(path=path.name):
+                    path.write_bytes(content)
+                    self.assertFalse(req.gpu_export_worker_is_current())
+                    calls = run.call_count
+                    req.ensure_gpu_export_worker()
+                    self.assertEqual(run.call_count, calls + 1)
+                    self.assertTrue(req.gpu_export_worker_is_current())
+
+    def test_replaced_executable_is_not_trusted_by_old_stamp(self):
+        with TemporaryDirectory() as directory:
+            _, executable, run = self._worker(directory)
+            req.ensure_gpu_export_worker()
+            executable.write_bytes(b"copied from another checkout")
+            self.assertFalse(req.gpu_export_worker_is_current())
+            req.ensure_gpu_export_worker()
+            self.assertEqual(run.call_count, 2)
+
+    def test_line_ending_only_checkout_differences_keep_the_digest(self):
+        with TemporaryDirectory() as directory:
+            root, _, _ = self._worker(directory)
+            before = req.gpu_export_source_digest()
+            source = root / "src" / "main.rs"
+            source.write_bytes(source.read_bytes().replace(b"\n", b"\r\n"))
+            self.assertEqual(req.gpu_export_source_digest(), before)
+
+    def test_build_failure_leaves_no_current_stamp(self):
+        with TemporaryDirectory() as directory:
+            _, executable, run = self._worker(directory)
+            req.ensure_gpu_export_worker()
+            (Path(directory) / "src" / "main.rs").write_bytes(b"broken")
+            run.side_effect = subprocess.CalledProcessError(1, "cargo")
+            with self.assertRaisesRegex(req.RustPrerequisiteError, "build failed"):
                 req.ensure_gpu_export_worker()
-                run.assert_not_called()
+            self.assertFalse(req.gpu_export_worker_is_current())
 
     def test_missing_gpu_worker_is_built_in_expected_target_directory(self):
         with TemporaryDirectory() as directory:
@@ -112,6 +190,23 @@ class RustPrerequisiteTests(unittest.TestCase):
                     "--manifest-path", str(req.GPU_EXPORT_MANIFEST),
                     "--target-dir", str(req.GPU_EXPORT_TARGET), "--bin", req.GPU_EXPORT_BIN,
                 ], cwd=req.PROJECT_ROOT, check=True)
+
+    def test_export_rebuilds_stale_checkout_worker_but_not_explicit_one(self):
+        from app.renderer import native_project_export as export
+        with (
+            patch.object(export.sys, "frozen", False, create=True),
+            patch.object(req, "require_developer_environment"),
+            patch.object(req, "ensure_gpu_export_worker") as ensure,
+            patch("PySide6.QtWidgets.QApplication.instance", return_value=None),
+        ):
+            for checkout_worker, expected in ((True, 1), (False, 0)):
+                ensure.reset_mock()
+                with self.assertRaises(export.RenderError):  # no QApplication
+                    export._require_developer_runtime(checkout_worker=checkout_worker)
+                self.assertEqual(ensure.call_count, expected)
+            ensure.side_effect = req.RustPrerequisiteError("GPU export worker build failed")
+            with self.assertRaisesRegex(export.RenderError, "build failed"):
+                export._require_developer_runtime()
 
     def test_gpu_worker_build_failure_or_missing_output_is_reported(self):
         with TemporaryDirectory() as directory:

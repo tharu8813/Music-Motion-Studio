@@ -366,6 +366,7 @@ class AffineContractTests(unittest.TestCase):
         from app.renderer.native_project_export import _require_developer_runtime
         from app.renderer.ffmpeg_renderer import RenderError
         with patch("scripts.rust_prerequisites.require_developer_environment"), \
+             patch("scripts.rust_prerequisites.ensure_gpu_export_worker"), \
              patch("PySide6.QtGui.QFontDatabase.families",return_value=[]):
             with self.assertRaisesRegex(RenderError,"Qt has no fonts"):
                 _require_developer_runtime()
@@ -375,6 +376,7 @@ class AffineContractTests(unittest.TestCase):
         from app.renderer.native_project_export import _require_developer_runtime
         from app.renderer.ffmpeg_renderer import RenderError
         with patch("scripts.rust_prerequisites.require_developer_environment"), \
+             patch("scripts.rust_prerequisites.ensure_gpu_export_worker"), \
              patch("PySide6.QtWidgets.QApplication.instance",return_value=None), \
              patch("PySide6.QtGui.QFontDatabase.families") as fonts:
             with self.assertRaisesRegex(RenderError,"QApplication"):

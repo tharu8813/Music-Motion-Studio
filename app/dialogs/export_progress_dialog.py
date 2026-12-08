@@ -40,6 +40,7 @@ from app.services.export_storage_service import (
 )
 from app.renderer.progress_text import audio_progress_text
 from app.utils.time_format import format_clock
+from app.ui.dialog_chrome import add_window_title_header
 
 
 _MEDIA_PROGRESS = re.compile(
@@ -401,7 +402,7 @@ class ExportProgressDialog(QDialog):
         # compressing the cards above it.
         layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self.steps_heading = QLabel("Export steps")
-        self.steps_heading.setObjectName("panelTitle")
+        self.steps_heading.setObjectName("sectionTitle")
         self.steps_widget = QFrame()
         self.steps_widget.setObjectName("settingsStatusCard")
         self.steps_widget.setSizePolicy(
@@ -554,6 +555,7 @@ class ExportProgressDialog(QDialog):
         progress_layout.addSpacing(5)
         progress_layout.addLayout(task_row)
         progress_layout.addWidget(self.task_progress_bar)
+        add_window_title_header(self, layout, index=layout.count())
         layout.addWidget(self.steps_heading)
         layout.addWidget(self.steps_widget)
         layout.addWidget(self.export_settings_heading)
@@ -1060,6 +1062,15 @@ class ExportProgressDialog(QDialog):
     def is_cancelling(self) -> bool:
         """Return whether a confirmed cancellation is already in progress."""
         return self._cancelling
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        # Open at the layout's preferred height, not its squeezed minimum:
+        # otherwise enlarging the window lets rows relax by a few pixels and
+        # the progress summary visibly jumps while the user resizes.
+        layout = self.layout()
+        if layout is not None:
+            self.setMinimumHeight(max(self.minimumHeight(), layout.sizeHint().height()))
 
     def complete(self, accepted: bool) -> None:
         """Close the dialog after the worker has reached a terminal state."""

@@ -102,6 +102,22 @@ class NativeCliReportTests(unittest.TestCase):
             self.assertEqual(set(root.iterdir()), {source, output, report})
 
 
+
+def _raw_bgra(image):
+    """Qt's raster bytes exactly as stored (premultiplied stays premultiplied)."""
+    from app.preview.native_canvas_layer_packets import qimage_bgra_pixels
+    return bytes(qimage_bgra_pixels(image, allow_premultiplied=True, copy=True)[0])
+
+
+def _straight_bgra(layer):
+    """Straight-alpha bytes of a layer, converting premultiplied pixels like Qt."""
+    if not layer.premultiplied:
+        return bytes(layer.pixels)
+    raw = bytes(layer.pixels)
+    image = QImage(raw, layer.width, layer.height, layer.width * 4,
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    return straight_bgra_bytes(image.copy())
+
 class NativeGpuFullProjectTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -112,7 +128,15 @@ class NativeGpuFullProjectTests(unittest.TestCase):
         gate = patch("app.renderer.native_project_export._require_developer_runtime")
         gate.start()
         self.addCleanup(gate.stop)
-        hardware = patch("app.renderer.native_project_export.probe_native_gpu", return_value=17)
+        def current_worker(*_args, capabilities=None, **_kwargs):
+            # A current native worker reports every optional GPU feature.
+            if capabilities is not None:
+                capabilities.update(canvas_layer_limit=8, gpu_radial=True, gpu_bars=True,
+                                    gpu_unpremultiply=True, fast_shared_digest=True)
+            return 17
+
+        hardware = patch("app.renderer.native_project_export.probe_native_gpu",
+                         side_effect=current_worker)
         hardware.start()
         self.addCleanup(hardware.stop)
 
@@ -159,8 +183,11 @@ class NativeGpuFullProjectTests(unittest.TestCase):
                 [(None, 1.5)], lambda image, duration, _key: RenderFrame(image, duration),
                 lambda: None, lambda *_: None, bass_envelopes=analysis.envelopes,
                 bass_fps=15, compiled_plan=plan)
+            # Automatic exports paint effect layers premultiplied and let the
+            # GPU unpremultiply; compare against Qt's own premultiplied paint.
             particles = PythonVisualizerRenderer(ffmpeg)._layer_frames(
                 analysis.overlays[0], analysis.levels, 15, Event(), None,
+                image_format=QImage.Format.Format_ARGB32_Premultiplied,
             )
             native = produce_complete_project_frames(project, fps=15, scale=1,
                 prepared_audio=audio, ffmpeg=str(ffmpeg), analysis=analysis,
@@ -177,7 +204,9 @@ class NativeGpuFullProjectTests(unittest.TestCase):
                     sample = next(schedule)
                 image = reference.capture_stream(sample, "base").image
                 self.assertEqual(packet.layers[0].pixels, straight_bgra_bytes(image))
-                self.assertEqual(packet.layers[1].pixels, straight_bgra_bytes(next(particles)))
+                self.assertTrue(packet.layers[1].premultiplied)
+                self.assertEqual(bytes(packet.layers[1].pixels),
+                                 _raw_bgra(next(particles)))
             self.assertEqual(index + 1, 15)
 
     def test_automatic_gpu_offloads_neon_particles_without_reordering_layers(self):
@@ -191,7 +220,10 @@ class NativeGpuFullProjectTests(unittest.TestCase):
             particle.particle_density = 12
             project.sources.append(Source(SourceType.SHAPE, "Above particles", width=180,
                                           height=90, z_index=8))
-            automatic = NativeGpuOptimizations.for_profile("automatic")
+            # Particle offload only: keep bar visualizers and the remaining
+            # bands on the Qt path here.
+            automatic = replace(NativeGpuOptimizations.for_profile("automatic"), gpu_bars=False,
+                                gpu_paint_recorder=False)
 
             def frame(optimizations):
                 frames = produce_complete_project_frames(
@@ -250,7 +282,9 @@ class NativeGpuFullProjectTests(unittest.TestCase):
                 project, plan, fps=fps, scale=1, prepared_audio=prepared,
                 ffmpeg=str(ffmpeg), cancel_event=Event(),
             )
-            automatic = NativeGpuOptimizations.for_profile("automatic")
+            # Held samples reuse whole Qt band planes; the recorder's atlas
+            # patches are covered by test_native_paint_recorder.
+            automatic = replace(NativeGpuOptimizations.for_profile("automatic"), gpu_paint_recorder=False)
             reference_metrics, reuse_metrics = {}, {}
             common = dict(fps=fps, scale=1, prepared_audio=prepared,
                           ffmpeg=str(ffmpeg), analysis=analysis)
@@ -309,7 +343,7 @@ class NativeGpuFullProjectTests(unittest.TestCase):
             painter.fillRect(0, 0, 13, 9, QColor("#e2f27a30"))
             painter.end()
             self.assertTrue(image.save(str(image_path)))
-            automatic = NativeGpuOptimizations.for_profile("automatic")
+            automatic = replace(NativeGpuOptimizations.for_profile("automatic"), gpu_paint_recorder=False)
             baseline = replace(automatic, gpu_canvas_translation=False)
             for kind in (SourceType.IMAGE, SourceType.SHAPE):
                 with self.subTest(kind=kind):
@@ -366,7 +400,9 @@ class NativeGpuFullProjectTests(unittest.TestCase):
                         for row in range(layer.height):
                             offset = ((y + row) * actual.width + x) * 4
                             expanded[offset:offset + stride] = layer.pixels[row * stride:(row + 1) * stride]
-                        self.assertEqual(expanded, expected.layers[1].pixels, f"frame {index}")
+                        # The cached GPU texture is straight alpha; the Qt band
+                        # may be premultiplied (unpremultiplied on the GPU).
+                        self.assertEqual(expanded, _straight_bgra(expected.layers[1]), f"frame {index}")
                     self.assertEqual(metrics["gpu_canvas_translation_frames"], 6)
                     self.assertEqual(metrics["gpu_canvas_translation_textures"], 1)
                     self.assertEqual(metrics["qt_canvas_band_timing"]["layer:0"]["captures"], 3)
@@ -411,6 +447,10 @@ class NativeGpuFullProjectTests(unittest.TestCase):
             self.assertIs(frames[4].layers[1].pixels, frames[6].layers[1].pixels)
             self.assertNotEqual(frames[4].layers[1].inverse_transform, frames[6].layers[1].inverse_transform)
             self.assertNotEqual(frames[4].layers[1].pixels, frames[12].layers[1].pixels)
+            # Rotated poses sample a 2x detail capture, not the 1x screen-grid
+            # texture, so the GPU's bilinear resample does not soften the art.
+            self.assertGreater(frames[6].layers[1].width, 2 * 60)
+            self.assertGreater(frames[6].layers[1].height, 2 * 60)
             self.assertEqual(metrics["gpu_album_cover_texture_captures"], 2)
             self.assertGreater(metrics["gpu_album_cover_frames"], 0)
             self.assertLess(metrics["gpu_album_cover_frames"], len(frames))

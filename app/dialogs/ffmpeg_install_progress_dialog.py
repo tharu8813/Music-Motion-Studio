@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from app.dialogs.help_dialog import install_help_shortcut
 from app.utils.time_format import format_clock
+from app.ui.dialog_chrome import add_window_title_header
 
 
 class FFmpegInstallProgressDialog(QDialog):
@@ -49,7 +50,7 @@ class FFmpegInstallProgressDialog(QDialog):
         self.stage_label = QLabel(
             "다운로드 준비 중" if korean else "Preparing download"
         )
-        self.stage_label.setObjectName("panelTitle")
+        self.stage_label.setObjectName("sectionTitle")
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setTextVisible(False)
@@ -67,7 +68,7 @@ class FFmpegInstallProgressDialog(QDialog):
         )
         self.time_label.setObjectName("mutedLabel")
         self.log_heading = QLabel("진행 상황" if korean else "Progress details")
-        self.log_heading.setObjectName("panelTitle")
+        self.log_heading.setObjectName("sectionTitle")
         self.log_output = QTextEdit()
         self.log_output.setReadOnly(True)
         self.log_output.document().setMaximumBlockCount(200)
@@ -82,6 +83,7 @@ class FFmpegInstallProgressDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(10)
+        add_window_title_header(self, layout)
         layout.addWidget(self.stage_label)
         layout.addLayout(progress_row)
         layout.addWidget(self.detail_label)

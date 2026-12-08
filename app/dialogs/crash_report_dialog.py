@@ -46,7 +46,8 @@ class CrashReportDialog(QDialog):
 
         heading = QLabel("프로그램 오류가 발생했습니다." if korean else
                          "The application encountered an error.")
-        heading.setObjectName("panelTitle")
+        heading.setObjectName("dialogTitle")
+        heading.setWordWrap(True)
         description = QLabel(
             "진단 보고서를 별도 파일에 저장했습니다. 계속 오류가 발생하면 "
             "종료 옵션을 사용해 프로젝트를 안전하게 저장할 수 있습니다."
@@ -55,6 +56,7 @@ class CrashReportDialog(QDialog):
             "use Exit options to protect your project."
         )
         description.setWordWrap(True)
+        description.setObjectName("dialogSubtitle")
 
         form = QFormLayout()
 
@@ -80,6 +82,7 @@ class CrashReportDialog(QDialog):
             "Errors are repeating. Consider saving your project before exiting."
         )
         self._repeat_notice.setWordWrap(True)
+        self._repeat_notice.setObjectName("warningCallout")
 
         self.details = QPlainTextEdit(report_text if report_text is not None else traceback_text)
         self.details.setReadOnly(True)
@@ -94,6 +97,7 @@ class CrashReportDialog(QDialog):
             "logs. Review it before sharing."
         )
         privacy.setWordWrap(True)
+        privacy.setObjectName("mutedLabel")
 
         self.copy_button = QPushButton("전체 보고서 복사" if korean else "Copy full report")
         self.copy_button.clicked.connect(
@@ -137,6 +141,8 @@ class CrashReportDialog(QDialog):
         actions.addWidget(self.exit_button)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(10)
         layout.addWidget(heading)
         layout.addWidget(description)
         layout.addLayout(form)

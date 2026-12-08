@@ -6,6 +6,7 @@ The receiver validates reconstructed bytes before D3D11 submission.
 import hashlib
 import json
 import struct
+import zlib
 from itertools import chain
 from time import monotonic
 from statistics import median
@@ -94,9 +95,29 @@ class AdaptiveCompressionBudget:
         return ("lz4" if self.selected else "raw") if self.selected is not None else "calibrating"
 
 
+def fast_plane_digest(pixels) -> str:
+    """128-bit 4-quarter IEEE CRC32 digest (~7x faster than SHA-256 for IPC)."""
+    view = memoryview(pixels)
+    n = len(view)
+    q1 = n >> 2
+    q2 = n >> 1
+    q3 = q2 + q1
+    return (
+        f"{zlib.crc32(view[:q1]) & 0xFFFFFFFF:08x}"
+        f"{zlib.crc32(view[q1:q2]) & 0xFFFFFFFF:08x}"
+        f"{zlib.crc32(view[q2:q3]) & 0xFFFFFFFF:08x}"
+        f"{zlib.crc32(view[q3:]) & 0xFFFFFFFF:08x}"
+    )
+
+
 def _hash_pixels(pixels):
     started = monotonic()
     return hashlib.sha256(pixels).hexdigest(), monotonic() - started
+
+
+def _hash_pixels_crc32q(pixels):
+    started = monotonic()
+    return fast_plane_digest(pixels), monotonic() - started
 
 
 def _encode_pixels(pixels):
@@ -111,7 +132,7 @@ def _encode_pixels(pixels):
 
 def frame_chunks(frame, index, *, reuse_state=None, timings=None,
                  compress_planes=False, v3_wire=False, executor=None,
-                 reuse_equal_pixels=False):
+                 reuse_equal_pixels=False, digest_mode="sha256"):
     """Iterate one bounded packet with immutable pixels.
 
     An optional small shared executor runs CPU hashing/compression of separate
@@ -124,6 +145,11 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
         raise ValueError("Native v3 transport requires a previous-frame state")
     if reuse_equal_pixels and reuse_state is None:
         raise ValueError("Exact pixel equality requires a previous-frame state")
+    if digest_mode not in ("sha256", "crc32q"):
+        raise ValueError(f"Unsupported native digest mode: {digest_mode!r}")
+    expected_digest_len = 32 if digest_mode == "crc32q" else 64
+    digest_key = "crc32q" if digest_mode == "crc32q" else "sha256"
+    hash_fn = _hash_pixels_crc32q if digest_mode == "crc32q" else _hash_pixels
     version = 3 if (v3_wire or compress_planes) else 2 if reuse_state is not None else 1
     sizes = [getattr(layer, "payload_bytes", layer.width * layer.height * 4) for layer in frame.layers]
     total_size = sum(sizes)
@@ -144,9 +170,12 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
     refs = reuse_state.pixel_refs if reuse_state is not None else {}
     cached = []
     hash_costs = timings.setdefault("sha256_layer_cost", {}) if timings is not None else None
-    for layer in frame.layers:
+    precomputed = getattr(frame, "layer_digests", None) or (None,) * len(frame.layers)
+    for layer, known_digest in zip(frame.layers, precomputed, strict=True):
         prior_pixel = refs.get(layer.stream_key)
-        digest = None
+        digest = known_digest if (known_digest is not None and len(known_digest) == expected_digest_len) else None
+        if digest is not None:
+            _metric(timings, "sha256_precomputed_bytes", len(layer.pixels))
         bucket = None
         if hash_costs is not None:
             bucket = hash_costs.setdefault(layer.stream_key, {
@@ -158,7 +187,7 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
             })
             bucket["planes"] += 1
             bucket["source_bytes"] += len(layer.pixels)
-        if prior_pixel is not None and isinstance(layer.pixels, bytes):
+        if digest is None and prior_pixel is not None and isinstance(layer.pixels, bytes):
             if prior_pixel[0] is layer.pixels:
                 digest = prior_pixel[1]
                 if bucket is not None:
@@ -200,8 +229,8 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
             aliases[i] = first
     pending = [layer.pixels for i, layer in enumerate(frame.layers)
                if cached[i] is None and i not in aliases]
-    computed = iter(executor.map(_hash_pixels, pending) if parallel and len(pending) > 1
-                    else map(_hash_pixels, pending))
+    computed = iter(executor.map(hash_fn, pending) if parallel and len(pending) > 1
+                    else map(hash_fn, pending))
     digests = []
     for i, digest in enumerate(cached):
         if i in aliases:
@@ -219,12 +248,18 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
     prior = reuse_state.previous if reuse_state is not None else {}
     reused = [
         prior.get("base" if i == 0 else f"layer:{i-1}")
-        == (layer.width, layer.height, digests[i][0], getattr(layer, "packet_kind", None))
+        == (layer.width, layer.height, digests[i][0],
+            getattr(layer, "packet_kind", None),
+            bool(getattr(layer, "premultiplied", False)),
+            digest_mode)
         for i, layer in enumerate(frame.layers)
     ]
     next_digests = {
         "base" if i == 0 else f"layer:{i-1}":
-        (layer.width, layer.height, digests[i][0], getattr(layer, "packet_kind", None))
+        (layer.width, layer.height, digests[i][0],
+         getattr(layer, "packet_kind", None),
+         bool(getattr(layer, "premultiplied", False)),
+         digest_mode)
         for i, layer in enumerate(frame.layers)
     }
 
@@ -311,14 +346,18 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
         key = "base" if i == 0 else f"layer:{i-1}"
         layer_wire_bytes = 0
         layer_lz4 = False
-        info = dict(file=f"layer-{i}.bgra", stream_key=key, z_order=i,
-                    opacity=layer.opacity, bytes=size, sha256=digests[i][0])
+        info = {"file": f"layer-{i}.bgra", "stream_key": key, "z_order": i,
+                "opacity": layer.opacity, "bytes": size, digest_key: digests[i][0]}
+        if getattr(layer, "premultiplied", False):
+            info["premultiplied"] = True
         if frame.schema >= 2:
             info.update(width=layer.width, height=layer.height)
             if (kind := getattr(layer, "packet_kind", None)) is not None:
                 info["kind"] = kind
             if isinstance(layer, NativeCanvasTextLayer):
                 info["quads"] = layer.quads
+                if layer.atlas is not None:
+                    info["atlas"] = layer.atlas_manifest()
             if isinstance(layer, NativeCanvasVideoLayer):
                 info.update(asset=layer.asset, media_time=layer.media_time, media_limit=layer.media_limit,
                             crop=layer.crop,
@@ -364,6 +403,8 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
         layers=layers)
     if reuse_state is not None:
         descriptor["reuse_previous_frame"] = reused
+    if digest_mode != "sha256":
+        descriptor["digest_mode"] = digest_mode
     metadata = json.dumps(descriptor, separators=(",", ":"), allow_nan=False).encode()
     if len(metadata) > 65536:
         raise ValueError("Binary frame metadata exceeds limit")
@@ -384,10 +425,11 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
 
 def write_frame(stream, frame, index, *, reuse_state=None, timings=None,
                 compress_planes=False, v3_wire=False, executor=None, shared_packet=None,
-                reuse_equal_pixels=False):
+                reuse_equal_pixels=False, digest_mode="sha256"):
     chunks = frame_chunks(frame, index, reuse_state=reuse_state, timings=timings,
                           compress_planes=compress_planes, v3_wire=v3_wire,
-                          executor=executor, reuse_equal_pixels=reuse_equal_pixels)
+                          executor=executor, reuse_equal_pixels=reuse_equal_pixels,
+                          digest_mode=digest_mode)
     # A frame always starts with the fixed 28-byte header followed by its
     # bounded JSON manifest. One write for both eliminates a tiny pipe write
     # per frame without touching layer payloads or the MMSB wire format.

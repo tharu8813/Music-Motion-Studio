@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.utils.font_loader import load_application_font
 from app.ui.studio_icons import StudioIconStyle
+from app.ui.dialog_chrome import install_dialog_chrome
 
 
 COLORS = {
@@ -72,5 +73,6 @@ def apply_studio_style(application: QApplication | None) -> None:
         palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(COLORS["disabled"]))
     application.setPalette(palette)
     application.setStyleSheet(studio_stylesheet())
+    install_dialog_chrome(application)
     application.setProperty("playlistCanvasEffectiveTheme", "dark")
     application.setProperty("playlistCanvasStudioStyle", True)

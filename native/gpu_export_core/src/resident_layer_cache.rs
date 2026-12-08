@@ -16,7 +16,7 @@ pub struct CacheCounters {
     pub peak_resident_bytes: usize,
 }
 
-struct Entry<T> { digest: [u8; 32], dimensions: (u32, u32), resource: T }
+struct Entry<T> { digest: [u8; 32], premultiplied: bool, dimensions: (u32, u32), resource: T }
 
 pub struct ResidentLayerCache<T> {
     entries: HashMap<String, Entry<T>>,
@@ -46,20 +46,27 @@ impl<T> ResidentLayerCache<T> {
         if frame.layers.iter().any(|l| (l.geometry.width, l.geometry.height) != self.dimensions) {
             return Err("Full-frame cache API received a sized source".into());
         }
-        self.update_sized(frame, |_, _| allocate(), |r, p, _| upload(r, p))
+        self.update_sized(frame, |_, _| allocate(), |r, p, _, premultiplied| {
+            if premultiplied {
+                return Err("Full-frame cache API cannot convert premultiplied layers".into());
+            }
+            upload(r, p)
+        })
     }
 
     pub fn update_sized(
         &mut self, frame: &CanvasPacketFrame,
         mut allocate: impl FnMut(u32, u32) -> Result<T, String>,
-        mut upload: impl FnMut(&T, &[u8], u32) -> Result<(), String>,
+        // (resource, pixels, row width, premultiplied): a premultiplied
+        // upload must leave STRAIGHT alpha in the resource.
+        mut upload: impl FnMut(&T, &[u8], u32, bool) -> Result<(), String>,
     ) -> Result<(), String> {
         if (frame.width, frame.height) != self.dimensions || frame.layers.is_empty() || frame.layers.len() > 8 {
             return Err("Resident frame shape changed".into());
         }
         let mut keys = HashSet::new();
         for layer in &frame.layers {
-            if layer.video.is_some() {
+            if layer.video.is_some() || layer.atlas.is_some() {
                 continue;
             }
             if !keys.insert(layer.stream_key.as_str()) || layer.geometry.width == 0 || layer.geometry.height == 0
@@ -72,7 +79,7 @@ impl<T> ResidentLayerCache<T> {
         self.entries.retain(|key, _| keys.contains(key.as_str()));
         self.counters.releases += (before - self.entries.len()) as u64;
         for layer in &frame.layers {
-            if layer.video.is_some() {
+            if layer.video.is_some() || layer.atlas.is_some() {
                 continue;
             }
             let plane = layer.pixels.len();
@@ -87,16 +94,19 @@ impl<T> ResidentLayerCache<T> {
             let digest = layer.validated_sha256;
             self.counters.digest_reuse_bytes += plane as u64;
             if let Some(entry) = self.entries.get_mut(&layer.stream_key) {
-                if entry.digest == digest {
+                if entry.digest == digest && entry.premultiplied == layer.premultiplied {
                     self.counters.reuse_hits += 1;
                     continue;
                 }
-                upload(&entry.resource, &layer.pixels, layer.geometry.width)?;
+                upload(&entry.resource, &layer.pixels, layer.geometry.width, layer.premultiplied)?;
                 entry.digest = digest;
+                entry.premultiplied = layer.premultiplied;
             } else {
                 let resource = allocate(dimensions.0, dimensions.1)?;
-                upload(&resource, &layer.pixels, layer.geometry.width)?;
-                self.entries.insert(layer.stream_key.clone(), Entry { digest, dimensions, resource });
+                upload(&resource, &layer.pixels, layer.geometry.width, layer.premultiplied)?;
+                self.entries.insert(layer.stream_key.clone(), Entry {
+                    digest, premultiplied: layer.premultiplied, dimensions, resource,
+                });
                 self.counters.allocations += 1;
             }
             self.counters.uploads += 1;
@@ -128,9 +138,9 @@ mod tests {
             let validated_sha256 = Sha256::digest(&pixels).into();
             CanvasPacketLayer {
                 stream_key: key.to_string(), opacity: 1.0, pixels,
-                geometry: LayerGeometry::identity(2, 2), particle_sprites: false, radial_segments: false, text_quads: Vec::new(), video: None, validated_sha256,
+                geometry: LayerGeometry::identity(2, 2), particle_sprites: false, radial_segments: false, rounded_rects: false, text_quads: Vec::new(), atlas: None, video: None, premultiplied: false, validated_sha256,
             }
-        }).collect() }
+        }).collect(), unverified: Vec::new(), digest_mode: crate::qt_canvas_packet::DigestMode::Sha256 }
     }
     #[test]
     fn repeats_skip_upload_and_opacity_and_z_order_are_not_pixel_identity() {
@@ -223,14 +233,14 @@ mod tests {
             let validated_sha256 = Sha256::digest(&pixels).into();
             CanvasPacketLayer {
                 stream_key: key.into(), opacity, pixels,
-                geometry: LayerGeometry::identity(128, 128), particle_sprites: false, radial_segments: false, text_quads: Vec::new(), video: None, validated_sha256,
+                geometry: LayerGeometry::identity(128, 128), particle_sprites: false, radial_segments: false, rounded_rects: false, text_quads: Vec::new(), atlas: None, video: None, premultiplied: false, validated_sha256,
             }
         };
         let mut packet = CanvasPacketFrame { width: 128, height: 128, layers: vec![
             test_layer("base", 1.0, [32, 64, 96, 255]),
             test_layer("layer:0", 0.5, [160, 32, 64, 96]),
             test_layer("layer:1", 0.8, [16, 192, 80, 128]),
-        ] };
+        ], unverified: Vec::new(), digest_mode: crate::qt_canvas_packet::DigestMode::Sha256 };
         let start = Instant::now();
         for index in 0..60 {
             if index == 20 {

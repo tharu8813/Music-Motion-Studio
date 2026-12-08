@@ -24,6 +24,7 @@ from app.preview.album_art import track_cover_thumbnail
 from app.preview.text_template import format_timestamp
 from app.services.playlist_service import AudioImportCandidate
 from app.utils.i18n import Translator
+from app.ui.dialog_chrome import add_window_title_header
 
 _ART_SIZE = 44
 
@@ -55,6 +56,7 @@ class M3uImportDialog(QDialog):
         self.intro.setObjectName("panelTitle")
         self.intro.setWordWrap(True)
         root.addWidget(self.intro)
+        add_window_title_header(self, root, self.intro)
 
         self.table = QTableWidget(len(candidates), 5)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)

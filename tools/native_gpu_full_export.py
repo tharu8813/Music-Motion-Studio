@@ -103,9 +103,11 @@ def export_complete_project(
     gpu_shared_packet_transport: bool | None = None,
     gpu_parallel_packet_validation: bool | None = None,
     gpu_text: bool = False,
+    gpu_paint_recorder: bool | None = None,
     gpu_video: bool | None = None,
     gpu_trim_transparent_bands: bool = False,
     gpu_reuse_equal_pixels: bool = False,
+    gpu_canvas_workers: int | None = None,
 ) -> Path:
     """Run actual complete GPU encoding + MP4 mux with the existing soundtrack."""
     source = Path(project_path)
@@ -144,6 +146,10 @@ def export_complete_project(
         if gpu_profile != "automatic":
             raise ValueError("--gpu-text requires --gpu-profile automatic")
         optimizations = replace(optimizations, gpu_text=True)
+    if gpu_paint_recorder is not None:
+        if gpu_profile != "automatic":
+            raise ValueError("--gpu-paint-recorder requires --gpu-profile automatic")
+        optimizations = replace(optimizations, gpu_paint_recorder=gpu_paint_recorder)
     if gpu_video is not None:
         if gpu_profile != "automatic":
             raise ValueError("--gpu-video requires --gpu-profile automatic")
@@ -158,6 +164,12 @@ def export_complete_project(
             raise ValueError("--gpu-reuse-equal-pixels requires --gpu-profile automatic")
         # Preserve the sender and receiver SHA-256 protocol, and gate on RTX wall time.
         optimizations = replace(optimizations, reuse_equal_pixels=True)
+    if gpu_canvas_workers is not None:
+        if gpu_profile != "automatic":
+            raise ValueError("--gpu-canvas-workers requires --gpu-profile automatic")
+        if gpu_canvas_workers < -1:
+            raise ValueError("--gpu-canvas-workers must be -1 (automatic), 0 (off) or a count")
+        optimizations = replace(optimizations, canvas_workers=gpu_canvas_workers)
     started = monotonic()
     project = ProjectService.load(source)
     if smoke_seconds is not None:
@@ -239,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Developer A/B: draw eligible resident text and lyric tiles on the GPU",
     )
     parser.add_argument(
+        "--gpu-paint-recorder", action=argparse.BooleanOptionalAction,
+        help="Record remaining Canvas bands as Qt-rastered tiles patching GPU-resident atlases (automatic default: on)",
+    )
+    parser.add_argument(
         "--gpu-video", action=argparse.BooleanOptionalAction,
         help="Developer A/B: toggle H.264 MP4 video sources in the automatic GPU profile",
     )
@@ -249,6 +265,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--gpu-reuse-equal-pixels", action="store_true",
         help="Developer A/B only: reuse SHA-256 for exactly identical immutable BGRA layers",
+    )
+    parser.add_argument(
+        "--gpu-canvas-workers", type=int, default=None,
+        help="Developer A/B: Qt Canvas worker processes (-1 automatic, 0 single in-process producer)",
     )
     parser.add_argument("--report", type=Path, default=None, help="Preserve developer diagnostics outside temporary staging")
     parser.add_argument(
@@ -273,9 +293,11 @@ def main(argv: list[str] | None = None) -> int:
             gpu_shared_packet_transport=args.gpu_shared_packet_transport,
             gpu_parallel_packet_validation=args.gpu_parallel_packet_validation,
             gpu_text=args.gpu_text,
+            gpu_paint_recorder=args.gpu_paint_recorder,
             gpu_video=args.gpu_video,
             gpu_trim_transparent_bands=args.gpu_trim_transparent_bands,
             gpu_reuse_equal_pixels=args.gpu_reuse_equal_pixels,
+            gpu_canvas_workers=args.gpu_canvas_workers,
         )
     except Exception as exc:
         if report_destination is not None:

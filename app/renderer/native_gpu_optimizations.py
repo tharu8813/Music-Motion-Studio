@@ -34,6 +34,9 @@ class NativeGpuOptimizations:
     gpu_album_cover_motion: bool = False
     gpu_particles: bool = False
     gpu_text: bool = False
+    # Record the remaining transparent bands' Qt paint commands as Qt-rastered
+    # tiles placed by the GPU (text-quad layers) instead of whole band rasters.
+    gpu_paint_recorder: bool = False
     canvas_layer_limit: int = 8
     gpu_video: bool = False
     # Developer diagnostics until trimming improves total export time.
@@ -41,6 +44,22 @@ class NativeGpuOptimizations:
     # Exact bytes equality before SHA-256; developer P1 A/B only until timed.
     reuse_equal_pixels: bool = False
     gpu_radial: bool = False
+    # Qt Canvas worker processes painting interleaved frames in parallel:
+    # 0 = in-process producer, -1 = automatic count, N = explicit count.
+    canvas_workers: int = 0
+    # Shared-map transport only: the Rust receiver acknowledges a packet once
+    # its planes are owned, overlapping the next write with upload/encode.
+    early_packet_ack: bool = False
+    # Album-art ambient backdrop: send only its small colour field and let
+    # the GPU perform the upscale and bass zoom (no full-frame CPU raster).
+    gpu_ambient_background: bool = False
+    # Send transparent Qt ARGB32_Premultiplied bitmaps as-is and unpremultiply
+    # them on the GPU instead of converting/copying on the CPU every frame.
+    gpu_unpremultiply: bool = False
+    # Draw bar-style audio visualizers directly on the GPU via rounded_rects.
+    gpu_bars: bool = False
+    # Use 128-bit 4-quarter IEEE CRC32 instead of SHA-256 on shared-memory IPC.
+    fast_shared_digest: bool = False
 
     @classmethod
     def for_profile(cls, profile: str) -> "NativeGpuOptimizations":
@@ -63,7 +82,19 @@ class NativeGpuOptimizations:
                 gpu_canvas_translation=automatic,
                 gpu_album_cover_motion=automatic,
                 gpu_particles=automatic,
+                # Text/lyrics rasterize once per glyph run into an atlas at
+                # the exact device sub-pixel phase; the GPU only places tiles.
+                gpu_text=automatic,
+                # Remaining transparent bands: recorded Qt tiles patch a
+                # GPU-resident atlas per band and Canvas worker (schema 8).
+                gpu_paint_recorder=automatic,
                 gpu_radial=automatic,
                 gpu_video=automatic,
+                canvas_workers=-1 if automatic else 0,
+                early_packet_ack=automatic,
+                gpu_ambient_background=automatic,
+                gpu_unpremultiply=automatic,
+                gpu_bars=automatic,
+                fast_shared_digest=automatic,
             )
         raise ValueError(f"Unknown native GPU optimization profile: {profile!r}")

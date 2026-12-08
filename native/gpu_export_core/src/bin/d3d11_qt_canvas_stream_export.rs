@@ -10,6 +10,7 @@
 //!
 //! Qt still rasterizes text and effect layers on CPU. This is the GPU
 //! composition/encode backend, not a native replacement for Qt painting.
+#![recursion_limit = "256"]
 
 use std::io::BufRead;
 
@@ -113,8 +114,15 @@ mod windows_export {
     };
     use music_motion_gpu_core::d3d11_frame_pool::NativeNv12FramePool;
     use music_motion_gpu_core::d3d11_nvenc_registration::NativeNvencRegistrationSession;
+    use music_motion_gpu_core::d3d11_ffmpeg_encoder::FfmpegPipeEncoder;
+    use music_motion_gpu_core::d3d11_flatten::CanvasLayerFlattener;
     use music_motion_gpu_core::qt_canvas_packet::{load_qt_canvas_packet, CanvasPacketFrame, VideoRequest, CANVAS_PACKET_SCHEMAS};
-    use music_motion_gpu_core::canvas_stream::{read_frame, read_frame_reuse, read_frame_adaptive, read_frame_adaptive_slice, read_frame_parallel};
+    use music_motion_gpu_core::canvas_stream::{
+        read_frame, read_frame_reuse, read_frame_adaptive, read_frame_adaptive_slice, read_frame_parallel,
+        read_frame_detached, read_frame_detached_slice, DetachedPreviousPlanes,
+    };
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread::JoinHandle;
     use music_motion_gpu_core::resident_layer_cache::ResidentLayerCache;
     use music_motion_gpu_core::d3d11_affine::AffineLayerRenderer;
     use music_motion_gpu_core::d3d11_video_source::{GpuVideoSource, VideoDecodeRuntime};
@@ -133,7 +141,7 @@ mod windows_export {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, ID3D11RenderTargetView};
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
     };
     use windows::Win32::System::Memory::{
         MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
@@ -141,14 +149,17 @@ mod windows_export {
     };
 
     const SHARED_PACKET_CAPACITY: usize = 32 * 1024 * 1024;
+    // Eight full 3840x2160 BGRA planes plus the bounded manifest/header.
+    const MAX_SHARED_PACKET_CAPACITY: usize = 3840 * 2160 * 4 * 8 + 2 * 1024 * 1024;
+    const MAX_SHARED_PACKET_SLOTS: usize = 4;
 
     struct SharedPacketMap(MEMORY_MAPPED_VIEW_ADDRESS);
 
     impl SharedPacketMap {
-        fn open(name: &str) -> Result<Self, String> {
+        fn open(name: &str, capacity: usize) -> Result<Self, String> {
             let handle = unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, &HSTRING::from(name)) }
                 .map_err(|e| format!("Cannot open shared Canvas packet mapping: {e}"))?;
-            let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, SHARED_PACKET_CAPACITY) };
+            let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, capacity) };
             let map_error = view.Value.is_null().then(io::Error::last_os_error);
             let _ = unsafe { CloseHandle(handle) };
             if let Some(error) = map_error {
@@ -164,6 +175,22 @@ mod windows_export {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum EncoderMode {
+        /// NVENC on NVIDIA; otherwise (or if NVENC cannot open) FFmpeg.
+        Auto,
+        Nvenc,
+        Ffmpeg,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum CompositorMode {
+        /// One video processor blit when the driver can blend every layer,
+        /// otherwise the shader compositor.
+        Auto,
+        Shader,
+    }
+
     #[derive(Clone, Copy)]
     struct EncoderOptions {
         width: u32,
@@ -173,6 +200,15 @@ mod windows_export {
         nvenc_preset: u8,
         nvenc_cq: u8,
         adapter_luid: Option<u64>,
+        encoder: EncoderMode,
+        compositor: CompositorMode,
+    }
+
+    /// FFmpeg executable plus the output options selecting its H.264 encoder.
+    #[derive(Clone)]
+    struct FfmpegEncoderConfig {
+        executable: PathBuf,
+        arguments: Vec<String>,
     }
 
     struct Options {
@@ -186,11 +222,19 @@ mod windows_export {
         binary_v3: bool,
         shared_packet_map: Option<String>,
         parallel_packet_validation: bool,
+        /// Shared-map only: acknowledge a packet once its planes are owned,
+        /// so the producer writes the next packet during upload and encode.
+        early_packet_ack: bool,
+        /// Rotating shared views `<map>.<n>` so the producer writes frame N+1
+        /// while the reader thread decodes frame N. 1 keeps the single view.
+        shared_packet_slots: usize,
+        shared_packet_capacity: usize,
         video_sources: Vec<PathBuf>,
+        ffmpeg: Option<FfmpegEncoderConfig>,
     }
 
     enum Command {
-        Probe(EncoderOptions, Vec<PathBuf>),
+        Probe(EncoderOptions, Vec<PathBuf>, Option<FfmpegEncoderConfig>),
         Export(Options),
     }
 
@@ -208,11 +252,18 @@ mod windows_export {
         let mut binary_v3 = false;
         let mut shared_packet_map = None;
         let mut parallel_packet_validation = false;
+        let mut early_packet_ack = false;
+        let mut shared_packet_slots = 1usize;
+        let mut shared_packet_capacity = SHARED_PACKET_CAPACITY;
         let mut nvenc_preset = 3;
         let mut nvenc_cq = 0;
         let mut adapter_luid = None;
         let mut probe = false;
         let mut video_sources = Vec::new();
+        let mut encoder = EncoderMode::Auto;
+        let mut compositor = CompositorMode::Auto;
+        let mut ffmpeg_path = None;
+        let mut ffmpeg_arguments: Option<Vec<String>> = None;
         while let Some(option) = arguments.next() {
             let value = arguments.next()
                 .ok_or_else(|| format!("Missing value for {option}"))?;
@@ -237,6 +288,13 @@ mod windows_export {
                 "--output" => report = Some(PathBuf::from(value)),
                 "--shared-packet-map" => shared_packet_map = Some(value),
                 "--parallel-packet-validation" if value == "1" => parallel_packet_validation = true,
+                "--early-packet-ack" if value == "1" => early_packet_ack = true,
+                "--shared-packet-slots" => shared_packet_slots = value.parse::<usize>().ok()
+                    .filter(|n| (1..=MAX_SHARED_PACKET_SLOTS).contains(n))
+                    .ok_or("Shared Canvas packet slots must be 1..4")?,
+                "--shared-packet-capacity" => shared_packet_capacity = value.parse::<usize>().ok()
+                    .filter(|n| (SHARED_PACKET_CAPACITY..=MAX_SHARED_PACKET_CAPACITY).contains(n))
+                    .ok_or("Invalid shared Canvas packet capacity")?,
                 "--nvenc-preset" => nvenc_preset = match value.as_str() {
                     "p1" => 1,
                     "p3" => 3,
@@ -245,6 +303,22 @@ mod windows_export {
                 },
                 "--nvenc-cq" => nvenc_cq = value.parse::<u8>().ok()
                     .filter(|cq| *cq <= 51).ok_or("NVENC quality must be between 0 and 51")?,
+                "--encoder" => encoder = match value.as_str() {
+                    "auto" => EncoderMode::Auto,
+                    "nvenc" => EncoderMode::Nvenc,
+                    "ffmpeg" => EncoderMode::Ffmpeg,
+                    _ => return Err("Encoder must be auto, nvenc or ffmpeg".into()),
+                },
+                "--compositor" => compositor = match value.as_str() {
+                    "auto" => CompositorMode::Auto,
+                    "shader" => CompositorMode::Shader,
+                    _ => return Err("Compositor must be auto or shader".into()),
+                },
+                "--ffmpeg" => ffmpeg_path = Some(PathBuf::from(value)),
+                "--ffmpeg-encoder-args" => ffmpeg_arguments = Some(
+                    serde_json::from_str::<Vec<String>>(&value)
+                        .map_err(|_| "FFmpeg encoder arguments must be a JSON string array")?,
+                ),
                 "--input-format" => match value.as_str() {
                     "binary-v1" => binary = true,
                     "binary-v2" => { binary = true; binary_v2 = true; },
@@ -263,7 +337,17 @@ mod windows_export {
             nvenc_preset,
             nvenc_cq,
             adapter_luid,
+            encoder,
+            compositor,
         };
+        let ffmpeg = match (ffmpeg_path, ffmpeg_arguments) {
+            (Some(executable), Some(arguments)) => Some(FfmpegEncoderConfig { executable, arguments }),
+            (None, None) => None,
+            _ => return Err("--ffmpeg and --ffmpeg-encoder-args must be given together".into()),
+        };
+        if encoding.encoder == EncoderMode::Ffmpeg && ffmpeg.is_none() {
+            return Err("The FFmpeg encoder needs --ffmpeg and --ffmpeg-encoder-args".into());
+        }
         if encoding.width < 64 || encoding.width > 3840
             || encoding.height < 64 || encoding.height > 2160
             || encoding.width % 2 != 0 || encoding.height % 2 != 0
@@ -275,7 +359,7 @@ mod windows_export {
             return Err("Invalid native export FPS".into());
         }
         if probe {
-            return Ok(Command::Probe(encoding, video_sources));
+            return Ok(Command::Probe(encoding, video_sources, ffmpeg));
         }
         let options = Options {
             encoding,
@@ -288,11 +372,22 @@ mod windows_export {
             binary_v3,
             shared_packet_map,
             parallel_packet_validation,
+            early_packet_ack,
+            shared_packet_slots,
+            shared_packet_capacity,
             video_sources,
+            ffmpeg,
         };
         FrameClock::new(options.frames, encoding.fps, options.seconds)?;
         if options.shared_packet_map.is_some() && !options.binary {
             return Err("Shared Canvas packets require a binary input format".into());
+        }
+        if options.early_packet_ack && (options.shared_packet_map.is_none()
+            || !(options.binary_v2 || options.binary_v3)) {
+            return Err("Early packet acknowledgement requires a shared binary-v2/v3 Canvas packet map".into());
+        }
+        if options.shared_packet_slots > 1 && !options.early_packet_ack {
+            return Err("Multiple shared Canvas packet slots require the pipelined reader".into());
         }
         if options.parallel_packet_validation && !(options.binary_v2 || options.binary_v3) {
             return Err("Parallel Canvas validation requires binary-v2 or binary-v3 input".into());
@@ -311,9 +406,24 @@ mod windows_export {
         Ok(Command::Export(options))
     }
 
+    enum VideoEncoder {
+        Nvenc(NativeNvencRegistrationSession),
+        Ffmpeg(FfmpegPipeEncoder),
+    }
+
+    impl VideoEncoder {
+        fn name(&self) -> String {
+            match self {
+                Self::Nvenc(_) => "nvenc".into(),
+                Self::Ffmpeg(encoder) => format!("ffmpeg:{}", encoder.codec),
+            }
+        }
+    }
+
     struct EncoderResources {
-        encoder: NativeNvencRegistrationSession,
+        encoder: VideoEncoder,
         affine: AffineLayerRenderer,
+        flattener: CanvasLayerFlattener,
         processor: NativeBgraNv12VideoProcessor,
         pool: NativeNv12FramePool,
         adapter_luid: u64,
@@ -328,14 +438,12 @@ mod windows_export {
         last_pts: Option<i64>,
     }
 
-    fn open_encoder(options: EncoderOptions) -> Result<EncoderResources, String> {
+    /// Hardware adapters in preference order: NVIDIA first (NVENC), then
+    /// other GPUs by dedicated video memory (discrete before integrated).
+    fn hardware_adapters(selected: Option<u64>) -> Result<Vec<(IDXGIAdapter1, u32, u64)>, String> {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
             .map_err(|e| format!("Cannot enumerate DXGI adapters: {e}"))?;
-        let mut last_error = if options.adapter_luid.is_some() {
-            "The selected NVIDIA GPU is no longer available".to_owned()
-        } else {
-            "No hardware NVIDIA GPU was found".to_owned()
-        };
+        let mut adapters = Vec::new();
         for index in 0.. {
             let adapter = match unsafe { factory.EnumAdapters1(index) } {
                 Ok(adapter) => adapter,
@@ -346,29 +454,64 @@ mod windows_export {
                 .map_err(|e| format!("Cannot identify DXGI adapter {index}: {e}"))?;
             let luid = (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
                 | u64::from(desc.AdapterLuid.LowPart);
-            if desc.VendorId != 0x10de || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
-                || options.adapter_luid.is_some_and(|selected| selected != luid)
+            // 0x1414 = Microsoft Basic Render Driver (software).
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || desc.VendorId == 0x1414
+                || selected.is_some_and(|wanted| wanted != luid)
             {
                 continue;
             }
+            adapters.push((adapter, desc.VendorId, luid, desc.DedicatedVideoMemory));
+        }
+        adapters.sort_by_key(|(_, vendor, _, memory)| (*vendor != NVIDIA_VENDOR_ID, std::cmp::Reverse(*memory)));
+        Ok(adapters.into_iter().map(|(adapter, vendor, luid, _)| (adapter, vendor, luid)).collect())
+    }
+
+    const NVIDIA_VENDOR_ID: u32 = 0x10de;
+
+    fn open_encoder(options: EncoderOptions, ffmpeg: Option<&FfmpegEncoderConfig>) -> Result<EncoderResources, String> {
+        let adapters = hardware_adapters(options.adapter_luid)?;
+        let mut errors = Vec::new();
+        for (adapter, vendor, luid) in adapters {
             let opened: Result<EncoderResources, String> = (|| {
                 let adapter = adapter.cast().map_err(|e| format!("Cannot open DXGI adapter: {e}"))?;
                 let pool = NativeNv12FramePool::new_for_adapter(
                     options.width, options.height, options.slots, Some(&adapter),
                 )?;
-                let encoder = NativeNvencRegistrationSession::new_for_pool_with_encoding(
-                    &pool, options.fps, options.nvenc_preset, options.nvenc_cq,
-                )?;
+                let nvenc = if vendor == NVIDIA_VENDOR_ID && options.encoder != EncoderMode::Ffmpeg {
+                    Some(NativeNvencRegistrationSession::new_for_pool_with_encoding(
+                        &pool, options.fps, options.nvenc_preset, options.nvenc_cq,
+                    ))
+                } else {
+                    None
+                };
+                let encoder = match (nvenc, ffmpeg) {
+                    (Some(Ok(session)), _) => VideoEncoder::Nvenc(session),
+                    (Some(Err(error)), Some(config)) if options.encoder == EncoderMode::Auto => {
+                        eprintln!("NVENC unavailable ({error}); using FFmpeg H.264 encoding");
+                        VideoEncoder::Ffmpeg(FfmpegPipeEncoder::new(&pool, options.fps, &config.executable, &config.arguments)?)
+                    }
+                    (Some(Err(error)), _) => return Err(error),
+                    (None, Some(config)) if options.encoder != EncoderMode::Nvenc => VideoEncoder::Ffmpeg(
+                        FfmpegPipeEncoder::new(&pool, options.fps, &config.executable, &config.arguments)?,
+                    ),
+                    (None, _) => return Err("This GPU has no NVENC and no FFmpeg encoder was configured".into()),
+                };
                 let processor = NativeBgraNv12VideoProcessor::new_for_pool(&pool)?;
                 let affine = AffineLayerRenderer::new(&pool)?;
-                Ok(EncoderResources { encoder, affine, processor, pool, adapter_luid: luid })
+                let flattener = CanvasLayerFlattener::new(&pool)?;
+                Ok(EncoderResources { encoder, affine, flattener, processor, pool, adapter_luid: luid })
             })();
             match opened {
                 Ok(resources) => return Ok(resources),
-                Err(error) => last_error = format!("NVIDIA adapter {luid} could not start: {error}"),
+                Err(error) => errors.push(format!("GPU adapter {luid} (vendor {vendor:04x}) could not start: {error}")),
             }
         }
-        Err(last_error)
+        Err(if errors.is_empty() {
+            if options.adapter_luid.is_some() { "The selected GPU is no longer available".to_owned() }
+            else { "No hardware GPU with Direct3D 11 was found".to_owned() }
+        } else {
+            errors.join("; ")
+        })
     }
 
     // Both paths are in the same canonical parent, including Windows
@@ -495,7 +638,7 @@ mod windows_export {
 
     fn consume(
         pool: &mut NativeNv12FramePool,
-        encoder: &mut NativeNvencRegistrationSession,
+        encoder: &mut VideoEncoder,
         pending: &mut VecDeque<(usize, i64)>,
         writer: &mut StagedVideo,
         packet: &mut Vec<u8>,
@@ -509,13 +652,23 @@ mod windows_export {
         )?;
         timings.gpu_wait += waiting.elapsed().as_secs_f64();
         let encoding = Instant::now();
-        let actual_pts = encoder.encode_gpu_complete_frame_into(&ready, packet)?;
+        let actual_pts = match encoder {
+            VideoEncoder::Nvenc(session) => session.encode_gpu_complete_frame_into(&ready, packet)?,
+            VideoEncoder::Ffmpeg(pipe) => {
+                // Raw NV12 frames are consumed in order, so the frame's PTS is its index.
+                pipe.encode(&ready.texture)?;
+                expected_pts as u64
+            }
+        };
         timings.nvenc += encoding.elapsed().as_secs_f64();
         if actual_pts != expected_pts as u64 {
             return Err("NVENC picture presentation timestamp mismatch".into());
         }
         let writing = Instant::now();
-        writer.write_packet(packet)?;
+        match encoder {
+            VideoEncoder::Nvenc(_) => writer.write_packet(packet)?,
+            VideoEncoder::Ffmpeg(pipe) => pipe.drain(&mut |bytes| writer.write_packet(bytes))?,
+        }
         timings.h264_write += writing.elapsed().as_secs_f64();
         clock.confirm_encoded(actual_pts)?;
         drop(ready);
@@ -540,7 +693,12 @@ mod windows_export {
         else { read_frame(input, index) }
     }
 
+    #[cfg(test)]
     fn read_shared_length(input: &mut impl Read) -> Result<Option<usize>, String> {
+        read_shared_length_with(input, SHARED_PACKET_CAPACITY)
+    }
+
+    fn read_shared_length_with(input: &mut impl Read, capacity: usize) -> Result<Option<usize>, String> {
         let mut length = [0u8; 4];
         loop {
             match input.read(&mut length[..1]) {
@@ -552,7 +710,7 @@ mod windows_export {
         }
         input.read_exact(&mut length[1..]).map_err(|e| format!("Truncated shared packet length: {e}"))?;
         let length = u32::from_le_bytes(length) as usize;
-        if length > SHARED_PACKET_CAPACITY {
+        if length > capacity {
             return Err("Shared Canvas packet exceeds mapping capacity".into());
         }
         Ok(Some(length))
@@ -565,7 +723,7 @@ mod windows_export {
         timings: &mut StageTimings,
     ) -> Result<Option<CanvasPacketFrame>, String> {
         if let Some(mapping) = mapping {
-            let Some(length) = read_shared_length(input)? else { return Ok(None); };
+            let Some(length) = read_shared_length_with(input, options.shared_packet_capacity)? else { return Ok(None); };
             if length == 0 {
                 return read_binary_frame(input, index, previous, options)?
                     .map(Some).ok_or_else(|| "Missing inline Canvas packet".into());
@@ -592,24 +750,217 @@ mod windows_export {
             .map(|name| load_qt_canvas_packet(Path::new(&name))).transpose()
     }
 
+    fn shared_slot_names(options: &Options) -> Vec<String> {
+        let name = options.shared_packet_map.clone().unwrap_or_default();
+        if options.shared_packet_slots <= 1 {
+            vec![name]
+        } else {
+            (0..options.shared_packet_slots).map(|slot| format!("{name}.{slot}")).collect()
+        }
+    }
+
+    /// Threads that check SHA-256 of decoded frames while the reader copies
+    /// the next packets. One plane's hash is sequential, so consecutive
+    /// frames are verified concurrently instead.
+    fn verifier_threads() -> usize {
+        std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4))
+    }
+
+    type VerifiedFrame = Receiver<Result<CanvasPacketFrame, String>>;
+
+    /// Reader thread: owns stdin and the shared views, copies every packet
+    /// into owned planes with structural validation, acknowledges it (freeing
+    /// its view for the producer) and queues its SHA-256 check on a verifier
+    /// thread. The GPU/NVENC thread receives frames strictly in order and
+    /// only after their verification succeeded; any failure ends the export
+    /// before the frame is used.
+    struct PipelinedInput {
+        frames: Receiver<Result<VerifiedFrame, String>>,
+        recycle: Sender<Vec<Vec<u8>>>,
+        reader: Option<JoinHandle<(f64, u64)>>,
+        verifiers: Vec<JoinHandle<()>>,
+        verify_wait_seconds: f64,
+    }
+
+    impl PipelinedInput {
+        fn spawn(options: &Options) -> Result<Self, String> {
+            let names = shared_slot_names(options);
+            let capacity = options.shared_packet_capacity;
+            let expected = options.frames;
+            let version = if options.binary_v3 { 3 } else { 2 };
+            let threads = verifier_threads();
+            // Bounded: at most `threads + 1` decoded frames wait for the GPU.
+            let (sender, frames) = mpsc::sync_channel::<Result<VerifiedFrame, String>>(threads + 1);
+            let (recycle, recycled) = mpsc::channel::<Vec<Vec<u8>>>();
+            let mut jobs = Vec::with_capacity(threads);
+            let mut verifiers = Vec::with_capacity(threads);
+            for worker in 0..threads {
+                let (job_sender, job_receiver) =
+                    mpsc::channel::<(CanvasPacketFrame, mpsc::SyncSender<Result<CanvasPacketFrame, String>>)>();
+                jobs.push(job_sender);
+                verifiers.push(std::thread::Builder::new()
+                    .name(format!("mms-canvas-verify-{worker}"))
+                    .spawn(move || {
+                        for (mut frame, reply) in job_receiver {
+                            let _ = reply.send(frame.verify_deferred().map(|()| frame));
+                        }
+                    })
+                    .map_err(|e| format!("Cannot start Canvas verifier thread: {e}"))?);
+            }
+            let reader = std::thread::Builder::new().name("mms-canvas-reader".into()).spawn(move || {
+                let mut decode_seconds = 0.0;
+                let mut pool_misses = 0u64;
+                let outcome = (|| -> Result<(), String> {
+                    let maps = names.iter().map(|name| SharedPacketMap::open(name, capacity))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let stdin = io::stdin();
+                    let mut input = stdin.lock();
+                    let mut previous = DetachedPreviousPlanes::new();
+                    for index in 0..=expected {
+                        for buffers in recycled.try_iter() {
+                            for buffer in buffers { previous.give_back(buffer); }
+                        }
+                        let length = read_shared_length_with(&mut input, capacity)?;
+                        let started = Instant::now();
+                        let frame = match length {
+                            None => None,
+                            Some(0) => Some(read_frame_detached(&mut input, index, &mut previous, version)?
+                                .ok_or("Missing inline Canvas packet")?),
+                            Some(length) => {
+                                let map = &maps[index as usize % maps.len()];
+                                // The producer wrote this view before publishing
+                                // its length and will not touch it before our ACK.
+                                let mut packet = unsafe {
+                                    std::slice::from_raw_parts(map.0.Value.cast::<u8>(), length)
+                                };
+                                let decoded = read_frame_detached_slice(&mut packet, index, &mut previous, version)?;
+                                if !packet.is_empty() || decoded.is_none() {
+                                    return Err("Shared Canvas packet length does not match the frame".into());
+                                }
+                                decoded
+                            }
+                        };
+                        decode_seconds += started.elapsed().as_secs_f64();
+                        let Some(frame) = frame else {
+                            return if index < expected {
+                                Err("Native Canvas source ended before the full playlist".into())
+                            } else { Ok(()) };
+                        };
+                        if index == expected {
+                            return Err("More Canvas packets supplied than compiled playlist frames".into());
+                        }
+                        // The next frame's references are checked against these
+                        // claimed digests; a mismatch here fails this frame's
+                        // verification, which the GPU thread sees first.
+                        previous.record(&frame);
+                        pool_misses = previous.pool_misses;
+                        acknowledge(index)?;
+                        let (reply, verified) = mpsc::sync_channel(1);
+                        jobs[index as usize % jobs.len()].send((frame, reply))
+                            .map_err(|_| "Canvas verifier thread stopped".to_string())?;
+                        if sender.send(Ok(verified)).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    Ok(())
+                })();
+                drop(jobs);
+                if let Err(error) = outcome {
+                    let _ = sender.send(Err(error));
+                }
+                (decode_seconds, pool_misses)
+            }).map_err(|e| format!("Cannot start Canvas reader thread: {e}"))?;
+            Ok(Self { frames, recycle, reader: Some(reader), verifiers, verify_wait_seconds: 0.0 })
+        }
+
+        fn next(&mut self, previous: Option<&mut CanvasPacketFrame>) -> Result<Option<CanvasPacketFrame>, String> {
+            let verified = match self.frames.recv() {
+                Ok(Ok(verified)) => verified,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(None),
+            };
+            let started = Instant::now();
+            let mut frame = verified.recv()
+                .map_err(|_| "Canvas verifier thread stopped".to_string())??;
+            self.verify_wait_seconds += started.elapsed().as_secs_f64();
+            if !frame.is_verified() {
+                return Err("Unverified Canvas frame reached the GPU thread".into());
+            }
+            let mut previous = previous;
+            frame.adopt_previous_pixels(previous.as_deref_mut())?;
+            if let Some(old) = previous {
+                let buffers = old.take_plane_buffers();
+                if !buffers.is_empty() {
+                    let _ = self.recycle.send(buffers);
+                }
+            }
+            Ok(Some(frame))
+        }
+
+        /// Join every thread; returns (reader decode seconds, GPU-side
+        /// seconds spent waiting for verification, verifier thread count,
+        /// changed large planes that needed a fresh allocation).
+        fn finish(&mut self) -> (f64, f64, usize, u64) {
+            let (decode, misses) = self.reader.take().and_then(|reader| reader.join().ok())
+                .unwrap_or((0.0, 0));
+            let threads = self.verifiers.len();
+            for verifier in self.verifiers.drain(..) {
+                let _ = verifier.join();
+            }
+            (decode, self.verify_wait_seconds, threads, misses)
+        }
+    }
+
+    enum InputSource<'a> {
+        Direct { input: std::io::StdinLock<'a>, mapping: Option<SharedPacketMap> },
+        Pipelined(PipelinedInput),
+    }
+
+    impl InputSource<'_> {
+        fn next(&mut self, index: u64, previous: Option<&mut CanvasPacketFrame>, options: &Options,
+                timings: &mut StageTimings) -> Result<Option<CanvasPacketFrame>, String> {
+            match self {
+                InputSource::Direct { input, mapping } =>
+                    next_input_frame(input, index, previous, options, mapping.as_ref(), timings),
+                InputSource::Pipelined(pipe) => pipe.next(previous),
+            }
+        }
+    }
+
+    /// Tell the producer frame `pts` may be released. Without early ACK this
+    /// follows texture upload and GPU submission; with it, owned decoding.
+    fn acknowledge(pts: u64) -> Result<(), String> {
+        let mut output = io::stdout().lock();
+        writeln!(output, "MMS_FRAME_ACCEPTED {}", pts)
+            .and_then(|_| output.flush())
+            .map_err(|e| format!("Native frame acceptance channel closed: {e}"))
+    }
+
     fn export(options: Options) -> Result<Value, String> {
         let started = Instant::now();
         let EncoderOptions { width, height, fps, slots, nvenc_preset, nvenc_cq, .. } = options.encoding;
         let mut clock = FrameClock::new(options.frames, fps, options.seconds)?;
-        let EncoderResources { mut pool, processor, mut affine, mut encoder, adapter_luid } =
-            open_encoder(options.encoding)?;
+        let EncoderResources { mut pool, processor, mut affine, mut flattener, mut encoder, adapter_luid } =
+            open_encoder(options.encoding, options.ffmpeg.as_ref())?;
+        let mut processor_composited_frames = 0u64;
         let stdin = io::stdin();
-        let mut input = stdin.lock();
         let mut writer = StagedVideo::open(&options.video)?;
-        let mapping = options.shared_packet_map.as_deref().map(SharedPacketMap::open).transpose()?;
-        let mapping = mapping.as_ref();
+        let mut source = if options.early_packet_ack {
+            InputSource::Pipelined(PipelinedInput::spawn(&options)?)
+        } else {
+            InputSource::Direct {
+                input: stdin.lock(),
+                mapping: options.shared_packet_map.as_deref()
+                    .map(|name| SharedPacketMap::open(name, options.shared_packet_capacity)).transpose()?,
+            }
+        };
 
         // The named helper below returns an owned packet, with no lifetime
         // tied to its previous-frame input borrow. v1 never retains frames.
         let mut transfer_seconds = 0.0;
         let mut timings = StageTimings::default();
         let transfer_started = Instant::now();
-        let frame = next_input_frame(&mut input, 0, None, &options, mapping, &mut timings)?
+        let frame = source.next(0, None, &options, &mut timings)?
             .ok_or("Native producer closed without any Canvas frames")?;
         transfer_seconds += transfer_started.elapsed().as_secs_f64();
         if (frame.width, frame.height) != (width, height) {
@@ -636,7 +987,7 @@ mod windows_export {
             let submit_started = Instant::now();
             resident.update_sized(&current,
                 |w,h| affine.create_input(w,h),
-                |texture,pixels,width| affine.upload(texture,pixels,width),
+                |texture,pixels,width,premultiplied| affine.upload(texture,pixels,width,premultiplied),
             )?;
             affine.prepare(&current, &resident)?;
             let mut active_video = [false; 8];
@@ -694,7 +1045,19 @@ mod windows_export {
                 };
                 layers.push(NativeCanvasBgraLayer { texture, opacity: source.composition_opacity() });
             }
-            let slot = pool.queue_gpu_canvas_layers(&processor, &layers, pts)?;
+            let slot = if options.encoding.compositor == CompositorMode::Auto
+                && processor.can_blend_streams(layers.len())
+            {
+                processor_composited_frames += 1;
+                pool.queue_gpu_canvas_layers(&processor, &layers, pts)?
+            } else {
+                let ordered: Vec<(&ID3D11Texture2D, f32)> = layers.iter()
+                    .map(|layer| (layer.texture, layer.opacity)).collect();
+                let flat = flattener.flatten(&ordered)?;
+                pool.queue_gpu_canvas_layers(
+                    &processor, &[NativeCanvasBgraLayer { texture: flat, opacity: 1.0 }], pts,
+                )?
+            };
             timings.gpu_submit += submit_started.elapsed().as_secs_f64();
             pending.push_back((slot, pts));
             // Keep an actual maximum of ONE decoded CPU packet in memory.
@@ -708,18 +1071,15 @@ mod windows_export {
             // THIS frame's bytes (or legacy files) only after
             // native loading, texture upload and GPU submission completed.
             // A parent waiting for this line will not stage a whole video.
-            {
-                let mut output = io::stdout().lock();
-                writeln!(output, "MMS_FRAME_ACCEPTED {}", pts)
-                    .and_then(|_| output.flush())
-                    .map_err(|e| format!("Native frame acceptance channel closed: {e}"))?;
+            if !options.early_packet_ack {
+                acknowledge(pts as u64)?;
             }
             if clock.submitted == clock.expected {
                 let unexpected = if needs_previous_packet(options.binary_v2, options.binary_v3) {
-                    next_input_frame(&mut input, clock.submitted, Some(&mut current), &options, mapping, &mut timings)?
+                    source.next(clock.submitted, Some(&mut current), &options, &mut timings)?
                 } else {
                     drop(current);
-                    next_input_frame(&mut input, clock.submitted, None, &options, mapping, &mut timings)?
+                    source.next(clock.submitted, None, &options, &mut timings)?
                 };
                 if unexpected.is_some() {
                     return Err("More Canvas packets supplied than compiled playlist frames".into());
@@ -728,10 +1088,10 @@ mod windows_export {
             }
             let transfer_started = Instant::now();
             let next = if needs_previous_packet(options.binary_v2, options.binary_v3) {
-                next_input_frame(&mut input, clock.submitted, Some(&mut current), &options, mapping, &mut timings)?
+                source.next(clock.submitted, Some(&mut current), &options, &mut timings)?
             } else {
                 drop(current);
-                next_input_frame(&mut input, clock.submitted, None, &options, mapping, &mut timings)?
+                source.next(clock.submitted, None, &options, &mut timings)?
             };
             current = next.ok_or("Native Canvas source ended before the full playlist")?;
             transfer_seconds += transfer_started.elapsed().as_secs_f64();
@@ -739,19 +1099,39 @@ mod windows_export {
         while !pending.is_empty() {
             consume(&mut pool, &mut encoder, &mut pending, &mut writer, &mut packet, &mut clock, &mut timings)?;
         }
+        let mut verify_wait_seconds = 0.0;
+        let mut verifier_threads = 0usize;
+        let mut reader_allocations = 0u64;
+        if let InputSource::Pipelined(pipe) = &mut source {
+            let (decode, wait, threads, misses) = pipe.finish();
+            reader_allocations = misses;
+            timings.shared_packet_decode += decode;
+            verify_wait_seconds = wait;
+            verifier_threads = threads;
+        }
+        let encoded_frames = match &mut encoder {
+            VideoEncoder::Nvenc(session) => session.successful_map_count() as u64,
+            VideoEncoder::Ffmpeg(pipe) => {
+                let finishing = Instant::now();
+                pipe.finish(&mut |bytes| writer.write_packet(bytes))?;
+                timings.h264_write += finishing.elapsed().as_secs_f64();
+                pipe.frames
+            }
+        };
         clock.finish()?;
         resident.clear();
         affine.clear();
-        if pool.completed_count() != options.frames
-            || encoder.successful_map_count() != options.frames as usize
-        {
+        if pool.completed_count() != options.frames || encoded_frames != options.frames {
             return Err("Native D3D11/NVENC completion counters did not match".into());
         }
         let bytes = writer.bytes_written;
         let publishing = Instant::now();
         let h264_sha256 = writer.publish()?;
         let h264_publish_seconds = publishing.elapsed().as_secs_f64();
-        let nvenc = encoder.encode_timings();
+        let nvenc = match &encoder {
+            VideoEncoder::Nvenc(session) => Some(session.encode_timings()),
+            VideoEncoder::Ffmpeg(_) => None,
+        };
         let stage_seconds = json!({
             "d3d11_upload_and_submit": timings.gpu_submit,
             "d3d11_completion_wait": timings.gpu_wait,
@@ -767,7 +1147,16 @@ mod windows_export {
             "production_export_changed": true,
             "source": "real_qt_canvas_snapshot_cpu_raster_packets",
             "adapter_name": adapter,
-            "nvenc_api_version": encoder.negotiated_api_version(),
+            "nvenc_api_version": match &encoder {
+                VideoEncoder::Nvenc(session) => json!(session.negotiated_api_version()),
+                VideoEncoder::Ffmpeg(_) => Value::Null,
+            },
+            "video_encoder": encoder.name(),
+            "canvas_compositor": {
+                "video_processor_frames": processor_composited_frames,
+                "shader_frames": flattener.frames,
+                "shader_layer_draws": flattener.layer_draws,
+            },
             "resolution": [width, height],
             "fps": fps,
             "adapter_luid": adapter_luid,
@@ -781,10 +1170,14 @@ mod windows_export {
             "d3d11_alpha_composition_on_gpu": true,
             "d3d11_affine_shader_draws": affine.draws,
             "d3d11_exact_roi_gpu_copies": affine.exact_roi_copies,
+            "gpu_unpremultiplied_uploads": affine.unpremultiplied_uploads.get(),
             "affine_output_textures": {"allocations":affine.allocations,"releases":affine.releases,"peak_bytes":affine.peak_output_bytes},
             "canvas_packet_schemas": CANVAS_PACKET_SCHEMAS,
-            "gpu_nv12_to_cpu_readbacks": 0,
-            "nvenc_output_synchronously_completed": true,
+            "gpu_nv12_to_cpu_readbacks": match &encoder {
+                VideoEncoder::Ffmpeg(pipe) => pipe.frames,
+                VideoEncoder::Nvenc(_) => 0,
+            },
+            "nvenc_output_synchronously_completed": matches!(encoder, VideoEncoder::Nvenc(_)),
             "qt_canvas_rasterized_on_cpu": true,
             "native_gpu_text_painting_implemented": affine.text_layers_drawn > 0,
             "max_pending_gpu_slots": slots,
@@ -792,6 +1185,12 @@ mod windows_export {
             "frame_receive_seconds": transfer_seconds,
             "native_stage_seconds": stage_seconds,
             "parallel_packet_validation": options.parallel_packet_validation,
+            "early_packet_ack": options.early_packet_ack,
+            "pipelined_packet_reader": options.early_packet_ack,
+            "shared_packet_slots": options.shared_packet_slots,
+            "packet_verifier_threads": verifier_threads,
+            "packet_verify_wait_seconds": verify_wait_seconds,
+            "packet_reader_plane_allocations": reader_allocations,
             "bgra_disk_bytes": if options.binary { Some(0u64) } else { None },
             "resident_layer_cache": {
                 "allocations": resident.counters.allocations,
@@ -808,8 +1207,14 @@ mod windows_export {
         result["d3d11_particle_layers_drawn"] = json!(affine.particle_layers_drawn);
         result["d3d11_particle_sprites_drawn"] = json!(affine.particle_sprites_drawn);
         result["d3d11_radial_layers_drawn"] = json!(affine.radial_layers_drawn);
+        result["d3d11_bar_layers_drawn"] = json!(affine.bar_layers_drawn);
         result["d3d11_text_layers_drawn"] = json!(affine.text_layers_drawn);
         result["d3d11_text_quads_drawn"] = json!(affine.text_quads_drawn);
+        result["d3d11_text_atlas"] = json!({
+            "resets": affine.atlas_resets, "resizes": affine.atlas_resizes,
+            "patch_copies": affine.atlas_patch_copies, "patch_bytes": affine.atlas_patch_bytes,
+            "peak_resident_bytes": affine.peak_atlas_bytes,
+        });
         result["d3d11_video_sources"] = json!({
             "composited_frames": video_frames,
             "decoded_samples": videos.values().map(|v| v.decoder.decoded_frames).sum::<u64>(),
@@ -819,6 +1224,14 @@ mod windows_export {
             "cpu_readbacks": 0,
             "decode_and_submit_seconds": video_decode_seconds,
         });
+        if let VideoEncoder::Ffmpeg(pipe) = &encoder {
+            result["ffmpeg_encoder_diagnostics"] = json!({
+                "codec": pipe.codec,
+                "nv12_readback_seconds": pipe.readback_seconds,
+                "pipe_write_seconds": pipe.pipe_write_seconds,
+            });
+        }
+        if let (Some(nvenc), VideoEncoder::Nvenc(session)) = (nvenc, &encoder) {
         result["nvenc_stage_diagnostics"] = json!({
             "prepare_and_map_seconds": nvenc.prepare_and_map_seconds,
             "submit_seconds": nvenc.submit_seconds,
@@ -829,9 +1242,10 @@ mod windows_export {
             "lock_busy_retries": nvenc.lock_busy_retries,
             "copied_bitstream_bytes": nvenc.copied_bitstream_bytes,
             "reusable_packet_capacity_bytes": packet.capacity(),
-            "lock_mode": encoder.bitstream_lock_mode().as_str(),
+            "lock_mode": session.bitstream_lock_mode().as_str(),
             "timing_scope": "host_wall_substages_of_nvenc_encode_lock_includes_driver_wait"
         });
+        }
         result["nvenc_encoding"] = json!({
             "preset": format!("p{nvenc_preset}"),
             "cq": nvenc_cq,
@@ -969,7 +1383,10 @@ mod windows_export {
 
     #[cfg(test)]
     mod reference_lifetime_tests {
-        use super::{needs_previous_packet, parse_options, read_shared_length, Command, SHARED_PACKET_CAPACITY};
+        use super::{
+            needs_previous_packet, parse_options, read_shared_length, Command, CompositorMode,
+            EncoderMode, SHARED_PACKET_CAPACITY,
+        };
 
         #[test]
         fn probe_requires_encoding_settings_but_no_timeline_or_output() {
@@ -978,14 +1395,35 @@ mod windows_export {
                 "--nvenc-preset", "p5", "--nvenc-cq", "19",
                 "--adapter-luid", "4294967297",
             ];
-            let Command::Probe(encoding, paths) = parse_options(args.iter().map(|arg| arg.to_string())).unwrap()
+            let Command::Probe(encoding, paths, ffmpeg) = parse_options(args.iter().map(|arg| arg.to_string())).unwrap()
                 else { panic!("expected probe mode") };
             assert_eq!((encoding.width, encoding.height, encoding.fps), (1920, 1080, 60));
             assert_eq!((encoding.nvenc_preset, encoding.nvenc_cq), (5, 19));
             assert_eq!(encoding.adapter_luid, Some(4294967297));
-            assert!(paths.is_empty());
+            assert_eq!((encoding.encoder, encoding.compositor), (EncoderMode::Auto, CompositorMode::Auto));
+            assert!(paths.is_empty() && ffmpeg.is_none());
             args[3] = "1921";
             assert!(parse_options(args.iter().map(|arg| arg.to_string())).is_err());
+        }
+
+        #[test]
+        fn ffmpeg_encoder_options_are_validated_together() {
+            let base = ["--probe", "1", "--width", "1280", "--height", "720", "--fps", "30"];
+            let parse = |extra: &[&str]| parse_options(
+                base.iter().chain(extra).map(|arg| arg.to_string()),
+            );
+            let Ok(Command::Probe(encoding, _, Some(ffmpeg))) = parse(&[
+                "--encoder", "ffmpeg", "--compositor", "shader", "--ffmpeg", "ffmpeg.exe",
+                "--ffmpeg-encoder-args", r#"["-c:v","h264_qsv"]"#,
+            ]) else { panic!("expected an FFmpeg probe") };
+            assert_eq!((encoding.encoder, encoding.compositor), (EncoderMode::Ffmpeg, CompositorMode::Shader));
+            assert_eq!(ffmpeg.arguments, ["-c:v", "h264_qsv"]);
+            // FFmpeg encoding needs both the executable and its arguments.
+            assert!(parse(&["--encoder", "ffmpeg"]).is_err());
+            assert!(parse(&["--ffmpeg", "ffmpeg.exe"]).is_err());
+            assert!(parse(&["--ffmpeg", "ffmpeg.exe", "--ffmpeg-encoder-args", "-c:v"]).is_err());
+            assert!(parse(&["--encoder", "vaapi"]).is_err());
+            assert!(parse(&["--compositor", "cpu"]).is_err());
         }
 
         #[test]
@@ -1008,8 +1446,8 @@ mod windows_export {
 
     pub fn run() -> Result<(), String> {
         let report = match parse_options(env::args().skip(1))? {
-            Command::Probe(options, paths) => {
-                let resources = open_encoder(options)?;
+            Command::Probe(options, paths, ffmpeg) => {
+                let resources = open_encoder(options, ffmpeg.as_ref())?;
                 if !paths.is_empty() {
                     let runtime = VideoDecodeRuntime::new(&resources.pool)?;
                     for path in &paths {
@@ -1021,7 +1459,14 @@ mod windows_export {
                     "adapter_luid": resources.adapter_luid,
                     "adapter_name": resources.pool.adapter_name(),
                     "canvas_packet_schemas": CANVAS_PACKET_SCHEMAS,
-                    "canvas_layer_limit": resources.processor.canvas_layer_limit()?,
+                    // The shader compositor blends any number of layers, so the
+                    // packet format's eight layers are always available.
+                    "canvas_layer_limit": 8,
+                    "gpu_unpremultiply": true,
+                    "fast_shared_digest": true,
+                    "video_processor_layer_limit": resources.processor.canvas_layer_limit()?,
+                    "video_encoder": resources.encoder.name(),
+                    "adapter_vendor_id": resources.pool.adapter_vendor_id(),
                 })
             }
             Command::Export(options) => export(options)?,

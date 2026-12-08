@@ -48,6 +48,11 @@ class NativeGpuPreflightError(RenderError):
     """The native worker cannot start an encoder with the selected settings."""
 
 
+# Shared views the pipelined Rust reader rotates through. Two lets the
+# producer write frame N+1 while frame N is decoded and validated.
+_PIPELINED_PACKET_SLOTS = 2
+
+
 def _encoding_arguments(width, height, fps, slots, preset, cq) -> list[str]:
     if preset not in NATIVE_NVENC_PRESETS or type(cq) is not int or not 0 <= cq <= 51:
         raise NativeGpuPreflightError("Invalid Rust GPU NVENC preset or quality value.")
@@ -59,14 +64,76 @@ def _encoding_arguments(width, height, fps, slots, preset, cq) -> list[str]:
     return args
 
 
+_FORCE_ENCODER_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_ENCODER"
+_COMPOSITOR_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_COMPOSITOR"
+
+
 def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event: Event,
                      required_canvas_schema: int = 2, capabilities: dict | None = None,
-                     video_sources=(), query_radial: bool = False) -> int:
-    """Open the requested GPU pipeline and return its Windows adapter identity."""
+                     video_sources=(), query_radial: bool = False,
+                     query_bars: bool = False,
+                     query_unpremultiply: bool = False,
+                     query_fast_digest: bool = False,
+                     ffmpeg: str | Path | None = None, encoder: dict | None = None) -> int:
+    """Open the requested GPU pipeline and return its Windows adapter identity.
+
+    NVENC (NVIDIA) is tried first. When it cannot be used and ``ffmpeg`` is
+    given, the probe is repeated with an FFmpeg H.264 encoder so AMD/Intel
+    GPUs can still composite natively; the chosen worker options are stored
+    in ``encoder["arguments"]`` for the export itself.
+    """
+    try:
+        # Developer diagnostic: exercise the AMD/Intel path on an NVIDIA PC.
+        if ffmpeg is not None and os.environ.get(_FORCE_ENCODER_ENVIRONMENT, "").strip().lower() == "ffmpeg":
+            raise NativeGpuPreflightError("NVENC skipped by developer override.")
+        return _probe_native_gpu(
+            executable, settings, cancel_event=cancel_event,
+            required_canvas_schema=required_canvas_schema, capabilities=capabilities,
+            video_sources=video_sources, query_radial=query_radial,
+            query_bars=query_bars,
+            query_unpremultiply=query_unpremultiply,
+            query_fast_digest=query_fast_digest, extra=(),
+            encoder=encoder,
+        )
+    except NativeGpuPreflightError as nvenc_error:
+        if ffmpeg is None:
+            raise
+        from app.renderer.native_ffmpeg_encoder import ffmpeg_encoder_arguments
+        try:
+            extra = ffmpeg_encoder_arguments(
+                ffmpeg, settings.native_nvenc_cq, width=settings.output_width,
+                height=settings.output_height, fps=settings.fps,
+            )
+        except RuntimeError as error:
+            raise NativeGpuPreflightError(f"{nvenc_error}\n{error}") from error
+        try:
+            adapter = _probe_native_gpu(
+                executable, settings, cancel_event=cancel_event,
+                required_canvas_schema=required_canvas_schema, capabilities=capabilities,
+                video_sources=video_sources, query_radial=query_radial,
+                query_bars=query_bars,
+                query_unpremultiply=query_unpremultiply,
+                query_fast_digest=query_fast_digest,
+                extra=(*extra, "--encoder", "ffmpeg"), encoder=encoder,
+            )
+        except NativeGpuPreflightError as error:
+            raise NativeGpuPreflightError(f"{nvenc_error}\n{error}") from error
+        if encoder is not None:
+            encoder["arguments"] = (*extra, "--encoder", "ffmpeg")
+        return adapter
+
+
+def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event: Event,
+                      required_canvas_schema: int, capabilities: dict | None,
+                      video_sources, query_radial: bool, query_bars: bool,
+                      query_unpremultiply: bool, query_fast_digest: bool,
+                      extra, encoder: dict | None) -> int:
     arguments = [str(executable), "--probe", "1", *_encoding_arguments(
         settings.output_width, settings.output_height, settings.fps, _DEFAULT_FRAME_SLOTS,
         settings.native_nvenc_preset, settings.native_nvenc_cq,
-    )]
+    ), *extra]
+    if not extra:
+        arguments.extend(("--encoder", "nvenc"))
     for source in video_sources:
         arguments.extend(("--video-source", str(source.path)))
     try:
@@ -83,10 +150,15 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
     try:
         report = json.loads(result.stdout)
         adapter = report["adapter_luid"]
+        if encoder is not None:
+            encoder["name"] = report.get("video_encoder", "nvenc")
+            encoder["adapter_name"] = report.get("adapter_name", "")
         if report["status"] == "ready" and type(adapter) is int and 0 <= adapter < 2**64:
             if required_canvas_schema not in report.get("canvas_packet_schemas", (1, 2)):
                 if required_canvas_schema == 5:
                     raise NativeGpuPreflightError("Native GPU worker needs an update for video decoding.")
+                if required_canvas_schema == 8:
+                    raise NativeGpuPreflightError("Native GPU worker needs an update for resident text atlases.")
                 if required_canvas_schema == 4:
                     raise NativeGpuPreflightError("Native GPU worker needs an update for text drawing.")
                 raise NativeGpuPreflightError("Native GPU worker needs an update for particle drawing.")
@@ -94,10 +166,16 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
                 limit = report.get("canvas_layer_limit")
                 if type(limit) is int and limit > 0:
                     capabilities["canvas_layer_limit"] = limit
-                elif not query_radial or required_canvas_schema >= 4:
+                elif not (query_radial or query_bars or query_unpremultiply or query_fast_digest) or required_canvas_schema >= 4:
                     raise NativeGpuPreflightError("Native GPU worker did not report its Canvas layer limit.")
                 if query_radial:
                     capabilities["gpu_radial"] = 6 in report.get("canvas_packet_schemas", ())
+                if query_bars:
+                    capabilities["gpu_bars"] = 7 in report.get("canvas_packet_schemas", ())
+                if query_unpremultiply:
+                    capabilities["gpu_unpremultiply"] = bool(report.get("gpu_unpremultiply", False))
+                if query_fast_digest:
+                    capabilities["fast_shared_digest"] = bool(report.get("fast_shared_digest", False))
             return adapter
     except (ValueError, KeyError, TypeError):
         pass
@@ -175,6 +253,7 @@ def stream_native_canvas_h264(
     native_nvenc_cq: int = 0,
     adapter_luid: int | None = None,
     video_sources=(),
+    encoder_arguments: tuple[str, ...] = (),
     encoder_flush_callback: Callable[[], None] | None = None,
     staging_job_id: str | None = None,
 ) -> dict:
@@ -236,21 +315,41 @@ def stream_native_canvas_h264(
         ]
         if adapter_luid is not None:
             args.extend(("--adapter-luid", str(adapter_luid)))
+        args.extend(encoder_arguments)
+        if os.environ.get(_COMPOSITOR_ENVIRONMENT, "").strip().lower() == "shader":
+            args.extend(("--compositor", "shader"))
         for source in video_sources:
             args.extend(("--video-source", str(source.path)))
-        shared_packet = None
+        shared_packets: list[mmap.mmap] = []
         if reuse_enabled and optimizations is not None and optimizations.parallel_packet_validation:
             args.extend(("--parallel-packet-validation", "1"))
         if optimizations is not None and optimizations.shared_packet_transport:
             mapping_name = f"Local\\MMS-Canvas-{uuid4().hex}"
+            # The pipelined Rust reader (early ACK) owns decoded planes before
+            # acknowledging, so the producer may fill another view meanwhile.
+            # Views are sized for a complete uncompressed frame; only pages
+            # actually written are committed by Windows.
+            pipelined_reader = bool(optimizations.early_packet_ack and reuse_enabled)
+            slot_count = _PIPELINED_PACKET_SLOTS if pipelined_reader else 1
+            capacity = (max(SHARED_PACKET_CAPACITY, width * height * 4 * 8 + (1 << 20))
+                        if pipelined_reader else SHARED_PACKET_CAPACITY)
             try:
-                shared_packet = resources.enter_context(
-                    mmap.mmap(-1, SHARED_PACKET_CAPACITY, tagname=mapping_name),
-                )
+                for slot in range(slot_count):
+                    shared_packets.append(resources.enter_context(mmap.mmap(
+                        -1, capacity,
+                        tagname=mapping_name if slot_count == 1 else f"{mapping_name}.{slot}",
+                    )))
             except OSError:
                 logging.getLogger(__name__).warning("Shared Canvas packet mapping unavailable; using the pipe")
+                shared_packets = []
             else:
                 args.extend(("--shared-packet-map", mapping_name))
+                if pipelined_reader:
+                    args.extend(("--early-packet-ack", "1",
+                                 "--shared-packet-slots", str(slot_count),
+                                 "--shared-packet-capacity", str(capacity)))
+        # Frames that may be written before the oldest is acknowledged.
+        outstanding_limit = max(1, len(shared_packets))
         try:
             worker = subprocess.Popen(
                 args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -324,8 +423,9 @@ def stream_native_canvas_h264(
                 worker.stdin, resolved, index, reuse_state=reuse_state,
                 timings=frame_write_timings, compress_planes=compress,
                 v3_wire=compressed_transport, executor=packet_executor,
-                shared_packet=shared_packet,
+                shared_packet=shared_packets[index % len(shared_packets)] if shared_packets else None,
                 reuse_equal_pixels=bool(optimizations is not None and optimizations.reuse_equal_pixels),
+                digest_mode=("crc32q" if (shared_packets and optimizations is not None and optimizations.fast_shared_digest) else "sha256"),
             )
             if compression_budget is not None:
                 compression_budget.record(
@@ -376,9 +476,23 @@ def stream_native_canvas_h264(
             frame_ack_wait_seconds += ack_elapsed
             transport_seconds += frame_elapsed
             pending = None
-            if progress_callback is not None:
+            # With several shared views the sender of frame N consumed the
+            # acknowledgement of frame N - K before overwriting its view.
+            acknowledged = (accepted_index - outstanding_limit if outstanding_limit > 1
+                            else accepted_index)
+            if progress_callback is not None and acknowledged >= 0:
                 # Maintain the original callback's caller-thread affinity.
-                progress_callback(accepted_index + 1, expected_frames)
+                progress_callback(acknowledged + 1, expected_frames)
+
+        def drain_outstanding_acknowledgements() -> None:
+            """Accept the final K frames whose ACKs no sender consumed."""
+            nonlocal frame_ack_wait_seconds
+            for index in range(max(0, expected_frames - outstanding_limit), expected_frames):
+                started = monotonic()
+                _frame_acknowledgement(events, worker, index, cancel, acknowledgement_timeout)
+                frame_ack_wait_seconds += monotonic() - started
+                if progress_callback is not None:
+                    progress_callback(index + 1, expected_frames)
 
         try:
             source = iter(frames)
@@ -424,6 +538,23 @@ def stream_native_canvas_h264(
                                 frame.resolve() if isinstance(frame, DeferredNativeCanvasFrame)
                                 else frame
                             )
+                            if outstanding_limit > 1:
+                                # Rotating views: free this frame's view first,
+                                # then write without waiting for its own ACK.
+                                ack_index = index - outstanding_limit
+                                ack_started = monotonic()
+                                if ack_index >= 0:
+                                    _frame_acknowledgement(
+                                        events, worker, ack_index, cancel, acknowledgement_timeout,
+                                    )
+                                ack_elapsed = monotonic() - ack_started
+                                write_started = monotonic()
+                                written_bytes = send_packet(resolved, index)
+                                done = monotonic()
+                                completion.put((
+                                    written_bytes, done - write_started, ack_elapsed, done - started,
+                                ))
+                                return
                             written_bytes = send_packet(resolved, index)
                             wrote_at = monotonic()
                             _frame_acknowledgement(
@@ -492,6 +623,8 @@ def stream_native_canvas_h264(
                     progress_callback(index + 1, expected_frames)
             if overlap_enabled:
                 finish_pending()
+                if outstanding_limit > 1:
+                    drain_outstanding_acknowledgements()
             # The final progress callback runs on the caller thread and may
             # request cancellation. Do not advance to encoder finalization.
             if cancel.is_set():
@@ -575,7 +708,8 @@ def stream_native_canvas_h264(
                 frame_sha256_equality_seconds=frame_write_timings.get("sha256_equality_seconds", 0.0),
                 frame_pipe_syswrite_seconds=frame_write_timings.get("pipe_syswrite_seconds", 0.0),
                 frame_pipe_syswrite_calls=frame_write_timings.get("pipe_syswrite_calls", 0),
-                frame_shared_packet_enabled=shared_packet is not None,
+                frame_shared_packet_enabled=bool(shared_packets),
+                frame_shared_packet_slots=len(shared_packets),
                 frame_shared_packet_bytes=frame_write_timings.get("shared_packet_bytes", 0),
                 frame_shared_packet_frames=frame_write_timings.get("shared_packet_frames", 0),
                 frame_shared_packet_write_seconds=frame_write_timings.get("shared_packet_write_seconds", 0.0),
@@ -671,6 +805,7 @@ def render_native_gpu_playlist(
     adapter_luid: int | None = None,
     video_sources=(),
     staging_job_id: str | None = None,
+    encoder_arguments: tuple[str, ...] = (),
 ) -> RenderResult:
     """Full native production hand-off: lazy frames -> H264 -> final AAC MP4.
 
@@ -702,6 +837,7 @@ def render_native_gpu_playlist(
             native_nvenc_preset=settings.native_nvenc_preset,
             native_nvenc_cq=settings.native_nvenc_cq,
             adapter_luid=adapter_luid,
+            encoder_arguments=encoder_arguments,
             encoder_flush_callback=report_encoder_flush,
             staging_job_id=job_id,
             **({"video_sources": video_sources} if video_sources else {}),

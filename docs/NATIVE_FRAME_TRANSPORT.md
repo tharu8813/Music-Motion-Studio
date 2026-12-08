@@ -20,6 +20,71 @@
   원본 대조 테스트에서 `native_stream_wall_fps`, 전체 경과 시간 및 영상의
   픽셀·가사·오디오 품질을 검증한 뒤 배포 안정성을 판단한다.
 
+### 병렬 Canvas 생산 + 파이프라인 Rust 수신 (2026-12)
+
+`automatic` 프로필에서 Rust 엔진은 아래 구조로 동작한다. 레거시 FFmpeg
+엔진 제거를 대비해 Rust 경로가 CPU/GPU 자원을 충분히 쓰도록 바꾼 리워크다.
+
+```
+Qt 워커 프로세스 ×K ──(워커별 공유 메모리 슬롯 3개, SHA-256 사전 계산)──▶
+부모: 프레임 순서 복원 · digest 재사용 · zero-copy memoryview 전달 ──▶
+공유 패킷 맵 K=2 회전(<name>.0/.1) ──▶ Rust 수신 스레드(복사·구조 검증·조기 ACK)
+  ──▶ 검증 스레드 풀(SHA-256·불투명 base) ──순서 보장──▶ GPU 스레드(D3D11 합성 + NVENC)
+```
+
+- **병렬 Qt 워커** (`app/renderer/native_parallel_frames.py`): spawn 방식의
+  독립 프로세스가 각자 QApplication을 만들고 프레임 `k, k+K, …`를 그린다.
+  모든 상태는 절대 프레임 번호로 계산하므로(`frame_start`/`frame_step`) 순차
+  생산과 **픽셀이 완전히 같다.** 워커 수는 `canvas_workers=-1`(자동)일 때
+  `min(8, (논리 CPU-4)//2)`이며, 가용 메모리의 25% 예산과 4초 미만 영상은
+  순차 생산으로 돌린다. 개발용 `PLAYLIST_CANVAS_NATIVE_CANVAS_WORKERS`가
+  우선한다(0=끄기). 첫 프레임 전에 워커가 실패하면 순차 생산으로 자동 전환하고
+  `parallel_canvas_fallback`에 이유를 남긴다.
+- **부모 zero-copy**: 64 KiB 이상 평면은 워커 공유 메모리의 memoryview로 바로
+  전송 계층에 넘긴다. 슬롯은 전송 스레드가 그 프레임 쓰기를 끝낸 뒤
+  (요청 프레임 N 기준 N-2 이하) 워커에 반환한다. digest·종류·크기가 이전
+  프레임과 같으면 이전 평면 참조로 보내고 바이트를 다시 읽지 않는다.
+- **Rust 파이프라인 수신** (`--early-packet-ack 1 --shared-packet-slots 2`):
+  수신 스레드는 공유 맵에서 소유 버퍼로 복사하고 구조·길이를 검증한 즉시 ACK해
+  Python이 다음 슬롯을 쓰게 한다. SHA-256과 불투명 base 검사는
+  `Verification::Deferred`로 검증 스레드 풀(논리 CPU/4, 2~4개)에서 프레임
+  단위로 병렬 실행한다. GPU 스레드는 프레임을 **순서대로, 검증이 끝난 것만**
+  받는다(`is_verified()`가 아니면 내보내기를 중단). 검증 실패 시 해당 프레임은
+  GPU에 들어가지 않고 내보내기가 실패한다. 변하지 않은 큰 평면은 이전 프레임
+  digest와 대조한 뒤 GPU 스레드에서 이전 프레임 버퍼를 그대로 이동한다.
+- 보고서 지표: `raster_cache.parallel_canvas_*`, `parallel_worker_*`,
+  `native_report.packet_verifier_threads`, `packet_verify_wait_seconds`,
+  `packet_reader_plane_allocations`, `native_stage_seconds.shared_packet_decode`.
+
+개발 CLI에서 워커 수를 고정해 비교할 수 있다(`automatic` 전용):
+
+```powershell
+python -m tools.native_gpu_full_export --project .\sample.pvsproj --output .\w4.mp4 --report .\w4.json --fps 60 --scale 1.5 --smoke-seconds 15 --gpu-profile automatic --gpu-canvas-workers 4
+```
+
+```powershell
+ffmpeg -v error -i .\w4.mp4 -map 0:v -f hash -hash sha256 -
+```
+
+동일 프로젝트에서 `--gpu-canvas-workers 0` 결과와 영상·오디오 해시가 같아야 한다.
+
+실측 (2026-12-07, i5-14600KF 20스레드 · RTX 5060, `--scale 1.5 --fps 60
+--smoke-seconds 15`, `native_stream_wall_fps`). "리워크 전"은 기존 `automatic`
+순차 경로, 나머지는 새 Rust 수신 경로다. 네 프로젝트 모두 워커 0개와 자동
+(8개) 결과의 영상·오디오 SHA-256이 같았다.
+
+| 프로젝트 | 리워크 전 | 워커 0 | 자동(8) |
+|---|---|---|---|
+| giggles | 46 | 53.0 | 72.3 |
+| IVY | 44 | 52.4 | 76.9 |
+| luv | 43.5 | 42.2 | 59.8 |
+| Big Bag | 80 | 83.4 | 91.2 |
+
+남은 병목은 메모리 대역폭이다. 이 테스트 프로젝트들은 전체 화면 base와
+전체 화면 오버레이(각 1920×1080 BGRA 8.3 MB)가 매 프레임 바뀐다. 워커가
+늘수록 복사·GPU 업로드가 함께 느려진다(업로드: 4개 3.1초 → 8개 6.8초).
+더 빨라지려면 그런 요소를 GPU에서 직접 그려 전송 바이트를 줄여야 한다.
+
 아래의 예전 `standard`/`accelerated`/`cpu_parallel` 프로필과
 `PLAYLIST_CANVAS_NATIVE_*` 환경변수 설명은 **개발·회귀 테스트 및 과거
 실험 기록**이다. 일반 앱의 GPU 최적화 선택 UI에서는 제공하지 않는다.

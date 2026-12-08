@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.utils.i18n import Translator
+from app.ui.dialog_chrome import add_window_title_header
 
 
 class LrcShortcutsDialog(QDialog):
@@ -36,6 +37,7 @@ class LrcShortcutsDialog(QDialog):
         layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(12)
         layout.addWidget(self.intro)
+        add_window_title_header(self, layout, self.intro)
         layout.addWidget(self.table, 1)
         layout.addWidget(buttons)
         translator.language_changed.connect(self.retranslate)

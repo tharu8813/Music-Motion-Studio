@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 from app.services.lyrics_service import LyricsService
 from app.utils.i18n import Translator
 from app.widgets.lyrics_cue_table import LyricsCueTable
+from app.ui.dialog_chrome import add_window_title_header
 
 
 class LyricsCompareDialog(QDialog):
@@ -43,6 +44,7 @@ class LyricsCompareDialog(QDialog):
         )
         title.setWordWrap(True)
         root.addWidget(title)
+        add_window_title_header(self, root, title)
         summary = QLabel(
             f"현재 {len(current_cues)}행 → 새 가사 {len(incoming_cues)}행 · 교체하면 기존 가사 대신 적용됩니다."
             if korean else f"{len(current_cues)} current → {len(incoming_cues)} incoming rows · replacement overwrites the attached lyrics."

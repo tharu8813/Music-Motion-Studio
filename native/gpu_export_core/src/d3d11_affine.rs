@@ -1,5 +1,6 @@
 //! Pixel-centred inverse affine/half-open clipping on the frame pool's D3D11 device.
 //! Straight-alpha BGRA in/out; bilinear filtering interpolates premultiplied values.
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use windows::core::{s, PCSTR};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
@@ -8,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use crate::d3d11_frame_pool::NativeNv12FramePool;
 use crate::d3d11_sprites::SpriteRenderer;
-use crate::qt_canvas_packet::{CanvasPacketFrame, LayerGeometry};
+use crate::qt_canvas_packet::{AtlasPatch, CanvasPacketFrame, LayerGeometry, MAX_TEXT_ATLASES};
 use crate::resident_layer_cache::ResidentLayerCache;
 
 /// For an integer-positioned ROI, a D3D11 GPU copy is pixel-exact (no
@@ -58,6 +59,19 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
 }
 "#;
 
+/// Qt ARGB32_Premultiplied -> straight BGRA, one texel per pixel. Runs on
+/// the GPU after upload so the CPU never makes a converted copy of the plane.
+const UNPREMULTIPLY_SHADER: &str = r#"
+Texture2D<float4> source : register(t0);
+float4 vertex(uint id : SV_VertexID) : SV_Position {
+    return float4(id == 2 ? 3.0 : -1.0, id == 1 ? 3.0 : -1.0, 0.0, 1.0);
+}
+float4 pixel(float4 position : SV_Position) : SV_Target {
+    float4 c = source.Load(int3(int2(position.xy), 0));
+    return c.a > 0 ? float4(saturate(c.rgb / c.a), c.a) : float4(0, 0, 0, 0);
+}
+"#;
+
 pub(crate) fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>, String> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -78,16 +92,29 @@ pub struct AffineLayerRenderer {
     context: ID3D11DeviceContext,
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
+    unpremultiply_vertex: ID3D11VertexShader,
+    unpremultiply_pixel: ID3D11PixelShader,
+    // Premultiplied upload staging + SRV, keyed by size (bounded by layer count).
+    premultiplied_scratch: RefCell<HashMap<(u32, u32), (ID3D11Texture2D, ID3D11ShaderResourceView)>>,
+    pub unpremultiplied_uploads: Cell<u64>,
     constants: ID3D11Buffer,
     rasterizer: ID3D11RasterizerState,
     sprites: SpriteRenderer,
     outputs: HashMap<String, (ID3D11Texture2D, ID3D11RenderTargetView)>,
+    /// Schema 8 resident text atlases: id -> (texture, width, height, generation).
+    atlases: HashMap<String, (ID3D11Texture2D, u32, u32, u64)>,
+    pub atlas_resets: u64,
+    pub atlas_resizes: u64,
+    pub atlas_patch_copies: u64,
+    pub atlas_patch_bytes: u64,
+    pub peak_atlas_bytes: usize,
     width: u32,
     height: u32,
     pub draws: u64,
     pub exact_roi_copies: u64,
     pub particle_layers_drawn: u64,
     pub radial_layers_drawn: u64,
+    pub bar_layers_drawn: u64,
     pub particle_sprites_drawn: u64,
     pub text_quads_drawn: u64,
     pub text_layers_drawn: u64,
@@ -100,11 +127,16 @@ impl AffineLayerRenderer {
         let device = pool.native_device().clone();
         let context = pool.native_context().clone();
         let mut vertex = None; let mut pixel = None; let mut constants = None; let mut rasterizer = None;
+        let (mut unpremultiply_vertex, mut unpremultiply_pixel) = (None, None);
         unsafe {
             device.CreateVertexShader(&compile(SHADER,s!("vertex"),s!("vs_5_0"))?, None, Some(&mut vertex))
                 .map_err(|e| format!("Affine vertex shader: {e}"))?;
             device.CreatePixelShader(&compile(SHADER,s!("pixel"),s!("ps_5_0"))?, None, Some(&mut pixel))
                 .map_err(|e| format!("Affine pixel shader: {e}"))?;
+            device.CreateVertexShader(&compile(UNPREMULTIPLY_SHADER,s!("vertex"),s!("vs_5_0"))?, None, Some(&mut unpremultiply_vertex))
+                .map_err(|e| format!("Unpremultiply vertex shader: {e}"))?;
+            device.CreatePixelShader(&compile(UNPREMULTIPLY_SHADER,s!("pixel"),s!("ps_5_0"))?, None, Some(&mut unpremultiply_pixel))
+                .map_err(|e| format!("Unpremultiply pixel shader: {e}"))?;
             device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth:80, Usage:D3D11_USAGE_DEFAULT,
                 BindFlags:D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut constants))
                 .map_err(|e| format!("Affine constant buffer: {e}"))?;
@@ -114,9 +146,13 @@ impl AffineLayerRenderer {
         }
         let (width,height) = pool.dimensions();
         Ok(Self { device,context,vertex:vertex.ok_or("Missing vertex shader")?,pixel:pixel.ok_or("Missing pixel shader")?,
+            unpremultiply_vertex:unpremultiply_vertex.ok_or("Missing unpremultiply vertex shader")?,
+            unpremultiply_pixel:unpremultiply_pixel.ok_or("Missing unpremultiply pixel shader")?,
+            premultiplied_scratch:RefCell::new(HashMap::new()), unpremultiplied_uploads:Cell::new(0),
             constants:constants.ok_or("Missing constants")?,rasterizer:rasterizer.ok_or("Missing rasterizer")?,
-            sprites: SpriteRenderer::new(pool)?, particle_layers_drawn:0, particle_sprites_drawn:0, radial_layers_drawn:0,
+            sprites: SpriteRenderer::new(pool)?, particle_layers_drawn:0, particle_sprites_drawn:0, radial_layers_drawn:0, bar_layers_drawn:0,
             text_layers_drawn:0, text_quads_drawn:0,
+            atlases:HashMap::new(), atlas_resets:0, atlas_resizes:0, atlas_patch_copies:0, atlas_patch_bytes:0, peak_atlas_bytes:0,
             outputs:HashMap::new(),width,height,draws:0,exact_roi_copies:0,allocations:0,releases:0,peak_output_bytes:0 })
     }
     pub fn create_input(&self, width:u32, height:u32) -> Result<ID3D11Texture2D,String> {
@@ -129,12 +165,45 @@ impl AffineLayerRenderer {
         unsafe { self.device.CreateTexture2D(&desc,None,Some(&mut texture)) }.map_err(|e|format!("Affine texture: {e}"))?;
         texture.ok_or("Missing affine texture".into())
     }
-    pub fn upload(&self, texture:&ID3D11Texture2D, pixels:&[u8], width:u32) -> Result<(),String> {
+    pub fn upload(&self, texture:&ID3D11Texture2D, pixels:&[u8], width:u32, premultiplied:bool) -> Result<(),String> {
         let mut desc=D3D11_TEXTURE2D_DESC::default(); unsafe { texture.GetDesc(&mut desc) };
         if width != desc.Width || pixels.len() != width as usize * desc.Height as usize * 4 {
             return Err("Affine upload source size mismatch".into());
         }
-        unsafe { self.context.UpdateSubresource(texture,0,None,pixels.as_ptr().cast(),width*4,0) };
+        if !premultiplied {
+            unsafe { self.context.UpdateSubresource(texture,0,None,pixels.as_ptr().cast(),width*4,0) };
+            return Ok(());
+        }
+        let mut scratch = self.premultiplied_scratch.borrow_mut();
+        let key = (desc.Width, desc.Height);
+        if !scratch.contains_key(&key) {
+            if scratch.len() >= 8 { scratch.clear(); }
+            let staging = self.create_input(desc.Width, desc.Height)?;
+            let mut srv = None;
+            unsafe {
+                self.device.CreateShaderResourceView(&staging, None, Some(&mut srv))
+                    .map_err(|e| format!("Unpremultiply input view: {e}"))?;
+            }
+            scratch.insert(key, (staging, srv.ok_or("Missing unpremultiply input view")?));
+        }
+        let (staging, srv) = &scratch[&key];
+        let mut rtv = None;
+        unsafe {
+            self.context.UpdateSubresource(staging,0,None,pixels.as_ptr().cast(),width*4,0);
+            self.device.CreateRenderTargetView(texture,None,Some(&mut rtv))
+                .map_err(|e|format!("Unpremultiply target view: {e}"))?;
+            self.context.IASetInputLayout(None); self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.VSSetShader(&self.unpremultiply_vertex,None); self.context.PSSetShader(&self.unpremultiply_pixel,None);
+            self.context.PSSetShaderResources(0,Some(&[Some(srv.clone())]));
+            self.context.RSSetState(&self.rasterizer);
+            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {TopLeftX:0.,TopLeftY:0.,Width:desc.Width as f32,Height:desc.Height as f32,MinDepth:0.,MaxDepth:1.}]));
+            self.context.OMSetRenderTargets(Some(&[rtv]),None);
+            self.context.OMSetBlendState(None,None,u32::MAX);
+            self.context.Draw(3,0);
+            self.context.PSSetShaderResources(0,Some(&[None]));
+            self.context.OMSetRenderTargets(None,None);
+        }
+        self.unpremultiplied_uploads.set(self.unpremultiplied_uploads.get() + 1);
         Ok(())
     }
     pub fn create_output(&self) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView), String> {
@@ -180,7 +249,11 @@ impl AffineLayerRenderer {
                 self.allocations+=1;
                 self.peak_output_bytes=self.peak_output_bytes.max(self.outputs.len()*self.width as usize*self.height as usize*4);
             }
-            let source=resident.resource(&layer.stream_key)?;
+            let source = match &layer.atlas {
+                Some(patch) => self.patch_atlas(patch, &layer.pixels, layer.geometry.width)?,
+                None => resident.resource(&layer.stream_key)?.clone(),
+            };
+            let source = &source;
             let (output, view) = &self.outputs[&layer.stream_key];
             if layer.kind().is_some() {
                 unsafe { self.context.RSSetState(&self.rasterizer) };
@@ -190,6 +263,8 @@ impl AffineLayerRenderer {
                     self.particle_sprites_drawn += u64::from(layer.geometry.height);
                 } else if layer.radial_segments {
                     self.radial_layers_drawn += 1;
+                } else if layer.rounded_rects {
+                    self.bar_layers_drawn += 1;
                 } else {
                     self.text_layers_drawn += 1;
                     self.text_quads_drawn += layer.text_quads.len() as u64;
@@ -209,7 +284,72 @@ impl AffineLayerRenderer {
         }
         Ok(())
     }
-    pub fn clear(&mut self) { self.releases+=self.outputs.len() as u64; self.outputs.clear(); }
+    /// Apply one schema 8 patch strip to its resident atlas and return the
+    /// atlas. Copies run on the immediate context, so draws already queued
+    /// from the previous generation are unaffected (D3D11 orders them).
+    fn patch_atlas(&mut self, patch:&AtlasPatch, pixels:&[u8], strip_width:u32) -> Result<ID3D11Texture2D,String> {
+        let stride = strip_width as usize * 4;
+        if stride == 0 || pixels.len() % stride != 0 {
+            return Err("Text atlas strip has an invalid byte length".into());
+        }
+        let blank = |renderer:&Self| -> Result<ID3D11Texture2D,String> {
+            let texture = renderer.create_input(patch.width, patch.height)?;
+            let mut view = None;
+            unsafe { renderer.device.CreateRenderTargetView(&texture, None, Some(&mut view)) }
+                .map_err(|e| format!("Text atlas view: {e}"))?;
+            renderer.clear_output(&view.ok_or("Missing text atlas view")?);
+            Ok(texture)
+        };
+        let texture = match patch.base {
+            None => {
+                if !self.atlases.contains_key(&patch.id) && self.atlases.len() >= MAX_TEXT_ATLASES {
+                    return Err("Too many resident text atlases".into());
+                }
+                self.atlas_resets += 1;
+                blank(self)?
+            }
+            Some(base) => {
+                let (old, width, height, generation) = self.atlases.get(&patch.id)
+                    .ok_or_else(|| format!("Text atlas {} was never started", patch.id))?;
+                if *generation != base {
+                    return Err(format!("Text atlas {} is at generation {generation}, not {base}", patch.id));
+                }
+                if (*width, *height) == (patch.width, patch.height) {
+                    old.clone()
+                } else {
+                    // Growing (or shrinking) keeps the common top-left region.
+                    let texture = blank(self)?;
+                    let region = D3D11_BOX { left:0, top:0, front:0,
+                        right:(*width).min(patch.width), bottom:(*height).min(patch.height), back:1 };
+                    unsafe { self.context.CopySubresourceRegion(&texture, 0, 0, 0, 0, old, 0, Some(&region)) };
+                    self.atlas_resizes += 1;
+                    texture
+                }
+            }
+        };
+        for &[sx, sy, w, h, dx, dy] in &patch.copies {
+            let offset = sy as usize * stride + sx as usize * 4;
+            let end = offset + (h as usize - 1) * stride + w as usize * 4;
+            if end > pixels.len() {
+                return Err("Text atlas copy reads past its strip".into());
+            }
+            let region = D3D11_BOX { left:dx, top:dy, front:0, right:dx + w, bottom:dy + h, back:1 };
+            unsafe {
+                self.context.UpdateSubresource(&texture, 0, Some(&region),
+                    pixels[offset..].as_ptr().cast(), stride as u32, 0);
+            }
+            self.atlas_patch_copies += 1;
+            self.atlas_patch_bytes += u64::from(w) * u64::from(h) * 4;
+        }
+        self.atlases.insert(patch.id.clone(), (texture.clone(), patch.width, patch.height, patch.generation));
+        self.peak_atlas_bytes = self.peak_atlas_bytes.max(
+            self.atlases.values().map(|(_, w, h, _)| *w as usize * *h as usize * 4).sum());
+        Ok(texture)
+    }
+    pub fn clear(&mut self) {
+        self.releases+=self.outputs.len() as u64; self.outputs.clear();
+        self.atlases.clear();
+    }
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
     }
@@ -263,5 +403,194 @@ mod compact_roi_tests {
         altered.clip = [12, 24, 49, 39];
         altered.inverse[5] = -23.;
         assert_eq!(compact_copy_origin(&altered, 128, 80), None);
+    }
+}
+
+#[cfg(test)]
+mod unpremultiply_tests {
+    use super::AffineLayerRenderer;
+    use super::NativeNv12FramePool;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    };
+
+    #[test]
+    fn gpu_unpremultiply_converts_argb32_premultiplied_to_straight_bgra() {
+        let pool = match NativeNv12FramePool::new(4, 2, 1) {
+            Ok(pool) => pool,
+            Err(_) => return, // Skip if no D3D11 adapter is available in CI.
+        };
+        let renderer = AffineLayerRenderer::new(&pool).expect("affine renderer");
+        let texture = renderer.create_input(4, 2).expect("input texture");
+        // Pixel 0: premultiplied BGRA (32, 64, 96, 128) -> straight ~(64, 128, 191, 128)
+        // Pixel 1: transparent (10, 20, 30, 0) -> (0, 0, 0, 0)
+        // Pixel 2..7: opaque (10, 20, 30, 255) -> (10, 20, 30, 255)
+        let mut pixels = vec![0u8; 4 * 2 * 4];
+        pixels[0..4].copy_from_slice(&[32, 64, 96, 128]);
+        pixels[4..8].copy_from_slice(&[10, 20, 30, 0]);
+        for i in 2..8 {
+            pixels[i * 4..i * 4 + 4].copy_from_slice(&[10, 20, 30, 255]);
+        }
+        renderer.upload(&texture, &pixels, 4, true).expect("premultiplied upload");
+        assert_eq!(renderer.unpremultiplied_uploads.get(), 1);
+
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        unsafe { pool.native_device().CreateTexture2D(&desc, None, Some(&mut staging)) }.unwrap();
+        let staging = staging.unwrap();
+        unsafe { pool.native_context().CopyResource(&staging, &texture) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { pool.native_context().Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.unwrap();
+        let row0 = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, 16) }.to_vec();
+        unsafe { pool.native_context().Unmap(&staging, 0) };
+
+        assert!((row0[0] as i16 - 64).abs() <= 1, "B={}", row0[0]);
+        assert!((row0[1] as i16 - 128).abs() <= 1, "G={}", row0[1]);
+        assert!((row0[2] as i16 - 191).abs() <= 1, "R={}", row0[2]);
+        assert_eq!(row0[3], 128);
+        assert_eq!(&row0[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&row0[8..12], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn gpu_rounded_rects_draw_interior_and_leave_outside_transparent() {
+        use crate::qt_canvas_packet::{CanvasPacketFrame, CanvasPacketLayer, LayerGeometry};
+        use crate::resident_layer_cache::ResidentLayerCache;
+        use sha2::{Digest, Sha256};
+
+        let pool = match NativeNv12FramePool::new(16, 16, 1) {
+            Ok(pool) => pool,
+            Err(_) => return,
+        };
+        let mut renderer = AffineLayerRenderer::new(&pool).expect("affine renderer");
+        let mut resident = ResidentLayerCache::new(16, 16);
+        let base = vec![0u8; 16 * 16 * 4];
+        // One rounded rect covering [2, 2]..[10, 10] with radius 1.0 and straight BGRA (60, 120, 180, 255) = 0xFFB4783C.
+        let rect_bytes: Vec<u8> = [2.0f32, 2.0, 10.0, 10.0, 1.0]
+            .into_iter().flat_map(f32::to_le_bytes)
+            .chain(0xFFB4783Cu32.to_le_bytes())
+            .collect();
+        let frame = CanvasPacketFrame {
+            width: 16,
+            height: 16,
+            layers: vec![
+                CanvasPacketLayer {
+                    stream_key: "base".into(), opacity: 1.0, pixels: base.clone(),
+                    geometry: LayerGeometry::identity(16, 16),
+                    particle_sprites: false, radial_segments: false, rounded_rects: false,
+                    text_quads: Vec::new(), atlas: None, video: None, premultiplied: false,
+                    validated_sha256: Sha256::digest(&base).into(),
+                },
+                CanvasPacketLayer {
+                    stream_key: "layer:0".into(), opacity: 0.5, pixels: rect_bytes.clone(),
+                    geometry: LayerGeometry { width: 6, height: 1, inverse: [1., 0., 0., 1., 0., 0.], clip: [0, 0, 16, 16] },
+                    particle_sprites: false, radial_segments: false, rounded_rects: true,
+                    text_quads: Vec::new(), atlas: None, video: None, premultiplied: false,
+                    validated_sha256: Sha256::digest(&rect_bytes).into(),
+                },
+            ],
+            unverified: Vec::new(),
+            digest_mode: crate::qt_canvas_packet::DigestMode::Sha256,
+        };
+        resident.update_sized(
+            &frame,
+            |w, h| renderer.create_input(w, h),
+            |t, p, w, pre| renderer.upload(t, p, w, pre),
+        ).expect("resident upload");
+        renderer.prepare(&frame, &resident).expect("prepare rounded rects");
+        assert_eq!(renderer.bar_layers_drawn, 1);
+
+        let output = renderer.output("layer:0").expect("layer:0 output");
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { output.GetDesc(&mut desc) };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        unsafe { pool.native_device().CreateTexture2D(&desc, None, Some(&mut staging)) }.unwrap();
+        let staging = staging.unwrap();
+        unsafe { pool.native_context().CopyResource(&staging, output) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { pool.native_context().Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, mapped.RowPitch as usize * 16) }.to_vec();
+        unsafe { pool.native_context().Unmap(&staging, 0) };
+
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let off = y * mapped.RowPitch as usize + x * 4;
+            [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]
+        };
+        // Outside rect -> transparent
+        assert_eq!(pixel(0, 0), [0, 0, 0, 0]);
+        // Center of rect (6, 6) -> straight BGRA ~(60, 120, 180, 128)
+        let center = pixel(6, 6);
+        assert!((center[0] as i16 - 60).abs() <= 1, "B={}", center[0]);
+        assert!((center[1] as i16 - 120).abs() <= 1, "G={}", center[1]);
+        assert!((center[2] as i16 - 180).abs() <= 1, "R={}", center[2]);
+        assert!((center[3] as i16 - 128).abs() <= 1, "A={}", center[3]);
+    }
+
+    #[test]
+    fn gpu_text_atlas_patches_apply_in_generation_order_and_reject_gaps() {
+        use crate::qt_canvas_packet::AtlasPatch;
+        let pool = match NativeNv12FramePool::new(16, 16, 1) {
+            Ok(pool) => pool,
+            Err(_) => return,
+        };
+        let mut renderer = AffineLayerRenderer::new(&pool).expect("affine renderer");
+        let read = |renderer: &AffineLayerRenderer, id: &str| -> (u32, u32, Vec<u8>) {
+            let (texture, w, h, _) = &renderer.atlases[id];
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            unsafe { pool.native_device().CreateTexture2D(&desc, None, Some(&mut staging)) }.unwrap();
+            let staging = staging.unwrap();
+            unsafe { pool.native_context().CopyResource(&staging, texture) };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe { pool.native_context().Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.unwrap();
+            let mut out = Vec::new();
+            for y in 0..*h as usize {
+                let row = unsafe { std::slice::from_raw_parts(
+                    (mapped.pData as *const u8).add(y * mapped.RowPitch as usize), *w as usize * 4) };
+                out.extend_from_slice(row);
+            }
+            unsafe { pool.native_context().Unmap(&staging, 0) };
+            (*w, *h, out)
+        };
+        let px = |bytes: &[u8], w: u32, x: u32, y: u32| -> [u8; 4] {
+            let o = (y * w + x) as usize * 4;
+            bytes[o..o + 4].try_into().unwrap()
+        };
+        // Strip 2x1: red, green. Reset a 4x2 atlas with red at (3, 1).
+        let strip = [0, 0, 255, 255, 0, 255, 0, 255];
+        let patch = |base, generation, width, height, copies: Vec<[u32; 6]>| AtlasPatch {
+            id: "layer:0@1".into(), width, height, base, generation, copies,
+        };
+        renderer.patch_atlas(&patch(None, 1, 4, 2, vec![[0, 0, 1, 1, 3, 1]]), &strip, 2).unwrap();
+        let (w, _, bytes) = read(&renderer, "layer:0@1");
+        assert_eq!(px(&bytes, w, 3, 1), [0, 0, 255, 255]);
+        assert_eq!(px(&bytes, w, 0, 0), [0, 0, 0, 0]);
+        // Grow to 6x3 and add green at (5, 2); the earlier red pixel survives.
+        renderer.patch_atlas(&patch(Some(1), 2, 6, 3, vec![[1, 0, 1, 1, 5, 2]]), &strip, 2).unwrap();
+        let (w, h, bytes) = read(&renderer, "layer:0@1");
+        assert_eq!((w, h), (6, 3));
+        assert_eq!(px(&bytes, w, 3, 1), [0, 0, 255, 255]);
+        assert_eq!(px(&bytes, w, 5, 2), [0, 255, 0, 255]);
+        assert_eq!((renderer.atlas_resets, renderer.atlas_resizes, renderer.atlas_patch_copies), (1, 1, 2));
+        // A skipped generation or an unknown atlas is a hard error.
+        assert!(renderer.patch_atlas(&patch(Some(1), 3, 6, 3, vec![]), &[0; 4], 1).is_err());
+        let unknown = AtlasPatch { id: "other".into(), ..patch(Some(0), 1, 6, 3, vec![]) };
+        assert!(renderer.patch_atlas(&unknown, &[0; 4], 1).is_err());
+        // An unchanged frame keeps the generation and contents.
+        renderer.patch_atlas(&patch(Some(2), 2, 6, 3, vec![]), &[0; 4], 1).unwrap();
+        let (w, _, bytes) = read(&renderer, "layer:0@1");
+        assert_eq!(px(&bytes, w, 5, 2), [0, 255, 0, 255]);
     }
 }

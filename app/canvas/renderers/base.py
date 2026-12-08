@@ -19,6 +19,8 @@ from PySide6.QtGui import QBrush, QColor, QImage, QLinearGradient, QPainter, QPa
 from app.models.source import TEXT_SOURCE_TYPES, SourceType
 from app.utils.mask_shapes import mask_path
 from app.utils.album_frame_paint import album_art_rect, paint_album_frame_back, paint_album_frame_front
+from app.utils.cd_disc_paint import CdStyle, paint_cd_cover
+from app.preview.text_template import expand_placeholder_labels
 from app.utils.source_decoration import mirror_content, paint_frame
 
 if TYPE_CHECKING:
@@ -125,6 +127,9 @@ def paint_image_content(item: "SourceItem", painter: QPainter, rect: QRectF, fra
                         *, image: QImage | None = None) -> None:
     """Draw an image or the item's pixmap using the same framing and fit."""
     bitmap = item._pixmap if image is None else image
+    if frame_style == "cd":
+        paint_cd_frame(item, painter, rect, bitmap)
+        return
     display_rect = rect
     clip_path = QPainterPath()
     if frame_style == "circle":
@@ -172,6 +177,27 @@ def paint_image_content(item: "SourceItem", painter: QPainter, rect: QRectF, fra
         painter.setBrush(QColor(255, 255, 255, 40))
         painter.setPen(QPen(QColor(255, 255, 255, 180), 1.5))
         painter.drawRoundedRect(rect, item.source.border_radius, item.source.border_radius)
+
+
+def paint_cd_frame(item: "SourceItem", painter: QPainter, rect: QRectF,
+                   bitmap: QPixmap | QImage | None) -> None:
+    """The "cd" album frame: a disc spinning in a wedge cut into the cover.
+
+    Preview and export set ``_disc_angle`` / ``_disc_label`` from the track
+    clock before painting; the editing canvas shows the disc at rest with
+    placeholder labels.
+    """
+    label = getattr(item, "_disc_label", None)
+    if label is None:
+        korean = bool(getattr(item.scene(), "placeholder_labels_korean", False))
+        label = expand_placeholder_labels(item.source.album_disc_label, korean)
+    paint_cd_cover(
+        painter, rect, bitmap,
+        angle=float(getattr(item, "_disc_angle", 0.0)), label=label,
+        font_family=item.source.font_family, corner_radius=item.source.border_radius,
+        background=painter.brush(), fit_mode=item.source.image_fit_mode, outline=painter.pen(),
+        style=CdStyle.from_source(item.source),
+    )
 
 
 def paint_generic_fallback(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
