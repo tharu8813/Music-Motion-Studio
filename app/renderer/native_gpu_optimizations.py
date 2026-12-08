@@ -34,6 +34,9 @@ class NativeGpuOptimizations:
     gpu_album_cover_motion: bool = False
     gpu_particles: bool = False
     gpu_text: bool = False
+    # Record the remaining transparent bands' Qt paint commands as Qt-rastered
+    # tiles placed by the GPU (text-quad layers) instead of whole band rasters.
+    gpu_paint_recorder: bool = False
     canvas_layer_limit: int = 8
     gpu_video: bool = False
     # Developer diagnostics until trimming improves total export time.
@@ -82,6 +85,9 @@ class NativeGpuOptimizations:
                 # Text/lyrics rasterize once per glyph run into an atlas at
                 # the exact device sub-pixel phase; the GPU only places tiles.
                 gpu_text=automatic,
+                # Remaining transparent bands: recorded Qt tiles patch a
+                # GPU-resident atlas per band and Canvas worker (schema 8).
+                gpu_paint_recorder=automatic,
                 gpu_radial=automatic,
                 gpu_video=automatic,
                 canvas_workers=-1 if automatic else 0,

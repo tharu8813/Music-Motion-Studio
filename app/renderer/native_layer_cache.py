@@ -21,6 +21,7 @@ from app.preview.native_canvas_layer_packets import (
     MAX_NATIVE_CANVAS_LAYERS, NativeCanvasBgraLayer, straight_bgra_bytes,
 )
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
+from app.renderer.native_paint_recorder import NativePaintRecorder
 from app.renderer.native_text_layers import NativeTextCache
 
 
@@ -197,6 +198,13 @@ class NativeRasterCache:
             if optimizations is not None and optimizations.gpu_ambient_background else {}
         )
         self.background_textures: dict[str, tuple[tuple, NativeCanvasBgraLayer]] = {}
+        # Remaining transparent bands: record Qt paint commands as GPU tiles
+        # instead of filling, painting and transporting a whole band raster.
+        self.recorder = NativePaintRecorder(
+            self.band_source_items,
+            enabled=optimizations is not None and optimizations.gpu_paint_recorder,
+            exclude={*self.text.bands, *self.translation_items, *self.background_items},
+        )
         self.background_frames = 0
         self.background_texture_uploads = 0
         self.background_fallback_frames = 0
@@ -757,6 +765,7 @@ class NativeRasterCache:
         self.cover_textures.clear()
         self.cover_texture_bytes = 0
         self.text.clear()
+        self.recorder.clear()
         self.frozen_lyric_settings_cache.clear()
         self.personal_colors.clear()
         self.retained_bytes = 0

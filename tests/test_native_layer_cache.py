@@ -3,6 +3,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from threading import Event, Lock, current_thread, enumerate as active_threads
 from unittest.mock import patch
@@ -824,8 +825,8 @@ class RasterCacheTests(unittest.TestCase):
              "words": [{"start": 0.7, "end": 1.7, "text": "둘째 줄"}]},
         ]
         bands = ((None, 0), (2, None))
-        automatic = NativeRasterCache(self.scene, bands, 2,
-                                      optimizations=NativeGpuOptimizations.for_profile("automatic"))
+        automatic = NativeRasterCache(self.scene, bands, 2, optimizations=replace(
+            NativeGpuOptimizations.for_profile("automatic"), gpu_paint_recorder=False))
         self.addCleanup(automatic.clear)
         optimizations = NativeGpuOptimizations(
             partial_bands=True, compact_bands=True, trim_transparent_bands=True,

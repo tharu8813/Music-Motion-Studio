@@ -220,8 +220,10 @@ class NativeGpuFullProjectTests(unittest.TestCase):
             particle.particle_density = 12
             project.sources.append(Source(SourceType.SHAPE, "Above particles", width=180,
                                           height=90, z_index=8))
-            # Particle offload only: keep bar visualizers on the Qt path here.
-            automatic = replace(NativeGpuOptimizations.for_profile("automatic"), gpu_bars=False)
+            # Particle offload only: keep bar visualizers and the remaining
+            # bands on the Qt path here.
+            automatic = replace(NativeGpuOptimizations.for_profile("automatic"), gpu_bars=False,
+                                gpu_paint_recorder=False)
 
             def frame(optimizations):
                 frames = produce_complete_project_frames(
@@ -280,7 +282,9 @@ class NativeGpuFullProjectTests(unittest.TestCase):
                 project, plan, fps=fps, scale=1, prepared_audio=prepared,
                 ffmpeg=str(ffmpeg), cancel_event=Event(),
             )
-            automatic = NativeGpuOptimizations.for_profile("automatic")
+            # Held samples reuse whole Qt band planes; the recorder's atlas
+            # patches are covered by test_native_paint_recorder.
+            automatic = replace(NativeGpuOptimizations.for_profile("automatic"), gpu_paint_recorder=False)
             reference_metrics, reuse_metrics = {}, {}
             common = dict(fps=fps, scale=1, prepared_audio=prepared,
                           ffmpeg=str(ffmpeg), analysis=analysis)
@@ -339,7 +343,7 @@ class NativeGpuFullProjectTests(unittest.TestCase):
             painter.fillRect(0, 0, 13, 9, QColor("#e2f27a30"))
             painter.end()
             self.assertTrue(image.save(str(image_path)))
-            automatic = NativeGpuOptimizations.for_profile("automatic")
+            automatic = replace(NativeGpuOptimizations.for_profile("automatic"), gpu_paint_recorder=False)
             baseline = replace(automatic, gpu_canvas_translation=False)
             for kind in (SourceType.IMAGE, SourceType.SHAPE):
                 with self.subTest(kind=kind):

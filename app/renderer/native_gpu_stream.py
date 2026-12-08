@@ -157,6 +157,8 @@ def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_even
             if required_canvas_schema not in report.get("canvas_packet_schemas", (1, 2)):
                 if required_canvas_schema == 5:
                     raise NativeGpuPreflightError("Native GPU worker needs an update for video decoding.")
+                if required_canvas_schema == 8:
+                    raise NativeGpuPreflightError("Native GPU worker needs an update for resident text atlases.")
                 if required_canvas_schema == 4:
                     raise NativeGpuPreflightError("Native GPU worker needs an update for text drawing.")
                 raise NativeGpuPreflightError("Native GPU worker needs an update for particle drawing.")

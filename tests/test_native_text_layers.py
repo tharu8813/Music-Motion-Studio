@@ -187,8 +187,9 @@ class NativeTextLayerTests(unittest.TestCase):
                         subtitle_intro_enabled=False, subtitle_intro_midtrack=False,
                         subtitle_context_lines=1, subtitle_next_lines=1)
         project.sources = [title, lyrics]
+        # The paint recorder would take over bands gpu_text leaves to Qt.
         options = replace(NativeGpuOptimizations.for_profile("automatic"),
-                          gpu_text=enabled, canvas_layer_limit=layer_limit)
+                          gpu_text=enabled, gpu_paint_recorder=False, canvas_layer_limit=layer_limit)
         iterator = produce_complete_project_frames(
             project, fps=12, scale=scale, prepared_audio=audio, ffmpeg=None,
             raster_counters=counters, optimizations=options,

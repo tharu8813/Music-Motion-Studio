@@ -205,12 +205,15 @@ def _export_project_document(
             and source.particle_style == "neon" for source in project.sources
         ):
             required_schema = 3
-        if optimizations.gpu_text and any(
+        if (optimizations.gpu_text and any(
             source.visible and supports_gpu_text(source) for source in project.sources
-        ):
+        )):
             required_schema = 4
+        if optimizations.gpu_paint_recorder:
+            # Recorded tiles patch GPU-resident text atlases (schema 8).
+            required_schema = 8
     if video_sources:
-        required_schema = 5
+        required_schema = max(required_schema, 5)
     query_radial = bool(
         optimizations is not None and optimizations.gpu_radial and any(
             source.visible and source.source_type is SourceType.AUDIO_VISUALIZER

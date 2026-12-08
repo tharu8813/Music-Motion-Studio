@@ -118,12 +118,33 @@ class NativeCanvasTextLayer(NativeCanvasBgraLayer):
     """Premultiplied BGRA glyph tiles and ordered source/target/clip/opacity quads."""
     packet_kind: ClassVar[str] = "text_quads"
     quads: tuple[tuple, ...] = ()
+    # Schema 8: (id, atlas width, atlas height, base generation or None,
+    # generation, ((strip x, y, w, h, atlas x, y), ...)). The pixels are then
+    # only a patch strip the GPU copies into its resident atlas `id`.
+    atlas: tuple | None = None
 
     def __post_init__(self) -> None:
         NativeCanvasBgraLayer.__post_init__(self)
         if (not 1 <= len(self.quads) <= MAX_NATIVE_TEXT_QUADS or self.opacity != 1.0
                 or self.inverse_transform is not None or self.clip is not None):
             raise ValueError("Native text layers require an atlas and 1..64 ordered quads")
+        if self.atlas is not None:
+            atlas_id, width, height, base, generation, copies = self.atlas
+            if (type(atlas_id) is not str or not 1 <= len(atlas_id) <= 64
+                    or not atlas_id.isascii() or not atlas_id.isprintable() or " " in atlas_id
+                    or not 0 < width <= 3840 or not 0 < height <= 2160
+                    or (base is not None and not 0 <= base < 1 << 53)
+                    or not 0 <= generation < 1 << 53 or len(copies) > MAX_NATIVE_TEXT_QUADS
+                    or any(w <= 0 or h <= 0 or sx < 0 or sy < 0 or dx < 0 or dy < 0
+                           or sx + w > self.width or sy + h > self.height
+                           or dx + w > width or dy + h > height
+                           for sx, sy, w, h, dx, dy in copies)):
+                raise ValueError("Invalid native text atlas patch")
+
+    def atlas_manifest(self) -> dict:
+        atlas_id, width, height, base, generation, copies = self.atlas
+        return {"id": atlas_id, "width": width, "height": height, "base": base,
+                "generation": generation, "copies": [list(copy) for copy in copies]}
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,14 +201,16 @@ class NativeCanvasFrame:
             raise ValueError("Native Canvas export requires even dimensions >=2")
         if self.width > _MAX_DIMENSION[0] or self.height > _MAX_DIMENSION[1]:
             raise ValueError("Native Canvas export resolution exceeds 3840x2160")
-        if type(self.schema) is not int or self.schema not in (1, 2, 3, 4, 5, 6, 7):
-            raise ValueError("Native Canvas schema must be 1..7")
+        if type(self.schema) is not int or self.schema not in (1, 2, 3, 4, 5, 6, 7, 8):
+            raise ValueError("Native Canvas schema must be 1..8")
         full_clip = (0, 0, self.width, self.height)
         for index, layer in enumerate(self.layers):
             if isinstance(layer, NativeCanvasParticleLayer) and (self.schema < 3 or index == 0):
                 raise ValueError("Native particle sprites require a schema 3 overlay layer")
             if isinstance(layer, NativeCanvasTextLayer) and (self.schema < 4 or index == 0):
                 raise ValueError("Native text quads require a schema 4 overlay layer")
+            if isinstance(layer, NativeCanvasTextLayer) and layer.atlas is not None and self.schema < 8:
+                raise ValueError("Native resident text atlases require schema 8")
             if isinstance(layer, NativeCanvasVideoLayer) and (self.schema < 5 or index == 0):
                 raise ValueError("Native video requires a schema 5 overlay layer")
             if isinstance(layer, NativeCanvasRadialLayer) and (self.schema < 6 or index == 0):
@@ -439,6 +462,8 @@ def save_native_canvas_frame(
                     info["kind"] = layer.packet_kind
                 if isinstance(layer, NativeCanvasTextLayer):
                     info["quads"] = layer.quads
+                    if layer.atlas is not None:
+                        info["atlas"] = layer.atlas_manifest()
                 if isinstance(layer, NativeCanvasVideoLayer):
                     info.update(asset=layer.asset, media_time=layer.media_time, media_limit=layer.media_limit,
                                 crop=layer.crop,
@@ -604,6 +629,9 @@ def capture_native_canvas_track_frame(
         if index and raster_cache is not None and key in raster_cache.text.bands:
             def render_prepared_band():
                 return raster_cache.text.capture(key, scene.artboard_rect, layers[0].width, layers[0].height)
+        elif index and raster_cache is not None and key in raster_cache.recorder.bands:
+            def render_prepared_band():
+                return raster_cache.recorder.capture(key, scene.artboard_rect, layers[0].width, layers[0].height)
         image = CanvasSnapshot.capture_track(
             scene, **capture_state,
             output_scale=output_scale,
@@ -743,7 +771,9 @@ def capture_native_canvas_track_frame(
     packet = dict(
         width=layers[0].width, height=layers[0].height,
         layers=tuple(layers),
-        schema=(4 if any(isinstance(layer, NativeCanvasTextLayer) for layer in layers)
+        schema=(8 if any(isinstance(layer, NativeCanvasTextLayer) and layer.atlas is not None
+                         for layer in layers)
+                else 4 if any(isinstance(layer, NativeCanvasTextLayer) for layer in layers)
                 else 2 if any(layer.inverse_transform is not None or layer.clip is not None for layer in layers)
                 else 1),
     )

@@ -356,6 +356,8 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
                 info["kind"] = kind
             if isinstance(layer, NativeCanvasTextLayer):
                 info["quads"] = layer.quads
+                if layer.atlas is not None:
+                    info["atlas"] = layer.atlas_manifest()
             if isinstance(layer, NativeCanvasVideoLayer):
                 info.update(asset=layer.asset, media_time=layer.media_time, media_limit=layer.media_limit,
                             crop=layer.crop,

@@ -103,6 +103,7 @@ def export_complete_project(
     gpu_shared_packet_transport: bool | None = None,
     gpu_parallel_packet_validation: bool | None = None,
     gpu_text: bool = False,
+    gpu_paint_recorder: bool | None = None,
     gpu_video: bool | None = None,
     gpu_trim_transparent_bands: bool = False,
     gpu_reuse_equal_pixels: bool = False,
@@ -145,6 +146,10 @@ def export_complete_project(
         if gpu_profile != "automatic":
             raise ValueError("--gpu-text requires --gpu-profile automatic")
         optimizations = replace(optimizations, gpu_text=True)
+    if gpu_paint_recorder is not None:
+        if gpu_profile != "automatic":
+            raise ValueError("--gpu-paint-recorder requires --gpu-profile automatic")
+        optimizations = replace(optimizations, gpu_paint_recorder=gpu_paint_recorder)
     if gpu_video is not None:
         if gpu_profile != "automatic":
             raise ValueError("--gpu-video requires --gpu-profile automatic")
@@ -246,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Developer A/B: draw eligible resident text and lyric tiles on the GPU",
     )
     parser.add_argument(
+        "--gpu-paint-recorder", action=argparse.BooleanOptionalAction,
+        help="Record remaining Canvas bands as Qt-rastered tiles patching GPU-resident atlases (automatic default: on)",
+    )
+    parser.add_argument(
         "--gpu-video", action=argparse.BooleanOptionalAction,
         help="Developer A/B: toggle H.264 MP4 video sources in the automatic GPU profile",
     )
@@ -284,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
             gpu_shared_packet_transport=args.gpu_shared_packet_transport,
             gpu_parallel_packet_validation=args.gpu_parallel_packet_validation,
             gpu_text=args.gpu_text,
+            gpu_paint_recorder=args.gpu_paint_recorder,
             gpu_video=args.gpu_video,
             gpu_trim_transparent_bands=args.gpu_trim_transparent_bands,
             gpu_reuse_equal_pixels=args.gpu_reuse_equal_pixels,
