@@ -72,6 +72,13 @@ automix_datas: list = []
 automix_binaries: list = []
 automix_hiddenimports: list = []
 gpu_export_executable = project_root / "native/gpu_export_core/target/release/d3d11_qt_canvas_stream_export.exe"
+# Never package a worker built from older Rust sources: rebuild when the
+# source digest stamp does not match (Cargo is a no-op when already current).
+from scripts.rust_prerequisites import ensure_gpu_export_worker
+try:
+    ensure_gpu_export_worker()
+except RustPrerequisiteError as error:
+    raise SystemExit(f"Cannot build the GPU export executable: {error}") from error
 if not gpu_export_executable.is_file():
     raise SystemExit("Build the GPU export executable first: cargo build --release --manifest-path native/gpu_export_core/Cargo.toml --bin d3d11_qt_canvas_stream_export")
 for _package in (*AUTOMIX_PACKAGES, *TRANSLATION_PACKAGES, "lz4"):

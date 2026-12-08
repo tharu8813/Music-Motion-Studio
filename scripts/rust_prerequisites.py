@@ -6,8 +6,10 @@ do not call this module or require Rust on end-user computers.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 from importlib import metadata
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -107,16 +109,60 @@ def require_native_extension() -> None:
         )
 
 
-def ensure_gpu_export_worker() -> None:
-    """Build the missing Windows GPU worker before starting a source GUI.
+def gpu_export_source_digest() -> str:
+    """SHA-256 of every input that defines the GPU worker binary.
 
-    Cargo is only invoked when the expected executable is absent. Explicit
-    target-dir keeps the result in the location used by the runtime resolver,
-    even when the developer has a custom CARGO_TARGET_DIR.
+    Covers the manifest, lockfile and all files under src/ (Rust, WGSL and
+    anything include_str!'d). Line endings are normalized so a Git autocrlf
+    checkout does not look like a source change.
+    """
+    root = GPU_EXPORT_MANIFEST.parent
+    inputs = [GPU_EXPORT_MANIFEST, root / "Cargo.lock", root / "build.rs"]
+    inputs += sorted(path for path in (root / "src").rglob("*") if path.is_file())
+    digest = hashlib.sha256()
+    for path in inputs:
+        if not path.is_file():
+            continue
+        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+def _gpu_worker_stamp(source_digest: str) -> dict:
+    """Bind the source digest to this exact executable file."""
+    stat = GPU_EXPORT_EXECUTABLE.stat()
+    return {"source_sha256": source_digest, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _gpu_worker_stamp_path() -> Path:
+    return GPU_EXPORT_EXECUTABLE.with_name(GPU_EXPORT_EXECUTABLE.name + ".source.json")
+
+
+def gpu_export_worker_is_current(source_digest: str | None = None) -> bool:
+    """True only if the executable was built from the current sources."""
+    if not GPU_EXPORT_EXECUTABLE.is_file() or GPU_EXPORT_EXECUTABLE.is_symlink():
+        return False
+    try:
+        recorded = json.loads(_gpu_worker_stamp_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return recorded == _gpu_worker_stamp(source_digest or gpu_export_source_digest())
+
+
+def ensure_gpu_export_worker() -> None:
+    """Build a missing or out-of-date Windows GPU worker (developer only).
+
+    A stamp file next to the executable records the source digest it was
+    built from, plus the executable's size and mtime. Any Rust/shader/
+    manifest change, or an executable replaced by another build, runs
+    Cargo again so a stale worker is never used silently. Explicit
+    target-dir keeps the result in the location used by the runtime
+    resolver, even when the developer has a custom CARGO_TARGET_DIR.
     """
     if sys.platform != "win32":
         return
-    if GPU_EXPORT_EXECUTABLE.is_file() and not GPU_EXPORT_EXECUTABLE.is_symlink():
+    source_digest = gpu_export_source_digest()
+    if gpu_export_worker_is_current(source_digest):
         return
     command = [
         "cargo", "build", "--release", "--locked",
@@ -128,7 +174,9 @@ def ensure_gpu_export_worker() -> None:
             f"GPU export worker must not be a symbolic link: {GPU_EXPORT_EXECUTABLE}. "
             "Remove the link and restart debugging."
         )
-    print("[Rust GPU export] Worker missing; building release executable...", flush=True)
+    reason = ("missing" if not GPU_EXPORT_EXECUTABLE.is_file()
+              else "out of date with Rust sources")
+    print(f"[Rust GPU export] Worker {reason}; building release executable...", flush=True)
     try:
         subprocess.run(command, cwd=PROJECT_ROOT, check=True)
     except (OSError, subprocess.CalledProcessError) as error:
@@ -142,6 +190,11 @@ def ensure_gpu_export_worker() -> None:
             f"Cargo finished but the GPU export executable is missing or invalid: "
             f"{GPU_EXPORT_EXECUTABLE}. Check the Cargo target configuration."
         )
+    # Cargo itself decides what to recompile; the stamp only records that
+    # this executable now corresponds to the digested sources.
+    _gpu_worker_stamp_path().write_text(
+        json.dumps(_gpu_worker_stamp(source_digest)), encoding="utf-8",
+    )
     print("[Rust GPU export] Worker ready.", flush=True)
 
 

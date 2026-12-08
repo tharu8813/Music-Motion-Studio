@@ -83,10 +83,19 @@ class _ParallelFramesWithFallback:
                 close()
 
 
-def _require_developer_runtime():
+def _require_developer_runtime(*, checkout_worker=True):
     if not getattr(sys, "frozen", False):
-        from scripts.rust_prerequisites import require_developer_environment
-        require_developer_environment()
+        from scripts.rust_prerequisites import (
+            RustPrerequisiteError, ensure_gpu_export_worker, require_developer_environment,
+        )
+        try:
+            require_developer_environment()
+            # Rust sources may have changed since the GUI started: rebuild
+            # rather than export with a worker built from older sources.
+            if checkout_worker:
+                ensure_gpu_export_worker()
+        except RustPrerequisiteError as error:
+            raise RenderError(f"Rust development prerequisite: {error}") from error
     from PySide6.QtGui import QFontDatabase
     from PySide6.QtWidgets import QApplication
     if not isinstance(QApplication.instance(), QApplication):
@@ -171,7 +180,7 @@ def _export_project_document(
         or frame_source.cancel_event is not cancel
     ):
         raise RenderError("Frame source must match the export snapshot, settings and cancellation event.")
-    _require_developer_runtime()
+    _require_developer_runtime(checkout_worker=native_exe is None)
     executable = resolve_native_executable(native_exe)
     renderer = FFmpegRenderer(ffmpeg)
     tracks = [t for t in project.playlist if t.enabled and t.duration_seconds > 0]
