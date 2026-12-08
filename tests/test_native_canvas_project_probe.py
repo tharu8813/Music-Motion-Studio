@@ -456,6 +456,7 @@ class NativeLyricTailParityTests(unittest.TestCase):
 
     def test_production_native_multiband_lyric_packets_match_independent_cfr_bands(self):
         """Compare complete positioned straight-alpha planes, not only a composite."""
+        from dataclasses import replace
         from hashlib import sha256
         import numpy as np
         from math import floor
@@ -483,7 +484,16 @@ class NativeLyricTailParityTests(unittest.TestCase):
             return sha256(normalized.tobytes()).digest()
 
         def position(layer):
-            pixels = np.frombuffer(layer.pixels, dtype=np.uint8).reshape(
+            raw = bytes(layer.pixels)
+            if layer.premultiplied:
+                # Automatic exports may send Qt's premultiplied band as-is for
+                # the GPU to unpremultiply; convert it exactly as Qt would.
+                from PySide6.QtGui import QImage
+                raw = straight_bgra_bytes(QImage(
+                    raw, layer.width, layer.height, layer.width * 4,
+                    QImage.Format.Format_ARGB32_Premultiplied,
+                ).copy())
+            pixels = np.frombuffer(raw, dtype=np.uint8).reshape(
                 layer.height, layer.width, 4)
             self.assertEqual(layer.opacity, 1.0)
             if layer.inverse_transform is None:
@@ -555,7 +565,11 @@ class NativeLyricTailParityTests(unittest.TestCase):
                     frames = produce_complete_project_frames(
                         project, fps=self.fps, scale=1,
                         prepared_audio=Path(project.playlist[0].file_path), ffmpeg=executable,
-                        optimizations=NativeGpuOptimizations.for_profile(profile),
+                        # This compares Qt band rasters; the recorder's atlas
+                        # patches are covered by test_native_paint_recorder.
+                        optimizations=replace(
+                            NativeGpuOptimizations.for_profile(profile), gpu_paint_recorder=False,
+                        ),
                     )
                     try:
                         for frame in frames:
