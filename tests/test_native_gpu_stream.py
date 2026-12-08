@@ -183,6 +183,7 @@ import mmap
 import struct
 import os
 import hashlib
+import zlib
 from pathlib import Path
 import sys
 try:
@@ -256,7 +257,15 @@ for index in range(count):
                 pixels = encoded
             total += len(encoded)
         assert len(pixels) == layer["bytes"]
-        assert hashlib.sha256(pixels).hexdigest() == layer["sha256"], (key, index)
+        if data.get("digest_mode") == "crc32q":
+            v = memoryview(pixels)
+            n = len(v)
+            q1, q2 = n >> 2, n >> 1
+            q3 = q2 + q1
+            digest = "".join(f"{zlib.crc32(p) & 0xFFFFFFFF:08x}" for p in (v[:q1], v[q1:q2], v[q2:q3], v[q3:]))
+            assert digest == layer["crc32q"], (key, index)
+        else:
+            assert hashlib.sha256(pixels).hexdigest() == layer["sha256"], (key, index)
         new[key] = (dims, pixels)
     assert total == payload
     previous = new
@@ -934,6 +943,63 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
             self.assertEqual(
                 finalizer.call_args.kwargs["ffprobe"], root / "ffprobe.exe",
             )
+
+    def test_frame_chunks_serializes_premultiplied_and_blocks_cross_mode_reuse(self):
+        from app.renderer.native_frame_transport import FrameReuseState, frame_chunks
+
+        base = NativeCanvasBgraLayer("base", 2, 2, b"\x00\x00\x00\xff" * 4)
+        overlay_bytes = b"\x20\x40\x60\x80" * 4
+        state = FrameReuseState()
+
+        frame0 = NativeCanvasFrame(2, 2, (
+            base,
+            NativeCanvasBgraLayer("layer:0", 2, 2, overlay_bytes, premultiplied=True),
+        ))
+        chunks0 = list(frame_chunks(frame0, 0, reuse_state=state))
+        meta0 = json.loads(chunks0[1])
+        self.assertTrue(meta0["layers"][1]["premultiplied"])
+        self.assertEqual(meta0["reuse_previous_frame"], [False, False])
+
+        frame1 = NativeCanvasFrame(2, 2, (
+            base,
+            NativeCanvasBgraLayer("layer:0", 2, 2, overlay_bytes, premultiplied=False),
+        ))
+        chunks1 = list(frame_chunks(frame1, 1, reuse_state=state))
+        meta1 = json.loads(chunks1[1])
+        self.assertNotIn("premultiplied", meta1["layers"][1])
+        self.assertEqual(meta1["reuse_previous_frame"], [True, False])
+
+    def test_fast_plane_digest_and_crc32q_frame_chunks(self):
+        import zlib
+        from app.renderer.native_frame_transport import (
+            FrameReuseState, fast_plane_digest, frame_chunks,
+        )
+
+        self.assertEqual(fast_plane_digest(b""), "00000000" * 4)
+        sample = b"123456789" * 100
+        q1 = len(sample) >> 2
+        q2 = len(sample) >> 1
+        q3 = q2 + q1
+        expected = "".join(
+            f"{zlib.crc32(part) & 0xFFFFFFFF:08x}"
+            for part in (sample[:q1], sample[q1:q2], sample[q2:q3], sample[q3:])
+        )
+        self.assertEqual(fast_plane_digest(sample), expected)
+
+        base = NativeCanvasBgraLayer("base", 2, 2, b"\x00\x00\x00\xff" * 4)
+        overlay = NativeCanvasBgraLayer("layer:0", 2, 2, b"\x11\x22\x33\x80" * 4)
+        state = FrameReuseState()
+        frame = NativeCanvasFrame(2, 2, (base, overlay))
+
+        chunks0 = list(frame_chunks(frame, 0, reuse_state=state, digest_mode="crc32q"))
+        meta0 = json.loads(chunks0[1])
+        self.assertEqual(meta0["digest_mode"], "crc32q")
+        self.assertEqual(len(meta0["layers"][0]["crc32q"]), 32)
+        self.assertNotIn("sha256", meta0["layers"][0])
+
+        chunks1 = list(frame_chunks(frame, 1, reuse_state=state, digest_mode="crc32q"))
+        meta1 = json.loads(chunks1[1])
+        self.assertEqual(meta1["reuse_previous_frame"], [True, True])
 
 
 if __name__ == "__main__":

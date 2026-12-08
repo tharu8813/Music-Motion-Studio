@@ -10,7 +10,7 @@ use std::path::{Component, Path};
 pub const MAX_LAYERS: usize = 8;
 pub(crate) const MAX_TEXT_QUADS: usize = 64;
 pub const MAX_FRAME_BYTES: usize = 3840 * 2160 * 4;
-pub const CANVAS_PACKET_SCHEMAS: [u64; 6] = [1, 2, 3, 4, 5, 6];
+pub const CANVAS_PACKET_SCHEMAS: [u64; 7] = [1, 2, 3, 4, 5, 6, 7];
 
 #[derive(Clone, Copy, Debug)]
 pub struct VideoRequest {
@@ -40,8 +40,12 @@ pub struct CanvasPacketLayer {
     pub geometry: LayerGeometry,
     pub particle_sprites: bool,
     pub radial_segments: bool,
+    pub rounded_rects: bool,
     pub text_quads: Vec<TextQuad>,
     pub video: Option<VideoRequest>,
+    /// Qt's ARGB32_Premultiplied bytes, sent as-is. The GPU converts them to
+    /// straight alpha after upload (no per-frame CPU conversion pass).
+    pub premultiplied: bool,
     // SHA-256 computed by the strictly validated packet parser. Never
     // recompute it in the GPU resident cache: 1080p exports previously
     // hashed every received BGRA plane twice on the Rust CPU.
@@ -74,7 +78,7 @@ impl CanvasPacketLayer {
     }
 
     pub fn composition_opacity(&self) -> f32 {
-        if self.particle_sprites || self.radial_segments { 1.0 } else { self.opacity }
+        if self.particle_sprites || self.radial_segments || self.rounded_rects { 1.0 } else { self.opacity }
     }
 
     pub fn uses_resident_texture(&self, width: u32, height: u32) -> bool {
@@ -88,6 +92,8 @@ impl CanvasPacketLayer {
             Some("particle_sprites")
         } else if self.radial_segments {
             Some("radial_segments")
+        } else if self.rounded_rects {
+            Some("rounded_rects")
         } else if !self.text_quads.is_empty() {
             Some("text_quads")
         } else {
@@ -180,7 +186,7 @@ fn geometry(entry: &Value, schema: u64, width: u32, height: u32, base: bool) -> 
     Ok(g)
 }
 
-/// When a parser checks each plane's SHA-256 (and the opaque base).
+/// When a parser checks each plane's digest (and the opaque base).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verification {
     /// On the parsing thread, plane by plane.
@@ -192,28 +198,101 @@ pub(crate) enum Verification {
     Deferred,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DigestMode {
+    Sha256,
+    Crc32q,
+}
+
+const CRC32Q_DOMAIN: [u8; 16] = *b"MMS_CRC32Q_V1___";
+
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1;
+    while t < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+/// Fast slice-by-8 IEEE 802.3 CRC32 (matches Python `zlib.crc32`).
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let lo = u32::from_le_bytes(chunk[0..4].try_into().unwrap()) ^ crc;
+        let hi = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][((lo >> 24) & 0xFF) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][((hi >> 24) & 0xFF) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ b as u32) & 0xFF) as usize];
+    }
+    !crc
+}
+
+/// 128-bit 4-quarter IEEE CRC32 digest padded with a fixed domain tag so it
+/// can never collide with SHA-256 digests inside ResidentLayerCache.
+pub(crate) fn crc32q_digest(bytes: &[u8]) -> [u8; 32] {
+    let n = bytes.len();
+    let q1 = n >> 2;
+    let q2 = n >> 1;
+    let q3 = q2 + q1;
+    let mut out = [0u8; 32];
+    out[0..4].copy_from_slice(&crc32_ieee(&bytes[..q1]).to_be_bytes());
+    out[4..8].copy_from_slice(&crc32_ieee(&bytes[q1..q2]).to_be_bytes());
+    out[8..12].copy_from_slice(&crc32_ieee(&bytes[q2..q3]).to_be_bytes());
+    out[12..16].copy_from_slice(&crc32_ieee(&bytes[q3..]).to_be_bytes());
+    out[16..32].copy_from_slice(&CRC32Q_DOMAIN);
+    out
+}
+
 #[derive(Debug)]
 pub struct CanvasPacketFrame {
     pub width: u32,
     pub height: u32,
     pub layers: Vec<CanvasPacketLayer>,
-    /// Layers whose claimed SHA-256 (held in `validated_sha256`) has not been
+    /// Layers whose claimed digest (held in `validated_sha256`) has not been
     /// checked against their pixels yet. Empty for every non-deferred parse.
     pub(crate) unverified: Vec<usize>,
+    pub(crate) digest_mode: DigestMode,
 }
 
 impl CanvasPacketFrame {
-    /// True once every plane's SHA-256 has been checked against its pixels.
+    /// True once every plane's digest has been checked against its pixels.
     pub fn is_verified(&self) -> bool {
         self.unverified.is_empty()
     }
 
     /// Check every deferred plane exactly like the sequential parser does:
-    /// full SHA-256 of the owned bytes and a fully opaque base.
+    /// full digest of the owned bytes and a fully opaque base.
     pub fn verify_deferred(&mut self) -> Result<(), String> {
         for &index in &self.unverified {
             let layer = &self.layers[index];
-            verify_layer_bytes(&layer.pixels, &layer.validated_sha256, index)?;
+            verify_layer_bytes_for_mode(&layer.pixels, &layer.validated_sha256, index, self.digest_mode)?;
         }
         self.unverified.clear();
         Ok(())
@@ -283,18 +362,25 @@ pub fn parse_qt_canvas_packet(
 }
 
 pub(crate) fn verify_layer(pixels: &[u8], digest: &str, index: usize) -> Result<[u8; 32], String> {
-    let actual = Sha256::digest(pixels);
-    if !digest.eq_ignore_ascii_case(&format!("{actual:x}")) {
-        return Err(format!("Canvas layer {index} checksum mismatch"));
-    }
-    if index == 0 && pixels.chunks_exact(4).any(|px| px[3] != 255) {
-        return Err("Qt Canvas base must be fully opaque".into());
-    }
-    Ok(actual.into())
+    verify_layer_for_mode(pixels, digest, index, DigestMode::Sha256)
 }
 
-fn verify_layer_bytes(pixels: &[u8], expected: &[u8; 32], index: usize) -> Result<(), String> {
-    if Sha256::digest(pixels).as_slice() != expected {
+fn verify_layer_for_mode(
+    pixels: &[u8], digest: &str, index: usize, mode: DigestMode,
+) -> Result<[u8; 32], String> {
+    let expected = digest_bytes_for_mode(digest, mode);
+    verify_layer_bytes_for_mode(pixels, &expected, index, mode)?;
+    Ok(expected)
+}
+
+fn verify_layer_bytes_for_mode(
+    pixels: &[u8], expected: &[u8; 32], index: usize, mode: DigestMode,
+) -> Result<(), String> {
+    let matches = match mode {
+        DigestMode::Sha256 => Sha256::digest(pixels).as_slice() == expected,
+        DigestMode::Crc32q => &crc32q_digest(pixels) == expected,
+    };
+    if !matches {
         return Err(format!("Canvas layer {index} checksum mismatch"));
     }
     if index == 0 && pixels.chunks_exact(4).any(|px| px[3] != 255) {
@@ -303,41 +389,55 @@ fn verify_layer_bytes(pixels: &[u8], expected: &[u8; 32], index: usize) -> Resul
     Ok(())
 }
 
-/// Decode a syntax-checked 64-digit hex SHA-256.
-fn digest_bytes(digest: &str) -> [u8; 32] {
+/// Decode a syntax-checked hex digest (64 hex digits for SHA-256, 32 for CRC32Q).
+fn digest_bytes_for_mode(digest: &str, mode: DigestMode) -> [u8; 32] {
     let nibble = |ch: u8| match ch {
         b'0'..=b'9' => ch - b'0',
         b'a'..=b'f' => ch - b'a' + 10,
         _ => ch - b'A' + 10,
     };
     let bytes = digest.as_bytes();
-    std::array::from_fn(|i| nibble(bytes[2 * i]) << 4 | nibble(bytes[2 * i + 1]))
+    match mode {
+        DigestMode::Sha256 => std::array::from_fn(|i| nibble(bytes[2 * i]) << 4 | nibble(bytes[2 * i + 1])),
+        DigestMode::Crc32q => {
+            let mut out = [0u8; 32];
+            for i in 0..16 {
+                out[i] = nibble(bytes[2 * i]) << 4 | nibble(bytes[2 * i + 1]);
+            }
+            out[16..32].copy_from_slice(&CRC32Q_DOMAIN);
+            out
+        }
+    }
 }
 
 fn verify_layer_batch(
-    layers: &mut [CanvasPacketLayer], items: &[Value], first: usize,
+    layers: &mut [CanvasPacketLayer], items: &[Value], first: usize, mode: DigestMode,
 ) -> Result<(), String> {
+    let key = match mode { DigestMode::Sha256 => "sha256", DigestMode::Crc32q => "crc32q" };
     for (offset, (layer, item)) in layers.iter_mut().zip(items).enumerate() {
-        let digest = item["sha256"].as_str().ok_or("Layer SHA-256 missing")?;
+        let digest = item[key].as_str().ok_or("Layer digest missing")?;
         if layer.validated_sha256 == [0; 32] {
-            layer.validated_sha256 = verify_layer(&layer.pixels, digest, first + offset)?;
+            layer.validated_sha256 = verify_layer_for_mode(&layer.pixels, digest, first + offset, mode)?;
         }
     }
     Ok(())
 }
 
-/// Verify every large unvalidated plane on its own scoped thread. SHA-256 of
-/// one plane is inherently sequential, so per-plane parallelism bounds the
+/// Verify every large unvalidated plane on its own scoped thread. Digesting
+/// one plane is sequential, so per-plane parallelism bounds the
 /// frame's validation latency by its largest plane instead of half the frame.
-fn verify_layers_in_parallel(layers: &mut [CanvasPacketLayer], items: &[Value]) -> Result<(), String> {
+fn verify_layers_in_parallel(
+    layers: &mut [CanvasPacketLayer], items: &[Value], mode: DigestMode,
+) -> Result<(), String> {
     const LARGE: usize = 1024 * 1024;
+    let key = match mode { DigestMode::Sha256 => "sha256", DigestMode::Crc32q => "crc32q" };
     let large = layers.iter()
         .filter(|layer| layer.validated_sha256 == [0; 32] && layer.pixels.len() >= LARGE)
         .count();
     if large >= 3 {
         let mut digests = Vec::with_capacity(layers.len());
         for item in items {
-            digests.push(item["sha256"].as_str().ok_or("Layer SHA-256 missing")?);
+            digests.push(item[key].as_str().ok_or("Layer digest missing")?);
         }
         let checked = std::thread::scope(|scope| {
             let mut workers = Vec::new();
@@ -349,7 +449,7 @@ fn verify_layers_in_parallel(layers: &mut [CanvasPacketLayer], items: &[Value]) 
                 let digest: &str = digest;
                 // A failed spawn leaves the plane for the sequential pass below.
                 if let Ok(worker) = std::thread::Builder::new()
-                    .spawn_scoped(scope, move || verify_layer(pixels, digest, index)) {
+                    .spawn_scoped(scope, move || verify_layer_for_mode(pixels, digest, index, mode)) {
                     workers.push((index, worker));
                 }
             }
@@ -361,7 +461,7 @@ fn verify_layers_in_parallel(layers: &mut [CanvasPacketLayer], items: &[Value]) 
             layers[index].validated_sha256 = result?;
         }
         // Small and spawn-failed planes are validated on this thread.
-        return verify_layer_batch(layers, items, 0);
+        return verify_layer_batch(layers, items, 0, mode);
     }
     let total = layers.iter().map(|layer| layer.pixels.len()).sum::<usize>();
     let (index, left_bytes) = layers.iter().scan(0, |sum, layer| {
@@ -371,21 +471,21 @@ fn verify_layers_in_parallel(layers: &mut [CanvasPacketLayer], items: &[Value]) 
         .min_by_key(|(_, bytes)| bytes.abs_diff(total / 2))
         .ok_or("Parallel Canvas validation needs at least two layers")?;
     if left_bytes.min(total - left_bytes) < 1024 * 1024 {
-        return verify_layer_batch(layers, items, 0);
+        return verify_layer_batch(layers, items, 0, mode);
     }
     let split = index + 1;
     let (left, right) = layers.split_at_mut(split);
     let (first, second) = items.split_at(split);
     let checked = std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
-            .spawn_scoped(scope, || verify_layer_batch(left, first, 0)).ok()?;
-        let right_result = verify_layer_batch(right, second, split);
+            .spawn_scoped(scope, || verify_layer_batch(left, first, 0, mode)).ok()?;
+        let right_result = verify_layer_batch(right, second, split, mode);
         Some(worker.join().unwrap_or_else(|_| Err("Canvas validation worker panicked".into()))
             .and(right_result))
     });
     match checked {
         Some(result) => result,
-        None => verify_layer_batch(layers, items, 0),
+        None => verify_layer_batch(layers, items, 0, mode),
     }
 }
 
@@ -412,6 +512,18 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
     {
         return Err("Not a supported Qt straight-alpha Canvas packet".into());
     }
+    let digest_mode = match root.get("digest_mode") {
+        None => DigestMode::Sha256,
+        Some(v) => match v.as_str() {
+            Some("sha256") => DigestMode::Sha256,
+            Some("crc32q") => DigestMode::Crc32q,
+            _ => return Err("Unsupported Canvas packet digest mode".into()),
+        },
+    };
+    let (digest_key, expected_digest_len) = match digest_mode {
+        DigestMode::Sha256 => ("sha256", 64),
+        DigestMode::Crc32q => ("crc32q", 32),
+    };
     let width = positive_dimension(&root, "width", 3840)?;
     let height = positive_dimension(&root, "height", 2160)?;
     let plane_bytes = (width as usize)
@@ -463,12 +575,17 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
         let geometry = geometry(entry, schema, width, height, i == 0)?;
         let kind = entry.get("kind");
         let radial_segments = kind.is_some_and(|kind| kind == "radial_segments");
+        let rounded_rects = kind.is_some_and(|kind| kind == "rounded_rects");
         let (particle_sprites, text_quads, video) = match kind {
             None => (false, Vec::new(), None),
             Some(kind) if kind == "particle_sprites" && schema >= 3 && i != 0 => (true, Vec::new(), None),
             Some(kind) if kind == "radial_segments" && schema >= 6 && i != 0
                 && geometry.width == 6 && (8..=192).contains(&geometry.height)
                 && geometry.height % 2 == 0 && entry.get("inverse_transform").is_none()
+                && entry.get("clip").is_some() => (false, Vec::new(), None),
+            Some(kind) if kind == "rounded_rects" && schema >= 7 && i != 0
+                && geometry.width == 6 && (1..=768).contains(&geometry.height)
+                && entry.get("inverse_transform").is_none()
                 && entry.get("clip").is_some() => (false, Vec::new(), None),
             Some(kind) if kind == "text_quads" && schema >= 4 && i != 0 && opacity == 1.0
                 && entry.get("inverse_transform").is_none() && entry.get("clip").is_none() =>
@@ -509,13 +626,20 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
             || entry.get("inverse_transform").is_some() || entry.get("clip").is_none()) {
             return Err("Invalid particle sprite layout".into());
         }
+        let premultiplied = match entry.get("premultiplied") {
+            None => false,
+            Some(value) => value.as_bool().ok_or("Canvas layer premultiplied flag must be a boolean")?,
+        };
+        if premultiplied && (i == 0 || kind.is_some()) {
+            return Err("Only transparent Canvas bitmap layers may be premultiplied".into());
+        }
         let plane_bytes = if video.is_some() { 0 } else { geometry.width as usize * geometry.height as usize * 4 };
         if entry["bytes"].as_u64() != Some(plane_bytes as u64) {
             return Err(format!("Layer {i} declared byte count mismatch"));
         }
-        let digest = entry["sha256"].as_str().ok_or("Layer SHA-256 missing")?;
-        if digest.len() != 64 || !digest.bytes().all(|ch| ch.is_ascii_hexdigit()) {
-            return Err("Canvas layer SHA-256 has invalid syntax".into());
+        let digest = entry[digest_key].as_str().ok_or("Layer digest missing")?;
+        if digest.len() != expected_digest_len || !digest.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+            return Err("Canvas layer digest has invalid syntax".into());
         }
         let (pixels, previous_digest) = plane(name, plane_bytes)?;
         // Only a digest-verified previous-frame reference may defer its bytes.
@@ -549,19 +673,34 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 }
             }
         }
+        if rounded_rects {
+            let [left, top, right, bottom] = geometry.clip.map(|v| v as f32);
+            if left >= right || top >= bottom {
+                return Err("Rounded rects require a nonempty output clip".into());
+            }
+            for rect in pixels.chunks_exact(24) {
+                let word = |i: usize| f32::from_le_bytes(rect[i..i + 4].try_into().unwrap());
+                let (x0, y0, x1, y1, radius) = (word(0), word(4), word(8), word(12), word(16));
+                if ![x0, y0, x1, y1].iter().all(|v| (-3840.0..=7680.0).contains(v))
+                    || x1 < x0 || y1 < y0
+                    || !(0.0..=2048.0).contains(&radius) {
+                    return Err("Invalid rounded rect bounds or radius".into());
+                }
+            }
+        }
         let validated_sha256 = if let Some(previous_digest) = previous_digest {
-            if !digest.eq_ignore_ascii_case(&format!("{:x}", sha2::digest::Output::<Sha256>::from(previous_digest))) {
+            if digest_bytes_for_mode(digest, digest_mode) != previous_digest {
                 return Err(format!("Canvas layer {i} checksum mismatch"));
             }
             previous_digest
         } else if deferred_verification {
             // Claimed digest only; `verify_deferred` checks it before use.
             unverified.push(i);
-            digest_bytes(digest)
+            digest_bytes_for_mode(digest, digest_mode)
         } else if parallel {
             [0; 32]
         } else {
-            verify_layer(&pixels, digest, i)?
+            verify_layer_for_mode(&pixels, digest, i, digest_mode)?
         };
         layers.push(CanvasPacketLayer {
             stream_key: expected_key,
@@ -570,15 +709,17 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
             geometry,
             particle_sprites,
             radial_segments,
+            rounded_rects,
             text_quads,
             video,
+            premultiplied,
             validated_sha256,
         });
     }
     if parallel {
-        verify_layers_in_parallel(&mut layers, items)?;
+        verify_layers_in_parallel(&mut layers, items, digest_mode)?;
     }
-    Ok(CanvasPacketFrame { width, height, layers, unverified })
+    Ok(CanvasPacketFrame { width, height, layers, unverified, digest_mode })
 }
 
 #[cfg(test)]
@@ -780,6 +921,147 @@ mod tests {
                 && it.next().is_none() && p.ends_with(".bgra");
             assert!(!valid, "{p}");
         }
+    }
+
+    #[test]
+    fn premultiplied_flag_is_validated_for_transparent_bitmap_layers_only() {
+        use serde_json::json;
+        let base = [0u8, 0, 0, 255].repeat(4);
+        let overlay = [32u8, 64, 96, 128];
+        let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let make = |base_pre: Option<serde_json::Value>, overlay_pre: Option<serde_json::Value>, overlay_kind: Option<&str>| {
+            let mut layer0 = json!({
+                "file": "base.bgra", "stream_key": "base", "z_order": 0,
+                "opacity": 1.0, "bytes": base.len(), "sha256": digest(&base)
+            });
+            if let Some(v) = base_pre { layer0["premultiplied"] = v; }
+            let mut layer1 = json!({
+                "file": "layer.bgra", "stream_key": "layer:0", "z_order": 1,
+                "opacity": 1.0, "width": 1, "height": 1,
+                "bytes": if overlay_kind == Some("particle_sprites") { 16 } else { 4 },
+                "sha256": digest(if overlay_kind == Some("particle_sprites") { &[0u8; 16] } else { &overlay })
+            });
+            if let Some(v) = overlay_pre { layer1["premultiplied"] = v; }
+            if let Some(kind) = overlay_kind {
+                layer1["kind"] = json!(kind);
+                if kind == "particle_sprites" {
+                    layer1["width"] = json!(4);
+                    layer1["height"] = json!(1);
+                    layer1["clip"] = json!([0, 0, 2, 2]);
+                }
+            }
+            let manifest = json!({
+                "schema": if overlay_kind.is_some() { 3 } else { 2 },
+                "format": if overlay_kind.is_some() { "mms_canvas_bgra_layers_v3" } else { "mms_canvas_bgra_layers_v2" },
+                "pixel_format": "BGRA8_STRAIGHT", "coordinate_origin": "top_left",
+                "width": 2, "height": 2,
+                "qt_canvas_rasterized_on_cpu": true, "production_export_changed": false,
+                "native_gpu_alpha_composition_required": true,
+                "layers": [layer0, layer1]
+            });
+            parse_qt_canvas_packet_value(&manifest, false, |name, _| {
+                if name == "base.bgra" { Ok(base.clone()) }
+                else if overlay_kind == Some("particle_sprites") { Ok(vec![0u8; 16]) }
+                else { Ok(overlay.to_vec()) }
+            })
+        };
+
+        let default_frame = make(None, None, None).unwrap();
+        assert!(!default_frame.layers[0].premultiplied);
+        assert!(!default_frame.layers[1].premultiplied);
+
+        let premul_frame = make(Some(json!(false)), Some(json!(true)), None).unwrap();
+        assert!(!premul_frame.layers[0].premultiplied);
+        assert!(premul_frame.layers[1].premultiplied);
+
+        assert!(make(Some(json!(true)), None, None).is_err());
+        assert!(make(None, Some(json!("yes")), None).is_err());
+        assert!(make(None, Some(json!(true)), Some("particle_sprites")).is_err());
+    }
+
+    #[test]
+    fn rounded_rects_require_schema_seven_and_valid_bounds() {
+        let base = [255u8; 64];
+        let parse = |schema: u64, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32| {
+            let rect: Vec<_> = [x0, y0, x1, y1, radius].into_iter()
+                .flat_map(f32::to_le_bytes).chain(0xffabcdefu32.to_le_bytes()).collect();
+            let manifest = serde_json::json!({
+                "schema": schema, "format": format!("mms_canvas_bgra_layers_v{schema}"),
+                "pixel_format": "BGRA8_STRAIGHT", "coordinate_origin": "top_left", "width": 4, "height": 4,
+                "qt_canvas_rasterized_on_cpu": true, "production_export_changed": false,
+                "native_gpu_alpha_composition_required": true,
+                "layers": [
+                    {"file":"base.bgra", "stream_key":"base", "z_order":0, "opacity":1.0,
+                     "bytes":base.len(), "sha256":format!("{:x}", Sha256::digest(base))},
+                    {"file":"bars.bgra", "stream_key":"layer:0", "z_order":1, "opacity":0.7,
+                     "kind":"rounded_rects", "width":6, "height":1, "clip":[0,0,4,4],
+                     "bytes":rect.len(), "sha256":format!("{:x}", Sha256::digest(&rect))}
+                ]
+            });
+            parse_qt_canvas_packet_value(&manifest, false, |name, _| {
+                Ok(if name == "base.bgra" { base.to_vec() } else { rect.clone() })
+            })
+        };
+        let frame = parse(7, 0.0, 1.0, 2.0, 4.0, 1.0).unwrap();
+        assert_eq!(frame.layers[1].kind(), Some("rounded_rects"));
+        assert_eq!(frame.layers[1].composition_opacity(), 1.0);
+        assert!(parse(6, 0.0, 1.0, 2.0, 4.0, 1.0).is_err());
+        assert!(parse(7, f32::NAN, 1.0, 2.0, 4.0, 1.0).is_err());
+        assert!(parse(7, 3.0, 1.0, 2.0, 4.0, 1.0).is_err());
+        assert!(parse(7, 0.0, 1.0, 2.0, 4.0, -0.5).is_err());
+    }
+
+    #[test]
+    fn crc32q_matches_ieee_vector_and_validates_sequential_and_deferred_packets() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF43926);
+
+        let base = [255u8; 64];
+        let overlay = [10u8, 20, 30, 128].repeat(16);
+        let hex = |bytes: &[u8]| -> String {
+            crc32q_digest(bytes)[..16].iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let manifest = serde_json::json!({
+            "schema": 2, "format": "mms_canvas_bgra_layers_v2",
+            "pixel_format": "BGRA8_STRAIGHT", "coordinate_origin": "top_left",
+            "width": 4, "height": 4, "digest_mode": "crc32q",
+            "qt_canvas_rasterized_on_cpu": true, "production_export_changed": false,
+            "native_gpu_alpha_composition_required": true,
+            "layers": [
+                {"file":"base.bgra", "stream_key":"base", "z_order":0, "opacity":1.0,
+                 "bytes":base.len(), "crc32q":hex(&base)},
+                {"file":"over.bgra", "stream_key":"layer:0", "z_order":1, "opacity":1.0,
+                 "width":4, "height":4, "bytes":overlay.len(), "crc32q":hex(&overlay)}
+            ]
+        });
+
+        let seq = parse_qt_canvas_packet_with_refs(&manifest, Verification::Sequential, |name, _| {
+            Ok((if name == "base.bgra" { base.to_vec() } else { overlay.clone() }, None))
+        }).unwrap();
+        assert!(seq.is_verified());
+
+        let mut def = parse_qt_canvas_packet_with_refs(&manifest, Verification::Deferred, |name, _| {
+            Ok((if name == "base.bgra" { base.to_vec() } else { overlay.clone() }, None))
+        }).unwrap();
+        assert!(!def.is_verified());
+        def.verify_deferred().unwrap();
+        assert!(def.is_verified());
+
+        // Tampered overlay fails deferred verification
+        let mut bad = parse_qt_canvas_packet_with_refs(&manifest, Verification::Deferred, |name, _| {
+            let mut b = if name == "base.bgra" { base.to_vec() } else { overlay.clone() };
+            if name != "base.bgra" { b[0] ^= 1; }
+            Ok((b, None))
+        }).unwrap();
+        assert!(bad.verify_deferred().is_err());
+
+        // Translucent base still fails
+        let mut trans_base = base.to_vec();
+        trans_base[3] = 254;
+        let mut bad_manifest = manifest.clone();
+        bad_manifest["layers"][0]["crc32q"] = serde_json::json!(hex(&trans_base));
+        assert!(parse_qt_canvas_packet_with_refs(&bad_manifest, Verification::Sequential, |name, _| {
+            Ok((if name == "base.bgra" { trans_base.clone() } else { overlay.clone() }, None))
+        }).is_err());
     }
 }
 

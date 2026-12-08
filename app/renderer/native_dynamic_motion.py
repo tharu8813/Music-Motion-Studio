@@ -6,7 +6,9 @@ them here avoids applying opacity twice or clipping rotation to the source box.
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QImage, QPainter
 
-from app.preview.native_canvas_layer_packets import DeferredNativeCanvasLayer, NativeCanvasBgraLayer, straight_bgra_bytes
+from app.preview.native_canvas_layer_packets import (
+    DeferredNativeCanvasLayer, NativeCanvasBgraLayer, qimage_bgra_pixels, straight_bgra_bytes,
+)
 
 
 def dynamic_layer_frame(image, overlay, width, height, *, seconds, output_scale=1.0):
@@ -37,7 +39,10 @@ def dynamic_layer_frame(image, overlay, width, height, *, seconds, output_scale=
     return NativeCanvasBgraLayer("pending", width, height, straight_bgra_bytes(canvas))
 
 
-def dynamic_gpu_layer(image, overlay, width, height, *, seconds, output_scale=1.0, submit_bgra=None):
+def dynamic_gpu_layer(
+    image, overlay, width, height, *, seconds, output_scale=1.0, submit_bgra=None,
+    allow_premultiplied: bool = False,
+):
     """Send untransformed painter pixels and an output-to-source matrix to D3D11."""
     from PySide6.QtGui import QTransform
     if image.isNull():
@@ -66,7 +71,11 @@ def dynamic_gpu_layer(image, overlay, width, height, *, seconds, output_scale=1.
         raise ValueError("Dynamic GPU transform is singular")
     geometry = (inverse.m11(), inverse.m12(), inverse.m21(),
                 inverse.m22(), inverse.dx(), inverse.dy())
-    if submit_bgra is not None:
+    premultiplied_ready = (
+        allow_premultiplied
+        and image.format() == QImage.Format.Format_ARGB32_Premultiplied
+    )
+    if submit_bgra is not None and not premultiplied_ready:
         # Automatic scheduling can refuse tiny images or busy worker pools:
         # inline conversion is always safe and never delays the Qt scene.
         future = submit_bgra(QImage(image), straight_bgra_bytes)
@@ -75,8 +84,12 @@ def dynamic_gpu_layer(image, overlay, width, height, *, seconds, output_scale=1.
                 "pending", image.width(), image.height(), future,
                 opacity, geometry, (0, 0, width, height),
             )
+    pixels, premultiplied, owner = qimage_bgra_pixels(
+        image, allow_premultiplied=allow_premultiplied, copy=False,
+    )
     return NativeCanvasBgraLayer(
         "pending", image.width(), image.height(),
-        straight_bgra_bytes(image),
+        pixels,
         opacity, geometry, (0, 0, width, height),
+        premultiplied=premultiplied, pixel_owner=owner,
     )

@@ -149,6 +149,7 @@ class NativeRasterCache:
     def __init__(self, scene, bands, duration, *, optimizations: NativeGpuOptimizations | None = None):
         self.keys = CanvasSnapshot.invariant_stream_keys(scene, set(), list(bands), duration)
         self.reuse_canvas_samples = optimizations is not None and optimizations.reuse_canvas_samples
+        self.gpu_unpremultiply_enabled = bool(optimizations is not None and optimizations.gpu_unpremultiply)
         # Each native export owns a frozen, detached scene.  Determine band
         # membership once instead of enumerating the whole QGraphicsScene
         # three or more times for every single CFR frame.

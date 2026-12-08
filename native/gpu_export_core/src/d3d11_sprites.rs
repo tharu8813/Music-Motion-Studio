@@ -81,6 +81,54 @@ float4 segmentCoverage(Segment v) : SV_Target {
     return float4(v.color.rgb * alpha, alpha);
 }
 
+struct BarQuad {
+    float4 position : SV_Position;
+    nointerpolation float4 bounds : TEXCOORD0;
+    nointerpolation float radius : TEXCOORD1;
+    nointerpolation float4 color : COLOR0;
+};
+
+BarQuad rectVertex(uint id : SV_VertexID, uint instance : SV_InstanceID) {
+    static const float2 corners[6] = {
+        float2(0, 0), float2(1, 0), float2(0, 1),
+        float2(0, 1), float2(1, 0), float2(1, 1)
+    };
+    BarQuad v;
+    v.bounds = float4(asfloat(readWord(0, instance)), asfloat(readWord(1, instance)),
+                      asfloat(readWord(2, instance)), asfloat(readWord(3, instance)));
+    v.radius = asfloat(readWord(4, instance));
+    uint color = readWord(5, instance);
+    v.color = (float4)((color >> uint4(16, 8, 0, 24)) & 255) / 255.0;
+    float2 p = lerp(v.bounds.xy - 0.75, v.bounds.zw + 0.75, corners[id]);
+    v.position = float4(p / frame.xy * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+
+float4 rectCoverage(BarQuad v) : SV_Target {
+    float2 p = v.position.xy;
+    if (any(p < clipBounds.xy) || any(p >= clipBounds.zw)) discard;
+    float2 size = v.bounds.zw - v.bounds.xy;
+    if (size.x <= 0 || size.y <= 0) discard;
+    float2 halfSize = size * 0.5;
+    float2 center = v.bounds.xy + halfSize;
+    float2 radii = min(float2(v.radius, v.radius), halfSize);
+    float2 innerHalf = halfSize - radii;
+    float2 invRadii = rcp(max(radii, float2(0.000001, 0.000001)));
+    float covered = 0;
+    [unroll] for (int y = 0; y < 4; ++y) {
+        [unroll] for (int x = 0; x < 4; ++x) {
+            float2 samplePos = p + (float2(x, y) - 1.5) * 0.25;
+            float2 q = abs(samplePos - center) - innerHalf;
+            if (q.x <= radii.x && q.y <= radii.y) {
+                float2 corner = max(q, 0.0) * invRadii;
+                covered += dot(corner, corner) <= 1.0 ? 1.0 : 0.0;
+            }
+        }
+    }
+    float alpha = v.color.a * covered / 16.0;
+    return float4(v.color.rgb * alpha, alpha);
+}
+
 struct GlyphPlacement {
     float4 atlasRect;
     float4 targetRect;
@@ -161,6 +209,8 @@ pub(crate) struct SpriteRenderer {
     coverage: ID3D11PixelShader,
     segment_vertex: ID3D11VertexShader,
     segment_coverage: ID3D11PixelShader,
+    rect_vertex: ID3D11VertexShader,
+    rect_coverage: ID3D11PixelShader,
     straight: ID3D11PixelShader,
     blend: ID3D11BlendState,
     constants: ID3D11Buffer,
@@ -179,6 +229,7 @@ impl SpriteRenderer {
         let (width, height) = pool.dimensions();
         let (mut vertex, mut coverage, mut straight) = (None, None, None);
         let (mut segment_vertex, mut segment_coverage) = (None, None);
+        let (mut rect_vertex, mut rect_coverage) = (None, None);
         let (mut constants, mut blend) = (None, None);
         let (mut glyph_vertex, mut glyph_pixel, mut glyph_constants) = (None, None, None);
         let mut blend_desc = D3D11_BLEND_DESC::default();
@@ -201,6 +252,10 @@ impl SpriteRenderer {
                 .map_err(|e| format!("Radial bar vertex shader: {e}"))?;
             device.CreatePixelShader(&compile(SHADER, s!("segmentCoverage"), s!("ps_5_0"))?, None, Some(&mut segment_coverage))
                 .map_err(|e| format!("Radial bar coverage shader: {e}"))?;
+            device.CreateVertexShader(&compile(SHADER, s!("rectVertex"), s!("vs_5_0"))?, None, Some(&mut rect_vertex))
+                .map_err(|e| format!("Rounded rect vertex shader: {e}"))?;
+            device.CreatePixelShader(&compile(SHADER, s!("rectCoverage"), s!("ps_5_0"))?, None, Some(&mut rect_coverage))
+                .map_err(|e| format!("Rounded rect coverage shader: {e}"))?;
             device.CreatePixelShader(&compile(SHADER, s!("straight"), s!("ps_5_0"))?, None, Some(&mut straight))
                 .map_err(|e| format!("Particle alpha conversion shader: {e}"))?;
             device.CreateBuffer(
@@ -236,6 +291,8 @@ impl SpriteRenderer {
             coverage: coverage.ok_or("Missing particle coverage shader")?,
             segment_vertex: segment_vertex.ok_or("Missing radial bar vertex shader")?,
             segment_coverage: segment_coverage.ok_or("Missing radial bar coverage shader")?,
+            rect_vertex: rect_vertex.ok_or("Missing rounded rect vertex shader")?,
+            rect_coverage: rect_coverage.ok_or("Missing rounded rect coverage shader")?,
             straight: straight.ok_or("Missing particle alpha conversion shader")?,
             constants: constants.ok_or("Missing particle constants")?,
             blend: blend.ok_or("Missing particle blend state")?,
@@ -303,9 +360,11 @@ impl SpriteRenderer {
             self.context.ClearRenderTargetView(scratch, &[0.0; 4]);
             self.context.OMSetRenderTargets(Some(&[Some(scratch.clone())]), None);
             self.context.OMSetBlendState(&self.blend, None, u32::MAX);
-            if layer.particle_sprites || layer.radial_segments {
+            if layer.particle_sprites || layer.radial_segments || layer.rounded_rects {
                 let (vertex, coverage) = if layer.radial_segments {
                     (&self.segment_vertex, &self.segment_coverage)
+                } else if layer.rounded_rects {
+                    (&self.rect_vertex, &self.rect_coverage)
                 } else {
                     (&self.vertex, &self.coverage)
                 };

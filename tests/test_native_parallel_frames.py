@@ -197,6 +197,23 @@ class SharedSlotLifetimeTests(unittest.TestCase):
         finally:
             memory.unlink()
 
+    def test_layer_metadata_excludes_pixel_owner_and_preserves_premultiplied(self):
+        import pickle
+        from PySide6.QtGui import QImage
+
+        owner = QImage(4, 4, QImage.Format.Format_ARGB32_Premultiplied)
+        owner.fill(0x80402010)
+        layer = NativeCanvasBgraLayer(
+            "layer:0", 4, 4, owner.constBits(), premultiplied=True, pixel_owner=owner,
+        )
+        kind, values = parallel._layer_metadata(layer)
+        self.assertEqual(kind, "NativeCanvasBgraLayer")
+        self.assertNotIn("pixels", values)
+        self.assertNotIn("pixel_owner", values)
+        self.assertIs(values["premultiplied"], True)
+        # Must be picklable across spawned worker processes.
+        self.assertEqual(pickle.loads(pickle.dumps((kind, values))), (kind, values))
+
 
 if __name__ == "__main__":
     unittest.main()

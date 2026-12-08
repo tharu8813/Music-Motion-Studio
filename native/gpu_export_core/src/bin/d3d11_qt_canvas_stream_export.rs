@@ -987,7 +987,7 @@ mod windows_export {
             let submit_started = Instant::now();
             resident.update_sized(&current,
                 |w,h| affine.create_input(w,h),
-                |texture,pixels,width| affine.upload(texture,pixels,width),
+                |texture,pixels,width,premultiplied| affine.upload(texture,pixels,width,premultiplied),
             )?;
             affine.prepare(&current, &resident)?;
             let mut active_video = [false; 8];
@@ -1170,6 +1170,7 @@ mod windows_export {
             "d3d11_alpha_composition_on_gpu": true,
             "d3d11_affine_shader_draws": affine.draws,
             "d3d11_exact_roi_gpu_copies": affine.exact_roi_copies,
+            "gpu_unpremultiplied_uploads": affine.unpremultiplied_uploads.get(),
             "affine_output_textures": {"allocations":affine.allocations,"releases":affine.releases,"peak_bytes":affine.peak_output_bytes},
             "canvas_packet_schemas": CANVAS_PACKET_SCHEMAS,
             "gpu_nv12_to_cpu_readbacks": match &encoder {
@@ -1206,6 +1207,7 @@ mod windows_export {
         result["d3d11_particle_layers_drawn"] = json!(affine.particle_layers_drawn);
         result["d3d11_particle_sprites_drawn"] = json!(affine.particle_sprites_drawn);
         result["d3d11_radial_layers_drawn"] = json!(affine.radial_layers_drawn);
+        result["d3d11_bar_layers_drawn"] = json!(affine.bar_layers_drawn);
         result["d3d11_text_layers_drawn"] = json!(affine.text_layers_drawn);
         result["d3d11_text_quads_drawn"] = json!(affine.text_quads_drawn);
         result["d3d11_video_sources"] = json!({
@@ -1455,6 +1457,8 @@ mod windows_export {
                     // The shader compositor blends any number of layers, so the
                     // packet format's eight layers are always available.
                     "canvas_layer_limit": 8,
+                    "gpu_unpremultiply": true,
+                    "fast_shared_digest": true,
                     "video_processor_layer_limit": resources.processor.canvas_layer_limit()?,
                     "video_encoder": resources.encoder.name(),
                     "adapter_vendor_id": resources.pool.adapter_vendor_id(),

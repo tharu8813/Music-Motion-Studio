@@ -36,10 +36,11 @@ from time import monotonic
 
 from app.preview.native_canvas_layer_packets import (
     DeferredNativeCanvasFrame, NativeCanvasBgraLayer, NativeCanvasFrame,
-    NativeCanvasParticleLayer, NativeCanvasRadialLayer, NativeCanvasTextLayer,
-    NativeCanvasVideoLayer,
+    NativeCanvasParticleLayer, NativeCanvasRadialLayer, NativeCanvasRoundedRectLayer,
+    NativeCanvasTextLayer, NativeCanvasVideoLayer,
 )
 from app.renderer.ffmpeg_renderer import RenderCancelledError, RenderError
+from app.renderer.native_frame_transport import fast_plane_digest
 
 
 LOGGER = logging.getLogger(__name__)
@@ -86,7 +87,7 @@ def _close_shared_view(memory) -> None:
 _LAYER_TYPES = {
     cls.__name__: cls for cls in (
         NativeCanvasBgraLayer, NativeCanvasParticleLayer, NativeCanvasRadialLayer,
-        NativeCanvasTextLayer, NativeCanvasVideoLayer,
+        NativeCanvasRoundedRectLayer, NativeCanvasTextLayer, NativeCanvasVideoLayer,
     )
 }
 
@@ -158,7 +159,7 @@ def choose_canvas_worker_count(
 
 def _layer_metadata(layer) -> tuple[str, dict]:
     values = {field.name: getattr(layer, field.name)
-              for field in fields(layer) if field.name != "pixels"}
+              for field in fields(layer) if field.name not in ("pixels", "pixel_owner")}
     return type(layer).__name__, values
 
 
@@ -249,6 +250,10 @@ def _worker_main(jobs, results, releases, stop) -> None:
         # Pixels object -> digest for this worker's previous frame. Cached
         # layers repeat the *same* immutable bytes object; never hash twice.
         previous: dict[int, tuple[bytes, str]] = {}
+        opt = config["optimizations"]
+        use_fast_digest = bool(
+            opt is not None and opt.fast_shared_digest and opt.shared_packet_transport
+        )
         produced = 0
         render_seconds = hash_seconds = copy_seconds = wait_seconds = 0.0
         frame_index = config["worker_index"]
@@ -279,6 +284,8 @@ def _worker_main(jobs, results, releases, stop) -> None:
                 started = monotonic()
                 if known is not None and known[0] is pixels:
                     digest = known[1]
+                elif use_fast_digest:
+                    digest = fast_plane_digest(pixels)
                 else:
                     digest = hashlib.sha256(pixels).hexdigest()
                 hash_seconds += monotonic() - started
@@ -501,7 +508,8 @@ class ParallelProjectFrameSource:
             if cls is None:
                 raise RenderError(f"Unknown Canvas worker layer type {kind!r}")
             prior = self._previous[position]
-            identity = (digest, kind, values.get("width"), values.get("height"))
+            identity = (digest, kind, values.get("width"), values.get("height"),
+                        values.get("premultiplied", False))
             if location is None:
                 pixels = inline
             elif prior is not None and prior[0] == identity and len(prior[1]) == location[1]:

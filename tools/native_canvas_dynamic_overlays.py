@@ -72,6 +72,7 @@ def interleave_dynamic_layers(
         key = "base" if not layers else f"layer:{len(layers) - 1}"
         layers.append(NativeCanvasBgraLayer(
             key, static_frame.width, static_frame.height, entry.pixels, entry.opacity,
+            premultiplied=entry.premultiplied, pixel_owner=entry.pixel_owner,
         ))
     return NativeCanvasFrame(static_frame.width, static_frame.height, tuple(layers))
 

@@ -25,9 +25,9 @@ from app.models.source import Source, SourceType
 from app.models.playlist import PlaylistTrack
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.native_canvas_layer_packets import (
-    NativeCanvasBgraLayer, NativeCanvasFrame,
+    NativeCanvasBgraLayer, NativeCanvasFrame, NativeCanvasParticleLayer,
     capture_native_canvas_frame, capture_native_canvas_track_frame,
-    save_native_canvas_frame,
+    qimage_bgra_pixels, save_native_canvas_frame,
     straight_bgra_bytes,
 )
 
@@ -167,6 +167,41 @@ class NativeCanvasGpuPacketTests(unittest.TestCase):
                 ))
         finally:
             scene.clear()
+
+    def test_qimage_bgra_pixels_zero_copy_and_cow_isolation(self):
+        image = QImage(4, 4, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(QColor(201, 101, 41, 128))
+        raw, premultiplied, owner = qimage_bgra_pixels(
+            image, allow_premultiplied=True, copy=False,
+        )
+        self.assertTrue(premultiplied)
+        self.assertIsInstance(raw, memoryview)
+        self.assertIsInstance(owner, QImage)
+        expected = bytes(raw)
+        # Mutating the original QImage must detach without affecting the view.
+        image.fill(0)
+        self.assertEqual(bytes(raw), expected)
+
+        straight, is_premul, straight_owner = qimage_bgra_pixels(
+            owner, allow_premultiplied=False, copy=False,
+        )
+        self.assertFalse(is_premul)
+        self.assertIsInstance(straight_owner, QImage)
+        self.assertEqual(bytes(straight), straight_bgra_bytes(owner))
+
+    def test_premultiplied_rejected_on_base_and_non_bitmap_layers(self):
+        opaque = b"\x00\x00\x00\xff" * 4
+        with self.assertRaises(ValueError):
+            NativeCanvasFrame(2, 2, (
+                NativeCanvasBgraLayer("base", 2, 2, opaque, premultiplied=True),
+            ))
+        with self.assertRaises(ValueError):
+            NativeCanvasFrame(2, 2, (
+                NativeCanvasBgraLayer("base", 2, 2, opaque),
+                NativeCanvasParticleLayer(
+                    "layer:0", 4, 1, b"\x00" * 16, clip=(0, 0, 2, 2), premultiplied=True,
+                ),
+            ), schema=3)
 
 
 if __name__ == "__main__":

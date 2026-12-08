@@ -13,7 +13,7 @@ effects, and texture-backed video layers is NOT implemented by this module.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from concurrent.futures import Future
 from time import monotonic
 import hashlib
@@ -41,15 +41,18 @@ _SAFE_STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
 
 @dataclass(frozen=True, slots=True)
 class NativeCanvasBgraLayer:
-    """An ordered BGRA source plane with straight alpha and optional v2 geometry."""
+    """An ordered BGRA source plane with straight (or premultiplied) alpha and optional v2 geometry."""
 
     stream_key: str
     width: int
     height: int
-    pixels: bytes
+    pixels: bytes | memoryview
     opacity: float = 1.0
     inverse_transform: tuple[float, ...] | None = None
     clip: tuple[int, ...] | None = None
+    premultiplied: bool = False
+    # Keeps a Qt QImage copy-on-write handle alive when pixels is a zero-copy constBits view.
+    pixel_owner: object | None = field(default=None, repr=False, compare=False)
     packet_kind: ClassVar[str | None] = None
 
     def __post_init__(self) -> None:
@@ -59,6 +62,8 @@ class NativeCanvasBgraLayer:
             raise ValueError("Native Canvas layer BGRA bytes do not match dimensions")
         if not 0.0 <= self.opacity <= 1.0:
             raise ValueError("Native Canvas layer opacity must be in [0, 1]")
+        if type(self.premultiplied) is not bool:
+            raise ValueError("Native Canvas layer premultiplied flag must be a boolean")
         if self.inverse_transform is not None:
             m = self.inverse_transform
             if (len(m) != 6 or any(isinstance(x, bool) or not math.isfinite(x) or abs(x) > 1e6 for x in m)
@@ -94,6 +99,18 @@ class NativeCanvasRadialLayer(NativeCanvasBgraLayer):
         if (self.width != 6 or not 8 <= self.height <= 192 or self.height % 2
                 or self.inverse_transform is not None or self.clip is None):
             raise ValueError("Native radial bars require 6×N data and an output clip")
+
+
+@dataclass(frozen=True, slots=True)
+class NativeCanvasRoundedRectLayer(NativeCanvasBgraLayer):
+    """Schema 7 rows of rounded-rect bounds, radius, and packed color."""
+    packet_kind: ClassVar[str] = "rounded_rects"
+
+    def __post_init__(self) -> None:
+        NativeCanvasBgraLayer.__post_init__(self)
+        if (self.width != 6 or not 1 <= self.height <= 768
+                or self.inverse_transform is not None or self.clip is None):
+            raise ValueError("Native rounded rects require 6×N data and an output clip")
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,15 +173,15 @@ class NativeCanvasFrame:
             raise ValueError("Native Canvas supports 1..8 GPU layer streams")
         if self.layer_digests is not None and (
                 len(self.layer_digests) != len(self.layers)
-                or any(digest is not None and (type(digest) is not str or len(digest) != 64)
+                or any(digest is not None and (type(digest) is not str or len(digest) not in (32, 64))
                        for digest in self.layer_digests)):
             raise ValueError("Native Canvas layer digests must match the layers")
         if self.width < 2 or self.height < 2 or self.width % 2 or self.height % 2:
             raise ValueError("Native Canvas export requires even dimensions >=2")
         if self.width > _MAX_DIMENSION[0] or self.height > _MAX_DIMENSION[1]:
             raise ValueError("Native Canvas export resolution exceeds 3840x2160")
-        if type(self.schema) is not int or self.schema not in (1, 2, 3, 4, 5, 6):
-            raise ValueError("Native Canvas schema must be 1..6")
+        if type(self.schema) is not int or self.schema not in (1, 2, 3, 4, 5, 6, 7):
+            raise ValueError("Native Canvas schema must be 1..7")
         full_clip = (0, 0, self.width, self.height)
         for index, layer in enumerate(self.layers):
             if isinstance(layer, NativeCanvasParticleLayer) and (self.schema < 3 or index == 0):
@@ -175,6 +192,10 @@ class NativeCanvasFrame:
                 raise ValueError("Native video requires a schema 5 overlay layer")
             if isinstance(layer, NativeCanvasRadialLayer) and (self.schema < 6 or index == 0):
                 raise ValueError("Native radial bars require a schema 6 overlay layer")
+            if isinstance(layer, NativeCanvasRoundedRectLayer) and (self.schema < 7 or index == 0):
+                raise ValueError("Native rounded rects require a schema 7 overlay layer")
+            if layer.premultiplied and (index == 0 or layer.packet_kind is not None):
+                raise ValueError("Only transparent Canvas bitmap layers may be premultiplied")
             identity = layer.inverse_transform is None or layer.inverse_transform == (1, 0, 0, 1, 0, 0)
             if (self.schema == 1 or index == 0) and (
                     (layer.width, layer.height) != (self.width, self.height) or not identity
@@ -199,12 +220,14 @@ class DeferredNativeCanvasLayer:
     opacity: float = 1.0
     inverse_transform: tuple[float, ...] | None = None
     clip: tuple[int, ...] | None = None
+    premultiplied: bool = False
 
     def resolve(self) -> NativeCanvasBgraLayer:
         return NativeCanvasBgraLayer(
             stream_key=self.stream_key, width=self.width, height=self.height,
             pixels=self.pixels_future.result(), opacity=self.opacity,
             inverse_transform=self.inverse_transform, clip=self.clip,
+            premultiplied=self.premultiplied,
         )
 
 
@@ -232,6 +255,52 @@ class DeferredNativeCanvasFrame:
         )
 
 
+def qimage_bgra_pixels(
+    image: QImage, *, allow_premultiplied: bool = False, copy: bool = False,
+) -> tuple[bytes | memoryview, bool, QImage | None]:
+    """Return BGRA pixels from QImage, avoiding CPU conversion/copy when possible.
+
+    On little-endian Windows Format_RGB32 and Format_ARGB32 already store
+    straight BGRA bytes. When ``allow_premultiplied`` is true,
+    Format_ARGB32_Premultiplied is also returned as-is (with ``premultiplied=True``)
+    so D3D11 can unpremultiply on the GPU. When ``copy`` is false and the row
+    stride is tight, a read-only ``constBits()`` memoryview is returned together
+    with a ``QImage(raster)`` handle that keeps Qt's copy-on-write buffer alive.
+    """
+    if sys.byteorder != "little":
+        raise RuntimeError("Native D3D11 BGRA packets require little-endian QImage storage")
+    if image.isNull():
+        raise ValueError("Cannot serialize a null Qt Canvas image")
+    fmt = image.format()
+    if fmt in (QImage.Format.Format_RGB32, QImage.Format.Format_ARGB32):
+        raster = image
+        premultiplied = False
+    elif allow_premultiplied and fmt == QImage.Format.Format_ARGB32_Premultiplied:
+        raster = image
+        premultiplied = True
+    else:
+        raster = image.convertToFormat(QImage.Format.Format_ARGB32)
+        premultiplied = False
+    width, height = raster.width(), raster.height()
+    stride = raster.bytesPerLine()
+    if not copy and stride == width * 4:
+        owner = QImage(raster)
+        raw = owner.constBits()
+        if len(raw) != owner.sizeInBytes() or stride < width * 4:
+            raise ValueError("Unexpected Qt Canvas QImage memory layout")
+        return raw, premultiplied, owner
+    raw = bytes(raster.constBits())
+    if len(raw) != raster.sizeInBytes() or stride < width * 4:
+        raise ValueError("Unexpected Qt Canvas QImage memory layout")
+    if stride == width * 4:
+        return raw, premultiplied, None
+    return (
+        b"".join(raw[y * stride:y * stride + width * 4] for y in range(height)),
+        premultiplied,
+        None,
+    )
+
+
 def straight_bgra_bytes(image: QImage) -> bytes:
     """Convert QImage raster bytes to Windows D3D11 BGRA8 *straight* alpha.
 
@@ -239,30 +308,8 @@ def straight_bgra_bytes(image: QImage) -> bytes:
     source alpha: multiplying by alpha a second time darkens text edges.
     On little-endian Windows Format_ARGB32 stores bytes as B, G, R, A.
     """
-    if sys.byteorder != "little":
-        raise RuntimeError("Native D3D11 BGRA packets require little-endian QImage storage")
-    if image.isNull():
-        raise ValueError("Cannot serialize a null Qt Canvas image")
-    # The native Qt painter produces an opaque QImage.Format_RGB32 base
-    # layer: on little-endian systems it is already packed B,G,R,0xFF.
-    # Converting it to Format_ARGB32 allocated/copied another full-resolution
-    # image even though the output BGRA bytes are identical. Format_ARGB32
-    # is likewise straight-alpha already. Only other formats (especially
-    # premultiplied transparent glyph bands) need the Qt conversion.
-    if image.format() in (
-        QImage.Format.Format_RGB32, QImage.Format.Format_ARGB32,
-    ):
-        raster = image
-    else:
-        raster = image.convertToFormat(QImage.Format.Format_ARGB32)
-    width, height = raster.width(), raster.height()
-    stride = raster.bytesPerLine()
-    raw = bytes(raster.constBits())
-    if len(raw) != raster.sizeInBytes() or stride < width * 4:
-        raise ValueError("Unexpected Qt Canvas QImage memory layout")
-    if stride == width * 4:
-        return raw
-    return b"".join(raw[y * stride:y * stride + width * 4] for y in range(height))
+    raw, _, _ = qimage_bgra_pixels(image, allow_premultiplied=False, copy=True)
+    return raw
 
 
 def _nontransparent_crop(image: QImage) -> QRect | None:
@@ -401,6 +448,8 @@ def save_native_canvas_frame(
                     info["inverse_transform"] = layer.inverse_transform
                 if layer.clip is not None:
                     info["clip"] = layer.clip
+                if layer.premultiplied:
+                    info["premultiplied"] = True
         manifest = {
             "schema": frame.schema,
             "format": f"mms_canvas_bgra_layers_v{frame.schema}",
@@ -636,10 +685,21 @@ def capture_native_canvas_track_frame(
         # A finished QImage can be converted on a CPU worker while the GUI
         # paints the next frame. Invariant layers stay synchronous so their
         # export-local cache is never modified off the owner thread.
+        allow_premultiplied = bool(
+            index != 0
+            and raster_cache is not None
+            and raster_cache.gpu_unpremultiply_enabled
+        )
+        cached_key = bool(raster_cache is not None and key in raster_cache.keys)
+        premultiplied_ready = (
+            allow_premultiplied
+            and image.format() == QImage.Format.Format_ARGB32_Premultiplied
+        )
         use_parallel = bool(
             raster_cache is not None
             and raster_cache.parallel_bgra_enabled
-            and key not in raster_cache.keys
+            and not cached_key
+            and not premultiplied_ready
         )
         future = None
         if use_parallel:
@@ -655,10 +715,18 @@ def capture_native_canvas_track_frame(
             )
         else:
             inline_started = monotonic() if raster_cache is not None else 0.0
+            if not allow_premultiplied and cached_key:
+                pixels = straight_bgra_bytes(image)
+                premultiplied, owner = False, None
+            else:
+                pixels, premultiplied, owner = qimage_bgra_pixels(
+                    image, allow_premultiplied=allow_premultiplied,
+                    copy=(raster_cache is None or cached_key),
+                )
             layer = NativeCanvasBgraLayer(
                 stream_key=key, width=image.width(), height=image.height(),
-                pixels=straight_bgra_bytes(image),
-                inverse_transform=inverse, clip=clip,
+                pixels=pixels, inverse_transform=inverse, clip=clip,
+                premultiplied=premultiplied, pixel_owner=owner,
             )
             if raster_cache is not None:
                 raster_cache.qt_canvas_inline_bgra_seconds += (

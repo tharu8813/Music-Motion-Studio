@@ -782,6 +782,7 @@ class PythonVisualizerRenderer:
         stereo_levels: tuple[np.ndarray, np.ndarray] | None = None,
         track_windows: Sequence[tuple[float, ...]] = (),
         *, start_frame: int = 0, frame_step: int = 1,
+        image_format: QImage.Format = QImage.Format.Format_RGBA8888,
     ) -> Iterator[QImage]:
         """Share exactly the same drawing, timing and alpha on both output paths.
 
@@ -858,12 +859,12 @@ class PythonVisualizerRenderer:
                     width, height, colored_overlay, selected, frame_index,
                     channel_values=channel_values, image_buffer=frame_buffer,
                     frame_rate=fps, peak_values=peak_values,
+                    image_format=image_format,
                 )
                 frame_buffer = self.transform_layer(
                     frame_buffer, overlay, frame_seconds, track_windows,
                 )
             else:
-                image_format = QImage.Format.Format_RGBA8888
                 if (frame_buffer.width() != width or frame_buffer.height() != height
                         or frame_buffer.format() != image_format):
                     frame_buffer = QImage(width, height, image_format)
@@ -980,10 +981,10 @@ class PythonVisualizerRenderer:
             ))
         pose = pose.combined(loop)
         if pose.opacity <= 0.0:
-            transparent = QImage(image.size(), QImage.Format.Format_RGBA8888)
+            transparent = QImage(image.size(), image.format())
             transparent.fill(0)
             return transparent
-        result = QImage(image.size(), QImage.Format.Format_RGBA8888)
+        result = QImage(image.size(), image.format())
         result.fill(0)
         painter = QPainter(result)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -1159,8 +1160,8 @@ class PythonVisualizerRenderer:
     def _draw_frame(width: int, height: int, overlay: object, levels: np.ndarray,
                     frame_index: int = 0, channel_values: tuple[float, ...] | None = None,
                     image_buffer: QImage | None = None, frame_rate: int = 60,
-                    peak_values: tuple[float, ...] | None = None) -> QImage:
-        image_format = QImage.Format.Format_RGBA8888
+                    peak_values: tuple[float, ...] | None = None,
+                    image_format: QImage.Format = QImage.Format.Format_RGBA8888) -> QImage:
         if (image_buffer is not None and image_buffer.width() == width
                 and image_buffer.height() == height and image_buffer.format() == image_format):
             image = image_buffer

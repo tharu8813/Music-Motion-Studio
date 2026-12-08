@@ -21,6 +21,7 @@ from app.renderer.ffmpeg_renderer import (
     FFmpegRenderer, ExportMetadata, RenderSettings, RenderError, RenderCancelledError,
     uses_gapless_playlist,
 )
+from app.renderer.native_bar_layers import GPU_BAR_STYLES
 from app.renderer.native_gpu_stream import NativeGpuPreflightError, probe_native_gpu, render_native_gpu_playlist
 from app.renderer.native_project_frames import produce_complete_project_frames, _check_cancel
 from app.renderer.native_parallel_frames import (
@@ -207,7 +208,15 @@ def _export_project_document(
             and source.visualizer_style == "radial" for source in project.sources
         )
     )
-    capabilities = {} if required_schema >= 4 or query_radial else None
+    query_bars = bool(
+        optimizations is not None and optimizations.gpu_bars and any(
+            source.visible and source.source_type is SourceType.AUDIO_VISUALIZER
+            and source.visualizer_style in GPU_BAR_STYLES for source in project.sources
+        )
+    )
+    query_unpremultiply = bool(optimizations is not None and optimizations.gpu_unpremultiply)
+    query_fast_digest = bool(optimizations is not None and optimizations.fast_shared_digest)
+    capabilities = {} if required_schema >= 4 or query_radial or query_bars or query_unpremultiply or query_fast_digest else None
     encoder: dict = {}
     adapter_luid = probe_native_gpu(
         executable, settings, cancel_event=cancel, required_canvas_schema=required_schema,
@@ -215,13 +224,22 @@ def _export_project_document(
         **({"capabilities": capabilities} if capabilities is not None else {}),
         **({"video_sources": tuple(video_sources.values())} if video_sources else {}),
         **({"query_radial": True} if query_radial else {}),
+        **({"query_bars": True} if query_bars else {}),
+        **({"query_unpremultiply": True} if query_unpremultiply else {}),
+        **({"query_fast_digest": True} if query_fast_digest else {}),
     )
     if capabilities is not None:
         layer_limit = (capabilities["canvas_layer_limit"] if required_schema >= 4
                        else optimizations.canvas_layer_limit)
         optimizations = replace(
             optimizations, canvas_layer_limit=layer_limit,
-            gpu_radial=query_radial and capabilities.get("gpu_radial", False),
+            # Unqueried flags stay as configured: no layer of that kind exists.
+            gpu_radial=(capabilities.get("gpu_radial", False) if query_radial
+                        else optimizations.gpu_radial),
+            gpu_bars=(capabilities.get("gpu_bars", False) if query_bars
+                      else optimizations.gpu_bars),
+            gpu_unpremultiply=query_unpremultiply and capabilities.get("gpu_unpremultiply", False),
+            fast_shared_digest=query_fast_digest and capabilities.get("fast_shared_digest", False),
         )
         if video_sources and len(stack.order) > optimizations.canvas_layer_limit:
             raise NativeGpuPreflightError("This GPU has too few Canvas layers for the project's video and effect order.")

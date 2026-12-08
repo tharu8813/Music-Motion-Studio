@@ -275,6 +275,8 @@ def produce_complete_project_frames(
                     prepared_audio=prepared_audio, ffmpeg=ffmpeg, cancel_event=cancel, analysis=analysis,
                     gpu_particles=optimizations is not None and optimizations.gpu_particles,
                     gpu_radial=optimizations is not None and optimizations.gpu_radial,
+                    gpu_bars=optimizations is not None and optimizations.gpu_bars,
+                    gpu_unpremultiply=optimizations is not None and optimizations.gpu_unpremultiply,
                 )
             )
             video_sources = video_sources or {}

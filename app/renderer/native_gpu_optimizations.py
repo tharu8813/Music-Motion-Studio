@@ -50,6 +50,13 @@ class NativeGpuOptimizations:
     # Album-art ambient backdrop: send only its small colour field and let
     # the GPU perform the upscale and bass zoom (no full-frame CPU raster).
     gpu_ambient_background: bool = False
+    # Send transparent Qt ARGB32_Premultiplied bitmaps as-is and unpremultiply
+    # them on the GPU instead of converting/copying on the CPU every frame.
+    gpu_unpremultiply: bool = False
+    # Draw bar-style audio visualizers directly on the GPU via rounded_rects.
+    gpu_bars: bool = False
+    # Use 128-bit 4-quarter IEEE CRC32 instead of SHA-256 on shared-memory IPC.
+    fast_shared_digest: bool = False
 
     @classmethod
     def for_profile(cls, profile: str) -> "NativeGpuOptimizations":
@@ -77,5 +84,8 @@ class NativeGpuOptimizations:
                 canvas_workers=-1 if automatic else 0,
                 early_packet_ack=automatic,
                 gpu_ambient_background=automatic,
+                gpu_unpremultiply=automatic,
+                gpu_bars=automatic,
+                fast_shared_digest=automatic,
             )
         raise ValueError(f"Unknown native GPU optimization profile: {profile!r}")

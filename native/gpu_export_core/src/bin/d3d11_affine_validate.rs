@@ -20,7 +20,7 @@ fn run() -> Result<(),String> {
     let mut pool=NativeNv12FramePool::new(frame.width,frame.height,2)?;
     let mut shader=AffineLayerRenderer::new(&pool)?;
     let mut resident=ResidentLayerCache::new(frame.width,frame.height);
-    resident.update_sized(&frame,|w,h|shader.create_input(w,h),|t,p,w|shader.upload(t,p,w))?;
+    resident.update_sized(&frame,|w,h|shader.create_input(w,h),|t,p,w,premultiplied|shader.upload(t,p,w,premultiplied))?;
     shader.prepare(&frame,&resident)?;
     if args.len()==4 {
         use music_motion_gpu_core::d3d11_bgra_video::{NativeBgraNv12VideoProcessor,NativeCanvasBgraLayer};

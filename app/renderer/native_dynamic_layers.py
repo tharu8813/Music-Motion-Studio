@@ -16,7 +16,7 @@ from app.models.source import SourceType
 from app.preview.native_canvas_layer_packets import (
     MAX_NATIVE_CANVAS_LAYERS, NativeCanvasBgraLayer, NativeCanvasFrame,
     DeferredNativeCanvasLayer, DeferredNativeCanvasFrame, NativeCanvasParticleLayer, straight_bgra_bytes,
-    NativeCanvasVideoLayer, NativeCanvasRadialLayer,
+    NativeCanvasVideoLayer, NativeCanvasRadialLayer, NativeCanvasRoundedRectLayer,
 )
 from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderSettings
 from app.renderer.python_visualizer import PythonVisualizerRenderer
@@ -25,6 +25,7 @@ from app.utils.visualizer_geometry import visualizer_export_rect
 from app.renderer.native_dynamic_motion import dynamic_layer_frame, dynamic_gpu_layer
 from app.renderer.native_particle_layers import particle_layers, supports_native_particles
 from app.renderer.native_radial_layers import radial_layers, supports_native_radial
+from app.renderer.native_bar_layers import bar_layers, supports_native_bars
 
 
 DYNAMIC_TYPES = frozenset({
@@ -136,9 +137,12 @@ def interleave_dynamic_layers(
             if isinstance(image, NativeCanvasVideoLayer):
                 entry = image
                 schema = max(schema, 5)
+            elif isinstance(image, NativeCanvasRoundedRectLayer):
+                entry = image
+                schema = max(schema, 7)
             elif isinstance(image, NativeCanvasRadialLayer):
                 entry = image
-                schema = 6
+                schema = max(schema, 6)
             elif isinstance(image, NativeCanvasParticleLayer):
                 entry = image
                 schema = max(schema, 3)
@@ -147,6 +151,11 @@ def interleave_dynamic_layers(
                     image, overlay,
                     static_frame.width, static_frame.height,
                     seconds=seconds, output_scale=output_scale,
+                    **({
+                        "allow_premultiplied": bool(
+                            raster_cache is not None and raster_cache.gpu_unpremultiply_enabled
+                        ),
+                    } if gpu_affine else {}),
                     **({
                         "submit_bgra": (
                             raster_cache.maybe_submit_bgra
@@ -250,6 +259,8 @@ def real_audio_dynamic_frames(
     analysis: PreparedProjectFrameAudio | None = None,
     gpu_particles: bool = False,
     gpu_radial: bool = False,
+    gpu_bars: bool = False,
+    gpu_unpremultiply: bool = False,
     frame_step: int = 1,
 ) -> Iterator[tuple[list[object], list[Iterator[QImage | NativeCanvasParticleLayer | NativeCanvasRadialLayer]], str]]:
     """Decode the *real* normalized playlist mix and create export painter streams.
@@ -306,10 +317,18 @@ def real_audio_dynamic_frames(
                 streams.append(radial_layers(overlay, source_levels, start_frame, fps, windows, cancel,
                                              output_size=(width, height), step=frame_step))
                 continue
+            if gpu_bars and supports_native_bars(overlay, width, height):
+                streams.append(bar_layers(overlay, source_levels, start_frame, fps, windows, cancel,
+                                          output_size=(width, height), step=frame_step))
+                continue
             stream = analyzer._layer_frames(
                 overlay, source_levels,
                 fps, cancel, None, stereo, windows,
                 start_frame=start_frame, frame_step=frame_step,
+                image_format=(
+                    QImage.Format.Format_ARGB32_Premultiplied
+                    if gpu_unpremultiply else QImage.Format.Format_ARGB32
+                ),
             )
             streams.append(stream)
         try:

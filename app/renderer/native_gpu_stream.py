@@ -71,6 +71,9 @@ _COMPOSITOR_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_COMPOSITOR"
 def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event: Event,
                      required_canvas_schema: int = 2, capabilities: dict | None = None,
                      video_sources=(), query_radial: bool = False,
+                     query_bars: bool = False,
+                     query_unpremultiply: bool = False,
+                     query_fast_digest: bool = False,
                      ffmpeg: str | Path | None = None, encoder: dict | None = None) -> int:
     """Open the requested GPU pipeline and return its Windows adapter identity.
 
@@ -86,7 +89,10 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
         return _probe_native_gpu(
             executable, settings, cancel_event=cancel_event,
             required_canvas_schema=required_canvas_schema, capabilities=capabilities,
-            video_sources=video_sources, query_radial=query_radial, extra=(),
+            video_sources=video_sources, query_radial=query_radial,
+            query_bars=query_bars,
+            query_unpremultiply=query_unpremultiply,
+            query_fast_digest=query_fast_digest, extra=(),
             encoder=encoder,
         )
     except NativeGpuPreflightError as nvenc_error:
@@ -105,6 +111,9 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
                 executable, settings, cancel_event=cancel_event,
                 required_canvas_schema=required_canvas_schema, capabilities=capabilities,
                 video_sources=video_sources, query_radial=query_radial,
+                query_bars=query_bars,
+                query_unpremultiply=query_unpremultiply,
+                query_fast_digest=query_fast_digest,
                 extra=(*extra, "--encoder", "ffmpeg"), encoder=encoder,
             )
         except NativeGpuPreflightError as error:
@@ -116,7 +125,9 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
 
 def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event: Event,
                       required_canvas_schema: int, capabilities: dict | None,
-                      video_sources, query_radial: bool, extra, encoder: dict | None) -> int:
+                      video_sources, query_radial: bool, query_bars: bool,
+                      query_unpremultiply: bool, query_fast_digest: bool,
+                      extra, encoder: dict | None) -> int:
     arguments = [str(executable), "--probe", "1", *_encoding_arguments(
         settings.output_width, settings.output_height, settings.fps, _DEFAULT_FRAME_SLOTS,
         settings.native_nvenc_preset, settings.native_nvenc_cq,
@@ -153,10 +164,16 @@ def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_even
                 limit = report.get("canvas_layer_limit")
                 if type(limit) is int and limit > 0:
                     capabilities["canvas_layer_limit"] = limit
-                elif not query_radial or required_canvas_schema >= 4:
+                elif not (query_radial or query_bars or query_unpremultiply or query_fast_digest) or required_canvas_schema >= 4:
                     raise NativeGpuPreflightError("Native GPU worker did not report its Canvas layer limit.")
                 if query_radial:
                     capabilities["gpu_radial"] = 6 in report.get("canvas_packet_schemas", ())
+                if query_bars:
+                    capabilities["gpu_bars"] = 7 in report.get("canvas_packet_schemas", ())
+                if query_unpremultiply:
+                    capabilities["gpu_unpremultiply"] = bool(report.get("gpu_unpremultiply", False))
+                if query_fast_digest:
+                    capabilities["fast_shared_digest"] = bool(report.get("fast_shared_digest", False))
             return adapter
     except (ValueError, KeyError, TypeError):
         pass
@@ -406,6 +423,7 @@ def stream_native_canvas_h264(
                 v3_wire=compressed_transport, executor=packet_executor,
                 shared_packet=shared_packets[index % len(shared_packets)] if shared_packets else None,
                 reuse_equal_pixels=bool(optimizations is not None and optimizations.reuse_equal_pixels),
+                digest_mode=("crc32q" if (shared_packets and optimizations is not None and optimizations.fast_shared_digest) else "sha256"),
             )
             if compression_budget is not None:
                 compression_budget.record(
