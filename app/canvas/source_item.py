@@ -227,6 +227,10 @@ class SourceItem(QGraphicsObject):
         self._subtitle_blur_restore_lines = frozenset()
         self._subtitle_blur_restore_progress = 1.0
         self._music_reaction_level = 0.0
+        # "cd" album frame: disc angle and printed label for the frame being
+        # painted. None shows placeholder labels on the editing canvas.
+        self._disc_angle = 0.0
+        self._disc_label: str | None = None
         self._music_preview_current_line: int | None = None
         self._subtitle_cue_layout: tuple[tuple[int, int, int], ...] = ()
         self._subtitle_anchor_line = -1

@@ -56,7 +56,7 @@ class ExportCompleteDialog(QDialog):
             if korean else
             "Review the result now or prepare the file for sharing."
         )
-        subtitle.setObjectName("mutedLabel")
+        subtitle.setObjectName("dialogSubtitle")
 
         result_card = QFrame()
         result_card.setObjectName("infoCallout")

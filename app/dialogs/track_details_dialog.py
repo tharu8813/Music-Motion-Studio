@@ -407,7 +407,7 @@ class TrackDetailsDialog(QDialog):
         self.playback_track_artist = QLabel()
         self.playback_track_artist.setObjectName("trackPlayerArtist")
         self.playback_track_artist.setStyleSheet(
-            f"color: {COLORS['muted']}; font-size: 11px;"
+            f"color: {COLORS['muted']}; font-size: 12px;"
         )
         player_titles.addWidget(self.playback_track_title)
         player_titles.addWidget(self.playback_track_artist)
@@ -429,11 +429,11 @@ class TrackDetailsDialog(QDialog):
             QFrame#trackLyricStage {{
                 background-color: {COLORS["stage"]};
                 border: 1px solid {COLORS["border"]};
-                border-radius: 14px;
+                border-radius: 8px;
             }}
             QLabel#trackLyricStageCaption {{
                 color: {COLORS["muted"]};
-                font-size: 10px;
+                font-size: 11px;
                 font-weight: 700;
                 letter-spacing: 1px;
                 border: none;
@@ -445,7 +445,7 @@ class TrackDetailsDialog(QDialog):
                 border-radius: 9px;
                 padding: 3px 8px;
                 color: {COLORS["accent"]};
-                font-size: 10px;
+                font-size: 11px;
                 font-weight: 600;
             }}
             QLabel#trackLyricContext, QLabel#trackLyricCurrent {{

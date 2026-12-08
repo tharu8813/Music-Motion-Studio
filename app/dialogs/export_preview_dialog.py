@@ -1934,6 +1934,7 @@ class ExportPreviewDialog(QDialog):
             if (source.source_type in dynamic_types
                     or source.source_type is SourceType.TIME
                     or source.loop_motion != "none" or source.keyframes.animated
+                    or source.spins_disc
                     or source.timeline_start > 0.0
                     or source.timeline_duration > 0.0
                     or any(token in source.text.lower() for token in time_tokens)):

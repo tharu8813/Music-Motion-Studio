@@ -66,6 +66,9 @@ _COVER_DETAIL_BYTES = 32 * 1024 * 1024
 def _moving_album_cover(source):
     return (
         source.source_type is SourceType.ALBUM_COVER
+        # The GPU moves one captured cover texture; a turning disc changes
+        # the pixels themselves and keeps the per-frame Qt capture.
+        and not source.spins_disc
         and (source.animation_in != "none" or source.animation_out != "none"
              or source.loop_motion != "none")
         and "custom" not in (source.animation_in, source.animation_out)

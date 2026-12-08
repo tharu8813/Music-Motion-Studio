@@ -399,7 +399,7 @@ _CANVAS = (
        ("오디오,요소,성능", "audio,sources,performance"),
        """<p>오디오 요소는 실제 재생되는 음악을 분석해 움직입니다.</p>
 <ul>
-<li><b>비주얼라이저</b>: 주파수 대역을 막대·웨이브·점·선·미러·스펙트럼·LED·센터·캡슐·원호 스타일로 표시. 원형 스타일은 가운데에 원형 앨범 커버를 함께 넣을 수 있습니다.</li>
+<li><b>비주얼라이저</b>: 주파수 대역을 막대·웨이브·점·선·미러·채운 미러(막대 사이 틈이 없는 매끈한 대칭형)·채움(틈 없는 한쪽 면, 세로 뒤집기로 위에서 아래로)·스펙트럼·LED·센터·캡슐·원호 스타일로 표시. 원형 스타일은 가운데에 원형 앨범 커버를 함께 넣을 수 있습니다.</li>
 <li><b>오디오 파형</b>: 곡의 파형을 선·채운 면·위아래 대칭으로 표시하고 재생 진행을 함께 보여 줍니다.</li>
 <li><b>레벨 미터</b>: 모노/스테레오 음량과 피크(그라데이션·단색·LED·구간 스타일, 세로·가로)</li>
 <li><b>파티클/노이즈</b>: 먼지·네온·노이즈·눈·별·보케·색종이 효과. 밀도·속도·크기·방향·반짝임·광택·색·시드</li>
@@ -413,7 +413,7 @@ _CANVAS = (
 <div class='note'>오디오 요소가 많거나 크고, 해상도·FPS·파티클 밀도가 높을수록 미리보기와 내보내기가 무거워집니다. <a href='topic:performance'>성능</a>을 참고하세요.</div>""",
        """<p>Audio sources move with the music that is actually playing.</p>
 <ul>
-<li><b>Visualizer</b>: frequency bands as bars, wave, dots, line, mirror, spectrum, LED, center, capsule or arc. Circular styles can hold a round album cover in the middle.</li>
+<li><b>Visualizer</b>: frequency bands as bars, wave, dots, line, mirror, solid mirror (one seamless mirrored shape), solid (one seamless side; flip vertically to hang it down), spectrum, LED, center, capsule or arc. Circular styles can hold a round album cover in the middle.</li>
 <li><b>Audio waveform</b>: the track's waveform as a line, filled or mirrored shape, together with playback progress</li>
 <li><b>Level meter</b>: mono/stereo level and peak (gradient, solid, LED or segment style; vertical or horizontal)</li>
 <li><b>Particles/noise</b>: dust, neon, noise, snow, stars, bokeh or confetti, with density, speed, size, direction, twinkle, glow, colors and seed</li>

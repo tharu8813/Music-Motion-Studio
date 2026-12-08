@@ -45,8 +45,10 @@ class MixedPropertyPresentation:
         """Fill from the active source, then blank every non-uniform value."""
         active = self.inspector.store.get(self.inspector._source_id) or sources[-1]
         self._clear_mixed_visuals()
-        self.inspector._fill(active)
-        self._update_common_visibility(sources)
+        # Settle each row once, on the common set, instead of per source.
+        with self.inspector._batched_field_visibility():
+            self.inspector._fill(active)
+            self._update_common_visibility(sources)
         self.inspector._mixed_fields.clear()
         self.inspector._dirty_line_fields.clear()
         self.inspector.text_edit.setPlaceholderText("")
@@ -174,6 +176,7 @@ class MixedPropertyPresentation:
         bindings.update(self.inspector.level_meter.bindings())
         bindings.update(self.inspector.track_list.bindings())
         bindings.update(self.inspector.now_playing.bindings())
+        bindings.update(self.inspector.album_disc.bindings())
         bindings.update(self.inspector.particle.bindings())
         bindings.update(self.inspector.typography.bindings())
         bindings.update(self.inspector.motion.bindings())

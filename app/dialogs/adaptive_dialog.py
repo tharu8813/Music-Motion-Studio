@@ -8,7 +8,8 @@ class AdaptiveDialog(QDialog):
 
     def build_scrollable_body(self) -> tuple[QVBoxLayout, QVBoxLayout]:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setContentsMargins(20, 18, 20, 16)
+        outer.setSpacing(12)
         self.body_scroll = QScrollArea()
         self.body_scroll.setWidgetResizable(True)
         self.body_scroll.setFrameShape(QScrollArea.Shape.NoFrame)

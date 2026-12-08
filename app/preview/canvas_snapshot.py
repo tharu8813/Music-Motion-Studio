@@ -39,7 +39,7 @@ from app.preview.album_art import (
     extract_track_personal_color,
 )
 from app.preview.frame_state import (
-    MixJunction, resolve_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state,
+    MixJunction, album_disc_angle, album_disc_label, resolve_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state,
     resolve_lyrics_word_reveal, resolve_lyrics_overlapping_word_ranges, resolve_lyrics_timed_words,
     lyrics_display_groups,
     resolve_now_playing_exit_state, resolve_timeline_window_phase,
@@ -655,7 +655,7 @@ class CanvasSnapshot:
                 f"%{token}%" in source.text for token in _VOLATILE_TEXT_TOKENS
             )
         if source.source_type is SourceType.ALBUM_COVER:
-            return bool(source.content_path)
+            return bool(source.content_path) and not source.spins_disc
         if source.source_type is SourceType.BACKGROUND:
             return source.background_mode != "album_art"
         return source.source_type in {
@@ -681,6 +681,7 @@ class CanvasSnapshot:
             or source.uses_bass_reaction
             or source.timeline_start > 0.0
             or source.timeline_duration > 0.0
+            or source.spins_disc
         ):
             return False
         if source.source_type is SourceType.TEXT:
@@ -924,6 +925,7 @@ class CanvasSnapshot:
         ] = []
         original_progress: list[tuple[SourceItem, float]] = []
         original_covers: list[tuple[SourceItem, QPixmap]] = []
+        original_discs: list[tuple[SourceItem, float, str | None]] = []
         original_backgrounds: list[tuple[SourceItem, QPixmap]] = []
         original_visibility: list[tuple[SourceItem, bool]] = []
         original_subtitle_lines: list[tuple[SourceItem, int, int]] = []
@@ -1482,6 +1484,13 @@ class CanvasSnapshot:
                 track.file_path, track.cover_path,
                 source.brightness, source.contrast, source.blur,
             )
+            if source.source_type is SourceType.ALBUM_COVER and source.album_frame_style == "cd":
+                original_discs.append((
+                    graphics_item, graphics_item._disc_angle, graphics_item._disc_label,
+                ))
+                graphics_item._disc_angle = album_disc_angle(source, elapsed_seconds)
+                graphics_item._disc_label = album_disc_label(track, source.album_disc_label)
+                graphics_item.update()
             if source.source_type is SourceType.ALBUM_COVER and not source.content_path:
                 original_covers.append((graphics_item, QPixmap(graphics_item._pixmap)))
                 graphics_item._pixmap = _filtered_track_pixmap(
@@ -1847,6 +1856,10 @@ class CanvasSnapshot:
                 graphics_item.update()
             for graphics_item, pixmap in original_covers:
                 graphics_item._pixmap = pixmap
+                graphics_item.update()
+            for graphics_item, angle, label in original_discs:
+                graphics_item._disc_angle = angle
+                graphics_item._disc_label = label
                 graphics_item.update()
             for graphics_item, pixmap in original_backgrounds:
                 graphics_item._pixmap = pixmap

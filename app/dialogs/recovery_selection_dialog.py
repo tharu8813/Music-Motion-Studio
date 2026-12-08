@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.services.autosave_service import RecoverySnapshot
+from app.ui.dialog_chrome import add_window_title_header
 
 
 def recovery_snapshot_description(snapshot: RecoverySnapshot, korean: bool) -> str:
@@ -52,6 +53,7 @@ class RecoverySelectionDialog(QDialog):
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
+        add_window_title_header(self, layout, intro)
 
         self.entries = QListWidget()
         self.entries.setWordWrap(True)

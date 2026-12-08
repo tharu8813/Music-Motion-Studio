@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 from app.utils.native_staging_report import (
     build_native_staging_report, manual_review_candidates, validate_manual_review_directory,
 )
+from app.ui.dialog_chrome import add_window_title_header
 
 
 _STATES = {
@@ -59,9 +60,11 @@ class NativeStagingDialog(QDialog):
         )
         warning.setWordWrap(True)
         layout.addWidget(warning)
+        add_window_title_header(self, layout, warning)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary.setObjectName("sectionTitle")
         layout.addWidget(self.summary)
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)

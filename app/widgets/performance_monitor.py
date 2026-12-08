@@ -308,7 +308,7 @@ class PerformanceMonitor(QFrame):
         self.heading.setStyleSheet(f'color:rgba(243,247,245,{alpha}); font-size:{self.font_size+1}px; font-weight:600; background:transparent;')
         for heading in self.sections.values():
             heading.setStyleSheet(f'color:rgba(180,205,195,{alpha}); font-size:{self.font_size}px; font-weight:600; padding-top:7px; background:transparent;')
-        self.footer.setStyleSheet(f'color:rgba(192,205,204,{alpha}); font-size:10px; background:transparent;')
+        self.footer.setStyleSheet(f'color:rgba(192,205,204,{alpha}); font-size:11px; background:transparent;')
         self.update()
 
     def showEvent(self, event):

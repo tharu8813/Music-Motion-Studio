@@ -106,7 +106,7 @@ class ColorEditorDialog(QDialog):
         self.setObjectName("colorEditorDialog")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 20)
+        root.setContentsMargins(20, 18, 20, 16)
         root.setSpacing(14)
         heading = QLabel(title)
         heading.setObjectName("dialogTitle")
@@ -119,7 +119,7 @@ class ColorEditorDialog(QDialog):
             ("Choose a color directly or link it to the current track artwork."
              if show_personal_color else "Adjust this color and its opacity.")
         )
-        description.setObjectName("mutedLabel")
+        description.setObjectName("dialogSubtitle")
         description.setWordWrap(True)
         root.addWidget(description)
 

@@ -40,6 +40,7 @@ from app.presets.user_preset_service import all_presets
 from app.services.m3u_playlist import PLAYLIST_FILE_EXTENSIONS
 from app.services.playlist_service import AUDIO_EXTENSIONS
 from app.utils.i18n import Translator
+from app.ui.dialog_chrome import add_window_title_header
 
 
 CANVAS_PRESETS: tuple[tuple[str, int, int], ...] = (
@@ -77,13 +78,12 @@ class NewProjectDialog(AdaptiveDialog):
         self.setAcceptDrops(True)
 
         root, outer = self.build_scrollable_body()
-        root.setContentsMargins(22, 20, 22, 18)
+        root.setContentsMargins(0, 0, 8, 4)
         root.setSpacing(12)
         self.description = QLabel()
-        self.description.setObjectName("mutedLabel")
         self.description.setWordWrap(True)
-        # The dialog heading and section labels are enough orientation.
-        self.description.hide()
+        root.addWidget(self.description)
+        add_window_title_header(self, root, self.description)
         columns = QHBoxLayout()
         columns.setSpacing(16)
         left = QVBoxLayout()

@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 
 from app.animation.keyframes import DEFAULT_BEZIER, cubic_coordinate, normalize_bezier
 from app.ui.design_system import COLORS
+from app.ui.dialog_chrome import add_window_title_header
 
 
 class BezierGraph(QWidget):
@@ -119,6 +120,7 @@ class BezierEditor(QDialog):
         self.resize(780, 560)
         layout = QVBoxLayout(self)
         title = QLabel(f"{label} · {point.time:g} s → {following.time:g} s · {point.value:g} → {following.value:g}")
+        title.setObjectName("sectionTitle")
         layout.addWidget(title)
         hint = QLabel("다음 키프레임까지의 변화입니다. P1·P2를 드래그하거나 아래 좌표를 입력하세요.\n"
                       "가로: 시간(0–1) · 세로: 변화량 · 범위를 넘는 변화는 속성의 최솟값·최댓값에서 제한됩니다."
@@ -126,6 +128,7 @@ class BezierEditor(QDialog):
                       "Horizontal: time (0–1) · Vertical: progress · Overshoot is limited by the property's bounds.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        add_window_title_header(self, layout, hint)
         self.graph = BezierGraph(point.bezier, self)
         layout.addWidget(self.graph, 1)
         controls = QHBoxLayout()

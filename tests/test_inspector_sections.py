@@ -436,6 +436,43 @@ class VisualizerSectionTests(unittest.TestCase):
         self.assertEqual(style.currentIndex(), -1)
         self.assertEqual((first.visualizer_style, second.visualizer_style), ("bars", "radial"))
 
+    def test_editing_a_property_never_hides_rows_that_stay_visible(self) -> None:
+        """Hiding the focused row, even briefly, moves focus and scrolls the panel."""
+        from PySide6.QtCore import QEvent, QObject
+
+        from app.inspector.source_inspector import SourceInspector
+        from app.services.source_store import SourceStore
+        from app.utils.i18n import Translator
+
+        class HideCounter(QObject):
+            hides = 0
+
+            def eventFilter(self, _watched, event):  # type: ignore[no-untyped-def]
+                if event.type() == QEvent.Type.Hide:
+                    self.hides += 1
+                return False
+
+        store = SourceStore()
+        inspector = SourceInspector(store, Translator())
+        self.addCleanup(inspector.deleteLater)
+        self.addCleanup(inspector.close)
+        first = Source(SourceType.AUDIO_VISUALIZER, "First")
+        second = Source(SourceType.AUDIO_VISUALIZER, "Second")
+        store.replace([first, second])
+        inspector.show()
+        for selection in ((first.id,), (first.id, second.id)):
+            with self.subTest(selection=selection):
+                store.select_many(list(selection), first.id)
+                host = inspector._field_hosts["visualizer_sensitivity"]
+                self.assertTrue(inspector._field_visibility["visualizer_sensitivity"])
+                counter = HideCounter()
+                host.installEventFilter(counter)
+                spin = inspector.visualizer.widgets["visualizer_sensitivity"]
+                spin.setValue(spin.value() + spin.singleStep())
+                host.removeEventFilter(counter)
+                self.assertEqual(counter.hides, 0)
+                self.assertFalse(host.isHidden())
+
 
 if __name__ == "__main__":
     unittest.main()

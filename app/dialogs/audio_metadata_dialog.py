@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from app.models.playlist import PlaylistTrack
 from app.services.playlist_service import AudioImportCandidate
 from app.utils.i18n import Translator
+from app.ui.dialog_chrome import add_window_title_header
 
 
 class AudioMetadataDialog(QDialog):
@@ -44,6 +45,7 @@ class AudioMetadataDialog(QDialog):
         self.intro = QLabel()
         self.intro.setWordWrap(True)
         root.addWidget(self.intro)
+        add_window_title_header(self, root, self.intro)
 
         self.table = QTableWidget(len(candidates), 5)
         self.table.setAlternatingRowColors(True)

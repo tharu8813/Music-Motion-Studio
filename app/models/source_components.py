@@ -82,6 +82,15 @@ class VideoComponent(ImageComponent):
 @dataclass(frozen=True, slots=True)
 class AlbumCoverComponent(ImageComponent):
     frame_style: str = _legacy("album_frame_style")
+    disc_rpm: float = _legacy("album_disc_rpm")
+    disc_clockwise: bool = _legacy("album_disc_clockwise")
+    disc_label: str = _legacy("album_disc_label")
+    disc_label_color: str = _legacy("album_disc_label_color")
+    disc_ring_color: str = _legacy("album_disc_ring_color")
+    disc_surface: str = _legacy("album_disc_surface")
+    disc_size: float = _legacy("album_disc_size")
+    disc_opening: float = _legacy("album_disc_opening")
+    sleeve_color: str = _legacy("album_disc_sleeve_color")
 
 
 @dataclass(frozen=True, slots=True)

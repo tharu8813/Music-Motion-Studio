@@ -32,6 +32,7 @@ from app.preview.album_art import track_cover_thumbnail
 from app.services.preview_audio_settings import preview_volume, save_preview_volume
 from app.utils.i18n import Translator
 from app.utils.time_format import format_clock
+from app.ui.dialog_chrome import add_window_title_header
 
 _COVER_PX = 46
 
@@ -222,7 +223,7 @@ class TrackOrderDialog(QDialog):
         self.media_player.mediaStatusChanged.connect(self._on_media_status)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
+        root.setContentsMargins(20, 18, 20, 16)
         root.setSpacing(10)
 
         hint = QLabel(
@@ -231,9 +232,9 @@ class TrackOrderDialog(QDialog):
             "Drag rows or select and use the buttons to reorder. "
             "Double-click a track to preview it."
         )
-        hint.setObjectName("mutedLabel")
         hint.setWordWrap(True)
         root.addWidget(hint)
+        add_window_title_header(self, root, hint)
 
         body = QHBoxLayout()
         body.setSpacing(10)

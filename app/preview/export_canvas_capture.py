@@ -20,7 +20,7 @@ from app.models.source import Source, SourceType
 from app.preview.album_art import AMBIENT_FLOW_HZ
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.frame_state import (
-    resolve_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state, resolve_now_playing_exit_state,
+    album_disc_angle, album_disc_label, resolve_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state, resolve_now_playing_exit_state,
     resolve_lyrics_timed_words, resolve_lyrics_overlapping_word_ranges,
     resolve_lyrics_word_reveal, resolve_timeline_window_phase,
 )
@@ -303,6 +303,12 @@ class ExportCanvasCapturer:
                 source.content_path
                 or (sample.track.file_path, sample.track.cover_path),
             )
+            if source.album_frame_style == "cd":
+                content_state = (
+                    *content_state,
+                    album_disc_angle(source, sample.elapsed_seconds),
+                    album_disc_label(sample.track, source.album_disc_label),
+                )
         elif source.source_type is SourceType.BACKGROUND:
             if source.background_mode == "album_art":
                 background_state: object = (

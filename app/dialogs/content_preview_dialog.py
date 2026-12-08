@@ -55,10 +55,10 @@ class ContentPreviewDialog(QDialog):
         self.resize(820, 650 if media_type == "video" else 500)
         self.setMinimumSize(600, 400 if media_type == "video" else 360)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(12)
         title = QLabel(self.path.name)
-        title.setObjectName("panelTitle")
+        title.setObjectName("dialogTitle")
         title.setWordWrap(True)
         layout.addWidget(title)
         preview = self._create_preview(korean)
@@ -228,8 +228,8 @@ class ContentPreviewDialog(QDialog):
                 "QFrame#contentAudioStage, QVideoWidget#contentVideoSurface { background: palette(alternate-base); border: 0; border-radius: 4px; }"
                 "QLabel#contentAudioMark { color: palette(highlight); font-size: 34px; font-weight: 700; border: 0; }"
                 "QLabel#contentAudioName { font-size: 14px; font-weight: 650; border: 0; }"
-                "QLabel#contentPlaybackStatus { color: palette(mid); font-size: 11px; border: 0; }"
-                "QLabel#contentTimeLabel { font-family: monospace; font-size: 11px; border: 0; }"
+                "QLabel#contentPlaybackStatus { color: palette(mid); font-size: 12px; border: 0; }"
+                "QLabel#contentTimeLabel { font-family: monospace; font-size: 12px; border: 0; }"
                 "QSlider#contentSeekSlider::groove:horizontal, QSlider#contentVolumeSlider::groove:horizontal {"
                 " height: 6px; border-radius: 3px; background: palette(mid); }"
                 "QSlider#contentSeekSlider::sub-page:horizontal, QSlider#contentVolumeSlider::sub-page:horizontal {"

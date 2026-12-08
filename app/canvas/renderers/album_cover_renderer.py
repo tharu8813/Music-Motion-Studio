@@ -17,7 +17,8 @@ def render(
     item: "SourceItem", painter: QPainter, option: object, widget: object | None = None,
 ) -> None:
     rect, _fill, _pen = paint_background(item, painter)
-    if not item._pixmap.isNull():
+    if not item._pixmap.isNull() or item.source.album_frame_style == "cd":
+        # The "cd" frame paints its own placeholder artwork.
         paint_image_content(item, painter, rect, item.source.album_frame_style)
     else:
         frame = item.source.album_frame_style

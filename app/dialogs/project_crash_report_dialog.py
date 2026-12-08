@@ -55,7 +55,8 @@ class ProjectCrashReportDialog(QDialog):
             "프로젝트를 불러오지 못했습니다."
             if korean else "The project could not be loaded."
         )
-        heading.setObjectName("panelTitle")
+        heading.setObjectName("dialogTitle")
+        heading.setWordWrap(True)
         description = QLabel(
             (
                 "기존 작업공간 복원에도 실패했습니다. 원본 프로젝트를 덮어쓰지 마세요. "
@@ -70,6 +71,7 @@ class ProjectCrashReportDialog(QDialog):
             )
         )
         description.setWordWrap(True)
+        description.setObjectName("dialogSubtitle")
 
         form = QFormLayout()
 
@@ -134,6 +136,8 @@ class ProjectCrashReportDialog(QDialog):
         buttons.accepted.connect(self.accept)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(10)
         layout.addWidget(heading)
         layout.addWidget(description)
         layout.addLayout(form)
@@ -145,10 +149,13 @@ class ProjectCrashReportDialog(QDialog):
         actions.addStretch()
         actions.addWidget(self.exit_button)
         layout.addLayout(actions)
-        layout.addWidget(QLabel(
+        privacy = QLabel(
             "보고서에 파일 경로와 최근 로그가 포함될 수 있습니다. 공유 전에 확인하세요."
             if korean else "This report may include local paths and recent logs. Review before sharing."
-        ))
+        )
+        privacy.setObjectName("mutedLabel")
+        privacy.setWordWrap(True)
+        layout.addWidget(privacy)
         layout.addWidget(buttons)
 
     def set_repeat_count(self, count: int) -> None:

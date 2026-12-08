@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 
 from app.utils.i18n import Translator
 from app.widgets.token_text_editor import TokenPlainTextEdit
+from app.ui.dialog_chrome import add_window_title_header
 
 
 class TextEditorDialog(QDialog):
@@ -29,8 +30,8 @@ class TextEditorDialog(QDialog):
             "Edit long or multiline text here. Type % to choose a dynamic token."
         )
         heading.setWordWrap(True)
-        heading.setObjectName("mutedLabel")
         layout.addWidget(heading)
+        add_window_title_header(self, layout, heading)
 
         self.editor = TokenPlainTextEdit(translator)
         self.editor.setObjectName("expandedTextEditor")

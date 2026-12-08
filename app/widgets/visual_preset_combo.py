@@ -34,6 +34,7 @@ from app.utils.mask_shapes import mask_path
 from app.utils.progress_style_paint import progress_fill_brush, paint_progress_design
 from app.utils.now_playing_style_paint import paint_now_playing_surface
 from app.utils.album_frame_paint import album_art_rect, paint_album_frame_back, paint_album_frame_front
+from app.utils.cd_disc_paint import paint_cd_cover
 from app.utils.waveform_paint import paint_waveform
 
 
@@ -152,7 +153,7 @@ def _paint_lyric_thumbnail(
         dy = (-shift if direction == "down" else shift) if direction not in {"left", "right"} else 0.0
         alpha = (1.0 if current else 0.40) * max(0.06, min(1.0, opacity))
         font = QFont("Segoe UI")
-        font.setPixelSize(11 if current else 9)
+        font.setPixelSize(11 if current else 10)
         font.setBold(current)
 
         painter.save()
@@ -293,6 +294,8 @@ def _preview_icon(
             left = max(0.0, min(full.width() - width, center - width / 2))
             p.drawRoundedRect(QRectF(left, full.top(), width, full.height()),
                               width / 2, width / 2)
+    elif kind == "album_frame" and key == "cd":
+        paint_cd_cover(p, QRectF(32, 10, 52, 52), None, angle=-30.0, label="TITLE · ARTIST")
     elif kind == "album_frame":
         # Album covers use paint_image_content's clip and surface rules.
         # The picture is a deliberately generic test tile, not a fake cover.

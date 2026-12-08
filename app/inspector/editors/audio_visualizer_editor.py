@@ -89,7 +89,9 @@ class VisualizerSection(FieldSection):
         style = VisualPresetComboBox("visualizer")
         for label, value in (
             ("Bars", "bars"), ("Wave", "wave"), ("Dots", "dots"),
-            ("Line", "line"), ("Mirror", "mirror"), ("Spectrum", "spectrum"),
+            ("Line", "line"), ("Mirror", "mirror"), ("Solid mirror", "mirror_fill"),
+            ("Solid", "solid_fill"),
+            ("Spectrum", "spectrum"),
             ("LED bars", "led"), ("Center bars", "center"), ("Capsules", "capsule"),
             ("Arc", "arc"), ("Radial", "radial"),
         ):

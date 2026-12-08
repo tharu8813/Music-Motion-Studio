@@ -18,7 +18,7 @@ class OpenAIAccountDialog(QDialog):
         self.setMinimumWidth(460)
         self.resize(540, 410)
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 20)
+        root.setContentsMargins(20, 18, 20, 16)
         root.setSpacing(14)
         title = QLabel(self.windowTitle())
         title.setObjectName("dialogTitle")
@@ -26,7 +26,7 @@ class OpenAIAccountDialog(QDialog):
         note = QLabel(self.tr_text("브라우저에서 ChatGPT로 로그인합니다. 로그인 정보는 이 Windows 계정으로 암호화하며 앱을 다시 실행해도 유지됩니다.",
             "Sign in with ChatGPT in your browser. Credentials are encrypted for this Windows account and kept after restarting the app."))
         note.setWordWrap(True)
-        note.setObjectName("mutedLabel")
+        note.setObjectName("dialogSubtitle")
         root.addWidget(note)
         form = QFormLayout()
         self.email, self.connection, self.permission, self.session = (QLabel() for _ in range(4))

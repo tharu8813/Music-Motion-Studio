@@ -24,7 +24,7 @@ class PreviewLoadingDialog(QDialog):
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.setMinimumWidth(380)
         title = QLabel("미리보기를 준비하고 있습니다" if korean else "Preparing the preview")
-        title.setObjectName("panelTitle")
+        title.setObjectName("sectionTitle")
         bar = QProgressBar()
         bar.setRange(0, 0)  # busy: the steps below carry the progress
         bar.setTextVisible(False)

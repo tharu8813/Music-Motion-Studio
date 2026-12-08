@@ -14,7 +14,9 @@ single-line/shared, not worth extracting.
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_left, bisect_right
+from pathlib import Path
 from dataclasses import dataclass
 from collections.abc import Sequence
 
@@ -639,3 +641,36 @@ def resolve_timeline_window_phase(
         if end - out_duration <= global_seconds < end:
             return "out", (global_seconds - (end - out_duration)) / out_duration
     return None, 1.0
+
+
+def album_disc_angle(source: Source, elapsed_seconds: float) -> float:
+    """Clockwise angle in degrees of a "cd" album cover's disc.
+
+    The disc follows the track clock, so it rests at the start of every
+    track and stands still whenever playback is paused. Preview painting and
+    export frame coalescing both use this value.
+    """
+    if not source.spins_disc:
+        return 0.0
+    turns = max(0.0, elapsed_seconds) * source.album_disc_rpm / 60.0
+    angle = (turns % 1.0) * 360.0
+    return angle if source.album_disc_clockwise or angle == 0.0 else 360.0 - angle
+
+
+def album_disc_label(track: PlaylistTrack, template: str = "%title% · %artist%") -> str:
+    """Circular text printed on a "cd" album cover's disc.
+
+    Track tokens are expanded; separators left dangling by an empty field
+    (e.g. no artist) are trimmed.
+    """
+    values = {
+        "title": track.title, "artist": track.artist, "album": track.album,
+        "filename": Path(track.file_path).stem,
+    }
+    text = re.sub(
+        r"%([a-z_]+)%",
+        lambda match: (values.get(match.group(1).lower()) or "").strip()
+        if match.group(1).lower() in values else match.group(0),
+        template,
+    )
+    return text.strip().strip("·•|-/").strip()

@@ -48,6 +48,7 @@ from app.utils.time_format import format_clock
 from app.services.export_formats import VIDEO_FORMATS, AUDIO_FORMATS, SUBTITLE_FORMATS
 from app.services.export_file_naming import available_export_path
 from app.services.native_gpu_limits import supports_native_gpu_dimensions
+from app.ui.dialog_chrome import add_window_title_header
 
 
 class ExportSettingsDialog(AdaptiveDialog):
@@ -318,6 +319,7 @@ class ExportSettingsDialog(AdaptiveDialog):
         footer.addStretch(1)
         footer.addWidget(self.button_box)
         outer.addLayout(footer)
+        add_window_title_header(self, outer)
         self.main_columns = main_columns
         self.summary_label.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum,
@@ -387,7 +389,8 @@ class ExportSettingsDialog(AdaptiveDialog):
         if initial_format >= 0:
             self.format_combo.setCurrentIndex(initial_format)
         self._folder_changed()
-        self.resize(1060, min(760, self.body_scroll.widget().sizeHint().height() + 95))
+        # Body + title header + footer, so the whole form fits without scrolling.
+        self.resize(1060, min(840, self.body_scroll.widget().sizeHint().height() + 150))
 
     def _advanced_visibility_changed(self, _visible: bool) -> None:
         # 'Purpose' and its disclosure are gone; direct encoding controls

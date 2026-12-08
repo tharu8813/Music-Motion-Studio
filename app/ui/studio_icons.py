@@ -3,7 +3,7 @@
 from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QProxyStyle, QStyle
+from PySide6.QtWidgets import QDialogButtonBox, QProxyStyle, QStyle
 
 
 def _pixmap(shape: str, color: str = "#C1C8C9", fill: str = "none") -> QPixmap:
@@ -116,6 +116,14 @@ def menu_icon(name: str) -> QIcon:
 
 
 class StudioIconStyle(QProxyStyle):
+    def styleHint(self, hint, option=None, widget=None, return_data=None):  # noqa: N802 - Qt API
+        # One footer order everywhere: affirmative, then Apply, then Cancel/Close
+        # on the far right. Qt's Windows order places Apply after Cancel, which
+        # made "Cancel · Apply" footers disagree with "Save · Cancel" ones.
+        if hint == QStyle.StyleHint.SH_DialogButtonLayout:
+            return QDialogButtonBox.ButtonLayout.KdeLayout.value
+        return super().styleHint(hint, option, widget, return_data)
+
     def standardIcon(self, standard_icon, option=None, widget=None):
         sp = QStyle.StandardPixmap
         paths = {

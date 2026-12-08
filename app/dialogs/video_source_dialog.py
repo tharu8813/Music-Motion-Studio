@@ -12,6 +12,7 @@ from app.dialogs.help_dialog import install_help_shortcut
 from app.models.source import Source
 from app.models.source_components import VideoComponent
 from app.models.source_registry import source_registry
+from app.ui.dialog_chrome import add_window_title_header
 
 
 class VideoSourceDialog(QDialog):
@@ -25,19 +26,22 @@ class VideoSourceDialog(QDialog):
             raise ValueError("Video settings require a video source.")
         self.korean = korean
         self.setWindowTitle("영상 재생 설정" if korean else "Video playback settings")
-        self.setMinimumSize(700, 610)
-        self.resize(740, 650)
+        # Width only: an explicit minimum height stops the layout from
+        # enforcing its own, which squeezed the media list and clipped it.
+        self.setMinimumWidth(700)
+        self.resize(740, 720)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 14)
+        root.setContentsMargins(20, 18, 20, 16)
         root.setSpacing(12)
         title = QLabel(
             "이 영상 요소가 사용할 영상과 재생 방법을 설정합니다."
             if korean else
             "Choose which videos this source uses and how they play."
         )
-        title.setObjectName("videoDialogTitle")
+        title.setWordWrap(True)
         root.addWidget(title)
+        add_window_title_header(self, root, title)
 
         self.scope_group = QGroupBox(
             "1. 어디에서 영상을 가져올까요?"
@@ -101,6 +105,9 @@ class VideoSourceDialog(QDialog):
         self.media_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         for path in video.paths:
             self.media_list.addItem(path)
+        # Keep the list usable: without a floor the group collapsed and clipped
+        # its help text and buttons when the playlist-wide mode was chosen.
+        self.media_list.setMinimumHeight(120)
         media_layout.addWidget(self.media_list, 1)
         media_actions = QHBoxLayout()
         self.add_button = QPushButton("영상 추가…" if korean else "Add videos…")

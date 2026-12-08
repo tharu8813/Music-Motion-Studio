@@ -305,6 +305,19 @@ class Source:
     now_playing_label: str = "NOW PLAYING"
     now_playing_align: str = "left"
     album_frame_style: str = "rounded"
+    # "cd" frame: disc revolutions per minute while the track plays.
+    album_disc_rpm: float = 15.0
+    album_disc_clockwise: bool = True
+    # Text printed around the disc; supports the %title%/%artist%/... tokens.
+    album_disc_label: str = "%title% · %artist%"
+    album_disc_label_color: str = "#262B30"
+    album_disc_ring_color: str = "#F3F4F2"
+    # "artwork": the cover printed on the disc; "silver": a bare data side.
+    album_disc_surface: str = "artwork"
+    # Disc radius as a fraction of the cover side, and the cut-out's angle.
+    album_disc_size: float = 0.405
+    album_disc_opening: float = 124.0
+    album_disc_sleeve_color: str = "#DCC6A0"
     waveform_style: str = "line"
     level_meter_mode: str = "stereo"
     level_meter_style: str = "gradient"
@@ -453,6 +466,12 @@ class Source:
     @property
     def uses_tempo_sync(self) -> bool:
         return self.loop_tempo_sync and self.supports_tempo_sync
+
+    @property
+    def spins_disc(self) -> bool:
+        """An album cover whose "cd" frame turns a disc with the track clock."""
+        return (self.source_type is SourceType.ALBUM_COVER
+                and self.album_frame_style == "cd" and self.album_disc_rpm > 0.0)
 
     @property
     def uses_bass_reaction(self) -> bool:
@@ -613,6 +632,7 @@ class Source:
             ("music_reactive_band", MUSIC_REACTIVE_BANDS),
             ("music_reactive_curve", MUSIC_REACTIVE_CURVES),
             ("now_playing_align", ("left", "center", "right")),
+            ("album_disc_surface", ("artwork", "silver")),
             ("subtitle_flow_direction", ("up", "down", "left", "right")),
             ("subtitle_motion_easing", ("auto", "linear", "ease_in", "ease_out", "smooth")),
             ("subtitle_stagger_order", ("near_first", "far_first")),
@@ -624,6 +644,12 @@ class Source:
             ("subtitle_karaoke_blur_mode", ("none", "long", "filling", "continuous")),
         ):
             if getattr(source, name) not in allowed:
+                raise ValueError(f"Source '{source.name}' has an invalid {name}.")
+        if not isinstance(source.album_disc_label, str) or not isinstance(source.album_disc_clockwise, bool):
+            raise ValueError(f"Source '{source.name}' has an invalid CD label or direction.")
+        for name in ("album_disc_label_color", "album_disc_ring_color", "album_disc_sleeve_color"):
+            value = getattr(source, name)
+            if not isinstance(value, str) or fullmatch(r"#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?", value) is None:
                 raise ValueError(f"Source '{source.name}' has an invalid {name}.")
         if not isinstance(source.now_playing_label, str):
             raise ValueError(f"Source '{source.name}' has an invalid now-playing label.")
@@ -674,6 +700,9 @@ class Source:
             "visualizer_inner_radius": (0.1, 0.95),
             "background_ambient_blur": (0.0, 80.0),
             "background_ambient_motion": (0.0, 3.0),
+            "album_disc_rpm": (0.0, 120.0),
+            "album_disc_size": (0.25, 0.5),
+            "album_disc_opening": (40.0, 180.0),
             "background_bass_strength": (0.0, 0.2),
             "loop_motion_period": (0.2, 60.0),
             "loop_motion_amount": (0.0, 5.0),
