@@ -19,6 +19,9 @@ _CACHE_BYTES = 16 * 1024 * 1024
 _ATLAS_CACHE_BYTES = 64 * 1024 * 1024
 _EMPTY_TILE = object()
 _EMPTY_BGRA = bytes(4)
+# Sub-pixel placement phases per output pixel (Qt glyph positions are finer;
+# 1/64 px keeps the residual offset far below one 8-bit step of coverage).
+_PHASES = 64
 
 
 def supports_gpu_text(source):
@@ -277,6 +280,66 @@ class _TextQuads:
         tile.setDevicePixelRatio(1.0)
         return tile, sx, sy, x + left / sx, y + top / sy
 
+    def _device_tile(self, painter, origin, width, height, margin, key, paint, opacity):
+        """Raster in output pixels with Qt's exact scale and sub-pixel phase.
+
+        The tile is placed on whole output pixels, so the GPU copies texels
+        1:1 instead of resampling a tile rastered at another grid offset.
+        """
+        if self.unsupported or opacity <= 0:
+            return
+        transform = painter.worldTransform()
+        if (transform.type().value > QTransform.TransformationType.TxScale.value
+                or min(transform.m11(), transform.m22()) <= 0):
+            self.unsupported = True
+            return
+        sx, sy = transform.m11(), transform.m22()
+        device = transform.map(origin)
+        ix, iy = floor(device.x()), floor(device.y())
+        fx, fy = round((device.x() - ix) * _PHASES), round((device.y() - iy) * _PHASES)
+        if fx == _PHASES:
+            ix, fx = ix + 1, 0
+        if fy == _PHASES:
+            iy, fy = iy + 1, 0
+        pad_x, pad_y = ceil(margin * sx) + 1, ceil(margin * sy) + 1
+        hints = painter.renderHints()
+
+        def create():
+            w = ceil(width * sx) + 2 * pad_x + 1
+            h = ceil(height * sy) + 2 * pad_y + 1
+            if w <= 0 or h <= 0:
+                return None
+            if w > 3840 or h > 2160 or w * h * 4 > _CACHE_BYTES:
+                self.unsupported = True
+                return None
+            image = QImage(w, h, _FORMAT)
+            if image.isNull():
+                self.unsupported = True
+                return None
+            image.fill(0)
+            tile_painter = QPainter(image)
+            try:
+                tile_painter.setRenderHints(hints)
+                tile_painter.translate(pad_x + fx / _PHASES, pad_y + fy / _PHASES)
+                tile_painter.scale(sx, sy)
+                paint(tile_painter)
+            finally:
+                tile_painter.end()
+            trimmed = self._trim(image, 1.0, 1.0, 0, 0)
+            if trimmed is _EMPTY_TILE:
+                return trimmed
+            tile, _sx, _sy, left, top = trimmed
+            return tile, round(left), round(top)
+
+        tile = self.cache.tile(
+            ("device", *key, round(sx, 6), round(sy, 6), fx, fy, int(hints.value)), create,
+        )
+        if tile is None or self.unsupported:
+            return
+        token, image, left, top = tile
+        target = QRectF(ix - pad_x + left, iy - pad_y + top, image.width(), image.height())
+        self._place(painter, transform, token, image, target, opacity)
+
     def _draw(self, painter, origin, tile, opacity):
         if tile is None or self.unsupported or opacity <= 0:
             return
@@ -287,6 +350,9 @@ class _TextQuads:
         token, image, sx, sy, dx, dy = tile
         target = transform.mapRect(QRectF(origin.x() + dx, origin.y() + dy,
                                          image.width() / sx, image.height() / sy))
+        self._place(painter, transform, token, image, target, opacity)
+
+    def _place(self, painter, transform, token, image, target, opacity):
         if painter.hasClipping():
             clip = transform.mapRect(painter.clipBoundingRect())
             bounds = (max(0, floor(clip.left() + 0.5)), max(0, floor(clip.top() + 0.5)),
@@ -326,8 +392,8 @@ class _TextQuads:
             tile_painter.setOpacity(baked)
             item._draw_text(tile_painter, QRectF(0, 0, rect.width(), rect.height()), flags, text)
 
-        tile = self.cache.tile(key, lambda: self._raster(rect.width(), rect.height(), margin, paint))
-        self._draw(painter, rect.topLeft(), tile, 1.0 if baked != 1.0 else opacity)
+        self._device_tile(painter, rect.topLeft(), rect.width(), rect.height(), margin, key, paint,
+                          1.0 if baked != 1.0 else opacity)
 
     def accent(self, painter, path, color, key):
         bounds = path.boundingRect()
@@ -336,9 +402,8 @@ class _TextQuads:
             tile_painter.translate(-bounds.topLeft())
             tile_painter.fillPath(path, color)
 
-        tile = self.cache.tile(("accent", key, color.rgba()),
-                               lambda: self._raster(bounds.width(), bounds.height(), 2, paint))
-        self._draw(painter, bounds.topLeft(), tile, painter.opacity())
+        self._device_tile(painter, bounds.topLeft(), bounds.width(), bounds.height(), 2,
+                          ("accent", key, color.rgba()), paint, painter.opacity())
 
     def pixmap(self, painter, origin, pixmap):
         dpr = pixmap.devicePixelRatio()

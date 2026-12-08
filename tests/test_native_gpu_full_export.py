@@ -443,6 +443,10 @@ class NativeGpuFullProjectTests(unittest.TestCase):
             self.assertIs(frames[4].layers[1].pixels, frames[6].layers[1].pixels)
             self.assertNotEqual(frames[4].layers[1].inverse_transform, frames[6].layers[1].inverse_transform)
             self.assertNotEqual(frames[4].layers[1].pixels, frames[12].layers[1].pixels)
+            # Rotated poses sample a 2x detail capture, not the 1x screen-grid
+            # texture, so the GPU's bilinear resample does not soften the art.
+            self.assertGreater(frames[6].layers[1].width, 2 * 60)
+            self.assertGreater(frames[6].layers[1].height, 2 * 60)
             self.assertEqual(metrics["gpu_album_cover_texture_captures"], 2)
             self.assertGreater(metrics["gpu_album_cover_frames"], 0)
             self.assertLess(metrics["gpu_album_cover_frames"], len(frames))

@@ -3,7 +3,7 @@ from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from math import ceil, floor, inf, isclose, nextafter
 from threading import BoundedSemaphore, Lock
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPointF, QRectF
 from PySide6.QtGui import QImage, QTransform
 import numpy as np
 from time import monotonic
@@ -57,6 +57,10 @@ def _position_keyframes_only(source):
               *animation.per_track_curves.values())
     return all(name in {"x", "y"} for bank in curves for name, points in bank.items() if points)
 
+
+# Supersampling of transformed album covers (one Qt capture per cover image).
+_COVER_DETAIL = 2
+_COVER_DETAIL_BYTES = 32 * 1024 * 1024
 
 def _moving_album_cover(source):
     return (
@@ -184,7 +188,7 @@ class NativeRasterCache:
              and scene.artboard_rect.contains(_cover_capture_bounds(items[0]))}
             if optimizations is not None and optimizations.gpu_album_cover_motion else {}
         )
-        self.cover_textures: dict[str, tuple[tuple, NativeCanvasBgraLayer]] = {}
+        self.cover_textures: dict[str, tuple[tuple, NativeCanvasBgraLayer, NativeCanvasBgraLayer | None]] = {}
         self.background_items = (
             {f"layer:{index - 1}": items[0]
              for index, items in enumerate(self.band_source_items)
@@ -496,8 +500,15 @@ class NativeRasterCache:
             texture = NativeCanvasBgraLayer(
                 key, right - left, bottom - top, pixels, clip=(left, top, right, bottom),
             )
-            change = len(pixels) - (len(cached[1].pixels) if cached is not None else 0)
-            self.cover_textures[key] = (identity, texture)
+            # Rotated/scaled poses resample the texture on the GPU. A texture
+            # at the output grid would be resampled twice (Qt paints the cover
+            # image once), visibly softening it; keep a 2x copy for those.
+            detail = self._cover_detail_texture(
+                scene, item, sample, seconds, output_scale, key, (left, top, right, bottom), sx, sy,
+            )
+            change = (len(pixels) + (len(detail.pixels) if detail is not None else 0)
+                      - (self._cover_bytes(cached) if cached is not None else 0))
+            self.cover_textures[key] = (identity, texture, detail)
             self.cover_texture_captures += 1
             self.cover_texture_bytes += change
             self.retained_bytes += change
@@ -506,6 +517,7 @@ class NativeRasterCache:
             texture = cached[1]
             left, top, right, bottom = texture.clip
 
+        detail = self.cover_textures[key][2]
         if pose.is_identity:
             inverse = (1, 0, 0, 1, -left, -top)
             clip = (left, top, right, bottom)
@@ -519,6 +531,10 @@ class NativeRasterCache:
             transform.translate(-x, -y)
             transform.scale(1 / sx, 1 / sy)
             transform.translate(left, top)
+            if detail is not None:
+                # One detail texel is 1/_COVER_DETAIL of an output-grid texel.
+                texture = detail
+                transform.scale(1 / _COVER_DETAIL, 1 / _COVER_DETAIL)
             matrix, invertible = transform.inverted()
             if not invertible:
                 return None
@@ -526,6 +542,41 @@ class NativeRasterCache:
             clip = (0, 0, width, height)
         self.cover_motion_frames += 1
         return replace(texture, inverse_transform=inverse, clip=clip)
+
+    @staticmethod
+    def _cover_bytes(entry):
+        return len(entry[1].pixels) + (len(entry[2].pixels) if entry[2] is not None else 0)
+
+    def _cover_detail_texture(self, scene, item, sample, seconds, output_scale, key, bounds, sx, sy):
+        """Qt-painted cover region at _COVER_DETAIL x the output resolution."""
+        left, top, right, bottom = bounds
+        width, height = (right - left) * _COVER_DETAIL, (bottom - top) * _COVER_DETAIL
+        if width > 3840 or height > 2160 or width * height * 4 > _COVER_DETAIL_BYTES:
+            return None
+        artboard = scene.artboard_rect
+        region = QRectF(artboard.left() + left / sx, artboard.top() + top / sy,
+                        (right - left) / sx, (bottom - top) / sy)
+        source = item.source
+        metrics = {}
+        started = monotonic()
+        item.source = replace(source, animation_in="none", animation_out="none", loop_motion="none")
+        try:
+            image = CanvasSnapshot.capture_track(
+                scene, sample.track, sample.track_number, sample.track_number,
+                sample.track_start_seconds, elapsed_seconds=sample.elapsed_seconds,
+                timeline_seconds=seconds, output_scale=output_scale * _COVER_DETAIL,
+                z_min=source.z_index, z_max=source.z_index, transparent=True,
+                band_source_items=(item,), render_metrics=metrics, capture_rect=region,
+            )
+        finally:
+            item.source = source
+        self.qt_canvas_capture_seconds += monotonic() - started
+        self.rasterizations += 1
+        if (image.width(), image.height()) != (width, height):
+            return None
+        return NativeCanvasBgraLayer(
+            key, width, height, straight_bgra_bytes(image), clip=(left, top, right, bottom),
+        )
 
     def ambient_background_layer(self, scene, key, band_state, width, height):
         """The small ambient field plus the exact Qt item mapping as a GPU affine.

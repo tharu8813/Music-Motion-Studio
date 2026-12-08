@@ -79,6 +79,9 @@ class NativeGpuOptimizations:
                 gpu_canvas_translation=automatic,
                 gpu_album_cover_motion=automatic,
                 gpu_particles=automatic,
+                # Text/lyrics rasterize once per glyph run into an atlas at
+                # the exact device sub-pixel phase; the GPU only places tiles.
+                gpu_text=automatic,
                 gpu_radial=automatic,
                 gpu_video=automatic,
                 canvas_workers=-1 if automatic else 0,
