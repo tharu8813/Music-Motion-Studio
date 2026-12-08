@@ -1119,9 +1119,9 @@ class LrcGeneratorDialog(QDialog):
         self._playback_scroll_resume_timer.start()
         self._refresh_table(center_timing_cursor=True)
         self._set_status(
-            f"{index + 1}번 줄을 {LyricsService.lrc_timestamp(recorded)}에 기록했습니다."
+            f"{index + 1}번 줄을 {LyricsService.lrc_timestamp(recorded, millisecond_precision=True)}에 기록했습니다."
             if self._korean else
-            f"Line {index + 1} recorded at {LyricsService.lrc_timestamp(recorded)}."
+            f"Line {index + 1} recorded at {LyricsService.lrc_timestamp(recorded, millisecond_precision=True)}."
         )
         self._autosave_after_change()
 
@@ -1473,7 +1473,7 @@ class LrcGeneratorDialog(QDialog):
             if timestamp is None:
                 continue
             # Match the precision of the actual LRC serializer.
-            by_time.setdefault(LyricsService.lrc_timestamp(timestamp), []).append(row)
+            by_time.setdefault(LyricsService.lrc_timestamp(timestamp, millisecond_precision=True), []).append(row)
             if previous is not None and timestamp < previous:
                 issues.setdefault(row, []).append("order")
             previous = timestamp
@@ -1535,7 +1535,7 @@ class LrcGeneratorDialog(QDialog):
             timestamp = self.timestamps[row]
             values = (
                 str(row + 1),
-                LyricsService.lrc_timestamp(timestamp) if timestamp is not None else "--:--.--",
+                LyricsService.lrc_timestamp(timestamp, millisecond_precision=True) if timestamp is not None else "--:--.--",
                 line,
             )
             for column, value in enumerate(values):

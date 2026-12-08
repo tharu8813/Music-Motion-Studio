@@ -61,6 +61,11 @@ class SubtitleExportService:
                     continue
                 events.setdefault(start_ms, []).append((True, clip_index, cue_index, text))
                 events.setdefault(end_ms, []).append((False, clip_index, cue_index, text))
+        return SubtitleExportService._resolve_events(events)
+
+    @staticmethod
+    def _resolve_events(events: dict[int, list[tuple[bool, int, int, str]]]) -> list[SubtitleCue]:
+        """Flatten independently timed intervals to nonoverlapping display states."""
         times = sorted(events)
         active: dict[int, dict[int, str]] = {}
         result: list[SubtitleCue] = []
@@ -107,20 +112,25 @@ class SubtitleExportService:
         return "\n\n".join(blocks) + ("\n" if blocks else "")
 
     @staticmethod
-    def format_lrc(cues: list[SubtitleCue], *, title: str = "", artist: str = "") -> str:
+    def format_lrc(cues: list[SubtitleCue], *, title: str = "", artist: str = "",
+                   escape_line_breaks: bool = False) -> str:
         # LRC has no end timestamp: clear the text at cue ends, including gaps
         # and the final silence. At a shared boundary the next text wins.
         entries: dict[int, str] = {0: ""}
         for cue in cues:
-            start, end = round(cue.start * 100), round(cue.end * 100)
+            start, end = round(cue.start * 1000), round(cue.end * 1000)
             if end <= start:
                 continue
             entries[start] = cue.text
             entries[end] = ""
         header = LyricsService.format_lrc([], title=title, artist=artist)
-        lines = [f"[{LyricsService.lrc_timestamp(time / 100)}]{text}" for time, text in sorted(entries.items())]
-        # Multiline cues contain physical line breaks, including the two rows
-        # used for an outgoing and incoming track in a mix.
+        lines = [
+            f"[{LyricsService.lrc_timestamp(time / 1000, millisecond_precision=True)}]"
+            + (LyricsService.encode_line_breaks(text) if escape_line_breaks else text)
+            for time, text in sorted(entries.items())
+        ]
+        # Playlist exports retain physical line breaks for mixed tracks.
+        # Track exports keep the existing escaped multiline LRC convention.
         return header + "\n".join(lines) + ("\n" if lines else "")
 
     @staticmethod
@@ -163,6 +173,52 @@ class SubtitleExportService:
             append_text(paragraph, text[offset:])
         return ET.tostring(root, encoding="unicode", xml_declaration=True) + "\n"
 
+    @staticmethod
+    def _format_enhanced_lrc(cues: list[dict], *, title: str, artist: str) -> str:
+        """Represent explicit nonoverlapping intervals without losing word timing.
+
+        LRC infers an end from the next timestamp and cannot represent
+        independently overlapping cue intervals. TTML remains the rich format.
+        """
+        entries = []
+        expected = []
+        previous_end = 0
+        for cue in sorted(cues, key=lambda row: (row["start"], row["end"])):
+            start, end = round(cue["start"] * 1000), round(cue["end"] * 1000)
+            if end <= start:
+                continue
+            if start < previous_end:
+                raise LyricsError("Overlapping word-timed lyrics cannot be preserved in LRC. Export as TTML instead.")
+            if start > previous_end:
+                entries.append({"start": previous_end / 1000, "text": ""})
+            entries.append(cue)
+            expected.append(cue)
+            previous_end = end
+        if not expected:
+            raise LyricsError("No timed lyrics remain at this format's time resolution.")
+        entries.append({"start": previous_end / 1000, "text": ""})
+        content = LyricsService.format_lrc(entries, title=title, artist=artist)
+
+        # Do not publish a file that the application's own parser cannot read,
+        # or that silently introduces/loses explicit word intervals.
+        message = "These word-timed lyrics cannot be preserved in LRC. Export as TTML instead."
+        try:
+            restored = [row for row in LyricsService.parse(content, ".lrc") if row["text"]]
+        except LyricsError as error:
+            raise LyricsError(message) from error
+
+        def signature(row):
+            return (
+                round(row["start"] * 1000), round(row["end"] * 1000),
+                row["text"] if row.get("words") else row["text"].strip(),
+                [(round(word["start"] * 1000), round(word["end"] * 1000),
+                  word["offset"], word["text"]) for word in row.get("words", [])],
+            )
+
+        if [signature(row) for row in restored] != [signature(row) for row in expected]:
+            raise LyricsError(message)
+        return content
+
     @classmethod
     def export_track_lyrics(
         cls, cues: list[dict], output_path: str | Path, *, timing_offset: float = 0.0,
@@ -181,7 +237,7 @@ class SubtitleExportService:
             start = max(0.0, source_start - timing_offset)
             end = max(start, float(cue.get("end", source_start + 8.0)) - timing_offset)
             text = LyricsService.decode_line_breaks(cue.get("text", ""))
-            if not text.strip() or (suffix != "lrc" and end <= start):
+            if not text.strip() or end <= start:
                 continue
             words = [
                 {**word, "start": max(start, min(end, word["start"] - timing_offset)),
@@ -192,7 +248,28 @@ class SubtitleExportService:
         if not adjusted:
             raise LyricsError("No timed lyrics remain after applying the track offset.")
         if suffix == "lrc":
-            content = LyricsService.format_lrc(adjusted, title=title, artist=artist)
+            if any(cue.get("words") for cue in adjusted):
+                content = cls._format_enhanced_lrc(adjusted, title=title, artist=artist)
+            else:
+                # Plain LRC has no explicit end marker. Use the same event
+                # sweep as playlist export, including clear entries and the
+                # return to an older line after an overlapping line ends.
+                events: dict[int, list[tuple[bool, int, int, str]]] = {}
+                ordered = sorted(adjusted, key=lambda cue: (cue["start"], cue["end"]))
+                for index, cue in enumerate(ordered):
+                    start_ms, end_ms = round(cue["start"] * 1000), round(cue["end"] * 1000)
+                    if end_ms <= start_ms:
+                        continue
+                    text = cue["text"].strip()
+                    if not text:
+                        continue
+                    events.setdefault(start_ms, []).append((True, 0, index, text))
+                    events.setdefault(end_ms, []).append((False, 0, index, text))
+                resolved = cls._resolve_events(events)
+                if not resolved:
+                    raise LyricsError("No timed lyrics remain at this format's time resolution.")
+                content = cls.format_lrc(resolved, title=title, artist=artist,
+                                         escape_line_breaks=True)
         elif suffix == "srt":
             content = cls.format_srt([
                 SubtitleCue(cue["start"], cue["end"],

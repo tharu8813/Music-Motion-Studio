@@ -196,6 +196,23 @@ def resolve_lyrics_cue_state(
         and len(active_indices) <= 1
     )
     duration = max(0.05, subtitle_animation_duration)
+    if transitioning and realtime_ttml and len(active_indices) == 1:
+        entry = float(lyric_cue["start"])
+        # During a grouped overlap the entrance motion is suppressed.
+        # When one line ends, the surviving line must not jump backwards
+        # into that suppressed motion. Derive this from intervals rather
+        # than frame history, so reverse seeks and export agree.
+        if lyric_elapsed < entry + duration:
+            end = float(lyric_cue["end"])
+            for index in range(latest_started + 1):
+                if index == cue_index:
+                    continue
+                other = track.lyrics[index]
+                other_start = float(other["start"])
+                other_end = float(other.get("end", other_start + 8.0))
+                if max(entry, other_start) < min(end, other_end):
+                    transitioning = False
+                    break
     motion_duration = duration
     if subtitle_animation == "cascade" and lyric_cue is not None and cue_index is not None:
         start = float(lyric_cue.get("start", lyric_elapsed))
@@ -355,6 +372,23 @@ def lyrics_display_groups(track: PlaylistTrack, state: LyricsCueState, *, transl
     # calculates the small visible context on demand.
     groups = _LyricDisplayGroups(cues, displayed, state.latest_started_cue_index)
     return groups, groups.anchor
+
+
+def resolve_lyrics_prefetch_progress(
+    track: PlaylistTrack, source: Source, display_cues: Sequence,
+    cue_index: int, elapsed_seconds: float,
+) -> float:
+    """Shared audio-clock progress for the next staged lyric entrance."""
+    def cue_start(index: int) -> float:
+        cue = display_cues[index]
+        originals = cue.get("display_cue_indices")
+        return (min(float(track.lyrics[position]["start"]) for position in originals)
+                if originals else float(cue["start"]))
+
+    start, following_start = cue_start(cue_index), cue_start(cue_index + 1)
+    duration = min(source.subtitle_animation_duration, max(.05, (following_start - start) / 2))
+    clock = elapsed_seconds + track.lyrics_timing_offset_seconds + source.subtitle_timing_offset
+    return lyric_progress(source, max(0.0, min(1.0, (clock - following_start + duration) / duration)))
 
 
 def resolve_lyrics_word_reveal(

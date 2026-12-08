@@ -94,6 +94,7 @@ fn decode(
     duration: Option<f64>,
     cancelled: Option<&Py<PyAny>>,
     pcm16_only: bool,
+    from_origin: bool,
 ) -> PyResult<AudioData> {
     check_cancel(cancelled)?;
     // Resolve the optional Windows media APIs lazily so the extension also loads on Windows N.
@@ -176,6 +177,7 @@ fn decode(
         let adts = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("aac"));
+        let m4a = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"));
         let initial_frames = duration_ticks.map(|ticks| ticks_to_frames(ticks, initial.rate));
         let (format, pcm) = read_samples(
             &reader,
@@ -183,7 +185,13 @@ fn decode(
             adts,
             start,
             duration,
-            seek_preroll_seconds(initial.rate, initial_frames, start),
+            if from_origin {
+                // Explicit caller opt-in: discard decoded prefix frames,
+                // keeping only the requested PCM. No seek is issued.
+                start
+            } else {
+                seek_preroll_seconds(initial.rate, initial_frames, start, m4a)
+            },
             cancelled,
         )?;
         if pcm16_only && !format.pcm16 {
@@ -198,13 +206,20 @@ fn decode(
     }
 }
 
-// A longer bounded preroll near EOF lets the decoder reconstruct its
-// history before returning a short final window. Ordinary seeks stay unchanged.
-fn seek_preroll_seconds(rate: u32, total_frames: Option<u64>, start: f64) -> f64 {
-    if total_frames.is_some_and(|frames| {
-        let end = frames as f64 / f64::from(rate);
-        start <= end && end - start <= 0.25
-    }) {
+// For short M4A clips, keep one decoder history from the origin regardless
+// of the requested window. Longer files keep the existing bounded seek policy.
+const M4A_ORIGIN_LIMIT_SECONDS: f64 = 8.0;
+
+fn seek_preroll_seconds(rate: u32, total_frames: Option<u64>, start: f64, m4a: bool) -> f64 {
+    let end = total_frames.filter(|frames| *frames != 0)
+        .map(|frames| frames as f64 / f64::from(rate));
+    if m4a && end.is_some_and(|end| end <= M4A_ORIGIN_LIMIT_SECONDS && start <= end) {
+        // read_samples skips SetCurrentPosition when start <= preroll.
+        // This bounds the discarded prefix to eight seconds of audio,
+        // without retaining the prefix PCM in the output buffer.
+        return M4A_ORIGIN_LIMIT_SECONDS;
+    }
+    if end.is_some_and(|end| start <= end && end - start <= 0.25) {
         2.0
     } else {
         0.5
@@ -273,6 +288,25 @@ fn frame_window(rate: u32, start: f64, duration: Option<f64>) -> (i64, i64) {
     (first, stop)
 }
 
+// The returned PCM has no per-frame timestamps. Never silently compress
+// an in-window timestamp hole into a shorter, misaligned sample sequence.
+// Empty samples, preroll and already-consumed overlap carry no new frames.
+fn pcm_window_intersection(
+    next: i64,
+    stop: i64,
+    buffer_start: i64,
+    buffer_stop: i64,
+) -> Result<Option<(i64, i64)>, &'static str> {
+    if next >= stop || buffer_start >= buffer_stop || buffer_stop <= next {
+        return Ok(None);
+    }
+    if buffer_start > next {
+        return Err("Windows audio timestamp gap [stage=pcm-continuity]");
+    }
+    let to = stop.min(buffer_stop);
+    Ok(Some((next, to)))
+}
+
 fn read_samples(
     reader: &IMFSourceReader,
     mut format: PcmFormat,
@@ -297,7 +331,9 @@ fn read_samples(
                 }),
             },
         };
-        let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &position) };
+        let seek = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &position) };
+        check_cancel(cancelled)?;
+        seek.map_err(|error| decode_stage_error("seek", error))?;
     }
     let mut output = Vec::new();
     let mut next = first;
@@ -368,18 +404,24 @@ fn read_samples(
             };
             let buffer_stop = buffer_start.saturating_add((size / frame_size) as i64);
             decoded_until = buffer_stop;
-            let from = next.max(buffer_start);
-            let to = stop.min(buffer_stop);
-            if from < to && !pointer.is_null() {
-                let offset = (from - buffer_start) as usize * frame_size;
-                let length = (to - from) as usize * frame_size;
-                let bytes = unsafe { std::slice::from_raw_parts(pointer.add(offset), length) };
-                if format.pcm16 {
-                    append_pcm16_as_float(&mut output, bytes);
-                } else {
-                    output.extend_from_slice(bytes);
+            match pcm_window_intersection(next, stop, buffer_start, buffer_stop) {
+                Ok(Some((from, to))) => {
+                    let offset = (from - buffer_start) as usize * frame_size;
+                    let length = (to - from) as usize * frame_size;
+                    let bytes = unsafe { std::slice::from_raw_parts(pointer.add(offset), length) };
+                    if format.pcm16 {
+                        append_pcm16_as_float(&mut output, bytes);
+                    } else {
+                        output.extend_from_slice(bytes);
+                    }
+                    next = to;
                 }
-                next = to;
+                Ok(None) => {}
+                Err(message) => {
+                    unsafe { buffer.Unlock() }.map_err(decode_error)?;
+                    check_cancel(cancelled)?;
+                    return Err(PyRuntimeError::new_err(message));
+                }
             }
             unsafe { buffer.Unlock() }.map_err(decode_error)?;
         }
@@ -396,7 +438,7 @@ fn read_samples(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, start=0.0, duration=None, cancelled=None, *, pcm16_only=false))]
+#[pyo3(signature = (path, start=0.0, duration=None, cancelled=None, *, pcm16_only=false, from_origin=false))]
 pub(super) fn decode_windows_audio<'py>(
     py: Python<'py>,
     path: PathBuf,
@@ -404,6 +446,7 @@ pub(super) fn decode_windows_audio<'py>(
     duration: Option<f64>,
     cancelled: Option<Py<PyAny>>,
     pcm16_only: bool,
+    from_origin: bool,
 ) -> PyResult<(u32, u32, Option<u64>, Bound<'py, PyBytes>)> {
     if !path.is_absolute()
         || !path.is_file()
@@ -416,7 +459,7 @@ pub(super) fn decode_windows_audio<'py>(
         ));
     }
     let (rate, channels, frames, pcm) =
-        py.detach(|| decode(path, start, duration, cancelled.as_ref(), pcm16_only))?;
+        py.detach(|| decode(path, start, duration, cancelled.as_ref(), pcm16_only, from_origin))?;
     Ok((rate, channels, frames, PyBytes::new(py, &pcm)))
 }
 
@@ -424,8 +467,34 @@ pub(super) fn decode_windows_audio<'py>(
 mod tests {
     use super::{
         accept_pcm_format, append_pcm16_as_float, can_accept_pcm_format, frame_window,
-        seek_preroll_seconds, ticks_to_frames, PcmFormat,
+        pcm_window_intersection, seek_preroll_seconds, ticks_to_frames, PcmFormat,
     };
+
+    #[test]
+    fn pcm_window_intersection_preserves_contiguous_requested_frames() {
+        assert_eq!(pcm_window_intersection(100, 200, 0, 100), Ok(None));
+        assert_eq!(pcm_window_intersection(100, 200, 0, 150), Ok(Some((100, 150))));
+        assert_eq!(pcm_window_intersection(150, 200, 120, 180), Ok(Some((150, 180))));
+        assert_eq!(pcm_window_intersection(180, 200, 180, 240), Ok(Some((180, 200))));
+        assert_eq!(pcm_window_intersection(200, 200, 220, 240), Ok(None));
+        assert_eq!(pcm_window_intersection(0, 100, -1024, 50), Ok(Some((0, 50))));
+        assert_eq!(pcm_window_intersection(100, 200, 150, 150), Ok(None));
+    }
+
+    #[test]
+    fn pcm_window_intersection_rejects_missing_requested_frames() {
+        for (next, stop, first, last) in [
+            (0, 100, 1, 100),
+            (100, 200, 101, 150),
+            (150, 200, 180, 250),
+            (150, 200, 200, 250),
+        ] {
+            assert_eq!(
+                pcm_window_intersection(next, stop, first, last),
+                Err("Windows audio timestamp gap [stage=pcm-continuity]")
+            );
+        }
+    }
 
     #[test]
     fn initial_format_can_change_but_decoded_format_is_locked() {
@@ -455,11 +524,45 @@ mod tests {
 
     #[test]
     fn only_near_end_seeks_get_longer_preroll() {
-        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 1.99), 2.0);
-        assert_eq!(seek_preroll_seconds(44_100, Some(441_000), 9.8), 2.0);
-        assert_eq!(seek_preroll_seconds(44_100, Some(441_000), 9.0), 0.5);
-        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 0.0), 0.5);
-        assert_eq!(seek_preroll_seconds(44_100, None, 1.99), 0.5);
-        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 3.0), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 1.99, false), 2.0);
+        assert_eq!(seek_preroll_seconds(44_100, Some(441_000), 9.8, false), 2.0);
+        assert_eq!(seek_preroll_seconds(44_100, Some(441_000), 9.0, false), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 0.0, false), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, None, 1.99, false), 0.5);
+        assert_eq!(seek_preroll_seconds(44_100, Some(88_200), 3.0, false), 0.5);
+    }
+
+    #[test]
+    fn short_m4a_tail_avoids_tiny_positive_seek() {
+        let end = 64_512.0 / 32_000.0;
+        for first in [64_312.0, 64_412.0] {
+            let start = first / 32_000.0;
+            assert!(start > 2.0 && start < end);
+            assert!(start <= seek_preroll_seconds(32_000, Some(64_512), start, true));
+            assert_eq!(seek_preroll_seconds(32_000, Some(64_512), start, false), 2.0);
+        }
+        assert_eq!(seek_preroll_seconds(32_000, Some(88_000), 2.6, true), 8.0);
+        assert_eq!(seek_preroll_seconds(32_000, Some(320_000), 9.9, true), 2.0);
+        assert_eq!(seek_preroll_seconds(32_000, Some(64_512), 1.0, true), 8.0);
+        assert_eq!(seek_preroll_seconds(32_000, None, 2.01, true), 0.5);
+    }
+
+    #[test]
+    fn bounded_m4a_origin_history_uses_known_short_duration_only() {
+        for rate in [32_000, 44_100, 48_000] {
+            let six_seconds = u64::from(rate) * 6;
+            for start in [0.0, 0.75, 2.99, 4.99, 5.99, 6.0] {
+                assert_eq!(seek_preroll_seconds(rate, Some(six_seconds), start, true), 8.0);
+            }
+            let limit = u64::from(rate) * 8;
+            assert_eq!(seek_preroll_seconds(rate, Some(limit), 7.99, true), 8.0);
+            assert_eq!(seek_preroll_seconds(rate, Some(limit + 1), 7.99, true), 2.0);
+            assert_eq!(seek_preroll_seconds(rate, Some(limit + 1), 4.0, true), 0.5);
+            assert_eq!(seek_preroll_seconds(rate, Some(limit), 8.1, true), 0.5);
+            assert_eq!(seek_preroll_seconds(rate, Some(limit), 7.99, false), 2.0);
+            assert_eq!(seek_preroll_seconds(rate, Some(limit), 4.0, false), 0.5);
+            assert_eq!(seek_preroll_seconds(rate, None, 4.0, true), 0.5);
+            assert_eq!(seek_preroll_seconds(rate, Some(0), 4.0, true), 0.5);
+        }
     }
 }

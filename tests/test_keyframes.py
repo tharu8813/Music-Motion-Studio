@@ -270,6 +270,56 @@ class KeyframeEditingTests(TestCase):
         self.assertEqual(spy.count(), 0)
         self.assertEqual(saved, self.source.to_dict())
 
+    def test_ramped_track_editor_seek_and_evaluation_share_the_audio_clock(self):
+        from app.timeline.models import TransitionType
+        from app.timeline.render_plan import (
+            AudioRenderClip, AudioRenderPlan, AudioRenderTransition, CompiledRenderPlan,
+            TempoRamp, build_presentation_and_metadata,
+        )
+        first, second = self.tracks
+        first.duration_seconds = 7.5
+        second.duration_seconds = 1.5
+        clips = (
+            AudioRenderClip("a", first.id, 0, 0, 7.5,
+                            tempo_ramp=TempoRamp(2, 5.5, 2, steps=2)),
+            AudioRenderClip("b", second.id, 5, 0, 1.5),
+        )
+        transition = AudioRenderTransition("a", "b", 5, .4, TransitionType.EQUAL_POWER)
+        presentation, metadata, duration = build_presentation_and_metadata(clips)
+        plan = CompiledRenderPlan(AudioRenderPlan(clips, (transition,)), presentation, metadata, duration)
+        self.controller.configure(mode="per_track")
+        self.controller.choose_track(first.id)
+        self.source.keyframes.per_track_curves[first.id] = {
+            "x": [Keyframe(0, 0, "linear"), Keyframe(7.5, 150)]
+        }
+        self.source.keyframes.per_track_curves[second.id] = {"x": [Keyframe(0, 200)]}
+        self.controller.set_plan(plan)
+        self.assertEqual(len(self.controller.windows), 2)
+        self.assertAlmostEqual(self.controller.minimum_time, 0)
+        self.assertAlmostEqual(self.controller.duration, 7.1)
+        before = deepcopy(self.source.to_dict())
+        spy = QSignalSpy(self.store.source_changed)
+        # Independent source/global time pairs across every rate, including
+        # reverse scrubbing and the last still-visible outgoing seconds.
+        for local, global_time in ((0, 0), (2, 2), (3.75, 3.4), (5.5, 4.4),
+                                  (6.9, 5.1), (2.875, 2.7), (7, 5.15)):
+            with self.subTest(local=local):
+                self.controller.seek(local)
+                self.assertAlmostEqual(self.controller.global_seconds, global_time)
+                self.assertAlmostEqual(self.controller.time, local)
+                self.assertAlmostEqual(self.controller.evaluated()["x"], 20*local)
+                self.assertAlmostEqual(KeyframeRenderBinding.build(self.source, plan)
+                                       .values(global_time)["x"], 20*local)
+        self.controller.seek_global(5.2)
+        self.assertAlmostEqual(self.controller.time, 7.1)
+        self.assertEqual(self.controller.evaluated()["x"], 200)
+        self.controller.choose_track(second.id)
+        self.assertAlmostEqual(self.controller.minimum_time, .2)
+        self.controller.seek(0)
+        self.assertAlmostEqual(self.controller.global_seconds, 5.2)
+        self.assertEqual(spy.count(), 0)
+        self.assertEqual(self.source.to_dict(), before)
+
     def test_auto_off_updates_only_existing_point(self):
         self.assertFalse(self.controller.auto_key)
         self.controller.toggle("x")

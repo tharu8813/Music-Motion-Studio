@@ -179,8 +179,15 @@ class LyricsService:
         return normalized.replace("\n", "\\n")
 
     @staticmethod
-    def lrc_timestamp(seconds: float) -> str:
-        """Format seconds as a conventional hundredth-resolution LRC timestamp."""
+    def lrc_timestamp(seconds: float, *, millisecond_precision: bool = False) -> str:
+        """Keep conventional hundredths unless serialization needs milliseconds."""
+        if millisecond_precision:
+            total_milliseconds = max(0, round(float(seconds) * 1000))
+            minutes, remainder = divmod(total_milliseconds, 60_000)
+            whole_seconds, milliseconds = divmod(remainder, 1000)
+            fraction = (f"{milliseconds // 10:02d}" if milliseconds % 10 == 0
+                        else f"{milliseconds:03d}")
+            return f"{minutes:02d}:{whole_seconds:02d}.{fraction}"
         total_hundredths = max(0, round(float(seconds) * 100))
         minutes, remainder = divmod(total_hundredths, 6_000)
         whole_seconds, hundredths = divmod(remainder, 100)
@@ -209,14 +216,14 @@ class LyricsService:
             markers: dict[int, list[str]] = {}
             for word in cue.get("words", []):
                 offset = int(word["offset"])
-                markers.setdefault(offset, []).append(f"<{cls.lrc_timestamp(float(word['start']))}>")
+                markers.setdefault(offset, []).append(f"<{cls.lrc_timestamp(float(word['start']), millisecond_precision=True)}>")
                 markers.setdefault(offset + len(word["text"]), []).append(
-                    f"<{cls.lrc_timestamp(float(word['end']))}>"
+                    f"<{cls.lrc_timestamp(float(word['end']), millisecond_precision=True)}>"
                 )
             for offset in sorted(markers, reverse=True):
                 text = text[:offset] + "".join(markers[offset]) + text[offset:]
             text = cls.encode_line_breaks(text)
-            lines.append(f"[{cls.lrc_timestamp(float(cue.get('start', 0.0)))}]{text}")
+            lines.append(f"[{cls.lrc_timestamp(float(cue.get('start', 0.0)), millisecond_precision=True)}]{text}")
         return "\n".join(lines) + ("\n" if lines else "")
 
     @classmethod

@@ -256,8 +256,24 @@ class ExportTimelinePlanner:
                     )
                     yield previous
 
+            clip = window.tempo_clip
+            rate_segments = clip.rate_segments() if clip is not None else ()
             def source_time(point: float) -> float:
-                return source_in + (point - window_start) * rate
+                if clip is None:
+                    return source_in + (point - window_start) * rate
+                # Source visibility boundaries may lie outside this window.
+                # Extrapolate those only for scheduling; captured states are
+                # always clipped to the actual visual segment.
+                if point < window_start:
+                    return source_in + (point - window_start) * rate_segments[0][2]
+                if point > window.timeline_end:
+                    return clip.source_out + (point - window.timeline_end) * rate_segments[-1][2]
+                return window.source_at(point)
+
+            def global_time(local: float) -> float:
+                if clip is None:
+                    return window_start + (local - source_in) / rate
+                return clip.timeline_at(local)
 
             # Timeline ranges sampled densely instead of by the source-time schedule.
             mix_intro, mix_outro = mix_phase_durations(
@@ -274,12 +290,14 @@ class ExportTimelinePlanner:
 
             translated_sources = [replace(
                 source,
-                timeline_start=(source.timeline_start - window_start) * rate + source_in,
-                timeline_duration=source.timeline_duration * rate,
+                timeline_start=source_time(source.timeline_start),
+                timeline_duration=(source.timeline_duration * rate if clip is None else
+                    source_time(source.timeline_start + source.timeline_duration)
+                    - source_time(source.timeline_start)),
             ) for source in sources]
             local_samples = ExportTimelinePlanner.iter_build(
                 [replace(track, start_time_seconds=None)], translated_sources,
-                max(1, ceil(animation_fps / rate)),
+                max(1, ceil(animation_fps / min((r for _, _, r in rate_segments), default=rate))),
                 track_number_offset=number - 1,
             )
             source_start, source_end = source_time(start), source_time(end)
@@ -292,8 +310,23 @@ class ExportTimelinePlanner:
                     right = min(source_end, source_cursor)
                     if right <= left:
                         continue
-                    a = window_start + (left - source_in) / rate
-                    b = window_start + (right - source_in) / rate
+                    a = global_time(left)
+                    b = global_time(right)
+                    if clip is not None:
+                        a, b = max(start, min(end, a)), max(start, min(end, b))
+                        # Inverse floating-point sums can miss the exact end
+                        # by one ULP; preserve the authoritative cut.
+                        if left == source_start:
+                            a = start
+                        if right == source_end:
+                            b = end
+                    # Distinct local float boundaries can map to the same
+                    # representable global timestamp (e.g. .05 plus 5.5).
+                    # That interval has no global duration. Keep the source
+                    # cursor advanced, but never emit a zero-duration sample.
+                    # No epsilon: every representable positive span survives.
+                    if b == a:
+                        continue
                     edges = [a, *(cut for cut in cuts if a < cut < b), b]
                     for piece_a, piece_b in zip(edges, edges[1:]):
                         if any(lo <= piece_a and piece_b <= hi for lo, hi in dense):
@@ -304,7 +337,7 @@ class ExportTimelinePlanner:
                         elapsed = min(hi - (nudge if piece_b < b else 0.0),
                                       max(lo + (nudge if piece_a > a else 0.0),
                                           sample.elapsed_seconds))
-                        timeline = window_start + (elapsed - source_in) / rate
+                        timeline = global_time(elapsed)
                         yield piece_a, replace(
                             sample, track=track, track_number=number,
                             track_start_seconds=window_start,
@@ -550,6 +583,23 @@ class ExportTimelinePlanner:
                         intervals.append((start_time, end_time))
                 if source.subtitle_intro_enabled and cues:
                     intervals.append((0.0, float(cues[0]["start"]) - track_offset - source.subtitle_timing_offset))
+                # The horizontal staged entrance runs BEFORE a cue starts.
+                # The normal start/end animation schedule below cannot sample
+                # this motion when the preceding lyric is already stable.
+                # Bound the schedule by the maximum prefetch duration; grouped
+                # TTML display anchors may shorten the actual motion, so the
+                # shared capture key still decides which frames can coalesce.
+                if (source.subtitle_flow_direction in {"left", "right"}
+                        and source.subtitle_next_lines != 0
+                        and source.subtitle_animation != "none"
+                        and source.subtitle_animation_duration > 0):
+                    for index in range(1, len(track.lyrics) - 1):
+                        edge = float(track.lyrics[index]["start"]) - track_offset - source.subtitle_timing_offset
+                        a = max(intro, edge - source.subtitle_animation_duration)
+                        b = min(intro + stable, edge)
+                        if b > a:
+                            steps = max(1, ceil((b - a) * animation_fps))
+                            ranges.append(ExportTimelinePlanner._sample_range(a, b - a, steps))
                 for a, b in intervals:
                     if source.subtitle_animation != "none":
                         b += source.subtitle_animation_duration

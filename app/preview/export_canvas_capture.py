@@ -23,6 +23,7 @@ from app.preview.frame_state import (
     album_disc_angle, album_disc_label, resolve_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state, resolve_now_playing_exit_state,
     resolve_lyrics_timed_words, resolve_lyrics_overlapping_word_ranges,
     resolve_lyrics_word_reveal, resolve_timeline_window_phase,
+    lyrics_display_groups, resolve_lyrics_prefetch_progress,
 )
 from app.preview.text_template import expand_track_template
 from app.services.lyrics_intro_service import instrumental_spans
@@ -153,25 +154,33 @@ class ExportCanvasCapturer:
         """
         previous = None
         previous_key: tuple[object, ...] | None = None
+        # Preserve the input's cumulative floating-point clock at every
+        # retained boundary. A + (B + C) can round differently from
+        # (A + B) + C at a half-output-frame boundary, even when B and C
+        # paint identical pixels. Never shift ownership of a CFR picture.
+        input_seconds = 0.0
+        emitted_seconds = 0.0
         for index, sample in enumerate(samples):
             if wait_callback is not None and index % 256 == 0:
                 wait_callback()
                 self.ensure_not_cancelled()
             state_key = self._stream_state_key(sample, stream_key)
+            input_seconds += sample.duration_seconds
+            merged_duration = (previous.duration_seconds + sample.duration_seconds
+                               if previous is not None else sample.duration_seconds)
             if (
                 previous is not None
                 and state_key is not None
                 and previous_key is not None
                 and state_key == previous_key
+                and previous.cfr_target_frame_count is None
+                and sample.cfr_target_frame_count is None
+                and emitted_seconds + merged_duration == input_seconds
             ):
-                previous = replace(
-                    previous,
-                    duration_seconds=(
-                        previous.duration_seconds + sample.duration_seconds
-                    ),
-                )
+                previous = replace(previous, duration_seconds=merged_duration)
             else:
                 if previous is not None:
+                    emitted_seconds += previous.duration_seconds
                     yield previous
                 previous = sample
             previous_key = state_key
@@ -258,12 +267,24 @@ class ExportCanvasCapturer:
             word_reveal = resolve_lyrics_word_reveal(
                 sample.track, source, sample.elapsed_seconds, cue_state, intro_state,
             )
+            prefetch = None
+            # Vertical context uses a continuous strip. Only horizontal
+            # windows with upcoming slots stage an extra moving lyric.
+            if (source.subtitle_flow_direction in {"left", "right"}
+                    and source.subtitle_next_lines != 0
+                    and source.subtitle_animation != "none" and not cue_state.before_first):
+                display_cues, anchor = lyrics_display_groups(
+                    sample.track, cue_state, translations=source.subtitle_translation_enabled)
+                next_count = source.subtitle_next_lines if source.subtitle_next_lines >= 0 else 1
+                if anchor is not None and anchor + next_count + 1 < len(display_cues):
+                    prefetch = resolve_lyrics_prefetch_progress(
+                        sample.track, source, display_cues, anchor, sample.elapsed_seconds)
             content_state = (
                 "lyrics", id(sample.track), cue_state.cue_index, cue_state.active_cue_index,
                 cue_state.active_cue_indices, cue_state.held_cue_indices,
                 cue_state.latest_started_cue_index, cue_state.gap_unblurred,
                 cue_state.before_first,
-                transition, cue_state.release_progress,
+                transition, cue_state.release_progress, prefetch,
                 cue_state.blur_restore_cue_indices, cue_state.blur_restore_progress,
                 intro_state,
                 word_reveal,

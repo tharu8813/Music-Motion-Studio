@@ -248,6 +248,57 @@ class ExportTimelinePlannerTests(unittest.TestCase):
         self.assertEqual(transition_frames_30, 30)
         self.assertEqual(transition_frames_60, 60)
 
+    def test_horizontal_staged_lyrics_are_sampled_before_the_next_cue(self) -> None:
+        from app.preview.frame_state import (
+            lyrics_display_groups, resolve_lyrics_cue_state, resolve_lyrics_prefetch_progress,
+        )
+
+        first = PlaylistTrack("first.wav", "First", duration_seconds=2.0)
+        track = PlaylistTrack("lyrics.wav", "Lyrics", duration_seconds=6.0,
+                              lyrics_timing_offset_seconds=.25, lyrics=[
+                                  {"start": 1, "end": 3, "text": "First"},
+                                  {"start": 3, "end": 5, "text": "Next"},
+                                  {"start": 5, "end": 6, "text": "Last"},
+                              ])
+        for direction, upcoming, animation in (
+            ("left", 1, "cascade"), ("right", -1, "glow"),
+            ("up", 1, "cascade"), ("left", 0, "cascade"), ("left", 1, "none"),
+        ):
+            source = Source(
+                SourceType.LYRICS, "Lyrics", subtitle_animation=animation,
+                subtitle_animation_duration=.5, subtitle_timing_offset=.25,
+                subtitle_flow_direction=direction, subtitle_next_lines=upcoming,
+                subtitle_intro_enabled=False, subtitle_intro_midtrack=False,
+                subtitle_karaoke_enabled=False,
+            )
+            for fps in (30, 60):
+                with self.subTest(direction=direction, upcoming=upcoming, animation=animation, fps=fps):
+                    samples = ExportTimelinePlanner.build([first, track], [source], fps)
+                    self.assertAlmostEqual(sum(s.duration_seconds for s in samples), 8)
+                    self.assertAlmostEqual(sum(s.duration_seconds for s in samples if s.track is first), 2)
+                    prefetch = [s for s in samples if s.track is track and 2 <= s.elapsed_seconds < 2.5]
+                    enabled = direction in {"left", "right"} and upcoming != 0 and animation != "none"
+                    if enabled:
+                        self.assertGreaterEqual(len(prefetch), fps // 2)
+                        self.assertTrue(all(s.duration_seconds <= 1/fps + 1e-9 for s in prefetch))
+                        progress = []
+                        for sample in prefetch:
+                            state = resolve_lyrics_cue_state(
+                                track, sample.elapsed_seconds, .25, .25, animation, .5)
+                            groups, anchor = lyrics_display_groups(track, state)
+                            self.assertEqual(anchor, 0)
+                            progress.append(resolve_lyrics_prefetch_progress(
+                                track, source, groups, anchor, sample.elapsed_seconds))
+                            self.assertAlmostEqual(sample.timeline_seconds, 2 + sample.elapsed_seconds)
+                        self.assertTrue(all(a < b for a, b in zip(progress, progress[1:])))
+                        self.assertGreater(progress[-1], .9)
+                    else:
+                        self.assertEqual(prefetch, [])
+                    # The last lyric has no further staged cue: do not add
+                    # another full prefetch window just before its start.
+                    self.assertFalse(any(s.track is track and 4 <= s.elapsed_seconds < 4.5
+                                         for s in samples))
+
     def test_loop_motion_is_sampled_at_the_output_frame_rate(self) -> None:
         track = PlaylistTrack(file_path="loop.mp3", title="Loop", duration_seconds=2.0)
         still = [Source(SourceType.SHAPE, "Still")]
@@ -411,6 +462,48 @@ class ExportTimelinePlannerTests(unittest.TestCase):
             abs(sample.duration_seconds - 0.0005) < 1e-12
             for sample in samples
         ))
+
+
+    def test_compiled_global_rounding_does_not_emit_zero_duration_samples(self):
+        from dataclasses import replace
+        from math import nextafter
+        from unittest.mock import patch
+        from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
+        from app.timeline.compiler import compile_playlist
+
+        first = PlaylistTrack("first.wav", "First", duration_seconds=5.53)
+        second = PlaylistTrack("second.wav", "Second", duration_seconds=1.53)
+        tracks = [first, second]
+        plan = compile_playlist([
+            replace(first, duration_seconds=5.5),
+            replace(second, duration_seconds=1.5),
+        ])
+        left, right = nextafter(.05, 0.0), .05
+        self.assertLess(left, right)
+        self.assertEqual(5.5 + left, 5.5 + right)
+        # Include a genuinely representable short interval as well: the
+        # repair must not drop positive spans just because they are tiny.
+        after = .0501
+
+        def sample_points(track, *_args, **_kwargs):
+            if track.id == first.id:
+                return iter((0.0, track.duration_seconds))
+            return iter((0.0, left, right, after, track.duration_seconds))
+
+        with patch.object(ExportTimelinePlanner, "_stable_sample_points",
+                          side_effect=sample_points):
+            samples = ExportTimelinePlanner.build(tracks, [], 60, plan)
+        self.assertEqual(len(samples), 4)
+        self.assertTrue(all(sample.duration_seconds > 0 for sample in samples))
+        self.assertAlmostEqual(sum(sample.duration_seconds for sample in samples), 7.0, places=12)
+        incoming = [sample for sample in samples if sample.track.id == second.id]
+        self.assertEqual(len(incoming), 3)
+        self.assertAlmostEqual(incoming[1].duration_seconds, .0001, places=12)
+        owners = []
+        for sample in iter_cfr_emitting_samples(samples, 60):
+            owners.extend([sample.track.id] * (sample.cfr_target_frame_count-len(owners)))
+        self.assertEqual(owners, [first.id]*330 + [second.id]*90)
+        self.assertEqual([track.duration_seconds for track in tracks], [5.53, 1.53])
 
 
 if __name__ == "__main__":

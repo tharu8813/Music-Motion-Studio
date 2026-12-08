@@ -68,6 +68,586 @@ class TestModulePartitionTests(unittest.TestCase):
         self.assertEqual(parse_unittest_slowest_tests("Ran 5 tests\nOK"), [])
         self.assertEqual(parse_unittest_slowest_tests(""), [])
 
+    def test_localized_aac_matrix_diagnostics_are_allowlisted_and_deduplicated(self):
+        formats = ((24000, 1), (32000, 1), (44100, 1), (48000, 1),
+                   (44100, 2), (24000, 2), (32000, 2))
+        rows = []
+        for rate, channels in formats:
+            rows.append({
+                "sample_rate": rate, "channels": channels,
+                "production_enabled": channels == 1 or rate == 44100,
+                "passed": True, "localized_timeline_passed": True,
+                "localized_reference_passed": False,
+                "full_reference_channel_mae": [0.0001] * channels,
+                "full_reference_max_block_mae": [0.003] * channels,
+                "timeline_failed_windows": [], "reference_failed_windows": [0, 2],
+                "private": "private-song.m4a",
+            })
+        output = "\n".join("AAC_LOCALIZED_MATRIX " + json.dumps(row) for row in rows * 2)
+        result = collect_test_diagnostics("tests.test_audio_decode", output)
+        self.assertEqual(len(result), 7)
+        self.assertEqual(collect_test_diagnostics("tests.other", output), [])
+        self.assertEqual([(row["sample_rate"], row["channels"]) for row in result],
+                         list(formats))
+        self.assertNotIn("private", json.dumps(result))
+        for actual, expected in zip(result, rows):
+            self.assertEqual(actual, {
+                "kind": "aac_localized_matrix",
+                **{key: value for key, value in expected.items() if key != "private"},
+            })
+
+    def test_localized_aac_matrix_rejects_invalid_fields_and_inconsistent_flags(self):
+        valid = {
+            "sample_rate": 44100, "channels": 2, "production_enabled": True,
+            "passed": True, "localized_timeline_passed": True,
+            "localized_reference_passed": True,
+            "full_reference_channel_mae": [0.0001, 0.0002],
+            "full_reference_max_block_mae": [0.0003, 0.0004],
+            "timeline_failed_windows": [], "reference_failed_windows": [],
+        }
+        invalid = (
+            {"sample_rate": 48000}, {"sample_rate": 44100.0}, {"channels": True},
+            {"production_enabled": False}, {"production_enabled": 1}, {"passed": 1},
+            {"full_reference_channel_mae": [0.0001]},
+            {"full_reference_channel_mae": [0.0001, True]},
+            {"full_reference_channel_mae": [0.0001, float("nan")]},
+            {"full_reference_max_block_mae": [0.0003, float("inf")]},
+            {"full_reference_max_block_mae": [0.0003, 10**400]},
+            {"full_reference_max_block_mae": [0.0003, -0.1]},
+            {"full_reference_max_block_mae": [0.00001, 0.0004]},
+            {"full_reference_max_block_mae": [0.0003, 0.002]},
+            {"timeline_failed_windows": [0, 0]}, {"reference_failed_windows": [2, 1]},
+            {"reference_failed_windows": [7]}, {"timeline_failed_windows": [True]},
+            {"timeline_failed_windows": [0]}, {"reference_failed_windows": [0]},
+            {"localized_timeline_passed": 1}, {"localized_reference_passed": False},
+        )
+        for change in invalid:
+            with self.subTest(change=change):
+                line = "AAC_LOCALIZED_MATRIX " + json.dumps({**valid, **change})
+                self.assertEqual(collect_test_diagnostics("tests.test_audio_decode", line), [])
+        for payload in ("{bad", "[]", "null", json.dumps({**valid, "padding": "x" * 4096})):
+            self.assertEqual(collect_test_diagnostics(
+                "tests.test_audio_decode", "AAC_LOCALIZED_MATRIX " + payload), [])
+        line = "AAC_LOCALIZED_MATRIX " + json.dumps(valid)
+        self.assertEqual(len(collect_test_diagnostics("tests.test_audio_decode", line)), 1)
+
+    def test_localized_aac_window_evidence_is_validated_and_redacted(self):
+        from copy import deepcopy
+
+        formats = ((24000, 1), (32000, 1), (44100, 1), (48000, 1),
+                   (44100, 2), (24000, 2), (32000, 2))
+        rows = []
+        for rate, channels in formats:
+            count = rate * 2
+            bounds = ((0, 100), (0, 1024), (512, 1536), (1024, 3072),
+                      (rate, rate + 1024), (count - 1024, count), (count - 100, count))
+            windows = []
+            for index, (first, stop) in enumerate(bounds):
+                reference = [0.0001] * channels
+                if index == 6:
+                    reference[0] = 0.0021
+                windows.append({
+                    "first_frame": first, "stop_frame": stop,
+                    "full_channel_mae": [0.0] * channels,
+                    "full_max_block_mae": [0.0] * channels,
+                    "reference_channel_mae": reference,
+                    "reference_max_block_mae": reference.copy(),
+                    "private": "private-song.m4a",
+                })
+            rows.append({
+                "sample_rate": rate, "channels": channels,
+                "production_enabled": channels == 1 or rate == 44100,
+                "passed": channels == 2, "localized_timeline_passed": True,
+                "localized_reference_passed": False,
+                "full_reference_channel_mae": [0.0001] * channels,
+                "full_reference_max_block_mae": [0.0017] * channels,
+                "timeline_failed_windows": [], "reference_failed_windows": [6],
+                "windows": windows,
+            })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_LOCALIZED_MATRIX " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 7)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual["windows"], [
+                {key: value for key, value in window.items() if key != "private"}
+                for window in expected["windows"]
+            ])
+
+        valid = rows[4]
+        for field, value in (
+            ("first_frame", True), ("first_frame", 1), ("stop_frame", 101),
+            ("full_channel_mae", [0.1, 0.0]),
+            ("full_max_block_mae", [0.002, 0.0]),
+            ("reference_channel_mae", [0.0001]),
+            ("reference_max_block_mae", [True, 0.0]),
+            ("reference_max_block_mae", [float("nan"), 0.0]),
+            ("reference_max_block_mae", [float("inf"), 0.0]),
+            ("reference_max_block_mae", [10**400, 0.0]),
+            ("reference_max_block_mae", [-0.1, 0.0]),
+            ("reference_max_block_mae", [0.0002, 0.0001]),
+        ):
+            with self.subTest(field=field, value=value):
+                invalid = deepcopy(valid)
+                invalid["windows"][0][field] = value
+                self.assertEqual(collect(invalid), [])
+        for windows in (None, [], valid["windows"][:-1], valid["windows"][::-1]):
+            self.assertEqual(collect({**valid, "windows": windows}), [])
+        invalid = deepcopy(valid)
+        invalid["windows"][6]["reference_channel_mae"] = [0.0001, 0.0001]
+        invalid["windows"][6]["reference_max_block_mae"] = [0.0001, 0.0001]
+        self.assertEqual(collect(invalid), [])
+        invalid = deepcopy(valid)
+        invalid["windows"][3]["full_channel_mae"] = [0.001, 0.0]
+        invalid["windows"][3]["full_max_block_mae"] = [0.002, 0.0]
+        self.assertEqual(collect(invalid), [])
+        invalid["timeline_failed_windows"] = [3]
+        invalid["localized_timeline_passed"] = False
+        self.assertEqual(len(collect(invalid)), 1)
+        # Invalid rows cannot consume the format's deduplication slot.
+        self.assertEqual(len(collect({**valid, "windows": None}, valid)), 1)
+
+    def test_held_back_qualification_diagnostics_are_bounded_and_strict(self):
+        from copy import deepcopy
+
+        rows = []
+        for rate in (24000, 32000):
+            count = rate * 2
+            for bitrate in (96, 192):
+                for fixture in ("immediate", "silence-then-tone"):
+                    rows.append({
+                        "sample_rate": rate, "bitrate_kbps": bitrate, "fixture": fixture,
+                        "recovery_applied": True, "copy_count": 1, "private": "private.m4a",
+                        "windows": [{
+                            "first_frame": first, "stop_frame": stop,
+                            "window_full_mae": [0.0, 0.0],
+                            "window_reference_mae": [0.002, 0.0],
+                            "window_source_mae": [0.003, 0.0],
+                            "private": "private.wav",
+                        } for first, stop in ((0, 100), (0, 1024), (512, 1536),
+                                              (1024, 3072), (count-100, count))],
+                    })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_HELD_BACK_QUALIFICATION " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 8)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual, {
+                "kind": "aac_held_back_qualification",
+                **{k: expected[k] for k in ("sample_rate", "bitrate_kbps", "fixture",
+                                              "recovery_applied", "copy_count")},
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in expected["windows"]],
+                "timeline_passed": True, "reference_passed": False,
+            })
+        valid = rows[-1]
+        for change in (
+            {"sample_rate": 48000}, {"bitrate_kbps": 128}, {"fixture": "other"},
+            {"recovery_applied": 1}, {"copy_count": True}, {"copy_count": 2},
+            {"windows": []}, {"windows": valid["windows"][::-1]},
+            {"private": "x" * 4096},
+        ):
+            self.assertEqual(collect({**valid, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1), ("window_full_mae", [0.0]),
+            ("window_reference_mae", [True, 0.0]), ("window_source_mae", [10**400, 0.0]),
+            ("window_full_mae", [float("nan"), 0.0]),
+            ("window_reference_mae", [float("inf"), 0.0]),
+            ("window_source_mae", [-1.0, 0.0]),
+        ):
+            invalid = deepcopy(valid)
+            invalid["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        changed = deepcopy(valid)
+        for window in changed["windows"]:
+            window["window_reference_mae"] = [0.001, 0.0]
+        changed["windows"][0]["window_full_mae"] = [0.002, 0.0]
+        result, = collect(changed)
+        self.assertFalse(result["timeline_passed"])
+        self.assertTrue(result["reference_passed"])
+
+    def test_aac_packet_container_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        rows = []
+        for rate in (24000, 32000, 44100):
+            count = rate * 2
+            for mode in ("default", "no-pns"):
+                rows.append({
+                    "sample_rate": rate, "mode": mode, "presentation_frames": count,
+                    "packet_payload_equal": True, "private": "private.m4a",
+                    "windows": [{
+                        "first_frame": first, "stop_frame": stop,
+                        "native_container_mae": [0.002, 0.0],
+                        "reference_container_mae": [0.0, 0.0],
+                        "m4a_reference_mae": [0.001, 0.0],
+                        "adts_reference_mae": [0.001, 0.0],
+                        "private": "private.aac",
+                    } for first, stop in ((0, 100), (0, 1024), (1024, 3072), (count-100, count))],
+                })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_PACKET_CONTAINER_DIAGNOSTIC " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 6)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual, {
+                "kind": "aac_packet_container", "sample_rate": expected["sample_rate"],
+                "mode": expected["mode"], "presentation_frames": expected["presentation_frames"],
+                "packet_payload_equal": True,
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in expected["windows"]],
+                "native_container_passed": False, "reference_container_passed": True,
+                "m4a_reference_passed": True, "adts_reference_passed": True,
+            })
+        valid = rows[-1]
+        for change in (
+            {"sample_rate": 48000}, {"sample_rate": True}, {"mode": "other"},
+            {"presentation_frames": 96000}, {"packet_payload_equal": False},
+            {"packet_payload_equal": 1}, {"windows": []}, {"windows": None},
+            {"windows": valid["windows"][::-1]}, {"private": "x" * 4096},
+        ):
+            self.assertEqual(collect({**valid, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1),
+            ("native_container_mae", [0.0]), ("reference_container_mae", [True, 0.0]),
+            ("m4a_reference_mae", [float("nan"), 0.0]),
+            ("adts_reference_mae", [float("inf"), 0.0]),
+            ("adts_reference_mae", [10**400, 0.0]),
+            ("native_container_mae", [-0.1, 0.0]),
+            ("native_container_mae", [0.003, 0.0]),
+        ):
+            invalid = deepcopy(valid)
+            invalid["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        changed = deepcopy(valid)
+        for window in changed["windows"]:
+            window["native_container_mae"] = [0.001, 0.0]
+        self.assertTrue(collect(changed)[0]["native_container_passed"])
+        self.assertEqual(len(collect({"windows": None}, valid)), 1)
+
+    def test_aac_startup_probe_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        row = {
+            "sample_rate": 44100, "seconds": 180, "private": "private.m4a",
+            "windows": [{
+                "first_frame": first, "stop_frame": stop, "private": "private.wav",
+                "observations": [{
+                    "cache": cache, "native_calls": 1 if cache else 2,
+                    "decode_ms": [40, 10, 30, 20] if not cache else [4, 1, 3, 2],
+                    "median_ms": 999, "private": "private",
+                } for cache in (False, True)],
+            } for first, stop in ((0, 100), (512, 1536))],
+        }
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_STARTUP_PROBE_DIAGNOSTIC " + json.dumps(record) for record in records))
+
+        retained, = collect(row, row)
+        self.assertNotIn("private", json.dumps(retained))
+        self.assertEqual(retained, {
+            "kind": "aac_startup_probe", "sample_rate": 44100, "seconds": 180,
+            "windows": [{
+                "first_frame": w["first_frame"], "stop_frame": w["stop_frame"],
+                "observations": [{
+                    "cache": obs["cache"], "native_calls": obs["native_calls"],
+                    "decode_ms": obs["decode_ms"], "median_ms": 2.5 if obs["cache"] else 25,
+                } for obs in w["observations"]],
+            } for w in row["windows"]],
+        })
+        for change in (
+            {"sample_rate": 48000}, {"seconds": True}, {"windows": []},
+            {"windows": row["windows"][::-1]}, {"private": "x" * 4096},
+        ):
+            self.assertEqual(collect({**row, **change}), [])
+        for key, value in (
+            ("cache", 0), ("native_calls", True), ("native_calls", 1),
+            ("decode_ms", [1, 2, 3]), ("decode_ms", [1, 2, 3, 4, 5]),
+            ("decode_ms", [True, 2, 3, 4]), ("decode_ms", [-1, 2, 3, 4]),
+            ("decode_ms", [600001, 2, 3, 4]), ("decode_ms", [10**400, 2, 3, 4]),
+            ("decode_ms", [float("nan"), 2, 3, 4]),
+            ("decode_ms", [float("inf"), 2, 3, 4]),
+        ):
+            invalid = deepcopy(row)
+            invalid["windows"][0]["observations"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        invalid = deepcopy(row)
+        invalid["windows"][0]["first_frame"] = False
+        self.assertEqual(collect(invalid), [])
+        self.assertEqual(len(collect(invalid, row)), 1)
+        # Timing regressions are retained as measurements, not rejected.
+        slower = deepcopy(row)
+        slower["windows"][0]["observations"][1]["decode_ms"] = [100]*4
+        self.assertEqual(collect(slower)[0]["windows"][0]["observations"][1]["median_ms"], 100)
+
+    def test_aac_vocal_reuse_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        row = {
+            "sample_rate": 44100, "seconds": 180, "private": "private.m4a",
+            "observations": [{
+                "cache": cache, "private": "private",
+                "windows": [{
+                    "first_frame": first, "stop_frame": stop,
+                    "native_calls": 0 if cache else 1, "decode_ms": 20.0,
+                    "private": "private.wav",
+                } for first, stop in ((0, 1984500), (5953500, 7938000))],
+            } for cache in (False, True)],
+        }
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_VOCAL_REUSE_DIAGNOSTIC " + json.dumps(record) for record in records))
+
+        retained, = collect(row, row)
+        self.assertNotIn("private", json.dumps(retained))
+        self.assertEqual(retained, {
+            "kind": "aac_vocal_reuse", "sample_rate": 44100, "seconds": 180,
+            "observations": [{
+                "cache": obs["cache"],
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in obs["windows"]],
+            } for obs in row["observations"]],
+        })
+        for change in (
+            {"sample_rate": 48000}, {"seconds": 180.0}, {"observations": []},
+            {"observations": row["observations"][::-1]}, {"private": "x" * 4096},
+        ):
+            self.assertEqual(collect({**row, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1), ("native_calls", True),
+            ("native_calls", 0), ("decode_ms", -1), ("decode_ms", 600001),
+            ("decode_ms", float("nan")), ("decode_ms", float("inf")),
+            ("decode_ms", 10**400),
+        ):
+            invalid = deepcopy(row)
+            invalid["observations"][0]["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        invalid = deepcopy(row)
+        invalid["observations"][1]["cache"] = 1
+        self.assertEqual(collect(invalid), [])
+        self.assertEqual(len(collect(invalid, row)), 1)
+
+    def test_aac_origin_cost_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        rows = []
+        for seconds in (30, 180):
+            count = 44100 * seconds
+            for mode in ("default", "no-pns"):
+                rows.append({
+                    "sample_rate": 44100, "seconds": seconds, "mode": mode,
+                    "full_ms": 1200.0, "private": "private.m4a",
+                    "windows": [{
+                        "first_frame": first, "stop_frame": stop,
+                        "seek_ms": 25.0, "origin_ms": 600.0,
+                        "seek_full_mae": [0.002, 0.0], "origin_full_mae": [0.0, 0.0],
+                        "private": "private.wav",
+                    } for first, stop in ((count//2, count//2+100),
+                                          (count-200, count-100), (count-100, count))],
+                })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_ORIGIN_COST_DIAGNOSTIC " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 4)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual, {
+                "kind": "aac_origin_cost", "sample_rate": 44100,
+                "seconds": expected["seconds"], "mode": expected["mode"],
+                "full_ms": 1200.0, "seek_passed": False, "origin_passed": True,
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in expected["windows"]],
+            })
+        valid = rows[-1]
+        for change in (
+            {"sample_rate": 48000}, {"sample_rate": True}, {"seconds": 30.0},
+            {"seconds": 8}, {"mode": "other"}, {"full_ms": -1},
+            {"full_ms": float("inf")}, {"full_ms": True}, {"full_ms": 10**400},
+            {"windows": []}, {"windows": None}, {"windows": valid["windows"][::-1]},
+            {"private": "x" * 4096},
+        ):
+            self.assertEqual(collect({**valid, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1), ("seek_ms", -1),
+            ("origin_ms", float("nan")), ("origin_ms", 600001),
+            ("origin_ms", True), ("origin_ms", 10**400),
+            ("seek_full_mae", [0.0]), ("seek_full_mae", [True, 0.0]),
+            ("origin_full_mae", [float("inf"), 0.0]),
+            ("origin_full_mae", [10**400, 0.0]),
+            ("origin_full_mae", [-0.1, 0.0]),
+        ):
+            invalid = deepcopy(valid)
+            invalid["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        changed = deepcopy(valid)
+        for window in changed["windows"]:
+            window["seek_full_mae"] = [0.001, 0.0]
+        changed["windows"][-1]["origin_full_mae"] = [0.002, 0.0]
+        row, = collect(changed)
+        self.assertTrue(row["seek_passed"])
+        self.assertFalse(row["origin_passed"])
+        self.assertEqual(len(collect({"windows": None}, valid)), 1)
+
+    def test_aac_seek_history_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        rows = []
+        for rate in (32000, 44100):
+            count = rate * 6
+            for mode in ("default", "no-pns"):
+                rows.append({
+                    "sample_rate": rate, "mode": mode,
+                    "presentation_frames": count, "private": "private.m4a",
+                    "windows": [{
+                        "first_frame": first, "stop_frame": stop,
+                        "request_first_frame": first-prefix,
+                        "full_reference_mae": [0.003, 0.001],
+                        "window_full_mae": [0.002, 0.0001],
+                        "window_reference_mae": [0.001, 0.001],
+                        "private": "private.wav",
+                    } for first, stop in ((count-200, count-100), (count-100, count))
+                        for prefix in (0, rate, 3*rate)],
+                })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_SEEK_HISTORY_DIAGNOSTIC " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 4)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual, {
+                "kind": "aac_seek_history", "sample_rate": expected["sample_rate"],
+                "mode": expected["mode"], "presentation_frames": expected["presentation_frames"],
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in expected["windows"]],
+                "localized_timeline_passed": False,
+            })
+        valid = rows[-1]
+        for change in (
+            {"sample_rate": 48000}, {"sample_rate": True}, {"mode": "other"},
+            {"presentation_frames": 192000}, {"windows": []}, {"windows": None},
+            {"windows": valid["windows"][::-1]}, {"private": "x" * 4096},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(collect({**valid, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1), ("request_first_frame", 1),
+            ("full_reference_mae", [0.003]),
+            ("window_full_mae", [True, 0.001]),
+            ("window_full_mae", [float("nan"), 0.0]),
+            ("window_reference_mae", [float("inf"), 0.0]),
+            ("window_reference_mae", [10**400, 0.0]),
+            ("window_full_mae", [-0.1, 0.0]),
+            ("window_reference_mae", [0.01, 0.001]),
+        ):
+            invalid = deepcopy(valid)
+            invalid["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        inconsistent = deepcopy(valid)
+        inconsistent["windows"][1]["full_reference_mae"] = [0.0029, 0.001]
+        self.assertEqual(collect(inconsistent), [])
+        changed = deepcopy(valid)
+        for window in changed["windows"]:
+            window["window_full_mae"] = [0.001, 0.0001]
+            window["window_reference_mae"] = [0.002, 0.001]
+        self.assertTrue(collect(changed)[0]["localized_timeline_passed"])
+        self.assertEqual(len(collect(inconsistent, valid)), 1)
+
+    def test_aac_tail_diagnostics_are_bounded_and_consistent(self):
+        from copy import deepcopy
+
+        rows = []
+        for rate in (24000, 32000, 44100):
+            for length in ("two-seconds", "aligned"):
+                count = rate * 2
+                if length == "aligned":
+                    count += (-count) % 1024
+                for mode in ("default", "no-pns"):
+                    rows.append({
+                        "sample_rate": rate, "length_mode": length, "mode": mode,
+                        "presentation_frames": count, "reference_extra_frames": 0,
+                        "private": "private.m4a",
+                        "windows": [{
+                            "first_frame": first, "stop_frame": stop,
+                            "native_source_mae": [0.003, 0.001],
+                            "reference_source_mae": [0.001, 0.001],
+                            "native_reference_mae": [0.002, 0.0001],
+                            "window_full_mae": [0.0, 0.0],
+                            "private": "private.wav",
+                        } for first, stop in (
+                            (count // 2, count // 2 + 1024), (count - 1024, count),
+                            (count - 200, count - 100), (count - 100, count))],
+                    })
+
+        def collect(*records):
+            return collect_test_diagnostics("tests.test_audio_decode", "\n".join(
+                "AAC_TAIL_DIAGNOSTIC " + json.dumps(row) for row in records))
+
+        retained = collect(*(rows * 2))
+        self.assertEqual(len(retained), 12)
+        self.assertNotIn("private", json.dumps(retained))
+        for expected, actual in zip(rows, retained):
+            self.assertEqual(actual, {
+                "kind": "aac_tail", "sample_rate": expected["sample_rate"],
+                "length_mode": expected["length_mode"], "mode": expected["mode"],
+                "presentation_frames": expected["presentation_frames"],
+                "reference_extra_frames": 0,
+                "windows": [{k: v for k, v in w.items() if k != "private"}
+                            for w in expected["windows"]],
+                "localized_timeline_passed": True, "sampled_reference_passed": False,
+            })
+
+        valid = rows[-1]
+        for change in (
+            {"sample_rate": 48000}, {"sample_rate": True}, {"mode": "other"},
+            {"length_mode": "other"}, {"presentation_frames": 88200},
+            {"reference_extra_frames": -1}, {"reference_extra_frames": True},
+            {"reference_extra_frames": 2049}, {"windows": []}, {"windows": None},
+            {"windows": valid["windows"][::-1]}, {"private": "x" * 4096},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(collect({**valid, **change}), [])
+        for key, value in (
+            ("first_frame", True), ("stop_frame", 1),
+            ("native_source_mae", [0.003]), ("reference_source_mae", [True, 0.001]),
+            ("native_reference_mae", [float("nan"), 0.0]),
+            ("native_reference_mae", [float("inf"), 0.0]),
+            ("native_reference_mae", [10**400, 0.0]),
+            ("window_full_mae", [-0.1, 0.0]),
+            ("native_reference_mae", [0.01, 0.0001]),
+        ):
+            invalid = deepcopy(valid)
+            invalid["windows"][0][key] = value
+            self.assertEqual(collect(invalid), [])
+        changed = deepcopy(valid)
+        for window in changed["windows"]:
+            window["native_source_mae"] = [0.001, 0.001]
+            window["native_reference_mae"] = [0.0001, 0.0001]
+        changed["windows"][-1]["window_full_mae"] = [0.002, 0.0]
+        row, = collect(changed)
+        self.assertTrue(row["sampled_reference_passed"])
+        self.assertFalse(row["localized_timeline_passed"])
+        self.assertEqual(len(collect({"windows": None}, valid)), 1)
+
     def test_successful_aac_metrics_are_allowlisted_and_bounded(self) -> None:
         block = {
             "first_frame": 0, "stop_frame": 1024,

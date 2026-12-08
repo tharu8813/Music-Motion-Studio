@@ -146,7 +146,7 @@ class TtmlRowsDialog(QDialog):
         self.table.setVerticalHeaderLabels([str(index + 1) for index in self._rows])
         for row, index in enumerate(self._rows):
             cue = self._original[index]
-            for column, text in enumerate((LyricsService.lrc_timestamp(float(cue['start'])), LyricsService.lrc_timestamp(float(cue['end'])),
+            for column, text in enumerate((LyricsService.lrc_timestamp(float(cue['start']), millisecond_precision=True), LyricsService.lrc_timestamp(float(cue['end']), millisecond_precision=True),
                                            LyricsService.decode_line_breaks(cue.get("text", "")))):
                 self.table.setItem(row, column, QTableWidgetItem(text))
         self.table.resizeRowsToContents()

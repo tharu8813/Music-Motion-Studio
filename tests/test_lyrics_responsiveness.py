@@ -177,7 +177,7 @@ class LyricsResponsivenessTests(unittest.TestCase):
     def test_lrc_timing_warnings_preserve_duplicates_and_clear_after_correction(self):
         dialog = self.dialog(LrcGeneratorDialog([], Translator()))
         dialog.lines = ["First", "Second", "Third", "Untimed"]
-        dialog.timestamps = [2.001, 1.0, 2.002, None]
+        dialog.timestamps = [2.001, 1.0, 2.0014, None]
         before = list(dialog.timestamps)
         dialog._refresh_table()
         self.assertEqual(dialog._timing_issues(), {
@@ -189,9 +189,19 @@ class LyricsResponsivenessTests(unittest.TestCase):
             self.assertFalse(dialog.timeline_table.item(row, 1).icon().isNull())
         self.assertEqual(dialog.timeline_table.item(3, 1).toolTip(), "")
         self.assertEqual(dialog.timestamps, before)
-        self.assertEqual([cue["start"] for cue in dialog.timed_cues()], [1.0, 2.001, 2.002])
+        self.assertEqual([cue["start"] for cue in dialog.timed_cues()], [1.0, 2.001, 2.0014])
         dialog._refresh_review()
         self.assertIn(dialog._timing_warning_text(dialog._timing_issues()), dialog.review_summary.text())
+        # Distinct milliseconds within one old centisecond must not warn.
+        dialog.timestamps = [1.001, 1.002, 1.004, None]
+        dialog._refresh_table()
+        self.assertEqual(dialog._timing_issues(), {})
+        self.assertEqual([dialog.timeline_table.item(row, 1).text() for row in range(3)],
+                         ["00:01.001", "00:01.002", "00:01.004"])
+        self.assertEqual([cue["start"] for cue in LyricsService.parse(
+            LyricsService.format_lrc(dialog.timed_cues()), ".lrc")], [1.001, 1.002, 1.004])
+        self.assertEqual(dialog._playback_row_at(1002), 1)
+        self.assertEqual(dialog._playback_row_at(1001), 0)
         dialog.timestamps = [1.0, 2.0, 3.0, None]
         dialog._refresh_table()
         self.assertTrue(dialog.timing_warning_label.isHidden())

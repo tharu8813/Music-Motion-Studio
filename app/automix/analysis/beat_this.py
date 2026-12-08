@@ -154,6 +154,18 @@ class BeatThisAnalysisProvider:
         cancel_event: threading.Event,
         progress: Callable[[float, str], None] | None = None,
     ) -> TrackAnalysis:
+        if self._vocals is not None:
+            # The full rhythm decode can supply later vocal windows. Keep the
+            # native baseline scoped to this analysis, including early returns.
+            with self._basic.scoped_pcm_reuse():
+                return self._analyze_track(track, cancel_event=cancel_event, progress=progress)
+        return self._analyze_track(track, cancel_event=cancel_event, progress=progress)
+
+    def _analyze_track(
+        self, track: PlaylistTrack, *,
+        cancel_event: threading.Event,
+        progress: Callable[[float, str], None] | None = None,
+    ) -> TrackAnalysis:
         # Reuses every bit of BasicAnalysisProvider's decode, silence/
         # too-short handling, key/energy/vocal-activity estimation, and
         # TrackAnalysis validation -- only the rhythm fields below are ever

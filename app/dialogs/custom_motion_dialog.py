@@ -665,10 +665,12 @@ class CustomMotionDialog(AdaptiveDialog):
                 sources = [source if item.source.id == source.id else item.source for item in self.canvas.project_scene.items()
                     if hasattr(item, "source")]
                 self._clock_windows = key, motion_windows(source, self.compiled_plan, sources)
-            start, end, intro, outro = self._clock_windows[1][segment.window_index]
-            global_time = start+self.progress*intro if entering else end-outro+self.progress*outro
-            self._media_clock_rate = (intro if entering else outro)/duration
-        local = window.source_time_at_start+(global_time-window.timeline_start)*window.playback_rate
+            from app.animation.custom_motion_render import motion_time
+            global_time, screen_rate = motion_time(
+                self._clock_windows[1][segment.window_index], entering, self.progress,
+            )
+            self._media_clock_rate = screen_rate/duration
+        local = window.source_at(global_time)
         return local, global_time, window.timeline_start
 
     def refresh_connection(self):

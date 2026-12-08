@@ -55,7 +55,7 @@ from app.animation.track_edges import maximum_edge_durations, resolve_track_edge
 from app.canvas.live_canvas import CanvasScene
 from app.canvas.source_item import SourceItem
 from app.models.playlist import PlaylistTrack
-from app.models.source import SourceType
+from app.models.source import Source, SourceType
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.adaptive_quality import AdaptivePreviewQuality
 from app.preview.quality_presets import (
@@ -897,8 +897,7 @@ class ExportPreviewDialog(QDialog):
             indexes[window.track_id] if indexes is not None
             else next(i for i, track in enumerate(self.tracks) if track.id == window.track_id)
         )
-        clamped = min(max(playlist_seconds, window.timeline_start), window.timeline_end)
-        elapsed = window.source_time_at_start + (clamped - window.timeline_start) * window.playback_rate
+        elapsed = window.source_at(playlist_seconds)
         return (
             (index, self.tracks[index], elapsed, window.timeline_start),
             segment_junction(segment, playlist_seconds),
@@ -1884,7 +1883,7 @@ class ExportPreviewDialog(QDialog):
         music_reaction_items: list[SourceItem] = []
         source_z_by_id: dict[str, float] = {}
         video_items: list[SourceItem] = []
-        step_lyrics: list[SourceItem] = []
+        step_lyrics: list[Source] = []
         for item in self.scene.items():
             if (not isinstance(item, SourceItem) or not item.isVisible()
                     or not item.source.visible):
@@ -1899,20 +1898,23 @@ class ExportPreviewDialog(QDialog):
             visible_source_ids.add(source.id)
             if source.source_type is SourceType.VIDEO:
                 video_items.append(item)
+            # Canvas capture applies active advanced lyric overrides. Resolve
+            # them once per partition revision, not once per preview frame.
+            effective = source.resolved_lyrics() if source.source_type is SourceType.LYRICS else source
             if (
                 source.source_type is SourceType.LYRICS
-                and source.subtitle_animation == "none"
-                and not source.subtitle_karaoke_enabled
-                and not source.subtitle_intro_enabled
-                and source.subtitle_next_lines == 0
-                and source.subtitle_context_lines == 0
+                and effective.subtitle_animation == "none"
+                and not effective.subtitle_karaoke_enabled
+                and not effective.subtitle_intro_enabled
+                and effective.subtitle_next_lines == 0
+                and effective.subtitle_context_lines == 0
                 and source.animation_in == source.animation_out == source.loop_motion == "none"
                 and not source.keyframes.animated
                 and not source.uses_bass_reaction
                 and source.timeline_start <= 0.0
                 and source.timeline_duration <= 0.0
             ):
-                step_lyrics.append(item)
+                step_lyrics.append(effective)
             if source.source_type in {
                 SourceType.AUDIO_VISUALIZER, SourceType.AUDIO_WAVEFORM,
                 SourceType.AUDIO_LEVEL_METER, SourceType.PARTICLE_OVERLAY,
@@ -1980,7 +1982,7 @@ class ExportPreviewDialog(QDialog):
             if item.source.keyframes.animated or item.source.loop_motion != "none"
         )
         self._cached_step_lyrics = tuple(step_lyrics)
-        self._cached_step_lyric_ids = frozenset(item.source.id for item in step_lyrics)
+        self._cached_step_lyric_ids = frozenset(source.id for source in step_lyrics)
         self._cached_video_source_ids = frozenset(item.source.id for item in video_items)
         self._cached_canvas_z_counts = Counter(
             item.source.z_index for item in source_items
@@ -2093,10 +2095,10 @@ class ExportPreviewDialog(QDialog):
         cue_revisions = tuple(
             resolve_lyrics_cue_state(
                 track, elapsed, track.lyrics_timing_offset_seconds,
-                item.source.subtitle_timing_offset, "none", item.source.subtitle_animation_duration,
+                source.subtitle_timing_offset, "none", source.subtitle_animation_duration,
             )
-            for item in self._cached_step_lyrics
-            if item.source.id in raster_dynamic_ids and elapsed is not None
+            for source in self._cached_step_lyrics
+            if source.id in raster_dynamic_ids and elapsed is not None
         )
         if (
             phase is not None or raster_dynamic_ids - dynamic_video_ids - step_ids

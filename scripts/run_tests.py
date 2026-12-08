@@ -87,12 +87,34 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
     cache_prefix = "AAC_CACHE_DIAGNOSTIC "
     long_measurements = []
     long_prefix = "AAC_LONG_DIAGNOSTIC "
+    held_back_prefix = "AAC_HELD_BACK_QUALIFICATION "
+    held_back_measurements = []
+    seen_held_back = set()
     stereo_prefix = "AAC_STEREO_DIAGNOSTIC "
     stereo_measurements = []
     seen_stereo = set()
+    packet_container_prefix = "AAC_PACKET_CONTAINER_DIAGNOSTIC "
+    packet_container_measurements = []
+    seen_packet_container = set()
+    startup_probe_prefix = "AAC_STARTUP_PROBE_DIAGNOSTIC "
+    startup_probe_measurements = []
+    vocal_reuse_prefix = "AAC_VOCAL_REUSE_DIAGNOSTIC "
+    vocal_reuse_measurements = []
+    origin_cost_prefix = "AAC_ORIGIN_COST_DIAGNOSTIC "
+    origin_cost_measurements = []
+    seen_origin_cost = set()
+    seek_history_prefix = "AAC_SEEK_HISTORY_DIAGNOSTIC "
+    seek_history_measurements = []
+    seen_seek_history = set()
+    tail_prefix = "AAC_TAIL_DIAGNOSTIC "
+    tail_measurements = []
+    seen_tail = set()
     coding_prefix = "AAC_CODING_TOOL_DIAGNOSTIC "
     coding_measurements = []
     seen_coding = set()
+    localized_prefix = "AAC_LOCALIZED_MATRIX "
+    localized_measurements = []
+    seen_localized = set()
     seen_formats = set()
     format_prefix = "AAC_FORMAT_DIAGNOSTIC "
     block_keys = {
@@ -120,6 +142,411 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
         return result
 
     for line in stdout.splitlines():
+        if line.startswith(localized_prefix):
+            if len(localized_measurements) >= 7 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(localized_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, channels = row.get("sample_rate"), row.get("channels")
+            if type(rate) is not int or type(channels) is not int:
+                continue
+            key = (rate, channels)
+            if key not in ((24000, 1), (32000, 1), (44100, 1), (48000, 1),
+                           (44100, 2), (24000, 2), (32000, 2)) or key in seen_localized:
+                continue
+            enabled = channels == 1 or rate == 44100
+            if row.get("production_enabled") is not enabled or type(row.get("passed")) is not bool:
+                continue
+            mean = row.get("full_reference_channel_mae")
+            peak = row.get("full_reference_max_block_mae")
+            if not all(isinstance(values, list) and len(values) == channels
+                       and all(type(value) in (int, float) and 0 <= value <= 4
+                               and isfinite(value) for value in values)
+                       for values in (mean, peak)):
+                continue
+            # A maximum block mean cannot be below the weighted full mean
+            # except for negligible floating-point rounding.
+            if any(a > b + 1e-12 for a, b in zip(mean, peak)):
+                continue
+            timeline = row.get("timeline_failed_windows")
+            reference = row.get("reference_failed_windows")
+            if not all(isinstance(indices, list) and len(indices) <= 7
+                       and all(type(index) is int and 0 <= index < 7 for index in indices)
+                       and indices == sorted(set(indices)) for indices in (timeline, reference)):
+                continue
+            timeline_passed = not timeline
+            reference_passed = max(peak) < 0.002 and not reference
+            if (row.get("localized_timeline_passed") is not timeline_passed
+                    or row.get("localized_reference_passed") is not reference_passed):
+                continue
+            # Older summary rows remain readable. New matrix fixtures also
+            # supply all seven exact windows with independent channel metrics.
+            window_fields = {}
+            if "windows" in row:
+                windows = row["windows"]
+                count = rate * 2
+                bounds = ((0, 100), (0, 1024), (512, 1536), (1024, 3072),
+                          (rate, rate + 1024), (count - 1024, count),
+                          (count - 100, count))
+                if not isinstance(windows, list) or len(windows) != len(bounds):
+                    continue
+                clean = []
+                failures = {"full": [], "reference": []}
+                for index, (window, (first, stop)) in enumerate(zip(windows, bounds)):
+                    if (not isinstance(window, dict)
+                            or type(window.get("first_frame")) is not int
+                            or type(window.get("stop_frame")) is not int
+                            or (window["first_frame"], window["stop_frame"]) != (first, stop)):
+                        break
+                    item = {"first_frame": first, "stop_frame": stop}
+                    for comparison in ("full", "reference"):
+                        mean_key = comparison + "_channel_mae"
+                        peak_key = comparison + "_max_block_mae"
+                        averages, peaks = window.get(mean_key), window.get(peak_key)
+                        if not all(isinstance(values, list) and len(values) == channels
+                                   and all(type(value) in (int, float) and 0 <= value <= 4
+                                           and isfinite(value) for value in values)
+                                   for values in (averages, peaks)):
+                            break
+                        if any(a > b + 1e-12 for a, b in zip(averages, peaks)):
+                            break
+                        if stop - first <= 1024 and any(
+                                abs(a - b) > 1e-12 for a, b in zip(averages, peaks)):
+                            break
+                        item.update({mean_key: averages, peak_key: peaks})
+                        if max(peaks) >= 0.002:
+                            failures[comparison].append(index)
+                    else:
+                        clean.append(item)
+                        continue
+                    break
+                if (len(clean) != len(bounds) or failures["full"] != timeline
+                        or failures["reference"] != reference):
+                    continue
+                window_fields["windows"] = clean
+            seen_localized.add(key)
+            localized_measurements.append({
+                "kind": "aac_localized_matrix", "sample_rate": rate, "channels": channels,
+                "production_enabled": enabled, "passed": row["passed"],
+                "full_reference_channel_mae": mean, "full_reference_max_block_mae": peak,
+                "localized_timeline_passed": timeline_passed,
+                "localized_reference_passed": reference_passed,
+                "timeline_failed_windows": timeline, "reference_failed_windows": reference,
+                **window_fields,
+            })
+            continue
+        if line.startswith(packet_container_prefix):
+            if len(packet_container_measurements) >= 6 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(packet_container_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, mode = row.get("sample_rate"), row.get("mode")
+            if (type(rate) is not int or rate not in (24000, 32000, 44100)
+                    or mode not in ("default", "no-pns")
+                    or row.get("packet_payload_equal") is not True):
+                continue
+            key = (rate, mode)
+            count = rate * 2
+            if (key in seen_packet_container or type(row.get("presentation_frames")) is not int
+                    or row["presentation_frames"] != count):
+                continue
+            bounds = ((0, 100), (0, 1024), (1024, 3072), (count-100, count))
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            metrics = ("native_container_mae", "reference_container_mae",
+                       "m4a_reference_mae", "adts_reference_mae")
+            checked = []
+            for window, bound in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or any(type(window.get(k)) is not int for k in ("first_frame", "stop_frame"))
+                        or (window["first_frame"], window["stop_frame"]) != bound):
+                    break
+                if not all(isinstance(window.get(k), list) and len(window[k]) == 2
+                           and all(type(v) in (int, float) and 0 <= v <= 4 and isfinite(v)
+                                   for v in window[k]) for k in metrics):
+                    break
+                # Distances between four PCM arrays form a cycle; no edge
+                # can exceed the sum of the three other edges.
+                if any(max(values) > sum(values)-max(values)+1e-12
+                       for values in zip(*(window[k] for k in metrics))):
+                    break
+                checked.append({k: window[k] for k in ("first_frame", "stop_frame", *metrics)})
+            if len(checked) == len(bounds):
+                seen_packet_container.add(key)
+                packet_container_measurements.append({
+                    "kind": "aac_packet_container", "sample_rate": rate, "mode": mode,
+                    "presentation_frames": count, "packet_payload_equal": True,
+                    "windows": checked,
+                    **{k.replace("_mae", "_passed"): all(max(w[k]) < 0.002 for w in checked)
+                       for k in metrics},
+                })
+            continue
+        if line.startswith(startup_probe_prefix):
+            if startup_probe_measurements or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(startup_probe_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if (not isinstance(row, dict) or type(row.get("sample_rate")) is not int
+                    or row["sample_rate"] != 44100 or type(row.get("seconds")) is not int
+                    or row["seconds"] != 180):
+                continue
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != 2:
+                continue
+            checked = []
+            for window, (first, stop) in zip(windows, ((0, 100), (512, 1536))):
+                if (not isinstance(window, dict)
+                        or type(window.get("first_frame")) is not int
+                        or type(window.get("stop_frame")) is not int
+                        or (window["first_frame"], window["stop_frame"]) != (first, stop)):
+                    break
+                observations = window.get("observations")
+                if not isinstance(observations, list) or len(observations) != 2:
+                    break
+                clean = []
+                for expected_cache, obs in zip((False, True), observations):
+                    if (not isinstance(obs, dict) or obs.get("cache") is not expected_cache
+                            or type(obs.get("native_calls")) is not int
+                            or obs["native_calls"] != (1 if expected_cache else 2)):
+                        break
+                    times = obs.get("decode_ms")
+                    if (not isinstance(times, list) or len(times) != 4
+                            or not all(type(t) in (int, float) and 0 <= t <= 600000
+                                       and isfinite(t) for t in times)):
+                        break
+                    ordered = sorted(times)
+                    clean.append({"cache": expected_cache, "native_calls": obs["native_calls"],
+                                  "decode_ms": times, "median_ms": (ordered[1]+ordered[2])/2})
+                if len(clean) != 2:
+                    break
+                checked.append({"first_frame": first, "stop_frame": stop, "observations": clean})
+            if len(checked) == 2:
+                startup_probe_measurements.append({
+                    "kind": "aac_startup_probe", "sample_rate": 44100, "seconds": 180,
+                    "windows": checked,
+                })
+            continue
+        if line.startswith(vocal_reuse_prefix):
+            if vocal_reuse_measurements or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(vocal_reuse_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if (not isinstance(row, dict) or type(row.get("sample_rate")) is not int
+                    or row["sample_rate"] != 44100 or type(row.get("seconds")) is not int
+                    or row["seconds"] != 180):
+                continue
+            observations = row.get("observations")
+            if not isinstance(observations, list) or len(observations) != 2:
+                continue
+            checked = []
+            for expected_cache, obs in zip((False, True), observations):
+                if not isinstance(obs, dict) or obs.get("cache") is not expected_cache:
+                    break
+                windows = obs.get("windows")
+                if not isinstance(windows, list) or len(windows) != 2:
+                    break
+                clean = []
+                for window, (first, stop) in zip(windows, ((0, 1984500), (5953500, 7938000))):
+                    if (not isinstance(window, dict)
+                            or type(window.get("first_frame")) is not int
+                            or type(window.get("stop_frame")) is not int
+                            or (window["first_frame"], window["stop_frame"]) != (first, stop)
+                            or type(window.get("native_calls")) is not int
+                            or window["native_calls"] != (0 if expected_cache else 1)
+                            or type(window.get("decode_ms")) not in (int, float)
+                            or not 0 <= window["decode_ms"] <= 600000
+                            or not isfinite(window["decode_ms"])):
+                        break
+                    clean.append({k: window[k] for k in (
+                        "first_frame", "stop_frame", "native_calls", "decode_ms")})
+                if len(clean) != 2:
+                    break
+                checked.append({"cache": expected_cache, "windows": clean})
+            if len(checked) == 2:
+                vocal_reuse_measurements.append({
+                    "kind": "aac_vocal_reuse", "sample_rate": 44100, "seconds": 180,
+                    "observations": checked,
+                })
+            continue
+        if line.startswith(origin_cost_prefix):
+            if len(origin_cost_measurements) >= 4 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(origin_cost_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, seconds, mode = row.get("sample_rate"), row.get("seconds"), row.get("mode")
+            if (type(rate) is not int or rate != 44100 or type(seconds) is not int
+                    or seconds not in (30, 180) or mode not in ("default", "no-pns")):
+                continue
+            key = (seconds, mode)
+            def valid_ms(value):
+                return type(value) in (int, float) and 0 <= value <= 600000 and isfinite(value)
+            if key in seen_origin_cost or not valid_ms(row.get("full_ms")):
+                continue
+            count = rate * seconds
+            bounds = ((count//2, count//2+100), (count-200, count-100), (count-100, count))
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            checked = []
+            metrics = ("seek_full_mae", "origin_full_mae")
+            for window, (first, stop) in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or type(window.get("first_frame")) is not int
+                        or type(window.get("stop_frame")) is not int
+                        or (window["first_frame"], window["stop_frame"]) != (first, stop)
+                        or not all(valid_ms(window.get(k)) for k in ("seek_ms", "origin_ms"))):
+                    break
+                if not all(isinstance(window.get(k), list) and len(window[k]) == 2
+                           and all(type(v) in (int, float) and 0 <= v <= 4 and isfinite(v)
+                                   for v in window[k]) for k in metrics):
+                    break
+                checked.append({k: window[k] for k in (
+                    "first_frame", "stop_frame", "seek_ms", "origin_ms", *metrics)})
+            if len(checked) == len(bounds):
+                seen_origin_cost.add(key)
+                origin_cost_measurements.append({
+                    "kind": "aac_origin_cost", "sample_rate": rate, "seconds": seconds,
+                    "mode": mode, "full_ms": row["full_ms"], "windows": checked,
+                    "seek_passed": all(max(w["seek_full_mae"]) < 0.002 for w in checked),
+                    "origin_passed": all(max(w["origin_full_mae"]) < 0.002 for w in checked),
+                })
+            continue
+        if line.startswith(seek_history_prefix):
+            if len(seek_history_measurements) >= 4 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(seek_history_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, mode = row.get("sample_rate"), row.get("mode")
+            if (type(rate) is not int or rate not in (32000, 44100)
+                    or mode not in ("default", "no-pns")):
+                continue
+            key = (rate, mode)
+            count = rate * 6
+            if (key in seen_seek_history
+                    or type(row.get("presentation_frames")) is not int
+                    or row["presentation_frames"] != count):
+                continue
+            bounds = [(first, stop, first-prefix)
+                      for first, stop in ((count-200, count-100), (count-100, count))
+                      for prefix in (0, rate, 3*rate)]
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            metrics = ("full_reference_mae", "window_full_mae", "window_reference_mae")
+            fields = ("first_frame", "stop_frame", "request_first_frame")
+            checked = []
+            for window, bound in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or any(type(window.get(k)) is not int for k in fields)
+                        or tuple(window[k] for k in fields) != bound):
+                    break
+                if not all(isinstance(window.get(k), list) and len(window[k]) == 2
+                           and all(type(v) in (int, float) and 0 <= v <= 4 and isfinite(v)
+                                   for v in window[k]) for k in metrics):
+                    break
+                if any(max(a, b, c) > a + b + c - max(a, b, c) + 1e-12
+                       for a, b, c in zip(*(window[k] for k in metrics))):
+                    break
+                # A fixed target window has the same full/reference baseline
+                # for all three requested histories.
+                if (len(checked) % 3 and window["full_reference_mae"]
+                        != checked[-1]["full_reference_mae"]):
+                    break
+                checked.append({k: window[k] for k in (*fields, *metrics)})
+            if len(checked) == len(bounds):
+                seen_seek_history.add(key)
+                seek_history_measurements.append({
+                    "kind": "aac_seek_history", "sample_rate": rate, "mode": mode,
+                    "presentation_frames": count, "windows": checked,
+                    "localized_timeline_passed": all(max(w["window_full_mae"]) < 0.002
+                                                     for w in checked),
+                })
+            continue
+        if line.startswith(tail_prefix):
+            if len(tail_measurements) >= 12 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(tail_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, length_mode, mode = (row.get("sample_rate"), row.get("length_mode"),
+                                       row.get("mode"))
+            if (type(rate) is not int or rate not in (24000, 32000, 44100)
+                    or length_mode not in ("two-seconds", "aligned")
+                    or mode not in ("default", "no-pns")):
+                continue
+            key = (rate, length_mode, mode)
+            if key in seen_tail:
+                continue
+            count = rate * 2
+            if length_mode == "aligned":
+                count += (-count) % 1024
+            extra = row.get("reference_extra_frames")
+            if (type(row.get("presentation_frames")) is not int
+                    or row["presentation_frames"] != count
+                    or type(extra) is not int or not 0 <= extra <= 2048):
+                continue
+            bounds = ((count // 2, count // 2 + 1024), (count - 1024, count),
+                      (count - 200, count - 100), (count - 100, count))
+            windows = row.get("windows")
+            if not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            metrics = ("native_source_mae", "reference_source_mae",
+                       "native_reference_mae", "window_full_mae")
+            checked = []
+            for window, (first, stop) in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or type(window.get("first_frame")) is not int
+                        or type(window.get("stop_frame")) is not int
+                        or (window["first_frame"], window["stop_frame"]) != (first, stop)):
+                    break
+                if not all(isinstance(window.get(metric), list)
+                           and len(window[metric]) == 2
+                           and all(type(v) in (int, float) and 0 <= v <= 4 and isfinite(v)
+                                   for v in window[metric]) for metric in metrics):
+                    break
+                # All three comparisons use the same aligned source samples.
+                if any(max(a, b, c) > a + b + c - max(a, b, c) + 1e-12
+                       for a, b, c in zip(*(window[k] for k in metrics[:3]))):
+                    break
+                checked.append({"first_frame": first, "stop_frame": stop,
+                                **{k: window[k] for k in metrics}})
+            if len(checked) == len(bounds):
+                seen_tail.add(key)
+                tail_measurements.append({
+                    "kind": "aac_tail", "sample_rate": rate,
+                    "length_mode": length_mode, "mode": mode,
+                    "presentation_frames": count, "reference_extra_frames": extra,
+                    "windows": checked,
+                    "localized_timeline_passed": all(max(w["window_full_mae"]) < 0.002
+                                                     for w in checked),
+                    "sampled_reference_passed": all(max(w["native_reference_mae"]) < 0.002
+                                                    for w in checked),
+                })
+            continue
         if line.startswith(coding_prefix):
             if len(coding_measurements) >= 12 or len(line) > 4096:
                 continue
@@ -157,6 +584,50 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
                     "kind": "aac_coding_tools", "sample_rate": rate,
                     "bitrate_kbps": bitrate, "mode": mode, "windows": checked,
                     "reference_prefix_passed": all(w["restored_reference_mae"] < 0.002 for w in checked),
+                })
+            continue
+        if line.startswith(held_back_prefix):
+            if len(held_back_measurements) >= 8 or len(line) > 4096:
+                continue
+            try:
+                row = json.loads(line[len(held_back_prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rate, bitrate, fixture = (row.get("sample_rate"), row.get("bitrate_kbps"),
+                                      row.get("fixture"))
+            if (type(rate) is not int or rate not in (24000, 32000)
+                    or type(bitrate) is not int or bitrate not in (96, 192)
+                    or fixture not in ("immediate", "silence-then-tone")
+                    or row.get("recovery_applied") is not True
+                    or type(row.get("copy_count")) is not int or row["copy_count"] != 1):
+                continue
+            key = (rate, bitrate, fixture)
+            count = rate * 2
+            bounds = ((0, 100), (0, 1024), (512, 1536), (1024, 3072), (count-100, count))
+            windows = row.get("windows")
+            if key in seen_held_back or not isinstance(windows, list) or len(windows) != len(bounds):
+                continue
+            metrics = ("window_full_mae", "window_reference_mae", "window_source_mae")
+            checked = []
+            for window, bound in zip(windows, bounds):
+                if (not isinstance(window, dict)
+                        or any(type(window.get(k)) is not int for k in ("first_frame", "stop_frame"))
+                        or (window["first_frame"], window["stop_frame"]) != bound
+                        or not all(isinstance(window.get(k), list) and len(window[k]) == 2
+                                   and all(type(v) in (int, float) and 0 <= v <= 4 and isfinite(v)
+                                           for v in window[k]) for k in metrics)):
+                    break
+                checked.append({k: window[k] for k in ("first_frame", "stop_frame", *metrics)})
+            if len(checked) == len(bounds):
+                seen_held_back.add(key)
+                held_back_measurements.append({
+                    "kind": "aac_held_back_qualification", "sample_rate": rate,
+                    "bitrate_kbps": bitrate, "fixture": fixture,
+                    "recovery_applied": True, "copy_count": 1, "windows": checked,
+                    "timeline_passed": all(max(w["window_full_mae"]) < 0.002 for w in checked),
+                    "reference_passed": all(max(w["window_reference_mae"]) < 0.002 for w in checked),
                 })
             continue
         if line.startswith(stereo_prefix):
@@ -471,7 +942,11 @@ def collect_test_diagnostics(module: str, stdout: str) -> list[dict]:
             "blocks": [{key: block[key] for key in sorted(block_keys)} for block in blocks],
             **({"priming_candidates": candidates} if candidates else {}),
         })
-    return records + formats + cache_measurements + long_measurements + stereo_measurements + coding_measurements
+    return (records + formats + cache_measurements + long_measurements + stereo_measurements
+            + coding_measurements + localized_measurements + tail_measurements
+            + seek_history_measurements + origin_cost_measurements + vocal_reuse_measurements
+            + startup_probe_measurements
+            + packet_container_measurements + held_back_measurements)
 
 
 def main() -> int:
