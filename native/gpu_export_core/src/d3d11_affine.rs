@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use crate::d3d11_frame_pool::NativeNv12FramePool;
 use crate::d3d11_sprites::SpriteRenderer;
-use crate::qt_canvas_packet::{CanvasPacketFrame, LayerGeometry};
+use crate::qt_canvas_packet::{AtlasPatch, CanvasPacketFrame, LayerGeometry, MAX_TEXT_ATLASES};
 use crate::resident_layer_cache::ResidentLayerCache;
 
 /// For an integer-positioned ROI, a D3D11 GPU copy is pixel-exact (no
@@ -101,6 +101,13 @@ pub struct AffineLayerRenderer {
     rasterizer: ID3D11RasterizerState,
     sprites: SpriteRenderer,
     outputs: HashMap<String, (ID3D11Texture2D, ID3D11RenderTargetView)>,
+    /// Schema 8 resident text atlases: id -> (texture, width, height, generation).
+    atlases: HashMap<String, (ID3D11Texture2D, u32, u32, u64)>,
+    pub atlas_resets: u64,
+    pub atlas_resizes: u64,
+    pub atlas_patch_copies: u64,
+    pub atlas_patch_bytes: u64,
+    pub peak_atlas_bytes: usize,
     width: u32,
     height: u32,
     pub draws: u64,
@@ -145,6 +152,7 @@ impl AffineLayerRenderer {
             constants:constants.ok_or("Missing constants")?,rasterizer:rasterizer.ok_or("Missing rasterizer")?,
             sprites: SpriteRenderer::new(pool)?, particle_layers_drawn:0, particle_sprites_drawn:0, radial_layers_drawn:0, bar_layers_drawn:0,
             text_layers_drawn:0, text_quads_drawn:0,
+            atlases:HashMap::new(), atlas_resets:0, atlas_resizes:0, atlas_patch_copies:0, atlas_patch_bytes:0, peak_atlas_bytes:0,
             outputs:HashMap::new(),width,height,draws:0,exact_roi_copies:0,allocations:0,releases:0,peak_output_bytes:0 })
     }
     pub fn create_input(&self, width:u32, height:u32) -> Result<ID3D11Texture2D,String> {
@@ -241,7 +249,11 @@ impl AffineLayerRenderer {
                 self.allocations+=1;
                 self.peak_output_bytes=self.peak_output_bytes.max(self.outputs.len()*self.width as usize*self.height as usize*4);
             }
-            let source=resident.resource(&layer.stream_key)?;
+            let source = match &layer.atlas {
+                Some(patch) => self.patch_atlas(patch, &layer.pixels, layer.geometry.width)?,
+                None => resident.resource(&layer.stream_key)?.clone(),
+            };
+            let source = &source;
             let (output, view) = &self.outputs[&layer.stream_key];
             if layer.kind().is_some() {
                 unsafe { self.context.RSSetState(&self.rasterizer) };
@@ -272,7 +284,72 @@ impl AffineLayerRenderer {
         }
         Ok(())
     }
-    pub fn clear(&mut self) { self.releases+=self.outputs.len() as u64; self.outputs.clear(); }
+    /// Apply one schema 8 patch strip to its resident atlas and return the
+    /// atlas. Copies run on the immediate context, so draws already queued
+    /// from the previous generation are unaffected (D3D11 orders them).
+    fn patch_atlas(&mut self, patch:&AtlasPatch, pixels:&[u8], strip_width:u32) -> Result<ID3D11Texture2D,String> {
+        let stride = strip_width as usize * 4;
+        if stride == 0 || pixels.len() % stride != 0 {
+            return Err("Text atlas strip has an invalid byte length".into());
+        }
+        let blank = |renderer:&Self| -> Result<ID3D11Texture2D,String> {
+            let texture = renderer.create_input(patch.width, patch.height)?;
+            let mut view = None;
+            unsafe { renderer.device.CreateRenderTargetView(&texture, None, Some(&mut view)) }
+                .map_err(|e| format!("Text atlas view: {e}"))?;
+            renderer.clear_output(&view.ok_or("Missing text atlas view")?);
+            Ok(texture)
+        };
+        let texture = match patch.base {
+            None => {
+                if !self.atlases.contains_key(&patch.id) && self.atlases.len() >= MAX_TEXT_ATLASES {
+                    return Err("Too many resident text atlases".into());
+                }
+                self.atlas_resets += 1;
+                blank(self)?
+            }
+            Some(base) => {
+                let (old, width, height, generation) = self.atlases.get(&patch.id)
+                    .ok_or_else(|| format!("Text atlas {} was never started", patch.id))?;
+                if *generation != base {
+                    return Err(format!("Text atlas {} is at generation {generation}, not {base}", patch.id));
+                }
+                if (*width, *height) == (patch.width, patch.height) {
+                    old.clone()
+                } else {
+                    // Growing (or shrinking) keeps the common top-left region.
+                    let texture = blank(self)?;
+                    let region = D3D11_BOX { left:0, top:0, front:0,
+                        right:(*width).min(patch.width), bottom:(*height).min(patch.height), back:1 };
+                    unsafe { self.context.CopySubresourceRegion(&texture, 0, 0, 0, 0, old, 0, Some(&region)) };
+                    self.atlas_resizes += 1;
+                    texture
+                }
+            }
+        };
+        for &[sx, sy, w, h, dx, dy] in &patch.copies {
+            let offset = sy as usize * stride + sx as usize * 4;
+            let end = offset + (h as usize - 1) * stride + w as usize * 4;
+            if end > pixels.len() {
+                return Err("Text atlas copy reads past its strip".into());
+            }
+            let region = D3D11_BOX { left:dx, top:dy, front:0, right:dx + w, bottom:dy + h, back:1 };
+            unsafe {
+                self.context.UpdateSubresource(&texture, 0, Some(&region),
+                    pixels[offset..].as_ptr().cast(), stride as u32, 0);
+            }
+            self.atlas_patch_copies += 1;
+            self.atlas_patch_bytes += u64::from(w) * u64::from(h) * 4;
+        }
+        self.atlases.insert(patch.id.clone(), (texture.clone(), patch.width, patch.height, patch.generation));
+        self.peak_atlas_bytes = self.peak_atlas_bytes.max(
+            self.atlases.values().map(|(_, w, h, _)| *w as usize * *h as usize * 4).sum());
+        Ok(texture)
+    }
+    pub fn clear(&mut self) {
+        self.releases+=self.outputs.len() as u64; self.outputs.clear();
+        self.atlases.clear();
+    }
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
     }
@@ -406,14 +483,14 @@ mod unpremultiply_tests {
                     stream_key: "base".into(), opacity: 1.0, pixels: base.clone(),
                     geometry: LayerGeometry::identity(16, 16),
                     particle_sprites: false, radial_segments: false, rounded_rects: false,
-                    text_quads: Vec::new(), video: None, premultiplied: false,
+                    text_quads: Vec::new(), atlas: None, video: None, premultiplied: false,
                     validated_sha256: Sha256::digest(&base).into(),
                 },
                 CanvasPacketLayer {
                     stream_key: "layer:0".into(), opacity: 0.5, pixels: rect_bytes.clone(),
                     geometry: LayerGeometry { width: 6, height: 1, inverse: [1., 0., 0., 1., 0., 0.], clip: [0, 0, 16, 16] },
                     particle_sprites: false, radial_segments: false, rounded_rects: true,
-                    text_quads: Vec::new(), video: None, premultiplied: false,
+                    text_quads: Vec::new(), atlas: None, video: None, premultiplied: false,
                     validated_sha256: Sha256::digest(&rect_bytes).into(),
                 },
             ],
@@ -455,5 +532,65 @@ mod unpremultiply_tests {
         assert!((center[1] as i16 - 120).abs() <= 1, "G={}", center[1]);
         assert!((center[2] as i16 - 180).abs() <= 1, "R={}", center[2]);
         assert!((center[3] as i16 - 128).abs() <= 1, "A={}", center[3]);
+    }
+
+    #[test]
+    fn gpu_text_atlas_patches_apply_in_generation_order_and_reject_gaps() {
+        use crate::qt_canvas_packet::AtlasPatch;
+        let pool = match NativeNv12FramePool::new(16, 16, 1) {
+            Ok(pool) => pool,
+            Err(_) => return,
+        };
+        let mut renderer = AffineLayerRenderer::new(&pool).expect("affine renderer");
+        let read = |renderer: &AffineLayerRenderer, id: &str| -> (u32, u32, Vec<u8>) {
+            let (texture, w, h, _) = &renderer.atlases[id];
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            unsafe { pool.native_device().CreateTexture2D(&desc, None, Some(&mut staging)) }.unwrap();
+            let staging = staging.unwrap();
+            unsafe { pool.native_context().CopyResource(&staging, texture) };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe { pool.native_context().Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.unwrap();
+            let mut out = Vec::new();
+            for y in 0..*h as usize {
+                let row = unsafe { std::slice::from_raw_parts(
+                    (mapped.pData as *const u8).add(y * mapped.RowPitch as usize), *w as usize * 4) };
+                out.extend_from_slice(row);
+            }
+            unsafe { pool.native_context().Unmap(&staging, 0) };
+            (*w, *h, out)
+        };
+        let px = |bytes: &[u8], w: u32, x: u32, y: u32| -> [u8; 4] {
+            let o = (y * w + x) as usize * 4;
+            bytes[o..o + 4].try_into().unwrap()
+        };
+        // Strip 2x1: red, green. Reset a 4x2 atlas with red at (3, 1).
+        let strip = [0, 0, 255, 255, 0, 255, 0, 255];
+        let patch = |base, generation, width, height, copies: Vec<[u32; 6]>| AtlasPatch {
+            id: "layer:0@1".into(), width, height, base, generation, copies,
+        };
+        renderer.patch_atlas(&patch(None, 1, 4, 2, vec![[0, 0, 1, 1, 3, 1]]), &strip, 2).unwrap();
+        let (w, _, bytes) = read(&renderer, "layer:0@1");
+        assert_eq!(px(&bytes, w, 3, 1), [0, 0, 255, 255]);
+        assert_eq!(px(&bytes, w, 0, 0), [0, 0, 0, 0]);
+        // Grow to 6x3 and add green at (5, 2); the earlier red pixel survives.
+        renderer.patch_atlas(&patch(Some(1), 2, 6, 3, vec![[1, 0, 1, 1, 5, 2]]), &strip, 2).unwrap();
+        let (w, h, bytes) = read(&renderer, "layer:0@1");
+        assert_eq!((w, h), (6, 3));
+        assert_eq!(px(&bytes, w, 3, 1), [0, 0, 255, 255]);
+        assert_eq!(px(&bytes, w, 5, 2), [0, 255, 0, 255]);
+        assert_eq!((renderer.atlas_resets, renderer.atlas_resizes, renderer.atlas_patch_copies), (1, 1, 2));
+        // A skipped generation or an unknown atlas is a hard error.
+        assert!(renderer.patch_atlas(&patch(Some(1), 3, 6, 3, vec![]), &[0; 4], 1).is_err());
+        let unknown = AtlasPatch { id: "other".into(), ..patch(Some(0), 1, 6, 3, vec![]) };
+        assert!(renderer.patch_atlas(&unknown, &[0; 4], 1).is_err());
+        // An unchanged frame keeps the generation and contents.
+        renderer.patch_atlas(&patch(Some(2), 2, 6, 3, vec![]), &[0; 4], 1).unwrap();
+        let (w, _, bytes) = read(&renderer, "layer:0@1");
+        assert_eq!(px(&bytes, w, 5, 2), [0, 255, 0, 255]);
     }
 }

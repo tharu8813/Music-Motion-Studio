@@ -10,7 +10,9 @@ use std::path::{Component, Path};
 pub const MAX_LAYERS: usize = 8;
 pub(crate) const MAX_TEXT_QUADS: usize = 64;
 pub const MAX_FRAME_BYTES: usize = 3840 * 2160 * 4;
-pub const CANVAS_PACKET_SCHEMAS: [u64; 7] = [1, 2, 3, 4, 5, 6, 7];
+pub const CANVAS_PACKET_SCHEMAS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+/// Resident text atlases one export may hold (bands x Canvas workers).
+pub const MAX_TEXT_ATLASES: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct VideoRequest {
@@ -32,6 +34,57 @@ pub struct TextQuad {
     pub opacity: f32,
 }
 
+/// Schema 8: a text-quad layer whose atlas stays resident on the GPU. The
+/// layer's own pixels are only a small patch strip; `copies` write strip
+/// rectangles into the atlas named `id` before its quads are drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AtlasPatch {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    /// None starts the atlas again from transparent pixels; otherwise the
+    /// resident atlas must be exactly at this generation.
+    pub base: Option<u64>,
+    pub generation: u64,
+    /// [strip x, strip y, width, height, atlas x, atlas y]
+    pub copies: Vec<[u32; 6]>,
+}
+
+fn atlas_patch(value: &Value, strip: LayerGeometry) -> Result<AtlasPatch, String> {
+    let id = value["id"].as_str()
+        .filter(|id| (1..=64).contains(&id.len()) && id.bytes().all(|ch| ch.is_ascii_graphic()))
+        .ok_or("Invalid text atlas id")?.to_string();
+    let width = value["width"].as_u64().filter(|w| (1..=3840).contains(w))
+        .ok_or("Invalid text atlas width")? as u32;
+    let height = value["height"].as_u64().filter(|h| (1..=2160).contains(h))
+        .ok_or("Invalid text atlas height")? as u32;
+    const MAX_GENERATION: u64 = 1 << 53;
+    let base = match &value["base"] {
+        Value::Null => None,
+        base => Some(base.as_u64().filter(|g| *g < MAX_GENERATION).ok_or("Invalid text atlas base")?),
+    };
+    let generation = value["generation"].as_u64().filter(|g| *g < MAX_GENERATION)
+        .ok_or("Invalid text atlas generation")?;
+    let entries = value["copies"].as_array().filter(|items| items.len() <= MAX_TEXT_QUADS)
+        .ok_or("Text atlas copies must be a list of at most 64 rectangles")?;
+    let mut copies = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let values = entry.as_array().filter(|values| values.len() == 6)
+            .ok_or("Text atlas copy requires six integers")?;
+        let mut copy = [0u32; 6];
+        for (out, value) in copy.iter_mut().zip(values) {
+            *out = value.as_u64().filter(|v| *v <= 3840).ok_or("Invalid text atlas copy")? as u32;
+        }
+        let [sx, sy, w, h, dx, dy] = copy;
+        if w == 0 || h == 0 || sx + w > strip.width || sy + h > strip.height
+            || dx + w > width || dy + h > height {
+            return Err("Text atlas copy outside its strip or atlas".into());
+        }
+        copies.push(copy);
+    }
+    Ok(AtlasPatch { id, width, height, base, generation, copies })
+}
+
 #[derive(Debug)]
 pub struct CanvasPacketLayer {
     pub stream_key: String,
@@ -42,6 +95,8 @@ pub struct CanvasPacketLayer {
     pub radial_segments: bool,
     pub rounded_rects: bool,
     pub text_quads: Vec<TextQuad>,
+    /// Text layers only: draw from a GPU-resident atlas patched by `pixels`.
+    pub atlas: Option<AtlasPatch>,
     pub video: Option<VideoRequest>,
     /// Qt's ARGB32_Premultiplied bytes, sent as-is. The GPU converts them to
     /// straight alpha after upload (no per-frame CPU conversion pass).
@@ -102,6 +157,7 @@ impl CanvasPacketLayer {
     }
 }
 
+/// `g` is the atlas extent the quads' source rectangles must stay inside.
 fn text_quads(value: &Value, g: LayerGeometry, width: u32, height: u32) -> Result<Vec<TextQuad>, String> {
     let entries = value.as_array().filter(|items| (1..=MAX_TEXT_QUADS).contains(&items.len()))
         .ok_or("Text atlas requires 1..64 quads")?;
@@ -576,6 +632,16 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
         let kind = entry.get("kind");
         let radial_segments = kind.is_some_and(|kind| kind == "radial_segments");
         let rounded_rects = kind.is_some_and(|kind| kind == "rounded_rects");
+        let atlas = match entry.get("atlas") {
+            None => None,
+            Some(value) if schema >= 8 && kind.is_some_and(|kind| kind == "text_quads") =>
+                Some(atlas_patch(value, geometry)?),
+            Some(_) => return Err("Only schema 8 text-quad layers may patch a resident atlas".into()),
+        };
+        let atlas_extent = match &atlas {
+            Some(patch) => LayerGeometry::identity(patch.width, patch.height),
+            None => geometry,
+        };
         let (particle_sprites, text_quads, video) = match kind {
             None => (false, Vec::new(), None),
             Some(kind) if kind == "particle_sprites" && schema >= 3 && i != 0 => (true, Vec::new(), None),
@@ -589,7 +655,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 && entry.get("clip").is_some() => (false, Vec::new(), None),
             Some(kind) if kind == "text_quads" && schema >= 4 && i != 0 && opacity == 1.0
                 && entry.get("inverse_transform").is_none() && entry.get("clip").is_none() =>
-                (false, text_quads(&entry["quads"], geometry, width, height)?, None),
+                (false, text_quads(&entry["quads"], atlas_extent, width, height)?, None),
             Some(kind) if kind == "video_source" && schema >= 5 && i != 0
                 && geometry.width == 1 && geometry.height == 1
                 && entry.get("inverse_transform").is_none() && entry.get("clip").is_some() => {
@@ -711,6 +777,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
             radial_segments,
             rounded_rects,
             text_quads,
+            atlas,
             video,
             premultiplied,
             validated_sha256,
@@ -909,6 +976,32 @@ mod tests {
             let mut bad = valid.clone();
             bad[0][field] = invalid;
             assert!(text_quads(&bad, atlas, 64, 64).is_err());
+        }
+    }
+
+    #[test]
+    fn atlas_patches_validate_strip_atlas_and_generations() {
+        use serde_json::json;
+        let strip = LayerGeometry::identity(8, 4);
+        let valid = json!({"id": "layer:1@7", "width": 64, "height": 32, "base": 3,
+                           "generation": 4, "copies": [[0, 0, 8, 4, 56, 28], [2, 1, 3, 2, 0, 0]]});
+        let patch = atlas_patch(&valid, strip).unwrap();
+        assert_eq!((patch.base, patch.generation, patch.copies.len()), (Some(3), 4, 2));
+        let reset = json!({"id": "a", "width": 1, "height": 1, "base": null, "generation": 0, "copies": []});
+        assert_eq!(atlas_patch(&reset, LayerGeometry::identity(1, 1)).unwrap().base, None);
+        for (field, invalid) in [
+            ("id", json!("")), ("id", json!("has space")), ("id", json!("x".repeat(65))),
+            ("width", json!(0)), ("width", json!(3841)), ("height", json!(2161)),
+            ("base", json!(-1)), ("generation", json!(1.5)),
+            ("copies", json!([[0, 0, 9, 4, 0, 0]])),     // past the strip
+            ("copies", json!([[0, 0, 8, 4, 57, 0]])),    // past the atlas
+            ("copies", json!([[0, 0, 0, 4, 0, 0]])),     // empty
+            ("copies", json!([[0, 0, 8, 4, 0]])),
+            ("copies", json!(vec![json!([0, 0, 1, 1, 0, 0]); 65])),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = invalid;
+            assert!(atlas_patch(&bad, strip).is_err(), "{field}");
         }
     }
 

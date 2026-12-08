@@ -66,7 +66,7 @@ impl<T> ResidentLayerCache<T> {
         }
         let mut keys = HashSet::new();
         for layer in &frame.layers {
-            if layer.video.is_some() {
+            if layer.video.is_some() || layer.atlas.is_some() {
                 continue;
             }
             if !keys.insert(layer.stream_key.as_str()) || layer.geometry.width == 0 || layer.geometry.height == 0
@@ -79,7 +79,7 @@ impl<T> ResidentLayerCache<T> {
         self.entries.retain(|key, _| keys.contains(key.as_str()));
         self.counters.releases += (before - self.entries.len()) as u64;
         for layer in &frame.layers {
-            if layer.video.is_some() {
+            if layer.video.is_some() || layer.atlas.is_some() {
                 continue;
             }
             let plane = layer.pixels.len();
@@ -138,7 +138,7 @@ mod tests {
             let validated_sha256 = Sha256::digest(&pixels).into();
             CanvasPacketLayer {
                 stream_key: key.to_string(), opacity: 1.0, pixels,
-                geometry: LayerGeometry::identity(2, 2), particle_sprites: false, radial_segments: false, rounded_rects: false, text_quads: Vec::new(), video: None, premultiplied: false, validated_sha256,
+                geometry: LayerGeometry::identity(2, 2), particle_sprites: false, radial_segments: false, rounded_rects: false, text_quads: Vec::new(), atlas: None, video: None, premultiplied: false, validated_sha256,
             }
         }).collect(), unverified: Vec::new(), digest_mode: crate::qt_canvas_packet::DigestMode::Sha256 }
     }
@@ -233,7 +233,7 @@ mod tests {
             let validated_sha256 = Sha256::digest(&pixels).into();
             CanvasPacketLayer {
                 stream_key: key.into(), opacity, pixels,
-                geometry: LayerGeometry::identity(128, 128), particle_sprites: false, radial_segments: false, rounded_rects: false, text_quads: Vec::new(), video: None, premultiplied: false, validated_sha256,
+                geometry: LayerGeometry::identity(128, 128), particle_sprites: false, radial_segments: false, rounded_rects: false, text_quads: Vec::new(), atlas: None, video: None, premultiplied: false, validated_sha256,
             }
         };
         let mut packet = CanvasPacketFrame { width: 128, height: 128, layers: vec![

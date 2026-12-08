@@ -1210,6 +1210,11 @@ mod windows_export {
         result["d3d11_bar_layers_drawn"] = json!(affine.bar_layers_drawn);
         result["d3d11_text_layers_drawn"] = json!(affine.text_layers_drawn);
         result["d3d11_text_quads_drawn"] = json!(affine.text_quads_drawn);
+        result["d3d11_text_atlas"] = json!({
+            "resets": affine.atlas_resets, "resizes": affine.atlas_resizes,
+            "patch_copies": affine.atlas_patch_copies, "patch_bytes": affine.atlas_patch_bytes,
+            "peak_resident_bytes": affine.peak_atlas_bytes,
+        });
         result["d3d11_video_sources"] = json!({
             "composited_frames": video_frames,
             "decoded_samples": videos.values().map(|v| v.decoder.decoded_frames).sum::<u64>(),
