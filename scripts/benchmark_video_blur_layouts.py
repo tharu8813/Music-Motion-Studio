@@ -6,6 +6,7 @@ All generated media and outputs are kept in a NEW user-specified directory.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import replace
 import hashlib
 import json
@@ -72,9 +73,11 @@ def main():
     parser.add_argument("--worker", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True,
                         help="Must not already exist; keep outputs outside the checkout.")
-    parser.add_argument("--seconds", type=int, default=10, choices=range(1, 121))
-    parser.add_argument("--repeats", type=int, default=3, choices=range(2, 11))
+    parser.add_argument("--seconds", type=int, default=10, choices=range(1, 1801))
+    parser.add_argument("--repeats", type=int, default=3, choices=range(1, 11))
     parser.add_argument("--cache", choices=("single", "bounded_lru"), default="single")
+    parser.add_argument("--memory-interval", type=float, default=None,
+                        help="Opt-in RSS/whole-device VRAM sampling, seconds (0.5..60).")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("Actual DXVA/NVENC benchmark requires Windows")
@@ -84,6 +87,17 @@ def main():
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
         parser.error("FFmpeg and FFprobe must be on PATH")
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        parser.error("nvidia-smi must be on PATH")
+    if args.memory_interval is not None:
+        import math
+        if not math.isfinite(args.memory_interval) or not 0.5 <= args.memory_interval <= 60:
+            parser.error("--memory-interval must be 0.5..60")
+        try:
+            import psutil
+        except ImportError:
+            parser.error("Memory sampling needs optional developer dependency: python -m pip install psutil")
     dirty = run("git", "status", "--porcelain")
     if dirty:
         parser.error("Use a clean checkout and a worker built from that checkout")
@@ -93,6 +107,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     os.environ["QT_QPA_PLATFORM"] = "windows"
     sys.path.insert(0, str(ROOT))
+    from scripts.video_blur_memory_sampler import MemorySampler
     from PySide6.QtGui import QFontDatabase
     from PySide6.QtWidgets import QApplication
     from app.models.playlist import PlaylistTrack
@@ -111,13 +126,15 @@ def main():
         "worker": str(worker), "worker_sha256": worker_hash,
         "ffmpeg": run(ffmpeg, "-version").splitlines()[0],
         "ffprobe": run(ffprobe, "-version").splitlines()[0],
-        "gpu": run("nvidia-smi", "--query-gpu=name,driver_version,memory.total",
+        "gpu": run(nvidia_smi, "--query-gpu=name,driver_version,memory.total",
                    "--format=csv"),
         "seconds": args.seconds, "fps": FPS, "canvas": CANVAS,
         "repeats": args.repeats, "layouts": LAYOUTS,
         "optimization_profile": "automatic", "encoder_selection": "nvenc",
         "cache_mode": args.cache,
-        "memory_scope": "logical scratch payload; not measured VRAM",
+        "memory_interval_seconds": args.memory_interval,
+        "source_clip_seconds": min(args.seconds, 10),
+        "memory_scope": "logical scratch payload; optional sampled whole-device memory and process-tree RSS",
         "comparison_scope": "different layout workloads; not cache A/B or pixel parity",
     }
     write_json(output / "metadata.json", metadata)
@@ -131,7 +148,7 @@ def main():
         for index, (w, h) in enumerate(sizes):
             path = output / f"{case}-{index}.mp4"
             run(ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i",
-                f"testsrc2=s={w}x{h}:r={FPS}:d={args.seconds}", "-c:v", "libx264",
+                f"testsrc2=s={w}x{h}:r={FPS}:d={min(args.seconds, 10)}", "-c:v", "libx264",
                 "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
                 "-colorspace", "bt709", str(path))
             sources.append(Source(SourceType.VIDEO, f"Video {index}",
@@ -147,20 +164,28 @@ def main():
     for index, case in case_order(args.repeats):
         path = output / f"{index+1}-{case}.mp4"
         print(f"Run {index+1}/{args.repeats}: {case}", flush=True)
-        started = perf_counter()
-        result = export_project_document(
-            projects[case], path, native_exe=worker, fps=FPS, scale=1,
-            ffmpeg=ffmpeg, encoder_selection="nvenc",
-            optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),
-                                  experimental_video_blur_cache=args.cache == "bounded_lru"),
-        )
-        elapsed = perf_counter() - started
+        sampler = (MemorySampler(args.memory_interval, nvidia_smi)
+                   if args.memory_interval is not None else None)
+        try:
+            with sampler if sampler is not None else nullcontext():
+                started = perf_counter()
+                result = export_project_document(
+                    projects[case], path, native_exe=worker, fps=FPS, scale=1,
+                    ffmpeg=ffmpeg, encoder_selection="nvenc",
+                    optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),
+                                          experimental_video_blur_cache=args.cache == "bounded_lru"),
+                )
+                elapsed = perf_counter() - started
+        finally:
+            if sampler is not None:
+                write_json(path.with_suffix(".memory.json"), sampler.report())
         report = result.native_report
         # Preserve the raw report even if a correctness check fails.
         write_json(path.with_suffix(".native.json"), report)
         counted = int(run(ffprobe, "-v", "error", "-select_streams", "v:0",
                           "-count_frames", "-show_entries", "stream=nb_read_frames",
-                          "-of", "default=noprint_wrappers=1:nokey=1", str(path)))
+                          "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+                          timeout=max(180, args.seconds*2)))
         video, blur = validate_report(report, frames, counted)
         if blur.get("cache_mode") != args.cache:
             raise RuntimeError("Worker did not use the requested blur cache mode")
@@ -171,6 +196,12 @@ def main():
         sample = {"case": case, "repeat": index+1, "seconds": elapsed,
                   "wall_fps": frames / elapsed, "frames": counted,
                   "video": video, "blur": blur, "native_report": path.with_suffix(".native.json").name}
+        if sampler is not None:
+            memory = sampler.report()["summary"]
+            sample["memory"] = memory
+            sample["memory_report"] = path.with_suffix(".memory.json").name
+            if not memory["complete"] or memory["during_samples"] == 0:
+                raise RuntimeError("Memory telemetry incomplete; raw samples preserved")
         write_json(path.with_suffix(".sample.json"), sample)
         samples[case].append(sample)
     summary = {case: {"median_seconds": statistics.median(s["seconds"] for s in runs),
