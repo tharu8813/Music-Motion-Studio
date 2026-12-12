@@ -139,55 +139,72 @@ class BoundedExportPipelineTests(unittest.TestCase):
 
         def consume(_value: int) -> None:
             consumer_started.set()
-            release_consumer.wait(2.0)
+            self.assertTrue(release_consumer.wait(5.0))
 
         def pump() -> None:
             nonlocal callback_calls
             callback_calls += 1
+            # The consumer cannot finish until finish() actually pumps.
+            # This is independent of Windows timer and thread scheduling.
+            release_consumer.set()
 
         pipeline = BoundedExportPipeline(
             consume, capacity=1, poll_interval_seconds=0.01,
+            on_cancel=release_consumer.set,
         )
         pipeline.start()
-        pipeline.submit(1)
-        self.assertTrue(consumer_started.wait(1.0))
-        release_timer = threading.Timer(0.08, release_consumer.set)
-        release_timer.start()
         try:
-            pipeline.finish(timeout_seconds=1.0, wait_callback=pump)
+            pipeline.submit(1)
+            self.assertTrue(consumer_started.wait(2.0))
+            self.assertEqual(pipeline.pending_count, 0)
+            pipeline.finish(timeout_seconds=3.0, wait_callback=pump)
+            self.assertGreater(callback_calls, 0)
+            self.assertFalse(pipeline._thread.is_alive())
         finally:
-            release_timer.cancel()
-        self.assertGreater(callback_calls, 0)
+            release_consumer.set()
+            if pipeline._thread.is_alive():
+                pipeline.cancel()
+                pipeline._thread.join(2.0)
 
     def test_finish_pumps_callback_while_end_marker_waits_for_queue_space(self) -> None:
         consumer_started = threading.Event()
         release_consumer = threading.Event()
         callback_seen = threading.Event()
+        consumed: list[int] = []
 
-        def consume(_value: int) -> None:
+        def consume(value: int) -> None:
             consumer_started.set()
-            release_consumer.wait(2.0)
+            self.assertTrue(release_consumer.wait(5.0))
+            consumed.append(value)
 
         pipeline = BoundedExportPipeline(
             consume, capacity=1, poll_interval_seconds=0.01,
+            on_cancel=release_consumer.set,
         )
-        pipeline.start()
-        pipeline.submit(1)
-        self.assertTrue(consumer_started.wait(1.0))
-        # This second item occupies the only queue slot while the first item is
-        # still being consumed. finish() must remain responsive even before it
-        # can enqueue the end-of-stream marker.
-        pipeline.submit(2)
 
-        release_timer = threading.Timer(0.08, release_consumer.set)
-        release_timer.start()
+        def pump() -> None:
+            # At the first callback the queue must still contain item 2:
+            # the consumer is blocked, and the EOS marker cannot fit.
+            if not callback_seen.is_set():
+                self.assertEqual(pipeline.pending_count, 1)
+                callback_seen.set()
+                release_consumer.set()
+
+        pipeline.start()
         try:
-            pipeline.finish(
-                timeout_seconds=1.0, wait_callback=callback_seen.set,
-            )
+            pipeline.submit(1)
+            self.assertTrue(consumer_started.wait(2.0))
+            pipeline.submit(2)
+            self.assertEqual(pipeline.pending_count, 1)
+            pipeline.finish(timeout_seconds=3.0, wait_callback=pump)
+            self.assertTrue(callback_seen.is_set())
+            self.assertEqual(consumed, [1, 2])
+            self.assertFalse(pipeline._thread.is_alive())
         finally:
-            release_timer.cancel()
-        self.assertTrue(callback_seen.is_set())
+            release_consumer.set()
+            if pipeline._thread.is_alive():
+                pipeline.cancel()
+                pipeline._thread.join(2.0)
 
     def test_finish_timeout_bounds_both_queue_wait_and_consumer_join(self) -> None:
         for queue_full in (False, True):
