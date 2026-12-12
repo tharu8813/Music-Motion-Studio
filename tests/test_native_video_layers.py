@@ -27,6 +27,7 @@ from app.renderer.native_project_export import export_project_document
 from app.renderer.native_project_support import TimelineValidationError, validate_project_for_gpu_capture
 from app.renderer.native_project_video import prepare_native_video_sources
 from app.timeline.compiler import compile_playlist
+from app.video.timeline import resolve_video_position
 
 
 WORKER = os.environ.get("PLAYLIST_NATIVE_VIDEO_WORKER")
@@ -48,6 +49,41 @@ def project_for_video(video, audio, *, loop=True):
 
 
 class NativeVideoLayerTests(unittest.TestCase):
+    def test_single_clip_cycles_match_preview_after_seek_and_at_decimal_boundaries(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, "unused.wav")
+            source = project.sources[1]
+            plan = compile_playlist(project.playlist)
+            with (
+                patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                patch("app.renderer.native_project_video._probe_video", return_value=1.0),
+            ):
+                for mode in ("sequence", "random", "loop_one"):
+                    for unlimited in (False, True):
+                        source.video_repeat_mode = mode
+                        source.video_cycle_unlimited = unlimited
+                        source.video_cycle_count = 2
+                        validate_project_for_gpu_capture(
+                            project, scale=1, source_policy="dynamic-audio", gpu_video=True,
+                        )
+                        video, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+                        for elapsed in (1.6, .799, .8, 0, 1.9, .8):
+                            with self.subTest(mode=mode, unlimited=unlimited, elapsed=elapsed):
+                                position = resolve_video_position(source, [str(path)], {str(path): 1.0}, elapsed)
+                                layer = video.layer_at(.25 + elapsed)
+                                if not unlimited and mode != "loop_one" and elapsed >= 1.6:
+                                    self.assertIsNone(position)
+                                    self.assertIsNone(layer.media_time)
+                                else:
+                                    self.assertEqual(layer.media_time, round(position.seconds * 10_000_000))
+                        self.assertIsNone(video.layer_at(2.25).media_time)
+            source.video_repeat_mode = "sequence"
+            source.video_paths.append("second.mp4")
+            with self.assertRaises(TimelineValidationError):
+                validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+
     def test_gpu_video_timestamps_follow_offset_speed_end_and_repeat(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "clip.mp4"
@@ -87,6 +123,13 @@ class NativeVideoLayerTests(unittest.TestCase):
 
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
     def test_real_gpu_export_preserves_repeat_z_order_mask_and_audio(self):
+        self._check_real_gpu_export("loop_one")
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_export_ends_after_two_single_asset_cycles(self):
+        self._check_real_gpu_export("sequence")
+
+    def _check_real_gpu_export(self, mode):
         app = QApplication.instance() or QApplication([])
         if not QFontDatabase.families():
             self.skipTest("Run the GPU export test with the Windows Qt platform")
@@ -104,6 +147,8 @@ class NativeVideoLayerTests(unittest.TestCase):
                    "-c:v", "libx264", "-g", "10", "-bf", "2", "-colorspace", "bt709", str(video))
             ffmpeg("-f", "lavfi", "-i", "sine=f=550:r=48000:d=2.5", str(audio))
             project = project_for_video(video, audio)
+            project.sources[1].video_repeat_mode = mode
+            project.sources[1].video_cycle_count = 2
             project.sources[1].border_radius = 15
             project.sources[1].video_saturation = .85
             result = export_project_document(
@@ -111,7 +156,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
             )
             report = result.native_report["d3d11_video_sources"]
-            self.assertEqual(report["composited_frames"], 40)
+            self.assertEqual(report["composited_frames"], 32 if mode == "sequence" else 40)
             self.assertEqual((report["cpu_pixel_bytes"], report["cpu_readbacks"]), (0, 0))
             self.assertGreater(report["seeks"], 0)
             decoded = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0", "-pix_fmt", "rgb24",
@@ -121,6 +166,9 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertGreater(decoded[7, 80, 150, 0], 140)
             self.assertGreater(decoded[17, 80, 150, 1], 75)
             self.assertGreater(decoded[22, 80, 150, 0], 140)
+            if mode == "sequence":
+                self.assertGreater(decoded[36, 80, 150, 1], 75)
+                self.assertGreater(decoded[37, 80, 150, 2], decoded[37, 80, 150, 0])
             self.assertGreater(decoded[7, 49, 85, 1], 110)
             self.assertGreater(decoded[7, 21, 41, 2], decoded[7, 21, 41, 0])
             self.assertGreater(decoded[46, 80, 150, 2], decoded[46, 80, 150, 0])

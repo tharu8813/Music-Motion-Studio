@@ -7,6 +7,12 @@ from app.video.timeline import build_video_occurrences, resolve_video_position
 
 
 class VideoTimelineTests(unittest.TestCase):
+    def test_three_decimal_cycles_start_at_frame_zero(self):
+        for mode in ("sequence", "random", "loop_one"):
+            source = Source(SourceType.VIDEO, "Clip", video_repeat_mode=mode, video_cycle_count=4)
+            position = resolve_video_position(source, ["clip"], {"clip": .1}, .3)
+            self.assertEqual((position.cycle, position.seconds), (3, 0.0))
+
     def test_once_becomes_transparent_after_first_clip(self) -> None:
         source = Source(SourceType.VIDEO, "Clip", video_paths=["a.mp4"])
         durations = {"a.mp4": 2.0}
