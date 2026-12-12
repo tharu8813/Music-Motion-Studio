@@ -258,3 +258,29 @@ def source_motion(source, progress, entering):
         motion = source.custom_intro_keyframes if entering else source.custom_outro_keyframes
         return (motion or CustomMotion.default(entering)).at(progress)
     return animation_pose(style, progress, entering, source.width, source.height)
+
+
+def compose_source_edge_pose(source, edge, pose, *, compiled=False,
+                             compiled_pose=None, override=None):
+    """Apply edge motion to an already evaluated idle/reactive pose.
+
+    A compiled binding owns Custom phases and the held entrance. Isolated
+    capture instead evaluates the active Custom edge directly, holding the
+    entrance only between phases or beneath a preset exit. An explicit editor
+    override owns the entire edge, including identity overrides.
+
+    Preserve the order of additions/multiplications: custom hold first,
+    preset edge second, both relative to the supplied base pose.
+    """
+    if override is not None:
+        return override.combined(pose)
+    if compiled_pose is not None:
+        pose = compiled_pose.combined(pose)
+    elif not compiled and source.animation_in == "custom" and (
+        edge is None or (edge[0] == "out" and edge[1] != "custom")
+    ):
+        pose = source_motion(source, 1, True).combined(pose)
+    if edge is not None and edge[1] != "none" and not (edge[1] == "custom" and compiled):
+        phase, _style, progress = edge
+        pose = source_motion(source, progress, phase == "in").combined(pose)
+    return pose
