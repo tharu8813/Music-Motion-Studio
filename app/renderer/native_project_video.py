@@ -13,6 +13,9 @@ from math import ceil, cos, floor, radians, sin
 from pathlib import Path
 import subprocess
 
+from PySide6.QtCore import QRectF
+from PySide6.QtGui import QColor
+
 from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframes
 from app.models.source import SourceType
 from app.preview.native_canvas_layer_packets import (
@@ -21,6 +24,7 @@ from app.preview.native_canvas_layer_packets import (
 from app.renderer.ffmpeg_renderer import RenderCancelledError, RenderError
 from app.services.export_validation_service import _find_ffprobe
 from app.utils.cancellable_subprocess import run_probe
+from app.utils.source_decoration import frame_geometry
 from app.video.timeline import (
     VideoClipOccurrence, build_video_occurrences, video_cycle_position,
 )
@@ -90,6 +94,29 @@ def resolved_video_opacity(source, seconds, track_id="", local_seconds=None):
     return resolved_video_pose(source, seconds, track_id, local_seconds).opacity
 
 
+def _frame_supported(source):
+    """Qt applies item opacity to separate draws; do not silently group those draws."""
+    if not source.frame_width:
+        return True
+    return (
+        source.opacity == 1.0
+        and not (source.keyframes.animated and "opacity" in _animated_keyframe_names(source))
+        and QColor(source.frame_color).isValid()
+    )
+
+
+def _frame_parameters(source, width, height, scale):
+    """Resolve the same clamped inside stroke as Qt, in output pixels."""
+    if not source.frame_width:
+        return 0.0, 0.0, (0.0, 0.0, 0.0, 0.0)
+    box, stroke = frame_geometry(QRectF(0, 0, width, height),
+                                 source.frame_width * scale, source.frame_inset * scale)
+    if stroke <= 0:
+        return 0.0, 0.0, (0.0, 0.0, 0.0, 0.0)
+    inset = max(0.0, box.left() - stroke / 2)
+    return float(stroke), float(inset), tuple(QColor(source.frame_color).getRgbF())
+
+
 def supports_native_video(source):
     """Return whether this source can take the GPU decoder path.
 
@@ -109,7 +136,8 @@ def supports_native_video(source):
         and source.animation_in == source.animation_out == source.loop_motion == "none"
         and source.mask_shape in NATIVE_VIDEO_MASK_SHAPES
         and video_keyframes_fit_native(source)
-        and not (source.frame_width or source.blur
+        and _frame_supported(source)
+        and not (source.blur
                  or source.shadow.enabled or source.music_reactive_enabled
                  or source.uses_bass_reaction)
         and -100.0 <= source.brightness <= 100.0 and -100.0 <= source.contrast <= 100.0
@@ -177,6 +205,7 @@ class NativeVideoSource:
             self.rect, self.clip, self.rotation, self.border_radius, self.opacity,
         )
         drawable = self.drawable
+        frame_scale = self.source.scale * self.output_scale
         if self.transform_animated or self.opacity_animated:
             pose = resolved_video_pose(self.source, seconds, track_id, local_seconds)
             opacity = pose.opacity
@@ -189,6 +218,7 @@ class NativeVideoSource:
                     raise RenderError(video_scale_keyframe_reason(self.source, self.output_scale)
                                       or video_preflight_reason(self.source))
                 rotation = pose.rotation
+                frame_scale = pose.scale * self.output_scale
                 radius = max(0.0, min(
                     self.source.border_radius * pose.scale * self.output_scale,
                     min(rect[2], rect[3]) / 2,
@@ -203,6 +233,7 @@ class NativeVideoSource:
         if not drawable:
             # Hidden geometry need not fit the signed packet coordinate bound.
             x, y = 0, 0
+        stroke, inset, rgba = _frame_parameters(self.source, w, h, frame_scale)
         return NativeCanvasVideoLayer(
             "pending", 1, 1, b"", opacity, clip=clip,
             asset=asset, media_time=media_time, media_limit=media_limit, crop=self.crop,
@@ -213,6 +244,7 @@ class NativeVideoSource:
             origin_x=x, origin_y=y, content_width=w, content_height=h,
             decode_width=self.decode_size[0], decode_height=self.decode_size[1],
             mask_shape=self.source.mask_shape,
+            frame_width=stroke, frame_inset=inset, frame_rgba=rgba,
         )
 
 

@@ -176,6 +176,9 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
     decode_width: int = 0
     decode_height: int = 0
     mask_shape: str = "none"
+    frame_width: float = 0.0
+    frame_inset: float = 0.0
+    frame_rgba: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
 
     @property
     def payload_bytes(self) -> int:
@@ -201,6 +204,10 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
                 or not 8 <= self.decode_width <= 3840 or not 8 <= self.decode_height <= 2160
                 or self.decode_width % 2 or self.decode_height % 2
                 or self.mask_shape not in NATIVE_VIDEO_MASK_SHAPES
+                or not 0 <= self.frame_width <= min(self.content_width, self.content_height) / 2
+                or not 0 <= self.frame_inset <= min(self.content_width, self.content_height) / 2 - self.frame_width + 1e-6
+                or len(self.frame_rgba) != 4 or not all(0 <= v <= 1 for v in self.frame_rgba)
+                or (self.frame_width > 0 and self.opacity != 1.0)
                 or (self.media_limit is not None and not 0 < self.media_limit <= 86400 * 10_000_000)
                 or (self.media_time is not None and not 0 <= self.media_time <= 86400 * 10_000_000)):
             raise ValueError("Invalid native video decoder request")
@@ -504,7 +511,9 @@ def save_native_canvas_frame(
                                 origin_x=layer.origin_x, origin_y=layer.origin_y,
                                 content_width=layer.content_width, content_height=layer.content_height,
                                 decode_width=layer.decode_width, decode_height=layer.decode_height,
-                                mask_shape=layer.mask_shape)
+                                mask_shape=layer.mask_shape,
+                                frame_width=layer.frame_width, frame_inset=layer.frame_inset,
+                                frame_rgba=layer.frame_rgba)
                 if layer.inverse_transform is not None:
                     info["inverse_transform"] = layer.inverse_transform
                 if layer.clip is not None:

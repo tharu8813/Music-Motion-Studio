@@ -281,7 +281,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual((layer.origin_x, layer.origin_y, layer.content_width, layer.content_height), (40, 20, 80, 40))
             self.assertEqual((layer.brightness, layer.contrast, layer.rotation), (40, -25, 90))
             blocked = (
-                ("blur", 4), ("frame_width", 2), ("animation_in", "fade"),
+                ("blur", 4), ("animation_in", "fade"),
                 ("animation_out", "fade"), ("loop_motion", "pulse"), ("mask_shape", "unknown"),
                 ("music_reactive_enabled", True),
             )
@@ -405,6 +405,48 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertIsNotNone(overflowing[1])
             self.assertEqual(overflowing[0][2:], (80, 40))
             self.assertTrue(all(0 <= overflowing[1][i] <= (320 if i % 2 == 0 else 180) for i in range(4)))
+
+    def test_inside_frame_geometry_color_and_unsupported_opacity_are_checked(self):
+        from app.models.source import MASK_SHAPES
+        from app.renderer.native_project_video import _frame_parameters
+        from app.preview.native_canvas_layer_packets import NATIVE_VIDEO_MASK_SHAPES
+        self.assertEqual(set(MASK_SHAPES), NATIVE_VIDEO_MASK_SHAPES)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, "unused.wav")
+            source = project.sources[1]
+            source.frame_width = 8
+            source.frame_inset = 6
+            source.frame_color = "#8000FF00"
+            plan = compile_playlist(project.playlist)
+            with (
+                patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                patch("app.renderer.native_project_video._probe_video", return_value=1.0),
+            ):
+                validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+                video, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+            layer = replace(video.layer_at(0.5), stream_key="layer:0")
+            self.assertEqual((layer.frame_width, layer.frame_inset), (8.0, 6.0))
+            self.assertEqual(layer.frame_rgba[:3], (0.0, 1.0, 0.0))
+            self.assertAlmostEqual(layer.frame_rgba[3], 128 / 255, places=4)
+            base = NativeCanvasBgraLayer("base", 320, 180, bytes(320 * 180 * 4))
+            manifest = json.loads(list(frame_chunks(NativeCanvasFrame(320, 180, (base, layer), 5),
+                                                     0, reuse_state=FrameReuseState(), v3_wire=True))[1])
+            self.assertEqual(manifest["layers"][1]["frame_width"], 8)
+            self.assertEqual(manifest["layers"][1]["frame_inset"], 6)
+            self.assertEqual(manifest["layers"][1]["frame_rgba"], list(layer.frame_rgba))
+            source.frame_width, source.frame_inset = 80, 6
+            self.assertEqual(_frame_parameters(source, 80, 40, 1)[:2], (14.0, 6.0))
+            source.opacity = .5
+            with self.assertRaises(TimelineValidationError):
+                validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+            source.opacity = 1.0
+            source.keyframes = KeyframeAnimation(global_curves={"opacity": [
+                Keyframe(0.0, 1.0, "linear"), Keyframe(0.3, 0.5, "linear"),
+            ]})
+            with self.assertRaises(TimelineValidationError):
+                validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
 
     def test_all_video_masks_are_forwarded_without_pixel_payload(self):
         with TemporaryDirectory() as directory:
@@ -809,7 +851,7 @@ class NativeVideoLayerTests(unittest.TestCase):
 
 
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
-    def test_real_gpu_video_masks_match_qt_renderer_away_from_edges(self):
+    def test_real_gpu_video_masks_and_frames_match_qt_renderer_away_from_edges(self):
         """Compare actual video output to the real Qt video painter on the same decoded first frame.
 
         This is a raster parity test, not a live preview decoder or timing test.
@@ -848,10 +890,16 @@ class NativeVideoLayerTests(unittest.TestCase):
                 ],
             )
             source = project.sources[1]
-            for shape in ("circle", "pill", "diamond", "triangle", "arch", "hexagon", "star", "heart"):
-                with self.subTest(shape=shape):
+            cases = [(shape, 0) for shape in ("circle", "pill", "diamond", "triangle", "arch", "hexagon", "star", "heart")]
+            cases.extend([("none", 10), ("circle", 10)])
+            for shape, stroke in cases:
+                with self.subTest(shape=shape, stroke=stroke):
                     source.mask_shape = shape
                     source.flip_vertical = shape == "triangle"
+                    source.frame_width = stroke
+                    source.frame_inset = 6
+                    source.frame_color = "#00FF00"
+                    source.border_radius = 12 if stroke else 0
                     reference = QImage(320, 180, QImage.Format.Format_RGB32)
                     reference.fill(QColor("#14233f"))
                     item = SimpleNamespace(
@@ -866,17 +914,24 @@ class NativeVideoLayerTests(unittest.TestCase):
                     finally:
                         painter.end()
 
-                    output = root / (shape + ".mp4")
+                    output = root / (f"{shape}-{stroke}.mp4")
                     export_project_document(
                         project, output, native_exe=Path(WORKER), fps=20, scale=1,
                         optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
                     )
                     pixels = np.frombuffer(ffmpeg("-i", str(output), "-frames:v", "1", "-pix_fmt", "rgb24",
                                                    "-f", "rawvideo", "pipe:1"), dtype=np.uint8).reshape(180, 320, 3)
+                    def pixel_class(red, green, blue):
+                        if green - max(red, blue) > 100:
+                            return "frame"
+                        if red - blue > 100:
+                            return "video"
+                        return "background"
+
                     def qt_visible(x, y):
                         color = reference.pixelColor(x, y)
-                        return color.red() - color.blue() > 100
-                    inside = outside = 0
+                        return pixel_class(color.red(), color.green(), color.blue())
+                    inside = outside = framed = 0
                     for y in range(55, 130, 5):
                         for x in range(85, 240, 5):
                             expected = qt_visible(x, y)
@@ -884,9 +939,15 @@ class NativeVideoLayerTests(unittest.TestCase):
                             if not all(qt_visible(x + dx, y + dy) == expected
                                        for dx in (-2, 0, 2) for dy in (-2, 0, 2)):
                                 continue
-                            red, _green, blue = map(int, pixels[y, x])
-                            self.assertEqual(red - blue > 100, expected, (shape, x, y))
-                            inside += expected
-                            outside += not expected
+                            red, green, blue = map(int, pixels[y, x])
+                            self.assertEqual(pixel_class(red, green, blue), expected, (shape, stroke, x, y))
+                            inside += expected == "video"
+                            outside += expected == "background"
+                            framed += expected == "frame"
                     self.assertGreater(inside, 50)
-                    self.assertGreater(outside, 5)
+                    if shape != "none":
+                        self.assertGreater(outside, 5)
+                    if stroke:
+                        self.assertGreater(framed, 5)
+                    else:
+                        self.assertEqual(framed, 0)

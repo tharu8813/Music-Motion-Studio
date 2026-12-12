@@ -69,12 +69,15 @@ pub struct VideoRequest {
     // 0: none; 1: ellipse; 2: pill; 3: diamond; 4: triangle; 5: arch;
     // 6: hexagon; 7: star; 8: heart.
     pub mask_shape: u32,
+    pub frame_width: f32,
+    pub frame_inset: f32,
+    pub frame_rgba: [f32; 4],
 }
 
 impl VideoRequest {
     /// GPU copy is exact only when the shader would not change a pixel.
     pub fn is_axis_aligned_copy(self) -> bool {
-        self.mask_shape == 0 && !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
+        self.mask_shape == 0 && self.frame_width == 0.0 && !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
             && self.saturation == 1.0 && self.brightness == 0.0 && self.contrast == 0.0
             && self.rotation.abs() < 1e-3
     }
@@ -793,6 +796,31 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     Some(Some("heart")) => 8,
                     _ => return Err("Unsupported native video mask shape".into()),
                 };
+                let frame_number = |key: &str| -> Result<f64, String> {
+                    match entry.get(key) {
+                        None => Ok(0.0),
+                        Some(value) => value.as_f64()
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .ok_or_else(|| format!("Invalid native video {key}")),
+                    }
+                };
+                let frame_width = frame_number("frame_width")?;
+                let frame_inset = frame_number("frame_inset")?;
+                if frame_width + frame_inset > f64::from(content_width.min(content_height)) / 2.0 + 1e-6
+                    || (frame_width > 0.0 && entry["opacity"].as_f64() != Some(1.0)) {
+                    return Err("Invalid native video frame geometry or opacity".into());
+                }
+                let mut frame_rgba = [0.0f32; 4];
+                if let Some(value) = entry.get("frame_rgba") {
+                    let channels = value.as_array().filter(|a| a.len() == 4)
+                        .ok_or("Invalid native video frame color")?;
+                    for (output, channel) in frame_rgba.iter_mut().zip(channels) {
+                        *output = channel.as_f64().filter(|v| (0.0..=1.0).contains(v))
+                            .ok_or("Invalid native video frame color channel")? as f32;
+                    }
+                } else if frame_width > 0.0 {
+                    return Err("Missing native video frame color".into());
+                }
                 let border_radius = entry["border_radius"].as_f64()
                     .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))
                     .ok_or("Invalid native video corner radius")? as f32;
@@ -801,6 +829,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     flip_horizontal, flip_vertical, border_radius, saturation,
                     brightness, contrast, rotation, origin_x, origin_y, content_width, content_height,
                     decode_width, decode_height, mask_shape,
+                    frame_width: frame_width as f32, frame_inset: frame_inset as f32, frame_rgba,
                 }))
             }
             _ => return Err("Unsupported Canvas layer kind".into()),

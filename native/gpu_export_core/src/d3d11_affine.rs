@@ -53,7 +53,7 @@ fn compact_copy_origin(g: &LayerGeometry, width: u32, height: u32) -> Option<(u3
 }
 
 const SHADER: &str = r#"
-cbuffer Geometry : register(b0) { float4 row0; float4 row1; float4 clipBounds; float4 sourceSize; float4 color; float4 grade; };
+cbuffer Geometry : register(b0) { float4 row0; float4 row1; float4 clipBounds; float4 sourceSize; float4 color; float4 grade; float4 frameGeometry; float4 frameColor; };
 Texture2D<float4> source : register(t0);
 float4 vertex(uint id : SV_VertexID) : SV_Position {
     return float4(id == 2 ? 3.0 : -1.0, id == 1 ? 3.0 : -1.0, 0.0, 1.0);
@@ -142,15 +142,22 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     if (any(outp < clipBounds.xy) || any(outp >= clipBounds.zw)) return 0;
     float2 p = float2(dot(row0.xyz, float3(outp,1)), dot(row1.xyz,float3(outp,1))) - 0.5;
     if (sourceSize.w != 0.0 && !inside_video_mask(p + 0.5, sourceSize.xy, sourceSize.w)) return 0;
+    float2 local = p + 0.5;
+    float edge = min(min(local.x, local.y), min(sourceSize.x-local.x, sourceSize.y-local.y));
+    // The Qt inside frame is a square-corner stroke drawn AFTER the rounded
+    // content clip is restored, but still INSIDE the source mask.
+    bool framePixel = frameGeometry.x > 0.0 && edge >= frameGeometry.y
+        && edge < frameGeometry.y + frameGeometry.x;
+    bool contentPixel = true;
     float radius = sourceSize.z;
     if (radius >= 0.5) {
         // Round the content rectangle, not the canvas clip, so a source that
         // crosses the canvas keeps its own corner radius and texture mapping.
-        float2 local = p + 0.5;
         float2 fromEdge = min(local, sourceSize.xy - local) - 0.5;
         float2 corner = max(radius - fromEdge, 0.0);
-        if (dot(corner, corner) > radius * radius) return 0;
+        if (dot(corner, corner) > radius * radius) contentPixel = false;
     }
+    if (!contentPixel && !framePixel) return 0;
     // For animated scale the decoded texture has a fixed even extent.
     // Evaluate corners in display space, then map the visible pixel into it.
     if (any(grade.zw != sourceSize.xy)) {
@@ -161,6 +168,7 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     int2 lo = int2(floor(p)); float2 f = frac(p);
     float4 c = lerp(lerp(fetch(lo),fetch(lo+int2(1,0)),f.x),
                     lerp(fetch(lo+int2(0,1)),fetch(lo+int2(1,1)),f.x),f.y);
+    if (!contentPixel) c = 0.0;
     float3 rgb = c.a > 0 ? c.rgb/c.a : float3(0,0,0);
     // Same order as the preview video shader: contrast about 128, then brightness.
     // Identity grades skip the extra math so existing layers keep their bytes.
@@ -170,6 +178,12 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     if (color.w != 1.0) {
         float gray = dot(rgb, color.xyz);
         rgb = lerp(float3(gray, gray, gray), rgb, color.w);
+    }
+    if (framePixel) {
+        // Source-over the straight RGBA stroke after grading the video.
+        float a = frameColor.a + c.a * (1.0 - frameColor.a);
+        float3 premultiplied = frameColor.rgb * frameColor.a + rgb * c.a * (1.0 - frameColor.a);
+        return a > 0.0 ? float4(premultiplied / a, a) : float4(0,0,0,0);
     }
     return float4(rgb, c.a);
 }
@@ -253,7 +267,7 @@ impl AffineLayerRenderer {
                 .map_err(|e| format!("Unpremultiply vertex shader: {e}"))?;
             device.CreatePixelShader(&compile(UNPREMULTIPLY_SHADER,s!("pixel"),s!("ps_5_0"))?, None, Some(&mut unpremultiply_pixel))
                 .map_err(|e| format!("Unpremultiply pixel shader: {e}"))?;
-            device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth:96, Usage:D3D11_USAGE_DEFAULT,
+            device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth:128, Usage:D3D11_USAGE_DEFAULT,
                 BindFlags:D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut constants))
                 .map_err(|e| format!("Affine constant buffer: {e}"))?;
             device.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode:D3D11_FILL_SOLID,
@@ -351,7 +365,8 @@ impl AffineLayerRenderer {
         }, request.border_radius, request.mask_shape as f32,
         [luma[0], luma[1], luma[2], request.saturation],
         [request.brightness / 100.0, 1.0 + request.contrast / 100.0,
-         request.decode_width as f32, request.decode_height as f32])
+         request.decode_width as f32, request.decode_height as f32],
+        [request.frame_width, request.frame_inset], request.frame_rgba)
     }
     pub fn prepare(&mut self, frame:&CanvasPacketFrame, resident:&ResidentLayerCache<ID3D11Texture2D>) -> Result<(),String> {
         let keys:HashSet<_> = frame.layers.iter().filter(|l|l.video.is_none() && !l.uses_resident_texture(self.width,self.height))
@@ -397,7 +412,8 @@ impl AffineLayerRenderer {
                 self.exact_roi_copies += 1;
             } else {
                 self.draw(source,view,&layer.geometry, 0.0, 0.0, [0.0, 0.0, 0.0, 1.0],
-                    [0.0, 1.0, layer.geometry.width as f32, layer.geometry.height as f32])?;
+                    [0.0, 1.0, layer.geometry.width as f32, layer.geometry.height as f32],
+                    [0.0;2], [0.0;4])?;
                 self.draws+=1;
             }
         }
@@ -472,11 +488,12 @@ impl AffineLayerRenderer {
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
     }
-    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, mask_shape:f32, color:[f32;4], grade:[f32;4]) -> Result<(),String> {
+    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, mask_shape:f32, color:[f32;4], grade:[f32;4], frame:[f32;2], frame_color:[f32;4]) -> Result<(),String> {
         let mut srv=None;
         unsafe { self.device.CreateShaderResourceView(source,None,Some(&mut srv)) }.map_err(|e|format!("Affine input view: {e}"))?;
         let m=g.inverse; let c=g.clip;
-        let data:[f32;24]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3]];
+        let data:[f32;32]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3],frame[0],frame[1],0.,0.,
+            frame_color[0],frame_color[1],frame_color[2],frame_color[3]];
         unsafe {
             self.context.UpdateSubresource(&self.constants,0,None,data.as_ptr().cast(),0,0);
             self.context.IASetInputLayout(None); self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -533,6 +550,7 @@ mod compact_roi_tests {
             brightness: 0.0, contrast: 0.0, rotation: 0.0,
             origin_x: 40, origin_y: 60, content_width: 160, content_height: 80,
             decode_width: 160, decode_height: 80, mask_shape: 0,
+            frame_width: 0.0, frame_inset: 0.0, frame_rgba: [0.0;4],
         };
         assert_eq!(super::video_inverse_transform(request), [1.0, 0.0, 0.0, 1.0, -40.0, -60.0]);
         assert!(request.is_exact_copy([40, 60, 200, 140]));
@@ -540,6 +558,10 @@ mod compact_roi_tests {
         masked.mask_shape = 1;
         assert!(!masked.is_exact_copy([40, 60, 200, 140]));
         assert!(!masked.same_placement(request));
+        let mut framed = request;
+        framed.frame_width = 8.0;
+        assert!(!framed.is_exact_copy([40, 60, 200, 140]));
+        assert!(!framed.same_placement(request));
         let mut later = request;
         later.media_time = Some(100);
         assert!(request.same_placement(later));
