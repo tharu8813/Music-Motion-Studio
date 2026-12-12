@@ -882,8 +882,8 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                             .ok_or("Invalid native video shadow color channel")? as f32;
                     }
                 }
-                if shadow_rgba[3] > 0.0 && (opacity != 1.0 || frame_draw_opacity != 1.0) {
-                    return Err("Native video shadow requires opaque item draws".into());
+                if shadow_rgba[3] > 0.0 && opacity != 1.0 {
+                    return Err("Native video shadow must not apply outer opacity twice".into());
                 }
                 let border_radius = entry["border_radius"].as_f64()
                     .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))

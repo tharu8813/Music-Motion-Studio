@@ -303,6 +303,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             source.shadow.enabled = True
             source.keyframes = KeyframeAnimation()
             source.opacity = .5
+            source.gradient.enabled = True
             with self.assertRaises(TimelineValidationError):
                 validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
 
@@ -634,6 +635,61 @@ class NativeVideoLayerTests(unittest.TestCase):
             for changes in ({"shadow_geometry": (0,0,-1)}, {"shadow_rgba": (0,0,0,2)}, {"opacity": .5}):
                 with self.assertRaises(ValueError):
                     replace(layer,**changes)
+
+    def test_shadow_opacity_is_separate_from_outer_composition_with_or_without_frame(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, "unused.wav")
+            source = project.sources[1]
+            source.shadow.enabled = True
+            source.shadow.color = "#8000FF00"
+            source.shadow.opacity = .75
+            source.fill_color = "#0000FF"
+            source.frame_color = "#80FFFFFF"
+            source.opacity = .5
+            plan = compile_playlist(project.playlist)
+            def prepared():
+                with (
+                    patch("app.renderer.native_project_video._find_ffprobe",return_value=Path("ffprobe")),
+                    patch("app.renderer.native_project_video._probe_video",return_value=1.0),
+                ):
+                    validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
+                    return next(iter(prepare_native_video_sources(project,plan,1.0,None,Event()).values()))
+            for stroke in (0,8):
+                source.frame_width = stroke
+                source.keyframes = KeyframeAnimation()
+                layer = replace(prepared().layer_at(.5),stream_key="layer:0")
+                self.assertEqual(layer.opacity,1.0)
+                self.assertEqual(layer.frame_draw_opacity,.5)
+                self.assertEqual(layer.frame_fill_rgba,(0.0,0.0,1.0,1.0))
+                self.assertAlmostEqual(layer.shadow_rgba[3],128/255*.75,places=4)
+                self.assertEqual(layer.frame_width,stroke)
+                base = NativeCanvasBgraLayer("base",320,180,bytes(320*180*4))
+                command = json.loads(list(frame_chunks(NativeCanvasFrame(320,180,(base,layer),5),
+                    0,reuse_state=FrameReuseState(),v3_wire=True))[1])["layers"][1]
+                self.assertEqual(command["opacity"],1.0)
+                self.assertEqual(command["frame_draw_opacity"],.5)
+                self.assertEqual(command["shadow_rgba"],list(layer.shadow_rgba))
+                with self.assertRaises(ValueError):
+                    replace(layer,opacity=.5)
+                source.keyframes = KeyframeAnimation(global_curves={"opacity":[
+                    Keyframe(.25,1.0,"linear"),Keyframe(1.25,0.0,"linear")]})
+                animated = prepared()
+                for t,alpha in ((.25,1.0),(.75,.5),(1.25,0.0),(.75,.5)):
+                    pose = animated.layer_at(t)
+                    self.assertEqual(pose.opacity,1.0)
+                    self.assertAlmostEqual(pose.frame_draw_opacity,alpha)
+                    self.assertEqual(pose.shadow_rgba,layer.shadow_rgba)
+                    self.assertEqual(pose.clip,layer.clip)
+                    self.assertEqual((pose.decode_width,pose.decode_height),(240,120))
+            source.gradient.enabled = True
+            with self.assertRaises(TimelineValidationError):
+                validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
+            source.gradient.enabled = False
+            source.shadow.personal_color_enabled = True
+            with self.assertRaises(TimelineValidationError):
+                validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
 
     def test_blurred_scale_keyframes_keep_base_filter_extent_and_media_clock(self):
         from app.animation.keyframes import evaluate, resolved_source
@@ -1696,3 +1752,66 @@ class NativeVideoLayerTests(unittest.TestCase):
                         if expected[1]>80 and expected[0]<80:
                             samples += 1
                 self.assertGreater(samples,5)
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_shadow_opacity_matches_qt_individual_draws(self):
+        from app.canvas.renderers.video_renderer import render as paint_video
+        from app.video.frame_filter import filter_video_frame, VideoFrameFilterSettings
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video,audio = root/"red.mp4",root/"audio.wav"
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg","-v","error","-nostdin",*args],check=True,
+                    capture_output=True,timeout=120).stdout
+            ffmpeg("-f","lavfi","-i","color=red:s=120x80:r=20:d=0.3","-c:v","libx264",
+                   "-bf","0","-g","1","-pix_fmt","yuv420p","-colorspace","bt709",str(video))
+            ffmpeg("-f","lavfi","-i","sine=f=440:r=48000:d=0.3",str(audio))
+            raw = ffmpeg("-i",str(video),"-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1")
+            decoded = QImage(raw,120,80,120*3,QImage.Format.Format_RGB888).copy()
+            project = ProjectDocument(canvas=CanvasSettings(320,180),
+                playlist=[PlaylistTrack(str(audio),"Tone",duration_seconds=.3)],
+                sources=[Source(SourceType.BACKGROUND,"Canvas",width=320,height=180,fill_color="#14233f",z_index=0),
+                         Source(SourceType.VIDEO,"Shadow fade",x=100,y=40,width=120,height=80,z_index=1,
+                            video_paths=[str(video)],image_fit_mode="stretch",fill_color="#0000FF",
+                            keyframes=KeyframeAnimation(global_curves={"opacity":[
+                                Keyframe(0.0,1.0,"linear"),Keyframe(.1,.5,"linear"),Keyframe(.2,0.0,"linear")]}))])
+            source = project.sources[1]
+            source.shadow.enabled = True
+            source.shadow.color = "#C000FF00"
+            source.shadow.opacity = .75
+            source.shadow.offset_x,source.shadow.offset_y,source.shadow.blur_radius = 24,0,0
+            source.frame_color = "#80FFFFFF"
+            source.frame_inset = 6
+            for shape,stroke,blur in (("none",0,0),("none",12,4),("circle",12,4)):
+                source.mask_shape,source.frame_width,source.blur = shape,stroke,blur
+                filtered = filter_video_frame(decoded,VideoFrameFilterSettings(width=120,height=80,blur=blur))
+                output = root/f"shadow-{shape}-{stroke}.mp4"
+                export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                    optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
+                pixels = np.frombuffer(ffmpeg("-i",str(output),"-map","0:v:0","-pix_fmt","rgb24",
+                    "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(-1,180,320,3)
+                self.assertEqual(len(pixels),6)
+                for frame,alpha in ((0,1.0),(2,.5),(4,0.0)):
+                    reference = QImage(320,180,QImage.Format.Format_RGB32)
+                    reference.fill(QColor("#14233f"))
+                    item = SimpleNamespace(source=source,content_rect=lambda: QRectF(0,0,120,80),
+                        _pixmap=QPixmap(),_video_presented_frame=filtered,_video_timeline_preview_active=True,
+                        _editor_keyframe_opacity=alpha,isSelected=lambda:False)
+                    painter = QPainter(reference)
+                    try:
+                        painter.translate(100,40)
+                        paint_video(item,painter,None)
+                    finally:
+                        painter.end()
+                    # Shadow-only, overlap, content without shadow, stroke,
+                    # and background, away from the shape's boundaries.
+                    coords = ((232,80),(160,80),(112,80),(208,80),(20,20))
+                    expected = [reference.pixelColor(x,y).getRgb()[:3] for x,y in coords]
+                    np.testing.assert_allclose([pixels[frame,y,x,:].astype(float) for x,y in coords],expected,atol=22)
+                self.assertGreater(int(pixels[0,80,232,1]),int(pixels[2,80,232,1])+30)
+                self.assertGreater(int(pixels[2,80,232,1]),int(pixels[4,80,232,1])+30)
+                self.assertGreater(int(pixels[2,80,160,2]),int(pixels[0,80,160,2])+35)

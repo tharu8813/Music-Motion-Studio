@@ -257,9 +257,13 @@ class GpuUiTests(unittest.TestCase):
             blurred_worker = self.start()
             self.assertTrue(blurred_worker.native_optimizations.gpu_video)
             notice.assert_not_called()
-            # An actually unsupported effect must still route to FFmpeg.
             source.shadow.enabled = True
             source.opacity = .5
+            shadowed_worker = self.start()
+            self.assertTrue(shadowed_worker.native_optimizations.gpu_video)
+            notice.assert_not_called()
+            # An actually unsupported effect must still route to FFmpeg.
+            source.gradient.enabled = True
             self.assertFalse(self.controller.start_gpu_export(MagicMock(), [], self.output, self.options))
             notice.assert_called_once()
 

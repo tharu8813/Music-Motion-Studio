@@ -132,14 +132,13 @@ def _shadow_supported(source):
     if not source.shadow.enabled:
         return True
     shadow = source.shadow
-    # This first shadow path uses the existing Qt solid shape shadow.
-    # Keep independent item opacity, artwork-driven colors and outlines
-    # fail-closed until their complete composition is implemented.
+    # Qt draws the shadow, solid fill, video and inside stroke separately,
+    # each with the evaluated item opacity. Artwork colors and outlines
+    # still require their own complete composition path.
     return (
-        source.opacity == 1.0
-        and not (source.keyframes.animated and "opacity" in _animated_keyframe_names(source))
-        and not source.gradient.enabled and not source.outline_width
+        not source.gradient.enabled and not source.outline_width
         and not source.uses_personal_color
+        and QColor(source.fill_color).isValid()
         and QColor(shadow.color).isValid()
         and 0 <= shadow.opacity <= 1 and 0 <= shadow.blur_radius <= 50
         and -100 <= shadow.offset_x <= 100 and -100 <= shadow.offset_y <= 100
@@ -276,15 +275,15 @@ class NativeVideoSource:
             # Hidden geometry need not fit the signed packet coordinate bound.
             x, y = 0, 0
         stroke, inset, rgba = _frame_parameters(self.source, w, h, frame_scale)
-        # Qt paints the fill, video and stroke with the evaluated item opacity
-        # separately. Precompose these draws in the shader, then use outer
-        # opacity 1 so the compositor does not attenuate them a second time.
-        framed = bool(self.source.frame_width)
-        draw_opacity = opacity if framed else 1.0
-        fill_rgba = tuple(QColor(self.source.fill_color).getRgbF()) if framed else (0.0,) * 4
+        # Qt paints shadow, fill, video and stroke with the evaluated item
+        # opacity separately. Precompose these draws, then use outer opacity
+        # 1 so the compositor does not attenuate them a second time.
+        separate_draws = bool(self.source.frame_width or self.source.shadow.enabled)
+        draw_opacity = opacity if separate_draws else 1.0
+        fill_rgba = tuple(QColor(self.source.fill_color).getRgbF()) if separate_draws else (0.0,) * 4
         shadow_geometry, shadow_rgba = _shadow_parameters(self.source, frame_scale)
         return NativeCanvasVideoLayer(
-            "pending", 1, 1, b"", 1.0 if framed else opacity, clip=clip,
+            "pending", 1, 1, b"", 1.0 if separate_draws else opacity, clip=clip,
             asset=asset, media_time=media_time, media_limit=media_limit, crop=self.crop,
             flip_horizontal=self.flip_horizontal, flip_vertical=self.flip_vertical,
             border_radius=radius,

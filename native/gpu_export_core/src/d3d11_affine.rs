@@ -138,16 +138,20 @@ bool inside_video_mask(float2 local, float2 extent, float shape) {
     return false;
 }
 float4 video_shadow(float2 local) {
-    if (shadowColor.a == 0.0) return 0.0;
+    float4 tint = shadowColor;
+    // Shadow-specific alpha is already encoded in shadowColor.a. Apply the
+    // item opacity once, before the shadow-only early return or source-over.
+    tint.a *= frameGeometry.z;
+    if (tint.a == 0.0) return 0.0;
     float spread = shadowGeometry.z;
     float2 extent = sourceSize.xy + 2.0*spread;
     float2 q = local - shadowGeometry.xy + spread;
     if (any(q < 0.0) || any(q >= extent)) return 0.0;
     if (sourceSize.w != 0.0)
-        return inside_video_mask(q, extent, sourceSize.w) ? shadowColor : float4(0,0,0,0);
+        return inside_video_mask(q, extent, sourceSize.w) ? tint : float4(0,0,0,0);
     float radius = min(sourceSize.z + spread, min(extent.x,extent.y)*0.5);
     float2 corner = max(radius - min(q,extent-q), 0.0);
-    return dot(corner,corner) <= radius*radius ? shadowColor : float4(0,0,0,0);
+    return dot(corner,corner) <= radius*radius ? tint : float4(0,0,0,0);
 }
 float4 pixel(float4 position : SV_Position) : SV_Target {
     float2 outp = position.xy;
@@ -205,8 +209,8 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     float drawOpacity = frameGeometry.z;
     if (!framePixel && frameFillColor.a == 0.0 && drawOpacity == 1.0 && shadow.a == 0.0)
         return float4(rgb, c.a);
-    // Match QPainter's separate source-over operations: solid fill, video,
-    // and inside stroke, each with item opacity. Accumulate premultiplied
+    // Match QPainter's separate source-over operations: shadow, solid fill,
+    // video and inside stroke, each with item opacity. Accumulate premultiplied
     // values locally and return straight RGBA for the outer compositor.
     float fillAlpha = contentPixel ? frameFillColor.a * drawOpacity : 0.0;
     float videoAlpha = c.a * drawOpacity;
@@ -817,6 +821,10 @@ mod compact_roi_tests {
         shadowed.shadow_rgba = [0.0,0.0,0.0,0.5];
         assert!(!shadowed.is_exact_copy([40,60,200,140]));
         assert!(!shadowed.same_placement(request));
+        let mut faded_shadow = shadowed;
+        faded_shadow.frame_draw_opacity = 0.5;
+        assert!(!faded_shadow.same_placement(shadowed));
+        assert!(!faded_shadow.is_exact_copy([40,60,200,140]));
         let mut masked = request;
         masked.mask_shape = 1;
         assert!(!masked.is_exact_copy([40, 60, 200, 140]));

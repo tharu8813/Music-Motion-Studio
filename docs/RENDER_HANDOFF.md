@@ -125,3 +125,7 @@ Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12
 ### 비디오 도형형 그림자 (검증 대기)
 
 #506의 문법 오류 수정 후 후속 구현. Qt paint_background는 영상 픽셀 기반 Gaussian blur가 아니라 offset된 마스크/둥근 사각형의 경계를 blur_radius×0.18만큼 확대하고 shadow color alpha×opacity를 적용한다. GPU에서 동일한 그림자 도형을 영상 아래에 합성하고, 회전/반전/크기 배율을 포함한 그림자 외곽의 canvas clip을 확장한다. 영상 본체 밖에 그림자만 보이는 경우도 활성화한다. 기존 blur 및 mask 경로와 결합 가능하도록 구현하되 소스 투명도 1 미만/opacity keyframe, 개인 색상·그라데이션·외곽선 조합은 계속 거부한다. 그림자가 없는 GPU 복사 경로 유지. 패킷/클립 검사와 Qt painter 대 실제 인코딩 프레임 비교 테스트 추가. 경계 AA와 실제 GPU/성능은 검증 대기. STEP 6 보류.
+
+### 비디오 그림자와 소스 투명도 (검증 대기)
+
+#506 CI 9/9 통과, #507 배포/해시 검증 통과 후 후속 구현. Qt의 shadow→solid fill→video→inside stroke 개별 source-over를 기존 frame_draw_opacity 계약으로 확장한다. 그림자 자체 alpha(색상 alpha×shadow.opacity)는 packet에 보존하고 shader에서 item opacity를 한 번 적용한다. shadow-only early return도 같은 alpha를 사용하며 외부 layer opacity는 1로 유지한다. 테두리가 없어도 shadow가 활성화되면 단색 fill을 전달한다. 투명도 키프레임/반투명 그림자/마스크/테두리/블러 조합 회귀 테스트와 UI 허용 및 실제 미지원 gradient 거부 검사 추가. 개인 색상/그라데이션/외곽선 조합은 계속 거부. GPU 실출력·경계 AA·성능 검증 전 병합 및 STEP 6 보류.

@@ -216,7 +216,7 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
                 or not all(-8192 <= v <= 8192 for v in self.shadow_geometry[:2])
                 or not 0 <= self.shadow_geometry[2] <= 8192
                 or len(self.shadow_rgba) != 4 or not all(0 <= v <= 1 for v in self.shadow_rgba)
-                or (self.shadow_rgba[3] > 0 and (self.opacity != 1.0 or self.frame_draw_opacity != 1.0))
+                or (self.shadow_rgba[3] > 0 and self.opacity != 1.0)
                 or type(self.blur_radius) is not int or not 0 <= self.blur_radius <= 40
                 or (self.blur_radius and (self.decode_width > 1920 or self.decode_height > 1080))
                 or not 0 <= self.frame_draw_opacity <= 1
