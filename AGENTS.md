@@ -19,3 +19,7 @@
 - 설치 또는 확장 업데이트는 `python scripts/setup_rust_native.py`로 수행하고 `python scripts/rust_prerequisites.py`로 점검합니다.
 - Rust 미설치나 모듈 버전 불일치를 Python 경로로 조용히 무시하고 개발 실행·패키징을 진행하지 마세요.
 - 단, **PyInstaller로 패키징된 최종 프로그램은 사용자 PC의 Rust 설치 여부와 관계없이 실행되어야 합니다.** 이 검사는 개발·빌드 호스트 전용입니다.
+
+## 렌더링 경로 변경
+
+[전환 계획](docs/RENDER_HANDOFF.md)과 [호출 경로](docs/architecture/render-unification.md)를 확인합니다. STEP 1~5 검증 전에는 기존 영상 경로를 유지합니다. Rust의 FFmpeg 인코딩과 기존 FFmpeg 영상 엔진을 구분하고, 사전 검사 통과와 실출력 검증을 따로 기록합니다.
