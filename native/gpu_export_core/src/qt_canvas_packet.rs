@@ -8,6 +8,39 @@ use std::fs;
 use std::path::{Component, Path};
 
 pub const MAX_LAYERS: usize = 8;
+/// Video files addressed by a Canvas packet. This is not the layer limit:
+/// only one request per asset is composited in a frame, and idle decoders
+/// are closed once more than MAX_RESIDENT_VIDEO_DECODERS are open.
+pub const MAX_VIDEO_ASSETS: usize = 64;
+pub const MAX_RESIDENT_VIDEO_DECODERS: usize = 4;
+
+/// Oldest idle assets to close so the open set fits in `limit`.
+/// Active assets are never selected. `entries` are `(asset, last_used_frame)`.
+pub fn idle_video_decoders_to_release(
+    entries: &[(usize, u64)],
+    active: &[usize],
+    limit: usize,
+) -> Vec<usize> {
+    if entries.len() <= limit {
+        return Vec::new();
+    }
+    let mut idle: Vec<(u64, usize)> = entries
+        .iter()
+        .filter(|(asset, _)| !active.contains(asset))
+        .map(|(asset, used)| (*used, *asset))
+        .collect();
+    idle.sort_unstable();
+    let mut remove = Vec::new();
+    let mut open = entries.len();
+    for (_, asset) in idle {
+        if open <= limit {
+            break;
+        }
+        remove.push(asset);
+        open -= 1;
+    }
+    remove
+}
 pub(crate) const MAX_TEXT_QUADS: usize = 64;
 pub const MAX_FRAME_BYTES: usize = 3840 * 2160 * 4;
 pub const CANVAS_PACKET_SCHEMAS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -663,7 +696,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 if r - l < 8 || b - t < 8 || [l, t, r, b].iter().any(|v| v % 2 != 0) {
                     return Err("Native video requires even, nonempty placement".into());
                 }
-                let asset = entry["asset"].as_u64().filter(|i| *i < MAX_LAYERS as u64)
+                let asset = entry["asset"].as_u64().filter(|i| *i < MAX_VIDEO_ASSETS as u64)
                     .ok_or("Invalid native video asset index")? as usize;
                 let media_time = match entry.get("media_time") {
                     Some(Value::Null) => None,
@@ -1155,6 +1188,21 @@ mod tests {
         assert!(parse_qt_canvas_packet_with_refs(&bad_manifest, Verification::Sequential, |name, _| {
             Ok((if name == "base.bgra" { trans_base.clone() } else { overlay.clone() }, None))
         }).is_err());
+    }
+}
+
+#[cfg(test)]
+mod video_asset_tests {
+    use super::{idle_video_decoders_to_release, MAX_RESIDENT_VIDEO_DECODERS};
+
+    #[test]
+    fn idle_decoders_close_oldest_first_and_keep_the_active_set() {
+        let entries = [(0, 1), (1, 4), (2, 2), (3, 3), (4, 5)];
+        let closed = idle_video_decoders_to_release(&entries, &[4], MAX_RESIDENT_VIDEO_DECODERS);
+        assert_eq!(closed, vec![0]);
+        let all_active = idle_video_decoders_to_release(&entries, &[0, 1, 2, 3, 4], 4);
+        assert!(all_active.is_empty());
+        assert!(idle_video_decoders_to_release(&entries[..2], &[], 4).is_empty());
     }
 }
 

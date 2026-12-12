@@ -98,7 +98,7 @@ from app.preview.overlay_frame_cache import OverlayFrameCache, OverlaySignature
 from app.preview.overlay_frame_worker import OverlayFrameWorker
 from app.preview.cover_worker import PreviewCoverWorker
 from app.preview.worker_lifecycle import finish_or_detach_worker
-from app.video.timeline import resolve_video_position, source_video_paths
+from app.video.timeline import resolve_video_position, source_video_paths, visual_video_origin
 from app.video.frame_filter import VideoFrameFilterSettings, filter_video_frame
 from app.video.decoder_backpressure import VideoDecoderBackpressure
 from app.video.preview_proxy import PreviewProxyCache, PreviewProxySpec, PreviewProxyWorker
@@ -1276,9 +1276,10 @@ class ExportPreviewDialog(QDialog):
         gpu_video_filters = self._configure_gpu_video_color_filters(
             canvas_dynamic_ids, ordered_canvas_required, playlist_seconds,
         )
+        video_origin = visual_video_origin(getattr(self, "_compiled_plan", None), playlist_seconds)
         self._sync_video_sources(
             track, elapsed,
-            track_start=start,
+            track_start=start if video_origin is None else video_origin,
             track_active=ExportPreviewDialog._has_audio(self, selected, playlist_seconds),
             force_seek=self._force_video_seek,
         )

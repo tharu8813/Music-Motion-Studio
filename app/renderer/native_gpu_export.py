@@ -518,6 +518,8 @@ def finalize_native_gpu_mp4(
             )
             timestamps_match = _timestamps_match(v, settings.fps, expected_frames)
             pixel_format = v.get("pix_fmt")
+            # yuvj420p is full-range 4:2:0. NVENC tags it that way for full-range
+            # sources. It is the same layout as yuv420p, not a timeline failure.
             if (v.get("codec_name") != stream_format
                     or v.get("width") != settings.output_width
                     or v.get("height") != settings.output_height
@@ -527,7 +529,7 @@ def finalize_native_gpu_mp4(
                     or video_start is None or abs(video_start) > 1e-6
                     or abs(video_duration - expected_frames / settings.fps) > 1 / settings.fps
                     or not timestamps_match
-                    or (pixel_format not in (None, "N/A", "", "yuv420p", "nv12"))
+                    or (pixel_format not in (None, "N/A", "", "yuv420p", "yuvj420p", "nv12"))
                     or _optional_int(v.get("has_b_frames")) not in (None, 0)
                     or a.get("codec_name") != "aac"
                     or audio_duration is None or audio_duration <= 0

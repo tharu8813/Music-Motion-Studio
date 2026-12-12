@@ -97,6 +97,25 @@ def source_video_paths(source: Source, track_video_paths: Sequence[str]) -> list
     return list(track_video_paths if source.video_timing_mode == "track" else source.video_paths)
 
 
+def visual_video_origin(plan, seconds: float) -> float | None:
+    """Start of the video clock for the track that owns the Canvas at ``seconds``.
+
+    Ownership follows the visual handover, including the middle of a crossfade
+    or AutoMix overlap. The incoming video starts at media time zero at that
+    handover. Starting it when the incoming audio begins would play its first
+    frames while the previous track still owns the picture, so those frames
+    would never be shown.
+    """
+    from app.timeline.render_plan import visual_segment_at, visual_segments
+
+    if plan is None:
+        return None
+    segment = visual_segment_at(visual_segments(plan), seconds)
+    if segment is None or not segment.start <= seconds < segment.end:
+        return None
+    return segment.start
+
+
 def build_video_occurrences(
     source: Source,
     paths: Sequence[str],

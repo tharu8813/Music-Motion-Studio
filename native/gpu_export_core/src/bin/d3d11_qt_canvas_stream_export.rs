@@ -116,7 +116,10 @@ mod windows_export {
     use music_motion_gpu_core::d3d11_nvenc_registration::NativeNvencRegistrationSession;
     use music_motion_gpu_core::d3d11_ffmpeg_encoder::FfmpegPipeEncoder;
     use music_motion_gpu_core::d3d11_flatten::CanvasLayerFlattener;
-    use music_motion_gpu_core::qt_canvas_packet::{load_qt_canvas_packet, CanvasPacketFrame, VideoRequest, CANVAS_PACKET_SCHEMAS};
+    use music_motion_gpu_core::qt_canvas_packet::{
+        idle_video_decoders_to_release, load_qt_canvas_packet, CanvasPacketFrame, VideoRequest,
+        CANVAS_PACKET_SCHEMAS, MAX_RESIDENT_VIDEO_DECODERS, MAX_VIDEO_ASSETS,
+    };
     use music_motion_gpu_core::canvas_stream::{
         read_frame, read_frame_reuse, read_frame_adaptive, read_frame_adaptive_slice, read_frame_parallel,
         read_frame_detached, read_frame_detached_slice, DetachedPreviousPlanes,
@@ -126,7 +129,7 @@ mod windows_export {
     use music_motion_gpu_core::resident_layer_cache::ResidentLayerCache;
     use music_motion_gpu_core::d3d11_affine::AffineLayerRenderer;
     use music_motion_gpu_core::d3d11_video_source::{GpuVideoSource, VideoDecodeRuntime};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::collections::VecDeque;
@@ -275,7 +278,14 @@ mod windows_export {
                 "--fps" => fps = Some(value.parse::<u32>()
                     .map_err(|_| "Invalid FPS")?),
                 "--probe" if value == "1" => probe = true,
-                "--video-source" if video_sources.len() < 7 => video_sources.push(PathBuf::from(value)),
+                "--video-source" => {
+                    if video_sources.len() >= MAX_VIDEO_ASSETS {
+                        return Err(format!(
+                            "Native export accepts at most {MAX_VIDEO_ASSETS} video assets"
+                        ));
+                    }
+                    video_sources.push(PathBuf::from(value));
+                }
                 "--adapter-luid" => adapter_luid = Some(value.parse::<u64>()
                     .map_err(|_| "Invalid GPU adapter LUID")?),
                 "--expected-frames" => frames = Some(value.parse::<u64>()
@@ -437,6 +447,7 @@ mod windows_export {
         clip: [u32; 4],
         placement: VideoRequest,
         last_pts: Option<i64>,
+        last_used: u64,
     }
 
     /// Hardware adapters in preference order: NVIDIA first (NVENC), then
@@ -974,6 +985,8 @@ mod windows_export {
         let runtime = if options.video_sources.is_empty() { None } else { Some(VideoDecodeRuntime::new(&pool)?) };
         let mut videos: HashMap<usize, VideoLayer> = HashMap::new();
         let mut video_frames = 0u64;
+        let mut video_peak_decoders = 0usize;
+        let mut video_decoder_releases = 0u64;
         let mut video_decode_seconds = 0.0;
         let adapter = pool.adapter_name().to_string();
         let mut pending: VecDeque<(usize, i64)> = VecDeque::with_capacity(slots);
@@ -994,17 +1007,18 @@ mod windows_export {
                 |texture,pixels,width,premultiplied| affine.upload(texture,pixels,width,premultiplied),
             )?;
             affine.prepare(&current, &resident)?;
-            let mut active_video = [false; 8];
-            let mut seen_video = [false; 8];
+            let mut active_video = HashSet::new();
+            let mut seen_video = HashSet::new();
             let video_started = Instant::now();
             for layer in &current.layers {
                 let Some(request) = layer.video else { continue; };
+                // An inactive source has no timestamp. Do not open or reserve
+                // its asset; several hidden sources may share a placeholder.
+                let Some(time) = request.media_time else { continue; };
                 let path = options.video_sources.get(request.asset).ok_or("Unknown native video asset")?;
-                if seen_video[request.asset] {
+                if !seen_video.insert(request.asset) {
                     return Err("A native video asset was used more than once in one frame".into());
                 }
-                seen_video[request.asset] = true;
-                let Some(time) = request.media_time else { continue; };
                 let [x, y, r, b] = layer.geometry.clip;
                 let entry = match videos.entry(request.asset) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -1014,7 +1028,7 @@ mod windows_export {
                         let (texture, view) = affine.create_output()?;
                         affine.clear_output(&view);
                         entry.insert(VideoLayer { decoder, texture, view, clip: layer.geometry.clip,
-                            placement: request, last_pts: None })
+                            placement: request, last_pts: None, last_used: 0 })
                     }
                 };
                 if entry.clip != layer.geometry.clip || entry.placement.crop != request.crop
@@ -1031,8 +1045,16 @@ mod windows_export {
                     affine.place_video(&entry.texture, &entry.view, decoded, entry.clip, request, luma)?;
                     entry.last_pts = Some(actual);
                 }
-                active_video[request.asset] = true;
+                entry.last_used = clock.submitted;
+                active_video.insert(request.asset);
                 video_frames += 1;
+            }
+            video_peak_decoders = video_peak_decoders.max(videos.len());
+            let open_decoders: Vec<(usize, u64)> = videos.iter().map(|(asset, layer)| (*asset, layer.last_used)).collect();
+            let active: Vec<usize> = active_video.iter().copied().collect();
+            for asset in idle_video_decoders_to_release(&open_decoders, &active, MAX_RESIDENT_VIDEO_DECODERS) {
+                videos.remove(&asset);
+                video_decoder_releases += 1;
             }
             if !options.video_sources.is_empty() {
                 video_decode_seconds += video_started.elapsed().as_secs_f64();
@@ -1040,7 +1062,7 @@ mod windows_export {
             let mut layers = Vec::with_capacity(current.layers.len());
             for source in &current.layers {
                 let texture = if let Some(request) = source.video {
-                    if !active_video[request.asset] { continue; }
+                    if !active_video.contains(&request.asset) { continue; }
                     &videos.get(&request.asset).ok_or("Native video output was not prepared")?.texture
                 } else if source.uses_resident_texture(width, height) {
                     resident.resource(&source.stream_key)?
@@ -1227,6 +1249,8 @@ mod windows_export {
             "cpu_pixel_bytes": 0,
             "cpu_readbacks": 0,
             "decode_and_submit_seconds": video_decode_seconds,
+            "peak_open_decoders": video_peak_decoders,
+            "decoder_releases": video_decoder_releases,
         });
         if let VideoEncoder::Ffmpeg(pipe) = &encoder {
             result["ffmpeg_encoder_diagnostics"] = json!({
@@ -1454,7 +1478,14 @@ mod windows_export {
                 let resources = open_encoder(options, ffmpeg.as_ref())?;
                 if !paths.is_empty() {
                     let runtime = VideoDecodeRuntime::new(&resources.pool)?;
+                    let mut opened = HashSet::new();
                     for path in &paths {
+                        // The same file may be listed twice when two sources
+                        // play it independently. Validate the file once, and
+                        // drop each decoder before opening the next.
+                        if !opened.insert(path.clone()) {
+                            continue;
+                        }
                         GpuVideoSource::open(&runtime, &resources.pool, path, (64, 64), false)?;
                     }
                 }
