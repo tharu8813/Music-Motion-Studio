@@ -1581,7 +1581,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                         paint_video(item,painter,None)
                     finally:
                         painter.end()
-                    coords = [(x,90) for x in range(130,191,2)] + [(20,20),(240,90)]
+                    coords = [(x,90) for x in range(130,191,2)] + [(20,20),(230,90)]
                     # At the selected frames the compared points are away
                     # from the transformed source's outer antialiased edge.
                     expected = [reference.pixelColor(x,y).getRgb()[:3] for x,y in coords]
