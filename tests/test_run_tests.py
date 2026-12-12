@@ -8,6 +8,7 @@ import unittest
 
 from scripts.run_tests import (
     collect_test_diagnostics, discover_modules, parse_unittest_slowest_tests, partition_modules,
+    strict_unittest_success,
 )
 import json
 
@@ -45,6 +46,22 @@ class TestModulePartitionTests(unittest.TestCase):
         for index, count in ((-1, 3), (3, 3), (0, 0), (0, -1)):
             with self.subTest(index=index, count=count), self.assertRaises(ValueError):
                 partition_modules(modules, index, count)
+
+    def test_strict_hardware_gate_requires_nonempty_unqualified_ok(self) -> None:
+        self.assertTrue(strict_unittest_success("Ran 2 tests in 1.2s\n\nOK\n"))
+        self.assertTrue(strict_unittest_success("Ran 1 test in 0.1s\r\n\r\nOK\r\n"))
+        for output in (
+            "",
+            "OK",
+            "Ran 0 tests in 0.0s\nOK",
+            "Ran 3 tests in 0.5s\nOK (skipped=3)",
+            "Ran 3 tests in 0.5s\nOK (expected failures=1)",
+            "Ran 3 tests in 0.5s\nFAILED (failures=1)",
+            "Ran 1 test in 0.1s\nRan 2 tests in 0.2s\nOK",
+            "Ran 1 test in 0.1s\nOK\ntruncated output",
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(strict_unittest_success(output))
 
     def test_unittest_slowest_case_parser_keeps_per_test_durations(self) -> None:
         stderr = (
