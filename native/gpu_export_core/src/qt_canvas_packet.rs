@@ -41,6 +41,22 @@ pub fn idle_video_decoders_to_release(
     }
     remove
 }
+/// Lifetime counters include decoder instances that have already been evicted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoDecodeTotals {
+    pub decoded_samples: u64,
+    pub converted_samples: u64,
+    pub seeks: u64,
+}
+
+impl VideoDecodeTotals {
+    pub fn add_instance(&mut self, decoded: u64, converted: u64, seeks: u64) {
+        self.decoded_samples += decoded;
+        self.converted_samples += converted;
+        self.seeks += seeks;
+    }
+}
+
 pub(crate) const MAX_TEXT_QUADS: usize = 64;
 pub const MAX_FRAME_BYTES: usize = 3840 * 2160 * 4;
 pub const CANVAS_PACKET_SCHEMAS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -1377,7 +1393,49 @@ mod tests {
 
 #[cfg(test)]
 mod video_asset_tests {
-    use super::{idle_video_decoders_to_release, MAX_RESIDENT_VIDEO_DECODERS};
+    use super::{idle_video_decoders_to_release, VideoDecodeTotals, MAX_RESIDENT_VIDEO_DECODERS};
+
+    #[test]
+    fn decoder_totals_keep_evicted_and_reopened_instances() {
+        let mut retired = VideoDecodeTotals::default();
+        retired.add_instance(120, 90, 2);
+        retired.add_instance(75, 60, 1);
+        // The same asset can be reopened; its new counters start from zero.
+        let mut report = retired;
+        report.add_instance(30, 20, 3);
+        report.add_instance(12, 10, 0);
+        assert_eq!((report.decoded_samples, report.converted_samples, report.seeks),
+                   (237, 180, 6));
+        assert_eq!((retired.decoded_samples, retired.converted_samples, retired.seeks),
+                   (195, 150, 3));
+    }
+
+    #[test]
+    fn decoder_residency_stays_bounded_across_repeated_asset_cycles() {
+        use std::collections::BTreeMap;
+        let mut entries = BTreeMap::new();
+        let mut releases = 0;
+        for frame in 0..7200u64 {
+            // Two simultaneous assets, rotated through six pairs.
+            let first = ((frame / 60) % 6) as usize * 2;
+            let active = [first, first + 1];
+            for asset in active {
+                entries.insert(asset, frame);
+            }
+            let snapshot: Vec<_> = entries.iter().map(|(&a, &t)| (a, t)).collect();
+            let remove = idle_video_decoders_to_release(
+                &snapshot, &active, MAX_RESIDENT_VIDEO_DECODERS,
+            );
+            for asset in remove {
+                assert!(!active.contains(&asset));
+                assert!(entries.remove(&asset).is_some());
+                releases += 1;
+            }
+            assert!(active.iter().all(|asset| entries.contains_key(asset)));
+            assert!(entries.len() <= MAX_RESIDENT_VIDEO_DECODERS);
+        }
+        assert!(releases > 100);
+    }
 
     #[test]
     fn idle_decoders_close_oldest_first_and_keep_the_active_set() {
