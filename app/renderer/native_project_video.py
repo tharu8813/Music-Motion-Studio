@@ -13,6 +13,7 @@ from math import ceil, cos, floor, radians, sin
 from pathlib import Path
 import subprocess
 
+from app.animation.keyframes import evaluate as evaluate_keyframes
 from app.models.source import SourceType
 from app.preview.native_canvas_layer_packets import (
     MAX_NATIVE_VIDEO_ASSETS, NativeCanvasVideoLayer,
@@ -34,6 +35,26 @@ def video_preflight_reason(source):
     )
 
 
+def _animated_keyframe_names(source):
+    animation = source.keyframes
+    groups = [animation.global_curves, *animation.single_track_curves.values(),
+              *animation.per_track_curves.values()]
+    return {name for curves in groups for name, points in curves.items() if points}
+
+
+def video_keyframes_fit_native(source):
+    """Opacity may change every frame. Other animated fields still fail closed."""
+    if not source.keyframes.animated:
+        return True
+    return _animated_keyframe_names(source) <= {"opacity"}
+
+
+def resolved_video_opacity(source, seconds, track_id="", local_seconds=None):
+    values = evaluate_keyframes(source, seconds, track_id, local_seconds)
+    opacity = values.get("opacity", source.opacity)
+    return max(0.0, min(1.0, float(opacity)))
+
+
 def supports_native_video(source):
     """Return whether this source can take the GPU decoder path.
 
@@ -51,7 +72,8 @@ def supports_native_video(source):
         and source.video_muted and 0.05 <= source.video_speed <= 5.0
         and source.image_fit_mode in {"stretch", "cover"}
         and source.animation_in == source.animation_out == source.loop_motion == source.mask_shape == "none"
-        and not (source.keyframes.animated or source.frame_width or source.blur
+        and video_keyframes_fit_native(source)
+        and not (source.frame_width or source.blur
                  or source.shadow.enabled or source.music_reactive_enabled
                  or source.uses_bass_reaction)
         and -100.0 <= source.brightness <= 100.0 and -100.0 <= source.contrast <= 100.0

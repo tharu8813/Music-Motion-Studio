@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import ExitStack
 from copy import deepcopy
+from dataclasses import replace
 import math
 from pathlib import Path
 from threading import Event, Lock
@@ -41,7 +42,7 @@ from app.renderer.native_layer_cache import (
 )
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_text_layers import split_gpu_text_bands
-from app.renderer.native_project_video import NativeVideoSource
+from app.renderer.native_project_video import NativeVideoSource, resolved_video_opacity
 from app.renderer.export_timeline import ExportTimelinePlanner
 from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
 from app.utils.native_staging_owner import current_native_child_scope, use_native_child_scope
@@ -284,6 +285,7 @@ def produce_complete_project_frames(
                 )
             )
             video_sources = video_sources or {}
+            sources_by_id = {source.id: source for source in project.sources}
             if len(overlays) + len(video_sources) != len(stack.source_ids):
                 raise TimelineValidationError("Dynamic overlay count differs from original project")
             envelopes = analysis.envelopes if analysis is not None else analyze_reactive_canvas_tracks(
@@ -343,7 +345,15 @@ def produce_complete_project_frames(
                     layers = []
                     for source_id in stack.source_ids:
                         if source_id in video_sources:
-                            layers.append((None, video_sources[source_id].layer_at(frame_index / fps)))
+                            layer = video_sources[source_id].layer_at(frame_index / fps)
+                            source = sources_by_id[source_id]
+                            opacity = resolved_video_opacity(
+                                source, state["timeline_seconds"], state["track"].id,
+                                state["track_elapsed_seconds"],
+                            )
+                            if opacity != layer.opacity:
+                                layer = replace(layer, opacity=opacity)
+                            layers.append((None, layer))
                         else:
                             overlay, stream = next(audio_layers)
                             layers.append((overlay, next(stream)))

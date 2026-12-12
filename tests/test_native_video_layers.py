@@ -27,7 +27,9 @@ from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_dynamic_layers import build_dynamic_stack
 from app.renderer.native_project_export import export_project_document
 from app.renderer.native_project_support import TimelineValidationError, validate_project_for_gpu_capture
-from app.renderer.native_project_video import prepare_native_video_sources, video_placement
+from app.renderer.native_project_video import (
+    prepare_native_video_sources, resolved_video_opacity, video_placement,
+)
 from app.timeline.compiler import compile_playlist
 from app.timeline.crossfade import compile_crossfade
 from app.video.timeline import resolve_video_position, visual_video_origin
@@ -288,7 +290,14 @@ class NativeVideoLayerTests(unittest.TestCase):
                             project, scale=1, source_policy="dynamic-audio", gpu_video=True,
                         )
                     setattr(source, name, 0 if name in {"blur", "frame_width"} else "none" if name != "music_reactive_enabled" else False)
-            source.keyframes = KeyframeAnimation(global_curves={"opacity": [Keyframe(0.0, 1.0), Keyframe(1.0, 0.0)]})
+            source.keyframes = KeyframeAnimation(global_curves={"opacity": [
+                Keyframe(0.0, 1.0, "linear"), Keyframe(0.3, 0.0, "linear"),
+            ]})
+            validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+            self.assertEqual(resolved_video_opacity(source, 0.0), 1.0)
+            self.assertAlmostEqual(resolved_video_opacity(source, 0.15), 0.5)
+            self.assertEqual(resolved_video_opacity(source, 0.3), 0.0)
+            source.keyframes = KeyframeAnimation(global_curves={"x": [Keyframe(0.0, 40), Keyframe(1.0, 80)]})
             with self.assertRaises(TimelineValidationError):
                 validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
             source.shadow.enabled = True
@@ -524,3 +533,44 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertGreater(int(turned[2, 40, 160, 0]), int(turned[2, 40, 160, 2]) + 40)
             self.assertGreater(int(neutral[2, 90, 100, 0]), int(neutral[2, 90, 100, 2]) + 40)
             self.assertGreater(int(turned[2, 90, 100, 2]), int(turned[2, 90, 100, 0]))
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_export_opacity_keyframes_change_the_frame(self):
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio, output = root / "red.mp4", root / "audio.wav", root / "fade.mp4"
+
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args], check=True,
+                                      capture_output=True, timeout=60).stdout
+
+            ffmpeg("-f", "lavfi", "-i", "color=c=red:s=160x80:r=20:d=0.3",
+                   "-c:v", "libx264", "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
+                   "-colorspace", "bt709", str(video))
+            ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.3", str(audio))
+            project = ProjectDocument(
+                canvas=CanvasSettings(320, 180),
+                playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=0.3)],
+                sources=[
+                    Source(SourceType.BACKGROUND, "Canvas", width=320, height=180,
+                           fill_color="#14233f", z_index=0),
+                    Source(SourceType.VIDEO, "Clip", x=80, y=50, width=160, height=80, z_index=1,
+                           video_paths=[str(video)], image_fit_mode="stretch",
+                           keyframes=KeyframeAnimation(global_curves={"opacity": [
+                               Keyframe(0.0, 1.0, "linear"), Keyframe(0.1, 0.0, "linear"),
+                           ]})),
+                ],
+            )
+            export_project_document(
+                project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
+            )
+            frames = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0", "-pix_fmt", "rgb24",
+                                          "-f", "rawvideo", "pipe:1"), dtype=np.uint8).reshape(-1, 180, 320, 3)
+            self.assertGreater(int(frames[0, 90, 160, 0]), int(frames[0, 90, 160, 2]) + 40)
+            # After the keyframe reaches 0, the video pixel matches the background, not red.
+            self.assertLess(abs(int(frames[4, 90, 160, 0]) - int(frames[4, 20, 20, 0])), 25)
+            self.assertLess(int(frames[4, 90, 160, 0]), 80)
