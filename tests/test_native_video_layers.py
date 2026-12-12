@@ -1948,6 +1948,17 @@ class NativeVideoLayerTests(unittest.TestCase):
             )
             report = result.native_report["d3d11_video_sources"]
             self.assertEqual(report["composited_frames"], 1800)
+            # Each 10 Hz sample covers three 30 Hz frames. Check that the
+            # final two frames of each clip still contain the video itself.
+            centers = np.frombuffer(ffmpeg(
+                "-i", str(output), "-vf", "crop=8:8:156:86,scale=1:1",
+                "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+            ), dtype=np.uint8).reshape(60, 30, 3)
+            palette = centers[:6, 15].astype(float)
+            self.assertEqual(len(np.unique(palette, axis=0)), 6)
+            for index, clip in enumerate(centers):
+                distances = np.linalg.norm(clip[:, None, :] - palette, axis=2)
+                np.testing.assert_array_equal(distances.argmin(axis=1), index % 6)
             self.assertEqual((report["cpu_pixel_bytes"], report["cpu_readbacks"]), (0, 0))
             self.assertGreater(report["decoder_opens"], len(paths))
             self.assertGreater(report["decoder_releases"], 0)
@@ -2758,12 +2769,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                         painter = QPainter(reference)
                         try:
                             painter.translate(80,10)
-                            if source.flip_horizontal:
-                                painter.translate(160,0)
-                                painter.scale(-1,1)
-                            if source.flip_vertical:
-                                painter.translate(0,160)
-                                painter.scale(1,-1)
+                            # paint_background already mirrors the whole source.
                             paint_video(item,painter,None)
                         finally:
                             painter.end()
@@ -3184,9 +3190,9 @@ class NativeVideoLayerTests(unittest.TestCase):
                 painter = QPainter(reference)
                 try:
                     painter.setWorldTransform(transform_item.sceneTransform())
-                    painter.setOpacity(source.opacity * pose.opacity)
-                    painter.translate(120, 0)
-                    painter.scale(-1, 1)
+                    # The scene supplies only the animated opacity. The
+                    # renderer applies source.opacity and the mirror once.
+                    painter.setOpacity(pose.opacity)
                     paint_video(item, painter, None)
                 finally:
                     painter.end()

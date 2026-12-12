@@ -407,6 +407,11 @@ impl<'runtime> GpuVideoSource<'runtime> {
         if local_100ns < 0 {
             return Err("Native video timestamp cannot be negative".into());
         }
+        // A sample's PTS marks its start. Keep the last decoded surface
+        // visible until the exclusive clip end, including CFR upsampling.
+        if media_limit.is_some_and(|limit| local_100ns >= limit) {
+            return Ok(None);
+        }
         let target = self
             .first_pts
             .checked_add(local_100ns)
@@ -435,17 +440,6 @@ impl<'runtime> GpuVideoSource<'runtime> {
                     .0;
                 if !same_or_before(current) {
                     return Err("DXVA seek skipped the required video frame".into());
-                }
-                // FFmpeg overlay eof_action=pass ends just past the final
-                // presented timestamp, including the last frame of a trim.
-                if media_limit.is_some_and(|limit| {
-                    self.next
-                        .as_ref()
-                        .is_none_or(|next| next.0 - self.first_pts >= limit)
-                        && local_100ns - (current - self.first_pts) > 10
-                }) {
-                    self.last_request = Some(target);
-                    return Ok(None);
                 }
                 if seek || previous != Some(current) {
                     self.convert()?;
