@@ -8,9 +8,9 @@
 | text, time, shape, lyrics, track_list, now_playing, progress_bar | Qt Canvas | Canvas 계획 통과. 글꼴·고급 가사·그룹·마스크·변환·키프레임 조합은 추가 확인 |
 | audio_visualizer, audio_waveform, audio_level_meter, particle_overlay | 별도 동적 오버레이 | Canvas와 dynamic 계획 통과. FFT·효과·개별 GPU 명령의 출력은 추가 확인 |
 | video | build_video_occurrences, 여러 클립 가능 | 부분 지원. 자동 프로필에서 단일 H.264 MP4의 once, loop_one, sequence, random 시간 계산. 여러 파일·트랙별 비디오·일부 효과 제한 유지 |
-| Crossfade, AutoMix | prepare_playlist_audio 및 믹스 계획 | 미지원. 전환 사전 검사 거부. 기존 영상 경로 유지 |
+| Crossfade, AutoMix | prepare_playlist_audio 및 믹스 계획 | 부분 지원. #485·#486 이후 실제 음원과 연속된 표시 구간 필요. [경계 검증](render-unification.md) |
 | Gapless, 오디오 효과 | FFmpeg 오디오 준비 | 계획 전달 코드 확인. 실제 전환 경계 재검증 필요 |
-| 인코딩·출력 | FFmpeg 영상 필터와 인코더 | D3D11 합성 후 H.264. 다른 컨테이너·프리셋·자막 및 오디오 단독 출력은 별도 검증 필요 |
+| 인코딩·출력 | FFmpeg 영상 필터와 인코더 | 부분 지원. D3D11 합성 후 H.264/AAC MP4만 가능. 기존 MOV·MKV, HEVC와 명시적 인코더 선택은 차단 요인 |
 
 17종 각각 프로젝트 JSON 왕복 후 필드 차이 0개. 영상 경로와 음원명은 사전 검사에서만 쓰는 가상 경로다. 실제 인코딩은 아래 별도의 생성 미디어를 사용했다.
 
@@ -26,4 +26,27 @@ python -m unittest tests.test_render_inventory tests.test_video_timeline tests.t
 - 11개 통과. 합성 영상 320×180, 20 FPS, 2.5초, 50프레임. 0.25초부터 1초짜리 두 색상 클립을 1.25배속으로 재생했다. loop_one은 40프레임, sequence 2회는 32프레임 합성. 후자는 36번까지 표시되고 37번부터 배경으로 돌아왔다. 영역별 색상, 겹침 순서, 둥근 모서리, 준비된 오디오와 디코딩 PCM 일치를 확인했다.
 - 별도 실행에서 PLAYLIST_CANVAS_NATIVE_ENCODER=ffmpeg 경로와 테스트 프로세스에서 native_ffmpeg_encoder._candidates를 libx264 한 개로 제한한 경로 모두 비디오 테스트 5개 통과. 실제 FFmpeg와 D3D11을 사용했다. 기본 FFmpeg 후보 검사 결과는 h264_mf였다. GPU 없는 환경이나 AMD·Intel 검증으로 계산하지 않는다.
 - 기존 미리보기의 부동소수점 나머지 연산이 0.1초 영상을 0.3초에서 이전 주기 끝으로 보낼 수 있었다. Rust 공급자와 같은 경계 계산을 사용한다. sequence/random 단일 파일은 반복 횟수와 표시 시간을 제한한 하나의 명령으로 처리한다. 무작위 순서는 파일이 하나일 때만 순차와 같다.
-- 성능 A/B, 장시간, 모든 속성 조합, 실제 다중 파일·AutoMix·Crossfade, 장치 실패는 미검증이다. 다음 작업은 믹스 계획을 전달할 때 각 공급자가 다시 compile_playlist를 호출하는 지점을 조사하고 전환 전후의 원곡 시각과 합성 영역을 대조하는 것이다. #472는 계속 열어 둔다.
+- [성능 초기 측정](benchmarks/2026-12-12-render-abba.md)과 [음악 반응 비교](render-audio-parity.md)는 별도 기록했다. 장시간, 모든 속성 조합, 여러 비디오 파일, 장치 실패 검증이 남아 있다.
+
+## 배포 전 보존해야 하는 기능
+
+| 범위 | 판정 | 다음 확인 |
+|---|---|---|
+| 기존 FFmpeg 영상 경로 | 제거 예정, 현재 필수 | app/services/export_formats.py의 MP4·MOV·MKV와 ffmpeg_renderer.py의 H.264·HEVC 계열, 코덱별 품질 제어, 프리셋을 유지한다. |
+| Rust 영상 최종 저장 | MP4만 지원 | native_gpu_export.finalize_native_gpu_mp4가 정확한 MP4 스트림 필드로 검증한다. MKV는 nb_frames·duration 누락 가능성을 고려해 패킷 수와 실제 PTS를 따로 검사해야 한다. 확장자만 변경하지 않는다. |
+| 비디오 소스 | 부분 지원 | 로컬 H.264 MP4, 프로그레시브 SDR, 픽셀 형식·회전·시작 시간 등 _probe_video 조건 확인. 여러 클립, 트랙별 영상, 변환·효과, 동적 레이어와 같은 Z 순서 등은 추가 구현 필요 |
+| 혼합 오디오 | 부분 지원 | 빈 구간, 수동 전환 및 변속 구간의 실제 가사·표지·동적 레이어 비교. 원곡 길이를 잘라낸 길이로 덮어쓰지 않는다. |
+| 오디오·자막 단독 출력 | 보존 | MP3, M4A, WAV, FLAC, OGG와 LRC, SRT는 엔진 전환 후에도 별도 검증한다. |
+| 그룹·키프레임·반복·마스크·그림자·블러·테두리·그라데이션·투명도 | 추가 검증 필요 | 모델 왕복과 개별 렌더러 검사만으로 조합을 승인하지 않는다. 움직이는 영역에서 변환 행렬·클립·알파·픽셀을 비교한다. |
+
+## 하드웨어와 오류
+
+- RTX 5060에서 실제 NVENC 경로와 FFmpeg 인코딩 경로를 확인했다. 후보를 libx264만 남겨도 단일 비디오 내보내기가 동작했다. 합성에는 D3D11이 필요했다. GPU 없는 소프트웨어 합성은 미지원이다.
+- AMD·Intel·내장·저사양 장치는 미보유로 실측하지 못했다. 해당 장치에서 같은 프로젝트를 출력해 어댑터와 선택된 인코더, 프레임 수·시각·음성·영역별 차이를 기록해야 한다.
+- 장치 손실, VRAM 부족과 디스크 부족은 실환경 미검증이다. 격리된 시험 환경에서 오류 통지, 대상 파일 보존, 임시 파일과 자식 프로세스 정리, 재시도를 검사한다. 테스트의 모의 취소·실패 결과와 구분한다.
+
+## 저장 및 복구
+
+개발용으로 생성한 가사·막대 프로젝트 사본에 ffmpeg 엔진, MKV, libx265, 60 FPS와 전역 X 키프레임 두 개를 넣고 가사는 고급 동작 설정도 활성화했다. ProjectService로 각 3회 저장·로드했다. 매번 소스 직렬화 값과 내보내기 설정이 유지됐고 원본 파일 SHA-256도 변하지 않았다. 구버전 실사용 파일과 자동 저장 전체의 마이그레이션 검증은 남아 있다.
+
+project_export_preferences.load_export_preferences는 프로젝트 생성 시각 해시를 키로 사용하며 로컬 QSettings가 프로젝트 내부 값보다 우선한다. 엔진 키를 전환할 때 두 저장 위치와 잘못된 JSON, 반복 실행을 함께 검사한다. 현재 엔진 설정을 변경하지 않았다.
