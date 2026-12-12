@@ -10,10 +10,11 @@ from app.timeline.compiler import compile_playlist
 from app.timeline.crossfade import compile_crossfade
 from app.services.native_gpu_limits import supports_native_gpu_dimensions
 from app.renderer.native_dynamic_layers import DYNAMIC_TYPES
-from app.renderer.native_project_transitions import frame_window, transition_preflight_reason
+from app.renderer.native_project_transitions import frame_window_and_segment, transition_preflight_reason
+from app.preview.frame_state import segment_junction
 from app.renderer.native_project_video import (
     supports_native_video, video_content_fits, video_placement, video_preflight_reason,
-    video_scale_keyframe_reason, has_video_edge_motion, video_has_window,
+    video_scale_keyframe_reason,
 )
 
 class TimelineValidationError(ValueError):
@@ -193,14 +194,6 @@ def validate_project_for_gpu_capture(
     if gpu_video and source_policy == "dynamic-audio":
         for source in visible:
             if source.source_type is SourceType.VIDEO:
-                # Own-window edges are independent of a mix handover.
-                # Track edges need visual-owner/junction parity before we
-                # allow Crossfade or AutoMix through this native path.
-                if (has_video_edge_motion(source) and not video_has_window(source)
-                        and project.settings.transition_mode != "none"):
-                    raise TimelineValidationError(
-                        f"{source.name}: native video track-edge motion requires an unmixed timeline"
-                    )
                 reason = video_scale_keyframe_reason(source, scale)
                 if reason:
                     raise TimelineValidationError(reason)
@@ -261,7 +254,7 @@ def resolve_project_frame(
     if not windows:
         raise TimelineValidationError("Compiled project has no presentation windows")
     try:
-        window = frame_window(plan, global_seconds)
+        window, segment = frame_window_and_segment(plan, global_seconds)
     except ValueError as exc:
         raise TimelineValidationError(str(exc)) from exc
     if frame_lookup is None:
@@ -308,4 +301,5 @@ def resolve_project_frame(
         "animation_progress": progress,
         "animation_phase_duration": phase_duration,
         "compiled_plan": plan,
+        "junction": segment_junction(segment, global_seconds),
     }
