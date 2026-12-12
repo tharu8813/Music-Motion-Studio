@@ -72,6 +72,8 @@ pub struct VideoBlurScratchStats {
     pub retained_textures: u64,
     pub retained_bytes: u64,
     pub peak_retained_bytes: u64,
+    pub peak_reserved_bytes: u64,
+    pub peak_layouts: usize,
 }
 
 impl VideoBlurScratchStats {
@@ -103,6 +105,27 @@ impl VideoBlurScratchStats {
             + if resized { (work_pixels + full_pixels) * 4 } else { 0 }
             + if has_grade { full_pixels * 4 } else { 0 };
         self.peak_retained_bytes = self.peak_retained_bytes.max(self.retained_bytes);
+    }
+
+    /// Successful multi-layout filter; retained payload is the sum of all
+    /// live scratch entries. No failed export is published as measured.
+    pub fn record_cached_filter(&mut self, resized: bool, reused: bool,
+        evicted: usize, new_grade: bool, needs_grade: bool,
+        retained: (u64, u64), layouts: usize, reserved: u64) {
+        self.filter_calls += 1;
+        self.shader_passes += 2 + if resized { 2 } else { 0 } + u64::from(needs_grade);
+        let allocated = if reused { 0 } else if resized { 4 } else { 2 };
+        if reused { self.layout_reuses += 1; } else { self.layout_allocations += 1; }
+        self.layout_replacements += evicted as u64;
+        self.grade_allocations += u64::from(new_grade);
+        let allocated = allocated + u64::from(new_grade);
+        self.texture_allocations += allocated;
+        self.texture_releases += self.retained_textures + allocated - retained.0;
+        self.retained_textures = retained.0;
+        self.retained_bytes = retained.1;
+        self.peak_retained_bytes = self.peak_retained_bytes.max(retained.1);
+        self.peak_reserved_bytes = self.peak_reserved_bytes.max(reserved);
+        self.peak_layouts = self.peak_layouts.max(layouts);
     }
 
     pub fn release(&mut self) {
