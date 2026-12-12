@@ -145,3 +145,7 @@ Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12
 ### #511/#512 CI 수정: Custom과 저장된 legacy keyframes
 
 #512 Native packet 271 tests 중 1 failure, 28 skipped; Windows 배포도 동일 실패. Rust compositor/소프트웨어 Vulkan 통과. 기존 keyframes.evaluate는 Custom 활성 시 저장된 legacy curves를 적용하지 않는다. 테스트가 두 opacity를 곱한 값을 기대한 오류를 수정하고, native 사전 검사와 decoder scale envelope 및 animated flags에서도 비활성 legacy curves를 제외한다. Custom 비활성화 시 기존 curves 복원/미지원 필드 거부를 검증한다. 원본 곡선 보존. #512 검증 브랜치에도 동일 수정 커밋 적용. 실장치 검증 대기.
+
+### 비디오 반복 모션 11종 (검증 대기)
+
+#511/#512 수정 head d491c204의 워크플로 10/10 통과 후 후속 구현. Qt와 동일한 source_loop_pose를 절대 timeline 초로 평가하고 기존 Custom hold/edge pose와 합성한다. Float, Breathe, Pulse, Sway, Spin, Drift, Wobble, Orbit, Shake, Nod, Blink를 지원한다. 기존 affine packet, 별도 fill/texture/stroke/shadow opacity 및 고정 디코더/필터 크기를 재사용한다. Breathe/Pulse/Wobble 최대 배율과 Custom/preset 최대 배율을 합성해 사전 검사한다. 11종 pose/clip/media clock/seek/decoder 고정 및 배율 한계 회귀 테스트 추가. 비디오의 BPM sync는 기존 Source 모델에서 비지원이며 음악 반응, 혼합 트랙 경계의 등장/퇴장, 미지원 색상 조합은 그대로 제한한다. 이 변경의 CI와 실제 GPU 픽셀·성능 검증은 아직 완료되지 않았으며 STEP 6, 릴리스, legacy 변경은 보류한다.
