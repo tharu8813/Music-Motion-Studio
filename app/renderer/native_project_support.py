@@ -7,6 +7,7 @@ from app.models.project import ProjectDocument
 from app.models.source import SourceType
 from app.renderer.export_timeline import ExportTimelinePlanner
 from app.timeline.compiler import compile_playlist
+from app.timeline.crossfade import compile_crossfade
 from app.services.native_gpu_limits import supports_native_gpu_dimensions
 from app.renderer.native_dynamic_layers import DYNAMIC_TYPES
 from app.renderer.native_project_transitions import frame_window, transition_preflight_reason
@@ -50,6 +51,12 @@ def unsupported_visible_sources(project: ProjectDocument) -> list[dict[str, str]
     return omitted
 
 
+def native_crossfade_plan(project):
+    """Keep preflight, GUI and worker producers on the same active track order."""
+    tracks = [t for t in project.playlist if t.enabled and t.duration_seconds > 0]
+    return compile_crossfade(tracks, project.settings.crossfade_seconds)
+
+
 def validate_project_for_gpu_capture(
     project: ProjectDocument, *, scale: float, source_policy: str = "strict", gpu_video: bool = False,
 ) -> list[dict[str, str]]:
@@ -60,9 +67,22 @@ def validate_project_for_gpu_capture(
     """
     if source_policy not in {"strict", "canvas-only", "dynamic-audio"}:
         raise TimelineValidationError("Source policy must be strict, canvas-only, or dynamic-audio")
-    transition_reason = transition_preflight_reason(project.settings.transition_mode)
+    # Diagnostic captures have no prepared soundtrack and cannot infer an overlap.
+    transition_reason = transition_preflight_reason(
+        project.settings.transition_mode, resolve_crossfade=source_policy == "dynamic-audio",
+    )
     if transition_reason:
         raise TimelineValidationError(transition_reason)
+    if project.settings.transition_mode == "crossfade":
+        tracks = [t for t in project.playlist if t.enabled and t.duration_seconds > 0]
+        if not tracks or any(not t.file_path or not Path(t.file_path).is_file() for t in tracks):
+            raise TimelineValidationError("Crossfade requires accessible track audio")
+        plan = native_crossfade_plan(project)
+        end = 0.0
+        for window in plan.presentation.windows:
+            if window.timeline_start > end + 1e-9:
+                raise TimelineValidationError("Native crossfade cannot represent presentation gaps")
+            end = window.timeline_end
     visible = [source for source in project.sources if source.visible]
     # Native dynamic layers and packet diagnostics address sources by ID.
     # Colliding IDs silently replace the earlier layer in those lookups.
@@ -193,7 +213,9 @@ def resolve_project_frame(
     """Map one exact CFR presentation instant onto the compiled track clock."""
     if not isfinite(global_seconds) or global_seconds < 0:
         raise TimelineValidationError("Invalid nonnegative project presentation timestamp")
-    plan = plan or compile_playlist(project.playlist, enabled_only=True)
+    if plan is None:
+        plan = (native_crossfade_plan(project) if project.settings.transition_mode == "crossfade"
+                else compile_playlist(project.playlist, enabled_only=True))
     windows = plan.presentation.windows
     if not windows:
         raise TimelineValidationError("Compiled project has no presentation windows")
