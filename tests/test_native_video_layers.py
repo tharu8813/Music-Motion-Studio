@@ -2620,6 +2620,43 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual(stats["texture_releases"], stats["texture_allocations"])
             self.assertEqual(stats["peak_retained_bytes_estimate"], 160 * 80 * 20)
             self.assertEqual(stats["retained_bytes_at_finish_estimate"], 0)
+            self.assertEqual(stats["cache_mode"], "single")
+
+            optimized = root / "mixed-layouts-lru.mp4"
+            candidate = export_project_document(
+                project, optimized, native_exe=Path(WORKER), encoder_selection="nvenc",
+                fps=20, scale=1,
+                optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),
+                                      experimental_video_blur_cache=True),
+            )
+            cached = candidate.native_report["d3d11_video_blur_scratch"]
+            self.assertEqual(cached["cache_mode"], "bounded_lru")
+            self.assertEqual(cached["filter_calls"], stats["filter_calls"])
+            self.assertEqual(cached["shader_passes"], stats["shader_passes"])
+            self.assertEqual(cached["layout_allocations"], 2)
+            self.assertEqual(cached["layout_replacements"], 0)
+            self.assertEqual(cached["layout_reuses"], cached["filter_calls"]-2)
+            self.assertEqual(cached["texture_allocations"], 4)
+            self.assertEqual(cached["texture_releases"], 4)
+            self.assertEqual(cached["peak_cached_layouts"], 2)
+            self.assertEqual(cached["peak_reserved_bytes_estimate"], 2*160*80*24)
+            self.assertEqual(cached["peak_retained_bytes_estimate"], 2*160*80*20)
+            self.assertEqual(cached["retained_bytes_at_finish_estimate"], 0)
+            self.assertEqual(cached["retained_textures_at_finish"], 0)
+            self.assertEqual(candidate.native_report["d3d11_video_sources"]["composited_frames"],
+                             video_stats["composited_frames"])
+
+            def pixels(path):
+                raw = ffmpeg("-i", str(path), "-map", "0:v:0", "-pix_fmt", "rgb24",
+                             "-f", "rawvideo", "pipe:1")
+                return np.frombuffer(raw, dtype=np.uint8).reshape(-1, 180, 320, 3)
+            before, after = pixels(output), pixels(optimized)
+            self.assertEqual(before.shape, (10,180,320,3))
+            self.assertEqual(after.shape, before.shape)
+            # Both modes execute the same shader passes; tolerate only minor
+            # encoder reconstruction variation, not a different filter.
+            np.testing.assert_allclose(after.astype(float), before, atol=3, rtol=0)
+
 
 
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
