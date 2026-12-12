@@ -159,6 +159,38 @@ class LyricsCustomizationTests(unittest.TestCase):
         _, settled = self.record(source, 2.8)
         self.assertEqual(finished, settled)
 
+    def test_auto_cascade_capacity_counts_multiline_cues_not_individual_rows(self):
+        from app.animation.lyrics import cascade_slot_count
+        source = self.source(subtitle_animation="cascade", subtitle_flow_direction="up",
+                             subtitle_next_lines=-1, subtitle_stagger=.30,
+                             subtitle_motion_easing="ease_out")
+        source.subtitle_anchor = .5
+        one = cascade_slot_count(source, 600, 30, cue_extent=1)
+        two = cascade_slot_count(source, 600, 30, cue_extent=2)
+        self.assertEqual(one, 11)
+        self.assertEqual(two, 6)
+        near = stagger_progress(source, .2, 1, 1, two)
+        old = stagger_progress(source, .2, 1, 1, one)
+        self.assertLess(near, old)
+        source.subtitle_next_lines = 2
+        self.assertEqual(cascade_slot_count(source, 600, 30, cue_extent=2), 2)
+
+    def test_auto_cascade_sample_uses_project_source_geometry(self):
+        source = self.source(subtitle_animation="cascade", subtitle_context_lines=-1,
+                             subtitle_next_lines=-1, subtitle_stagger=.30)
+        source.width, source.height = 900, 540
+        dialog = LyricsAnimationDialog(source, Translator())
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.preview_count.value(), 0)
+        self.assertEqual(dialog._preview_source.width, 900)
+        self.assertEqual(dialog._preview_source.height, 540)
+        dialog.preview_count.setValue(7)
+        self.assertEqual(dialog._preview_source.subtitle_next_lines, 3)
+        self.assertEqual(dialog.settings()["subtitle_advanced_settings"]["subtitle_next_lines"], -1)
+        dialog.preview_count.setValue(0)
+        self.assertEqual(dialog._preview_source.height, 540)
+
     def test_context_cues_fade_and_blur_by_distance_in_every_direction(self):
         source = self.source(subtitle_animation="none", subtitle_context_lines=3, subtitle_next_lines=3)
         for role in ("previous", "next"):

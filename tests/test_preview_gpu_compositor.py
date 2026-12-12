@@ -322,6 +322,79 @@ class GpuCompositorOptimizationTests(unittest.TestCase):
         self.assertIn(source.id, preview._cached_step_lyric_ids)
         self.assertEqual(key(5.22), key(5.28))
 
+    def test_applied_cascade_stagger_and_order_change_real_preview_pixels(self):
+        from app.dialogs.export_preview_dialog import TIMELINE_SCALE
+        scene = CanvasScene()
+        scene.set_artboard_size(600, 420)
+        source = Source(
+            SourceType.LYRICS, "Lyrics", width=600, height=420, font_size=24,
+            fill_color="#00000000", outline_color="#FFFFFF",
+            subtitle_animation="none", subtitle_karaoke_enabled=False,
+            subtitle_intro_enabled=False, subtitle_context_lines=1,
+            subtitle_next_lines=2, subtitle_previous_blur=0,
+            subtitle_previous_distance_fade=0, subtitle_next_distance_fade=0,
+            subtitle_role_styles={role: {"scale": 1, "opacity": 1, "blur": 0}
+                                  for role in ("previous", "current", "next")},
+            subtitle_advanced_categories=["motion"],
+            subtitle_advanced_settings={
+                "subtitle_animation": "cascade",
+                "subtitle_animation_duration": .71,
+                "subtitle_flow_direction": "up",
+                "subtitle_motion_easing": "ease_out",
+                "subtitle_stagger": .30,
+                "subtitle_stagger_order": "near_first",
+            },
+        )
+        scene.addItem(SourceItem(Source(
+            SourceType.SHAPE, "Backdrop", width=600, height=420,
+            z_index=0, fill_color="#102030",
+        )))
+        source.z_index = 1
+        scene.addItem(SourceItem(source))
+        track = PlaylistTrack("", "Preview", duration_seconds=12, lyrics=[
+            {"start": i * 2, "end": (i + 1) * 2, "text": f"Cue {i} A\\nCue {i} B"}
+            for i in range(6)
+        ])
+        with patch("app.dialogs.export_preview_dialog.load_preview_quality", return_value="quality"):
+            preview = ExportPreviewDialog(scene, [track], Translator(), preferred_backend="cpu")
+        self.addCleanup(preview.deleteLater)
+        self.addCleanup(preview._stop_preview)
+
+        def render(seconds):
+            old = preview.timeline.blockSignals(True)
+            try:
+                preview.timeline.setValue(round(seconds * TIMELINE_SCALE))
+            finally:
+                preview.timeline.blockSignals(old)
+            preview._refresh_source_partitions()
+            layers = preview._ordered_canvas_gpu_layers(track, 0, seconds, 0., frozenset())
+            image = QImage(600, 420, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(0)
+            painter = QPainter(image)
+            for layer in layers:
+                painter.drawImage(layer.target, layer.image)
+            painter.end()
+            return image
+
+        def apply(**changes):
+            source.subtitle_advanced_settings = source.subtitle_advanced_settings | changes
+            with patch.object(preview, "_schedule_refresh") as refresh:
+                preview._invalidate_source_partitions()
+            refresh.assert_called_once_with()
+
+        near = render(4.17)
+        apply(subtitle_stagger_order="far_first")
+        far = render(4.17)
+        apply(subtitle_stagger=0)
+        together = render(4.17)
+        self.assertNotEqual(near, far)
+        self.assertNotEqual(near, together)
+        self.assertNotEqual(far, together)
+        settled = render(4.8)
+        apply(subtitle_stagger=.30, subtitle_stagger_order="near_first")
+        self.assertEqual(render(4.17), near)
+        self.assertEqual(render(4.8), settled)
+
     def test_advanced_final_lyric_tail_updates_ordered_preview_layers(self):
         from app.dialogs.export_preview_dialog import TIMELINE_SCALE
         from app.preview.frame_state import resolve_lyrics_cue_state

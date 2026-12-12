@@ -1533,6 +1533,10 @@ class ExportPreviewDialog(QDialog):
         self._clear_ordered_static_cache()
         self._gpu_ordered_plan = None
         self._last_composition_key = None
+        # In a paused preview there may be no playback tick to consume the
+        # invalidation. Schedule a coalesced refresh after the scene/store
+        # signal handlers have finished applying the edited source.
+        self._schedule_refresh()
 
     def _sync_video_sources(
         self, track: PlaylistTrack, elapsed: float, *, track_start: float | None = None,

@@ -387,7 +387,9 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
 
     # The tail may have fewer real rows, but the cascade clock must not
     # contract with the virtual window (or the next lyric slows down).
-    cascade_last = anchor_slot + cascade_slot_count(source, axis, height)
+    cascade_last = anchor_slot + cascade_slot_count(
+        source, axis, height, cue_extent=anchor_extent,
+    )
     recorder = getattr(item, "_export_text_quads", None)
     for index, line in enumerate(lines):
         slot, inner, total = layout[index]
