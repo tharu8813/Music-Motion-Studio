@@ -1445,6 +1445,77 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual((command["decode_width"], command["decode_height"]), (60, 56))
 
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_video_cancel_releases_staging_and_allows_retry(self):
+        from app.renderer.ffmpeg_renderer import RenderCancelledError
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio, output = root / "video.mp4", root / "audio.wav", root / "retry.mp4"
+
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args],
+                    check=True, capture_output=True, timeout=120).stdout
+
+            ffmpeg("-f", "lavfi", "-i", "color=red:s=160x80:r=30:d=2",
+                   "-c:v", "libx264", "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
+                   "-colorspace", "bt709", str(video))
+            ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=2", str(audio))
+            project = ProjectDocument(canvas=CanvasSettings(320, 180),
+                playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=2)],
+                sources=[
+                    Source(SourceType.BACKGROUND, "Canvas", width=320, height=180,
+                           fill_color="#14233f", z_index=0),
+                    Source(SourceType.VIDEO, "Video", x=80, y=50, width=160, height=80,
+                           video_paths=[str(video)], image_fit_mode="stretch", z_index=1,
+                           blur=4, mask_shape="circle"),
+                ])
+            source = project.sources[1]
+            saved = source.to_dict()
+            cancel = Event()
+            accepted, owned = [], []
+
+            def progress(done, total):
+                accepted.append(done)
+                if done >= 5:
+                    cancel.set()
+
+            def storage(stage, directory):
+                if stage in ("audio", "render"):
+                    owned.append(Path(directory))
+
+            options = replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True)
+            with self.assertRaises(RenderCancelledError):
+                export_project_document(project, output, native_exe=Path(WORKER), fps=30, scale=1,
+                    cancel_event=cancel, progress_callback=progress,
+                    storage_path_callback=storage, optimizations=options)
+            self.assertGreaterEqual(max(accepted, default=0), 5)
+            self.assertFalse(output.exists())
+            self.assertEqual(len(set(owned)), 2)
+            self.assertTrue(all(not path.exists() for path in owned))
+            self.assertTrue(video.is_file())
+            self.assertTrue(audio.is_file())
+            self.assertEqual(source.to_dict(), saved)
+
+            # A new job must not inherit cancelled state or stale decoder/cache
+            # resources from the preceding worker.
+            result = export_project_document(project, output, native_exe=Path(WORKER),
+                fps=30, scale=1, cancel_event=Event(), optimizations=options)
+            self.assertEqual(result.native_report["d3d11_video_sources"]["composited_frames"], 60)
+            scratch = result.native_report["d3d11_video_blur_scratch"]
+            self.assertGreater(scratch["texture_allocations"], 0)
+            self.assertEqual(scratch["texture_allocations"], scratch["texture_releases"])
+            self.assertEqual(scratch["retained_bytes_at_finish_estimate"], 0)
+            pixels = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0",
+                "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"),
+                dtype=np.uint8).reshape(-1, 180, 320, 3)
+            self.assertEqual(len(pixels), 60)
+            self.assertTrue(np.all(pixels[:, 90, 160, 0].astype(int) >
+                                   pixels[:, 90, 160, 2].astype(int) + 40))
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
     def test_real_gpu_export_preserves_repeat_z_order_mask_and_audio(self):
         self._check_real_gpu_export("loop_one")
 
