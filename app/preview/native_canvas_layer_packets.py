@@ -184,6 +184,7 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
     blur_radius: int = 0
     shadow_geometry: tuple[float, float, float] = (0.0, 0.0, 0.0)
     shadow_rgba: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    scale_x: float = 1.0
 
     @property
     def payload_bytes(self) -> int:
@@ -205,6 +206,7 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
                 or not 0.0 <= self.saturation <= 3.0
                 or not -100.0 <= self.brightness <= 100.0 or not -100.0 <= self.contrast <= 100.0
                 or not -360.0 <= self.rotation <= 360.0
+                or not 0.01 <= self.scale_x <= 1.0
                 or not 8 <= self.content_width <= 3840 or not 8 <= self.content_height <= 2160
                 or not 8 <= self.decode_width <= 3840 or not 8 <= self.decode_height <= 2160
                 or self.decode_width % 2 or self.decode_height % 2
@@ -531,7 +533,7 @@ def save_native_canvas_frame(
                                 frame_rgba=layer.frame_rgba,
                                 frame_draw_opacity=layer.frame_draw_opacity, frame_fill_rgba=layer.frame_fill_rgba,
                                 blur_radius=layer.blur_radius,
-                                shadow_geometry=layer.shadow_geometry, shadow_rgba=layer.shadow_rgba)
+                                shadow_geometry=layer.shadow_geometry, shadow_rgba=layer.shadow_rgba, scale_x=layer.scale_x)
                 if layer.inverse_transform is not None:
                     info["inverse_transform"] = layer.inverse_transform
                 if layer.clip is not None:

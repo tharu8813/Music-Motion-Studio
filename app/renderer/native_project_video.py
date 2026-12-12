@@ -157,11 +157,11 @@ def _shadow_parameters(source, scale):
             max(0.0, shadow.blur_radius * 0.18 * scale)), (r, g, b, a * shadow.opacity)
 
 
-# Uniform-scale built-in edge poses. Flip uses an independent horizontal
-# scale; custom motion has a separate hold/binding contract.
+# Built-in edge poses, including Flip's independent horizontal scale.
+# Custom motion has a separate hold/binding contract.
 _NATIVE_VIDEO_EDGE_STYLES = frozenset({
     "none", "fade", "slide_left", "slide_right", "slide_up", "slide_down",
-    "zoom", "zoom_out", "pop", "rotate", "rise", "bounce", "drop", "spin", "swing",
+    "zoom", "zoom_out", "pop", "rotate", "rise", "bounce", "drop", "spin", "swing", "flip",
 })
 
 
@@ -310,7 +310,7 @@ class NativeVideoSource:
                 rotation = _wrap_rotation(pose.rotation + motion.rotation)
                 rect, clip = placement_for(
                     pose.x + motion.dx, pose.y + motion.dy, self.source.width, self.source.height, scale,
-                    rotation, self.output_scale, self.canvas, source=self.source,
+                    rotation, self.output_scale, self.canvas, source=self.source, scale_x=motion.scale_x,
                 )
                 if not video_content_fits(rect):
                     raise RenderError(video_scale_keyframe_reason(self.source, self.output_scale)
@@ -352,7 +352,7 @@ class NativeVideoSource:
             frame_width=stroke, frame_inset=inset, frame_rgba=rgba,
             frame_draw_opacity=draw_opacity, frame_fill_rgba=fill_rgba,
             blur_radius=box_blur_radius(self.source.blur),
-            shadow_geometry=shadow_geometry, shadow_rgba=shadow_rgba,
+            shadow_geometry=shadow_geometry, shadow_rgba=shadow_rgba, scale_x=motion.scale_x,
         )
 
 
@@ -438,7 +438,7 @@ def _snap_pixel(value):
     return nearest if abs(value - nearest) < 1e-4 else value
 
 
-def placement_for(x, y, item_width, item_height, item_scale, rotation, output_scale, canvas, *, source=None):
+def placement_for(x, y, item_width, item_height, item_scale, rotation, output_scale, canvas, *, source=None, scale_x=1.0):
     """Content box plus the canvas clip, including the transformed shadow."""
     rect = content_rect(x, y, item_width, item_height, item_scale, output_scale)
     left, top, right, bottom = _rotated_bounds(rect, rotation)
@@ -457,6 +457,13 @@ def placement_for(x, y, item_width, item_height, item_scale, rotation, output_sc
                                   rw+2*spread, rh+2*spread), rotation)
         left, top = min(left, floor(bounds[0])), min(top, floor(bounds[1]))
         right, bottom = max(right, ceil(bounds[2])), max(bottom, ceil(bounds[3]))
+    if scale_x != 1.0:
+        # QGraphicsItem base transform is the centred horizontal squeeze;
+        # its rotation/scale are composed inside that transform. Preserve
+        # the uncompressed local dimensions and squeeze the rotated bounds.
+        center_x = rect[0] + rect[2] / 2
+        left = floor(_snap_pixel(center_x + (left-center_x)*scale_x))
+        right = ceil(_snap_pixel(center_x + (right-center_x)*scale_x))
     canvas_width, canvas_height = canvas
     return rect, _clip_even(left, top, right, bottom, canvas_width, canvas_height)
 

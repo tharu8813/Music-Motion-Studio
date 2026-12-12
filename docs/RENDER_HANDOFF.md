@@ -133,3 +133,7 @@ Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12
 ### 비디오 등장·퇴장 built-in 모션 (검증 대기)
 
 #508 CI 10/10 통과 후 후속 구현. Qt의 resolve_timeline_window_phase / resolve_edge_animation 및 source_motion을 직접 호출하며 키프레임 pose에 dx/dy/rotation을 더하고 scale/opacity를 곱한다. fade, slide 4방향, zoom, zoom_out, pop, rotate, rise, bounce, drop, spin, swing의 균일 변환을 지원한다. 파일별 디코더/필터 크기는 유지하고 표시 클립 및 그림자/테두리 배율만 갱신한다. 등장·퇴장 투명도는 solid fill까지 개별 합성하여 outer opacity 중복을 피한다. 명시적인 timeline window 및 비혼합 트랙 경계를 구현하고 Crossfade/AutoMix의 트랙 경계, flip, custom, loop, 음악 반응, 그라데이션/외곽선/개인 색상 조합은 fail closed. zoom_out/bounce 최대 크기는 보수적인 1.2배 및 반올림 여유로 사전 검사. 단위 pose/clock/seek 및 실제 Qt 페인터 비교용 테스트 추가. 실장치 및 통합 검증 전 STEP 6 보류.
+
+### 비디오 Flip 등장·퇴장 (검증 대기)
+
+#509 CI 9/9 통과 후 후속 구현. source_motion의 scale_x(0.01..1)를 Python/Rust packet에 추가하며 누락 시 1로 해석한다. QGraphicsItem의 centred base transform과 회전의 합성 순서에 따라 회전된 좌표의 화면 가로축 squeeze를 역행렬에 적용한다. 표시 clip은 회전된 영상/그림자 경계 전체를 중심 기준으로 압축해 짝수 영역을 보수적으로 유지한다. 영상 본래 크기, 디코더/필터 크기, cover UV, 마스크, 테두리, 그림자는 local 좌표에서 유지한다. squeeze가 적용되면 정확 복사 경로를 사용하지 않고 cache placement equality에 포함한다. Python packet 및 Qt QGraphicsRectItem mapToScene 비교, Rust inverse 수치 테스트, 실제 인코딩 결과 vs Qt painter 테스트 추가. CI와 실장치 검증 전 동등성/병합 완료로 보지 않는다. Custom, 반복, 음악 반응, 믹스 트랙 경계 및 기타 미지원 조합은 기존대로 거부. STEP 6 보류.

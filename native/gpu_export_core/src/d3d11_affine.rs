@@ -23,10 +23,14 @@ pub(crate) fn video_inverse_transform(request: crate::qt_canvas_packet::VideoReq
     let h = request.content_height as f32;
     let cx = request.origin_x as f32 + w * 0.5;
     let cy = request.origin_y as f32 + h * 0.5;
+    // Undo the centred screen-horizontal base transform before undoing
+    // the QGraphicsItem rotation. Content size remains in uncompressed
+    // local units, so masks, frame and cover keep their original geometry.
+    let (c,s) = (cos / request.scale_x, sin / request.scale_x);
     let mut m = [
-        cos, -sin, sin, cos,
-        -cx * cos - cy * sin + w * 0.5,
-        cx * sin - cy * cos + h * 0.5,
+        c, -s, sin, cos,
+        -cx * c - cy * sin + w * 0.5,
+        cx * s - cy * cos + h * 0.5,
     ];
     if request.flip_horizontal {
         m[0] = -m[0];
@@ -162,7 +166,8 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     // The shadow is drawn before the source mask, so it must remain visible
     // outside the content silhouette.
     if (sourceSize.w != 0.0 && !inside_video_mask(local, sourceSize.xy, sourceSize.w)) return shadow;
-    if (shadowColor.a > 0.0 && (any(local < 0.0) || any(local >= sourceSize.xy))) return shadow;
+    if ((shadowColor.a > 0.0 || frameFillColor.a > 0.0 || frameGeometry.z != 1.0 || row0.w != 0.0)
+        && (any(local < 0.0) || any(local >= sourceSize.xy))) return shadow;
     float edge = min(min(local.x, local.y), min(sourceSize.x-local.x, sourceSize.y-local.y));
     // The Qt inside frame is a square-corner stroke drawn AFTER the rounded
     // content clip is restored, but still INSIDE the source mask.
@@ -609,7 +614,8 @@ impl AffineLayerRenderer {
          request.decode_width as f32, request.decode_height as f32],
         [request.frame_width, request.frame_inset, request.frame_draw_opacity,
          if request.filtered_cover() { 1.0 } else { 0.0 }],
-        request.frame_rgba, request.frame_fill_rgba, request.shadow_geometry, request.shadow_rgba)
+        request.frame_rgba, request.frame_fill_rgba, request.shadow_geometry, request.shadow_rgba,
+        request.scale_x != 1.0)
     }
     pub fn prepare(&mut self, frame:&CanvasPacketFrame, resident:&ResidentLayerCache<ID3D11Texture2D>) -> Result<(),String> {
         let keys:HashSet<_> = frame.layers.iter().filter(|l|l.video.is_none() && !l.uses_resident_texture(self.width,self.height))
@@ -656,7 +662,7 @@ impl AffineLayerRenderer {
             } else {
                 self.draw(source,view,&layer.geometry, 0.0, 0.0, [0.0, 0.0, 0.0, 1.0],
                     [0.0, 1.0, layer.geometry.width as f32, layer.geometry.height as f32],
-                    [0.0, 0.0, 1.0, 0.0], [0.0;4], [0.0;4], [0.0;3], [0.0;4])?;
+                    [0.0, 0.0, 1.0, 0.0], [0.0;4], [0.0;4], [0.0;3], [0.0;4], false)?;
                 self.draws+=1;
             }
         }
@@ -731,11 +737,11 @@ impl AffineLayerRenderer {
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
     }
-    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, mask_shape:f32, color:[f32;4], grade:[f32;4], frame:[f32;4], frame_color:[f32;4], frame_fill:[f32;4], shadow_geometry:[f32;3], shadow_color:[f32;4]) -> Result<(),String> {
+    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, mask_shape:f32, color:[f32;4], grade:[f32;4], frame:[f32;4], frame_color:[f32;4], frame_fill:[f32;4], shadow_geometry:[f32;3], shadow_color:[f32;4], squeezed:bool) -> Result<(),String> {
         let mut srv=None;
         unsafe { self.device.CreateShaderResourceView(source,None,Some(&mut srv)) }.map_err(|e|format!("Affine input view: {e}"))?;
         let m=g.inverse; let c=g.clip;
-        let data:[f32;44]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3],frame[0],frame[1],frame[2],frame[3],
+        let data:[f32;44]=[m[0],m[2],m[4],if squeezed {1.0} else {0.0},m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3],frame[0],frame[1],frame[2],frame[3],
             frame_color[0],frame_color[1],frame_color[2],frame_color[3],
             frame_fill[0],frame_fill[1],frame_fill[2],frame_fill[3],
             shadow_geometry[0],shadow_geometry[1],shadow_geometry[2],0.0,
@@ -813,10 +819,20 @@ mod compact_roi_tests {
             decode_width: 160, decode_height: 80, mask_shape: 0,
             frame_width: 0.0, frame_inset: 0.0, frame_rgba: [0.0;4],
             frame_draw_opacity: 1.0, frame_fill_rgba: [0.0;4], blur_radius: 0,
-            shadow_geometry: [0.0;3], shadow_rgba: [0.0;4],
+            shadow_geometry: [0.0;3], shadow_rgba: [0.0;4], scale_x: 1.0,
         };
         assert_eq!(super::video_inverse_transform(request), [1.0, 0.0, 0.0, 1.0, -40.0, -60.0]);
         assert!(request.is_exact_copy([40, 60, 200, 140]));
+        let mut squeezed = request;
+        squeezed.scale_x = 0.5;
+        assert_eq!(super::video_inverse_transform(squeezed), [2.0,0.0,0.0,1.0,-160.0,-60.0]);
+        assert!(!squeezed.same_placement(request));
+        assert!(!squeezed.is_exact_copy([40,60,200,140]));
+        squeezed.rotation = 90.0;
+        let m = super::video_inverse_transform(squeezed);
+        // Screen x=140,y=100 maps to local x=80,y=0.
+        assert!((m[0]*140.0+m[2]*100.0+m[4]-80.0).abs() < 0.001);
+        assert!((m[1]*140.0+m[3]*100.0+m[5]).abs() < 0.001);
         let mut shadowed = request;
         shadowed.shadow_rgba = [0.0,0.0,0.0,0.5];
         assert!(!shadowed.is_exact_copy([40,60,200,140]));

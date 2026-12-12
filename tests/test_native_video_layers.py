@@ -281,7 +281,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual((layer.origin_x, layer.origin_y, layer.content_width, layer.content_height), (40, 20, 80, 40))
             self.assertEqual((layer.brightness, layer.contrast, layer.rotation), (40, -25, 90))
             blocked = (
-                ("blur", 41), ("animation_in", "flip"),
+                ("blur", 41), ("animation_in", "custom"),
                 ("animation_out", "custom"), ("loop_motion", "pulse"), ("mask_shape", "unknown"),
                 ("music_reactive_enabled", True),
             )
@@ -685,6 +685,69 @@ class NativeVideoLayerTests(unittest.TestCase):
             source.width = 3840
             self.assertIsNotNone(video_scale_keyframe_reason(source,1))
             self.assertEqual(original["scale"],source.scale)
+
+    def test_video_flip_preserves_local_geometry_and_matches_qt_transform(self):
+        from app.animation.custom_motion import source_motion
+        from PySide6.QtGui import QTransform
+        from PySide6.QtWidgets import QGraphicsRectItem
+        from app.renderer.native_project_video import placement_for
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, "unused.wav")
+            source = project.sources[1]
+            source.animation_in = source.animation_out = "flip"
+            source.animation_in_duration = source.animation_out_duration = .5
+            source.video_speed = 1
+            source.frame_width = 6
+            source.shadow.enabled = True
+            source.shadow.offset_x = 16
+            source.shadow.offset_y = -8
+            source.shadow.blur_radius = 0
+            source.mask_shape = "circle"
+            source.blur = 4
+            plan = compile_playlist(project.playlist)
+            for rotation in (0,90,35):
+                source.rotation = rotation
+                with (
+                    patch("app.renderer.native_project_video._find_ffprobe",return_value=Path("ffprobe")),
+                    patch("app.renderer.native_project_video._probe_video",return_value=(4.0,(240,120))),
+                ):
+                    validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
+                    video, = prepare_native_video_sources(project,plan,1.0,None,Event()).values()
+                for t,progress,entering in ((.25,0,True),(.375,.25,True),(.5,.5,True),(2.125,.75,False)):
+                    pose = source_motion(source,progress,entering)
+                    layer = replace(video.layer_at(t),stream_key="layer:0")
+                    self.assertAlmostEqual(layer.scale_x,pose.scale_x)
+                    self.assertEqual((layer.content_width,layer.content_height),(240,120))
+                    self.assertEqual((layer.decode_width,layer.decode_height),(240,120))
+                    self.assertEqual(layer.media_time,round((t-.25)*10_000_000))
+                    self.assertEqual(layer.frame_width,6)
+                    item = QGraphicsRectItem(QRectF(0,0,240,120))
+                    item.setPos(40,20)
+                    item.setTransformOriginPoint(120,60)
+                    item.setRotation(rotation)
+                    item.setTransform(QTransform().translate(120,0).scale(pose.scale_x,1).translate(-120,0))
+                    # Confirm the inverse mapping's order independently of
+                    # native clipping and the shader's implementation.
+                    from PySide6.QtCore import QPointF
+                    from math import cos,sin,radians
+                    for x,y in ((0,0),(240,0),(120,60),(240,120)):
+                        point = item.mapToScene(QPointF(x,y))
+                        angle = radians(rotation)
+                        self.assertAlmostEqual(point.x(),160+pose.scale_x*((x-120)*cos(angle)-(y-60)*sin(angle)),places=5)
+                        self.assertAlmostEqual(point.y(),80+(x-120)*sin(angle)+(y-60)*cos(angle),places=5)
+                        if 0 <= point.x() <= 320 and 0 <= point.y() <= 180:
+                            self.assertLessEqual(layer.clip[0],point.x()+1e-5)
+                            self.assertGreaterEqual(layer.clip[2],point.x()-1e-5)
+                    base = NativeCanvasBgraLayer("base",320,180,bytes(320*180*4))
+                    command = json.loads(list(frame_chunks(NativeCanvasFrame(320,180,(base,layer),5),
+                        0,reuse_state=FrameReuseState(),v3_wire=True))[1])["layers"][1]
+                    self.assertEqual(command["scale_x"],layer.scale_x)
+                    for invalid in (0,-1,1.01,float("nan")):
+                        with self.assertRaises(ValueError):
+                            replace(layer,scale_x=invalid)
+            self.assertEqual(video.layer_at(1).scale_x,1)
 
     def test_video_track_edges_use_compiled_frame_state(self):
         from app.renderer.native_project_support import resolve_project_frame
@@ -1953,3 +2016,75 @@ class NativeVideoLayerTests(unittest.TestCase):
                     if any(reference.pixelColor(x+dx,y).getRgb()[:3] != expected for dx in (-3,3)):
                         continue
                     np.testing.assert_allclose(pixels[frame,y,x,:].astype(float),expected,atol=22)
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_video_flip_matches_qt_squeeze_and_shadow(self):
+        from app.animation.custom_motion import source_motion
+        from app.preview.frame_state import resolve_timeline_window_phase
+        from app.canvas.renderers.video_renderer import render as paint_video
+        from app.animation.curves import AnimationPose
+        from PySide6.QtGui import QTransform
+        from PySide6.QtWidgets import QGraphicsRectItem
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video,audio = root/"red.mp4",root/"audio.wav"
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg","-v","error","-nostdin",*args],check=True,
+                    capture_output=True,timeout=120).stdout
+            ffmpeg("-f","lavfi","-i","color=red:s=120x80:r=20:d=1",
+                   "-c:v","libx264","-bf","0","-g","1","-pix_fmt","yuv420p","-colorspace","bt709",str(video))
+            ffmpeg("-f","lavfi","-i","sine=f=440:r=48000:d=1",str(audio))
+            raw = ffmpeg("-i",str(video),"-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1")
+            decoded = QImage(raw,120,80,360,QImage.Format.Format_RGB888).copy()
+            project = ProjectDocument(canvas=CanvasSettings(320,180),
+                playlist=[PlaylistTrack(str(audio),"Tone",duration_seconds=1)],
+                sources=[Source(SourceType.BACKGROUND,"Canvas",width=320,height=180,fill_color="#14233f",z_index=0),
+                         Source(SourceType.VIDEO,"Flip",x=100,y=40,width=120,height=80,z_index=1,
+                            video_paths=[str(video)],image_fit_mode="stretch",fill_color="#0000FF",
+                            timeline_duration=1,animation_in="flip",animation_out="flip",
+                            animation_in_duration=.4,animation_out_duration=.4)])
+            source = project.sources[1]
+            source.shadow.enabled = True
+            source.shadow.color = "#00FF00"
+            source.shadow.opacity = .6
+            source.shadow.offset_x,source.shadow.offset_y,source.shadow.blur_radius = 20,12,0
+            source.frame_width,source.frame_color = 8,"#FFFFFF"
+            for rotation,shape in ((0,"none"),(35,"circle")):
+                source.rotation,source.mask_shape = rotation,shape
+                output = root/f"flip-{rotation}.mp4"
+                export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                    optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
+                pixels = np.frombuffer(ffmpeg("-i",str(output),"-map","0:v:0","-pix_fmt","rgb24",
+                    "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(-1,180,320,3)
+                self.assertEqual(len(pixels),20)
+                for frame in (0,1,4,8,12,16,19):
+                    phase,progress = resolve_timeline_window_phase(source,frame/20)
+                    pose = source_motion(source,progress,phase=="in") if phase else AnimationPose()
+                    reference = QImage(320,180,QImage.Format.Format_RGB32)
+                    reference.fill(QColor("#14233f"))
+                    transform_item = QGraphicsRectItem(QRectF(0,0,120,80))
+                    transform_item.setPos(100,40)
+                    transform_item.setTransformOriginPoint(60,40)
+                    transform_item.setRotation(rotation)
+                    transform_item.setTransform(QTransform().translate(60,0).scale(pose.scale_x,1).translate(-60,0))
+                    item = SimpleNamespace(source=source,content_rect=lambda: QRectF(0,0,120,80),
+                        _pixmap=QPixmap(),_video_presented_frame=decoded,_video_timeline_preview_active=True,
+                        isSelected=lambda:False)
+                    painter = QPainter(reference)
+                    try:
+                        painter.setWorldTransform(transform_item.sceneTransform())
+                        painter.setOpacity(pose.opacity)
+                        paint_video(item,painter,None)
+                    finally:
+                        painter.end()
+                    for y in range(16,164,8):
+                        for x in range(32,288,8):
+                            expected = reference.pixelColor(x,y).getRgb()[:3]
+                            if any(reference.pixelColor(x+dx,y+dy).getRgb()[:3]!=expected
+                                   for dx in (-3,0,3) for dy in (-3,0,3)):
+                                continue
+                            np.testing.assert_allclose(pixels[frame,y,x,:].astype(float),expected,atol=22)

@@ -77,6 +77,7 @@ pub struct VideoRequest {
     pub blur_radius: u32,
     pub shadow_geometry: [f32; 3],
     pub shadow_rgba: [f32; 4],
+    pub scale_x: f32,
 }
 
 impl VideoRequest {
@@ -96,7 +97,7 @@ impl VideoRequest {
             && self.shadow_rgba[3] == 0.0
             && self.frame_draw_opacity == 1.0 && self.frame_fill_rgba[3] == 0.0 && !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
             && self.saturation == 1.0 && self.brightness == 0.0 && self.contrast == 0.0
-            && self.rotation.abs() < 1e-3
+            && self.rotation.abs() < 1e-3 && self.scale_x == 1.0
     }
 
     /// Ignore the media clock when checking whether the cached placement changed.
@@ -780,6 +781,11 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     .ok_or("Invalid native video contrast")? as f32;
                 let rotation = entry["rotation"].as_f64().filter(|value| (-360.0..=360.0).contains(value))
                     .ok_or("Invalid native video rotation")? as f32;
+                let scale_x = match entry.get("scale_x") {
+                    None => 1.0,
+                    Some(value) => value.as_f64().filter(|v| (0.01..=1.0).contains(v))
+                        .ok_or("Invalid native video horizontal scale")? as f32,
+                };
                 let origin_x = entry["origin_x"].as_i64().filter(|value| (-100_000..=100_000).contains(value))
                     .ok_or("Invalid native video origin")? as i32;
                 let origin_y = entry["origin_y"].as_i64().filter(|value| (-100_000..=100_000).contains(value))
@@ -894,7 +900,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     brightness, contrast, rotation, origin_x, origin_y, content_width, content_height,
                     decode_width, decode_height, mask_shape,
                     frame_width: frame_width as f32, frame_inset: frame_inset as f32, frame_rgba,
-                    frame_draw_opacity, frame_fill_rgba, blur_radius, shadow_geometry, shadow_rgba,
+                    frame_draw_opacity, frame_fill_rgba, blur_radius, shadow_geometry, shadow_rgba, scale_x,
                 }))
             }
             _ => return Err("Unsupported Canvas layer kind".into()),
