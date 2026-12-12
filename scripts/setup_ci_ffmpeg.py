@@ -15,11 +15,13 @@ from app.ffmpeg.managed_installer import (
 )
 
 # CI must not float to another FFmpeg series when upstream rotates "latest".
-# This official dated 9.0 archive was selected from the release asset list
-# after 9.1 produced reproducible three-input pipe timeouts on 2026-11-28.
-# A deliberate update requires the actual media/pipe suite to pass again.
-CI_FFMPEG_TAG = "autobuild-2026-11-27-12-42"
-CI_FFMPEG_BUILD = "n9.0.2-982-g836df4e858"
+# The 2026-11-27 daily pin was removed upstream (404 on 2026-12-12).
+# Select a retained month-end archive from the official release asset list;
+# daily builds and even retained releases may disappear in the future.
+# Keep 9.0: 9.1 produced reproducible three-input pipe timeouts on 2026-11-28.
+# This older 9.0.2 build must pass the real media/pipe suite before promotion.
+CI_FFMPEG_TAG = "autobuild-2026-10-31-12-59"
+CI_FFMPEG_BUILD = "n9.0.2-39-g7adfbe40dc"
 CI_FFMPEG_SERIES = "9.0"
 CI_FFMPEG_ARCHIVE = f"ffmpeg-{CI_FFMPEG_BUILD}-win64-gpl-{CI_FFMPEG_SERIES}.zip"
 CI_FFMPEG_BASE = f"https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/{CI_FFMPEG_TAG}"
@@ -28,7 +30,7 @@ CI_FFMPEG_BASE = f"https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/downl
 def ci_release() -> FFmpegReleaseOption:
     return FFmpegReleaseOption(
         series=CI_FFMPEG_SERIES, build=CI_FFMPEG_BUILD,
-        release_tag=CI_FFMPEG_TAG, release_name=CI_FFMPEG_TAG, published_at="2026-11-27",
+        release_tag=CI_FFMPEG_TAG, release_name=CI_FFMPEG_TAG, published_at="2026-10-31",
         archive_name=CI_FFMPEG_ARCHIVE,
         archive_url=f"{CI_FFMPEG_BASE}/{CI_FFMPEG_ARCHIVE}",
         checksum_url=f"{CI_FFMPEG_BASE}/checksums.sha256",
@@ -49,9 +51,12 @@ def main() -> int:
             break
         except FFmpegInstallError as error:
             if attempt == 3:
-                raise RuntimeError("Verified FFmpeg download failed after 3 attempts") from error
+                raise RuntimeError(
+                    f"Verified FFmpeg download failed after 3 attempts: {CI_FFMPEG_TAG}. "
+                    "Check the dated upstream release and checksum assets before changing the pin."
+                ) from error
             delay = (5, 20)[attempt - 1]
-            print(f"FFmpeg download attempt {attempt}/3 failed: {error}; retrying", flush=True)
+            print(f"FFmpeg {CI_FFMPEG_TAG} download attempt {attempt}/3 failed: {error}; retrying", flush=True)
             time.sleep(delay)
     if installation is None:
         raise RuntimeError("Verified FFmpeg installation was not created")
