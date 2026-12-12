@@ -9,11 +9,12 @@ from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import QRectF
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter, QTransform
 from PySide6.QtWidgets import QApplication
 
 from app.canvas.source_item import SourceItem
 from app.models.playlist import PlaylistTrack
+from app.models.project import CanvasSettings, ProjectDocument, ProjectSettings
 from app.models.source import Source, SourceType
 from app.preview.native_canvas_layer_packets import (
     NativeCanvasBgraLayer, NativeCanvasFrame, NativeCanvasTextLayer, save_native_canvas_frame,
@@ -256,3 +257,202 @@ class NativeTextLayerTests(unittest.TestCase):
                         if expected_energy > 10000:
                             self.assertGreater(actual_energy / expected_energy, 0.90)
                             self.assertLess(actual_energy / expected_energy, 1.10)
+
+
+def _bgra(image: QImage) -> np.ndarray:
+    image = image.convertToFormat(QImage.Format.Format_ARGB32)
+    raw = np.frombuffer(image.constBits(), np.uint8)
+    row = image.bytesPerLine()
+    return raw.reshape(image.height(), row)[:, : image.width() * 4].reshape(
+        image.height(), image.width(), 4,
+    ).copy()
+
+
+def _paint_item(item: SourceItem, artboard: QRectF, width: int, height: int) -> np.ndarray:
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(QColor("#102030"))
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        sx, sy = width / artboard.width(), height / artboard.height()
+        output = QTransform(sx, 0, 0, sy, -artboard.left() * sx, -artboard.top() * sy)
+        painter.setWorldTransform(item.sceneTransform() * output)
+        item.paint(painter, None)
+    finally:
+        painter.end()
+    return _bgra(image)
+
+
+def _composite_tile(item: SourceItem, artboard: QRectF, width: int, height: int) -> tuple[np.ndarray, object]:
+    """Qt SourceOver of the GPU glyph atlas, the same premul pixels the shader samples."""
+    cache = NativeTextCache([(), (item,)], enabled=True)
+    layer = cache.capture("layer:0", artboard, width, height)
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(QColor("#102030"))
+    if not isinstance(layer, NativeCanvasTextLayer):
+        raise AssertionError(type(layer))
+    if len(layer.pixels) != layer.width * layer.height * 4:
+        raise AssertionError("glyph atlas has row padding the GPU upload does not accept")
+    atlas = QImage(
+        layer.pixels, layer.width, layer.height, layer.width * 4,
+        QImage.Format.Format_ARGB32_Premultiplied,
+    )
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        for src, target, clip, opacity in layer.quads:
+            painter.save()
+            painter.setOpacity(opacity)
+            painter.setClipRect(QRectF(clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]))
+            painter.drawImage(
+                QRectF(target[0], target[1], target[2] - target[0], target[3] - target[1]),
+                atlas,
+                QRectF(src[0], src[1], src[2] - src[0], src[3] - src[1]),
+            )
+            painter.restore()
+    finally:
+        painter.end()
+    return _bgra(image), layer
+
+
+class PlainTextGpuParityTests(unittest.TestCase):
+    """Plain text must match on the opaque canvas and the transparent GPU tile.
+
+    DirectWrite ClearType on an opaque QImage is not reproducible from a
+    single-alpha glyph tile. These checks fail if that split returns, and
+    they also fail if both paths drop the glyph when the color changes.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _item(self, text, **kwargs):
+        source = Source(
+            SourceType.TEXT, "Title", text=text,
+            x=kwargs.pop("x", 20), y=kwargs.pop("y", 18),
+            width=kwargs.pop("width", 280), height=kwargs.pop("height", 140),
+            fill_color="#00000000", outline_color=kwargs.pop("outline_color", "#FFFFFF"),
+            font_size=kwargs.pop("font_size", 22), font_family="Segoe UI",
+            text_alignment=kwargs.pop("text_alignment", "center"),
+            text_overflow=kwargs.pop("text_overflow", "wrap"),
+            font_weight=kwargs.pop("font_weight", 600),
+            text_italic=kwargs.pop("text_italic", False),
+            **kwargs,
+        )
+        return SourceItem(source)
+
+    def test_opaque_canvas_matches_gpu_tile_for_mixed_scripts(self):
+        artboard = QRectF(0, 0, 320, 180)
+        samples = (
+            ("latin", "Motion"),
+            ("hangul", "한글 가사"),
+            ("kana", "日本語テキスト"),
+            ("symbols", "A & B — 100% ★"),
+            ("wrap", "첫 줄 English\n第二行 カタカナ\nline 3 !?"),
+            ("italic", "Slanted 기울임"),
+        )
+        extras = {
+            "italic": {"text_italic": True, "font_weight": 700, "text_alignment": "left"},
+            "wrap": {"text_alignment": "left", "font_size": 18, "height": 120},
+        }
+        for name, text in samples:
+            with self.subTest(name=name):
+                item = self._item(text, **extras.get(name, {}))
+                direct = _paint_item(item, artboard, 320, 180)
+                composited, layer = _composite_tile(item, artboard, 320, 180)
+                diff = np.abs(direct.astype(np.int16) - composited.astype(np.int16))[..., :3]
+                self.assertEqual(int(diff.max()), 0, f"{name} max {int(diff.max())} mean {diff.mean():.4f}")
+                changed = np.abs(direct[..., :3].astype(np.int16) - np.array([48, 32, 16], dtype=np.int16)).max(axis=2) > 12
+                self.assertGreater(int(changed.sum()), 40, name)
+                self.assertTrue(layer.quads)
+
+    def test_color_change_changes_both_paths_and_they_still_match(self):
+        artboard = QRectF(0, 0, 320, 180)
+        white_item = self._item("Motion 한글")
+        red_item = self._item("Motion 한글", outline_color="#FF3366")
+        white = _paint_item(white_item, artboard, 320, 180)
+        red = _paint_item(red_item, artboard, 320, 180)
+        white_gpu, white_layer = _composite_tile(white_item, artboard, 320, 180)
+        red_gpu, _red_layer = _composite_tile(red_item, artboard, 320, 180)
+        self.assertEqual(int(np.abs(white.astype(np.int16) - white_gpu.astype(np.int16))[..., :3].max()), 0)
+        self.assertEqual(int(np.abs(red.astype(np.int16) - red_gpu.astype(np.int16))[..., :3].max()), 0)
+        mask = np.abs(white[..., :3].astype(np.int16) - np.array([48, 32, 16], dtype=np.int16)).max(axis=2) > 12
+        color_delta = np.abs(white.astype(np.int16) - red.astype(np.int16))[..., :3]
+        self.assertGreater(float(color_delta[mask].mean()), 20.0)
+        atlas = np.frombuffer(white_layer.pixels, np.uint8).reshape(white_layer.height, white_layer.width, 4)
+        visible = atlas[..., 3] > 0
+        self.assertGreater(int(visible.sum()), 0)
+        # White coverage is stored premultiplied, including gray edge texels.
+        self.assertEqual(int(np.abs(atlas[visible][:, :3].astype(np.int16) - atlas[visible][:, 3:4]).max()), 0)
+
+    def test_fractional_position_and_output_scale_stay_on_the_same_grid(self):
+        artboard = QRectF(0, 0, 160, 90)
+        item = self._item("Scale 한글", x=10.5, y=8.25, width=140, height=70, font_size=16)
+        for width, height in ((160, 90), (320, 180)):
+            with self.subTest(width=width):
+                direct = _paint_item(item, artboard, width, height)
+                composited, _layer = _composite_tile(item, artboard, width, height)
+                diff = np.abs(direct.astype(np.int16) - composited.astype(np.int16))[..., :3]
+                self.assertEqual(int(diff.max()), 0)
+
+    def _plain_text_frames(self, audio, gpu_text):
+        project = ProjectDocument(
+            canvas=CanvasSettings(width=320, height=180),
+            settings=ProjectSettings(title="Text parity"),
+            sources=[
+                Source(SourceType.BACKGROUND, "Backdrop", x=0, y=0, width=320, height=180,
+                       z_index=0, fill_color="#102030"),
+                Source(SourceType.TEXT, "Title", text="Motion 한글", x=20, y=18, width=280, height=140,
+                       z_index=1, fill_color="#00000000", outline_color="#FFFFFF",
+                       font_size=22, font_family="Segoe UI"),
+            ],
+            playlist=[PlaylistTrack(str(audio), "Motion", duration_seconds=0.5)],
+        )
+        options = replace(
+            NativeGpuOptimizations.for_profile("automatic"),
+            gpu_text=gpu_text, gpu_paint_recorder=False,
+        )
+        frames = produce_complete_project_frames(
+            project, fps=12, scale=1, prepared_audio=audio, ffmpeg=None, optimizations=options,
+        )
+        return [frame.resolve() if hasattr(frame, "resolve") else frame for frame in frames]
+
+    @unittest.skipUnless(PROBE, "Set PLAYLIST_CANVAS_AFFINE_PROBE for real D3D11 readback")
+    def test_plain_text_d3d11_readback_matches_qt_canvas(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "tone.wav"
+            sample_wav(audio)
+            qt_frames = self._plain_text_frames(audio, False)
+            gpu_frames = self._plain_text_frames(audio, True)
+            self.assertEqual(len(qt_frames), len(gpu_frames))
+            self.assertTrue(any(isinstance(layer, NativeCanvasTextLayer) for layer in gpu_frames[0].layers))
+            self.assertFalse(any(isinstance(layer, NativeCanvasTextLayer) for layer in qt_frames[0].layers))
+            for index in (0, len(qt_frames) // 2):
+                with self.subTest(frame=index):
+                    ys = []
+                    for mode, frame in (("qt", qt_frames[index]), ("gpu", gpu_frames[index])):
+                        stem = f"{mode}-{index}"
+                        manifest = save_native_canvas_frame(frame, root, stem=stem)
+                        result = subprocess.run(
+                            [PROBE, str(manifest), "0", str(root / f"{stem}.nv12"), "--nv12"],
+                            capture_output=True, text=True, timeout=30,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        width, height = frame.width, frame.height
+                        ys.append(np.frombuffer(
+                            (root / f"{stem}.nv12").read_bytes(), dtype=np.uint8,
+                        )[:width * height].reshape(height, width).astype(np.float32))
+                    qt_y, gpu_y = ys
+                    diff = np.abs(qt_y - gpu_y)
+                    # RTX 5060, d3d11_affine_validate, frame 0: text-box Y mean
+                    # 0.0045 and max 1. The previous ClearType split was 5.7 Y
+                    # in the glyph box before encode. Do not raise these bounds
+                    # to hide a new raster split.
+                    text_box = diff[18:158, 20:300]
+                    self.assertLess(float(text_box.mean()), 0.05)
+                    self.assertLessEqual(int(text_box.max()), 1)
+                    self.assertLess(float(diff.mean()), 0.02)
+                    self.assertGreater(float(np.abs(qt_y[18:158, 20:300] - qt_y[0, 0]).sum()), 1000)

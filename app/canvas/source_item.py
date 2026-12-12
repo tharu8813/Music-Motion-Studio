@@ -1819,17 +1819,19 @@ class SourceItem(QGraphicsObject):
                 gradient.setColorAt(position, color)
             brush = QBrush(gradient)
         painter.save()
-        if source.source_type is SourceType.LYRICS or self._line_spacing(flags):
-            # Animated lyric rows have continuously changing fractional painter
-            # transforms. Shape at the logical font size and transform the
-            # vector outline instead of asking Qt's device glyph raster cache
-            # for a differently scaled/hinted glyph on every frame. Karaoke
-            # highlights already use this same outline geometry.
+        # Plain text shares the lyric outline. DirectWrite ClearType on an
+        # opaque canvas does not match the grayscale coverage stored in a
+        # transparent GPU glyph tile, and QFont.NoSubpixelAntialias does not
+        # change that raster on this Qt build. The outline does not depend on
+        # the destination color, so preview, Qt canvas export, and GPU tiles
+        # stay on the same pixels. Time, track list, and now playing stay on
+        # drawText: those sources are not split into GPU text tiles.
+        if source.source_type in {SourceType.LYRICS, SourceType.TEXT} or self._line_spacing(flags):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             path = self._text_layout_path(painter, rect, flags, text)
-            if source.source_type is SourceType.LYRICS and path.isEmpty() and text.strip():
+            if path.isEmpty() and text.strip() and source.source_type in {SourceType.LYRICS, SourceType.TEXT}:
                 # Some bitmap-only fonts expose no vector outline.
-                # Do not turn a previously visible lyric into a blank row.
+                # Do not turn a previously visible string into a blank row.
                 painter.setPen(QPen(brush, 1.0))
                 painter.drawText(rect, flags, text)
             else:

@@ -5,7 +5,7 @@
 | 대상 | 기존 경로 | Rust 경로와 확인 범위 |
 |---|---|---|
 | image, logo, watermark, background, album_cover | Qt Canvas | Canvas 계획 통과. PNG 샘플과 기본 설정 기준. 표지 교체·반응은 추가 확인 |
-| text, time, shape, lyrics, track_list, now_playing, progress_bar | Qt Canvas | Canvas 계획 통과. 글꼴·고급 가사·그룹·마스크·변환·키프레임 조합은 추가 확인 |
+| text, time, shape, lyrics, track_list, now_playing, progress_bar | Qt Canvas | 일반 텍스트는 벡터 외곽선으로 Qt 캔버스와 GPU 타일을 맞춘다. 시간·목록·재생 중은 GPU 타일로 분리하지 않는다. 글꼴·고급 가사·그룹·마스크·변환·키프레임 조합은 추가 확인 |
 | audio_visualizer, audio_waveform, audio_level_meter, particle_overlay | 별도 동적 오버레이 | Canvas와 dynamic 계획 통과. FFT·효과·개별 GPU 명령의 출력은 추가 확인 |
 | video | build_video_occurrences, 여러 클립 가능 | 부분 지원. 자동 프로필에서 단일 H.264 MP4의 once, loop_one, sequence, random 시간 계산. 여러 파일·트랙별 비디오·일부 효과 제한 유지 |
 | Crossfade, AutoMix | prepare_playlist_audio 및 믹스 계획 | 부분 지원. #485·#486 이후 실제 음원과 연속된 표시 구간 필요. [경계 검증](render-unification.md) |
