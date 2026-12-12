@@ -1113,7 +1113,10 @@ class NativeVideoLayerTests(unittest.TestCase):
     def test_video_project_package_roundtrip_preserves_cfr_commands(self):
         from app.animation.custom_motion import CustomMotion, MotionPoint
         from app.renderer.native_project_support import resolve_project_frame
-        from app.services.project_service import ProjectService
+        from app.services.project_service import ProjectService, ProjectError
+        from app.services.autosave_service import AutosaveService
+        from app.models.project import CURRENT_VERSION
+        import zipfile
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1231,6 +1234,91 @@ class NativeVideoLayerTests(unittest.TestCase):
                     again = ProjectService.load(ProjectService.save(root / f"{mode}-again.pvsproj", restored))
                     self.assertEqual(source_fields(again), source_fields(restored))
                     self.assertEqual(commands(again), expected)
+
+            # Synthetic v1 manifest using the historical shared duration
+            # instead of the two independent entrance/exit duration fields.
+            # Read through the normal package loader, not just from_dict.
+            old = root / "legacy-v1.pvsproj"
+            with zipfile.ZipFile(root / "reference.pvsproj") as archive, zipfile.ZipFile(old, "w") as legacy:
+                for entry in archive.infolist():
+                    data = archive.read(entry)
+                    if entry.filename == ProjectService.MANIFEST_NAME:
+                        manifest = json.loads(data)
+                        manifest["version"] = 1
+                        video = manifest["sources"][1]
+                        video["animation_duration"] = .5
+                        video.pop("animation_in_duration")
+                        video.pop("animation_out_duration")
+                        video["mix_animation_in"] = "fade"
+                        video["mix_animation_out"] = "fade"
+                        video["mix_animation_duration"] = .2
+                        data = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+                    legacy.writestr(entry, data)
+            legacy_bytes = old.read_bytes()
+            migrated = ProjectService.load(old)
+            self.assertEqual(migrated.version, CURRENT_VERSION)
+            self.assertEqual(commands(migrated), expected)
+            self.assertEqual(source_fields(migrated), source_fields(project))
+            self.assertEqual(old.read_bytes(), legacy_bytes)
+            migrated_again = ProjectService.load(ProjectService.save(root / "migrated.pvsproj", migrated))
+            self.assertEqual(commands(migrated_again), expected)
+
+            # Simulate a crash with unsaved edits and a missing extracted cache.
+            # Use a private nonexistent cache tree; never delete a live cache.
+            package = root / "embed.pvsproj"
+            document, revision = ProjectService.load_with_revision(package)
+            package_bytes = package.read_bytes()
+            document.sources[1].blur = 9
+            document.sources[1].loop_motion = "blink"
+            document.playlist[0].title = "Unsaved video edit"
+            edited = commands(document)
+            self.assertNotEqual(edited, expected)
+            edited_fields = source_fields(document)
+            missing_root = root / "PlaylistCanvas" / "project-cache" / "missing" / "assets"
+
+            def missing_path(raw):
+                return str(missing_root / Path(raw).name)
+
+            document.sources[1].video_paths = [missing_path(p) for p in document.sources[1].video_paths]
+            for track in document.playlist:
+                track.file_path = missing_path(track.file_path)
+                track.video_paths = [missing_path(p) for p in track.video_paths]
+            service = AutosaveService(root / "autosave")
+            snapshot = service.save(document, package, base_revision=revision)
+            saved_bytes = snapshot.path.read_bytes()
+            recovered = AutosaveService(root / "autosave").latest_recovery()
+            self.assertIsNotNone(recovered)
+            self.assertTrue(recovered.dirty)
+            self.assertEqual(recovered.base_revision, revision)
+            self.assertEqual(recovered.project_path, package.resolve())
+            self.assertFalse(Path(recovered.document.sources[1].video_paths[0]).exists())
+            with patch.object(ProjectService, "load", wraps=ProjectService.load) as load:
+                ProjectService.restore_recovery_media(recovered.document, recovered.project_path, load)
+                load.assert_called_once_with(package.resolve())
+            self.assertEqual(source_fields(recovered.document), edited_fields)
+            self.assertEqual(recovered.document.playlist[0].title, "Unsaved video edit")
+            self.assertEqual(commands(recovered.document), edited)
+            self.assertEqual([Path(p).read_bytes() for p in recovered.document.sources[1].video_paths],
+                             [b"video-a"])
+            for index, track in enumerate(recovered.document.playlist):
+                name = ("a", "b")[index]
+                self.assertEqual(Path(track.file_path).read_bytes(), ("audio-" + name).encode())
+                self.assertEqual([Path(p).read_bytes() for p in track.video_paths],
+                                 [("video-" + name).encode()])
+            # A failed subsequent autosave must not destroy the last usable edit.
+            recovered.document.sources[1].blur = 12
+            with patch("app.services.autosave_service.os.fsync", side_effect=OSError("disk sync failed")):
+                with self.assertRaises(ProjectError):
+                    service.save(recovered.document, package, base_revision=revision)
+            self.assertEqual(snapshot.path.read_bytes(), saved_bytes)
+            self.assertEqual(list(service.directory.glob("*.tmp")), [])
+            retry = service.latest_recovery()
+            ProjectService.restore_recovery_media(retry.document, retry.project_path, ProjectService.load)
+            self.assertEqual(commands(retry.document), edited)
+            self.assertEqual(package.read_bytes(), package_bytes)
+            self.assertEqual(ProjectService.revision(package), revision)
+            self.assertEqual(snapshot.path.read_bytes(), saved_bytes)
+            self.assertEqual(commands(ProjectService.load(package)), expected)
 
     def test_combined_mixed_video_effects_keep_cfr_packet_and_asset_invariants(self):
         from app.animation.curves import source_loop_pose
