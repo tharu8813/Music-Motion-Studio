@@ -55,6 +55,57 @@ class ProjectExportPreferencesTests(TestCase):
             )
             self.assertEqual(loaded.settings.export_preferences["fps"], 60)
 
+    def test_legacy_projects_without_creation_identity_do_not_share_preferences(self) -> None:
+        from hashlib import sha256
+        import json
+
+        def legacy(engine, fps):
+            data = ProjectDocument().to_dict()
+            data["version"] = 1
+            for key in ("created_at", "created_app_version", "modified_at"):
+                data["settings"].pop(key)
+            data["settings"]["export_preferences"] = {"engine": engine, "fps": fps}
+            return ProjectDocument.from_dict(data)
+
+        first = legacy("ffmpeg", 30)
+        second = legacy("native_gpu", 60)
+        storage = _MemorySettings()
+        # Old versions used one shared key for every unknown identity.
+        old_key = "project_exports/" + sha256(b"").hexdigest()
+        storage.values[old_key] = json.dumps({"engine": "ffmpeg", "fps": 120})
+        original_storage = dict(storage.values)
+        defaults = AppSettings(fps=24)
+        with patch("app.services.project_export_preferences.QSettings", return_value=storage) as factory:
+            for project, engine, fps in ((first,"ffmpeg",30),(second,"native_gpu",60)):
+                restored, preferences = settings_for_project(defaults, project.settings)
+                self.assertEqual(restored.fps, fps)
+                self.assertEqual(preferences["engine"], engine)
+            remember_export_preferences(first.settings, AppSettings(fps=48),
+                engine="ffmpeg", kind="video", file_format="mkv")
+            self.assertEqual(settings_for_project(defaults, first.settings)[0].fps, 48)
+            self.assertEqual(settings_for_project(defaults, second.settings)[0].fps, 60)
+            # Both projects survive serialization without inventing identity.
+            again = ProjectDocument.from_dict(first.to_dict())
+            self.assertEqual(again.settings.created_at, "")
+            self.assertEqual(again.settings.created_app_version, "")
+            self.assertEqual(settings_for_project(defaults, again.settings)[0].fps, 48)
+            self.assertEqual(again.settings.export_preferences["format"], "mkv")
+            self.assertEqual(storage.values, original_storage)
+            factory.assert_not_called()
+
+    def test_unknown_identity_with_no_snapshot_uses_app_defaults(self) -> None:
+        for identity in ("", " ", "\\t"):
+            with self.subTest(identity=identity), patch(
+                "app.services.project_export_preferences.QSettings"
+            ) as factory:
+                project = ProjectSettings(created_at=identity)
+                defaults = AppSettings(fps=30)
+                self.assertEqual(settings_for_project(defaults, project), (defaults, {}))
+                remember_export_preferences(project, AppSettings(fps=60),
+                    engine="native_gpu", kind="video", file_format="mp4")
+                self.assertEqual(settings_for_project(defaults, project)[0].fps, 60)
+                factory.assert_not_called()
+
     def test_missing_creation_version_is_not_inferred_from_last_writer(self) -> None:
         data = ProjectDocument().to_dict()
         data["app_version"] = "1.1.0"
