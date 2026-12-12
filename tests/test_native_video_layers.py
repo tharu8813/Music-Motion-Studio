@@ -1156,7 +1156,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             source.keyframes = KeyframeAnimation(global_curves={
                 "scale": [Keyframe(0, 10, "linear")],
                 "opacity": [Keyframe(0, .1, "linear")],
-                "brightness": [Keyframe(0, 90, "linear")],
+                "rotation": [Keyframe(0, 90, "linear"), Keyframe(2, -30, "ease_in_out")],
             })
             source.loop_motion = "wobble"
             source.loop_motion_period, source.loop_motion_amount = 1.3, 1.5
@@ -1200,6 +1200,10 @@ class NativeVideoLayerTests(unittest.TestCase):
                 fields.pop("video_paths")
                 return fields
 
+            # The fixture must contain only properties supported by the saved
+            # keyframe registry. Do not compare an unvalidated in-memory curve
+            # against the intentionally normalized loader output.
+            self.assertEqual(Source.from_dict(source.to_dict()).keyframes, source.keyframes)
             expected = commands(project)
             self.assertEqual(len(expected), 21)
             self.assertEqual({command["asset"] for command in expected}, {0, 1})
@@ -1210,7 +1214,10 @@ class NativeVideoLayerTests(unittest.TestCase):
                     path = ProjectService.save(root / f"{mode}.pvsproj", project)
                     restored = ProjectService.load(path)
                     self.assertEqual(project.to_dict(), original)
-                    self.assertEqual(source_fields(restored), source_fields(project))
+                    self.assertEqual(restored.sources[1].keyframes, source.keyframes)
+                    for field, value in source_fields(project).items():
+                        with self.subTest(field=field):
+                            self.assertEqual(source_fields(restored)[field], value)
                     self.assertEqual(restored.settings.transition_mode, "crossfade")
                     self.assertEqual(restored.settings.crossfade_seconds, 2)
                     self.assertEqual([track.id for track in restored.playlist], [track.id for track in tracks])
