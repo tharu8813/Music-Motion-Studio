@@ -758,6 +758,132 @@ class NativeVideoLayerTests(unittest.TestCase):
             source.loop_motion_amount = 0
             self.assertIsNone(video_scale_keyframe_reason(source, 1))
 
+    def test_keyframes_and_idle_motion_match_actual_canvas_capture_state(self):
+        from copy import deepcopy
+        from app.canvas.live_canvas import CanvasScene
+        from app.canvas.source_item import SourceItem
+        from app.preview.canvas_snapshot import CanvasSnapshot
+        from app.renderer.native_project_support import resolve_project_frame
+        from app.renderer.native_project_video import placement_for
+
+        application = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tracks = []
+            for name in ("a", "b"):
+                audio, video = root / f"{name}.wav", root / f"{name}.mp4"
+                audio.touch()
+                video.touch()
+                tracks.append(PlaylistTrack(str(audio), name, duration_seconds=4,
+                                            video_paths=[str(video)]))
+            project = project_for_video(root / "a.mp4", root / "a.wav")
+            project.playlist = tracks
+            project.settings.transition_mode = "crossfade"
+            project.settings.crossfade_seconds = 2
+            source = project.sources[1]
+            source.timeline_start = source.timeline_duration = 0
+            source.video_timing_mode = "track"
+            source.video_speed = 1
+            source.video_repeat_mode = "loop_one"
+            source.x, source.y, source.width, source.height = 70, 50, 100, 60
+            source.scale, source.rotation, source.opacity = 1, 12, .8
+            source.animation_in, source.animation_out = "flip", "fade"
+            source.animation_in_duration = source.animation_out_duration = .5
+            source.animation_fit_mix = True
+            source.loop_motion_period, source.loop_motion_amount = 1.3, 1.5
+            source.frame_width = 4
+            source.shadow.enabled = True
+            plan = compile_crossfade(tracks, 2)
+
+            def curves(x, angle, alpha):
+                return {
+                    "x": [Keyframe(0, x, "linear"), Keyframe(6, x+18)],
+                    "y": [Keyframe(0, 50, "linear"), Keyframe(6, 62)],
+                    "scale": [Keyframe(0, .85, "linear"), Keyframe(6, 1.15)],
+                    "rotation": [Keyframe(0, angle, "linear"), Keyframe(6, angle+30)],
+                    "opacity": [Keyframe(0, alpha, "linear"), Keyframe(6, alpha+.2)],
+                }
+
+            for mode in ("global", "single_track", "per_track"):
+                source.keyframes = KeyframeAnimation(
+                    mode=mode, target_track_id=tracks[1].id,
+                    global_curves=curves(66, 350, .4),
+                    single_track_curves={tracks[1].id: curves(84, -370, .5)},
+                    per_track_curves={tracks[0].id: curves(60, 15, .3),
+                                      tracks[1].id: curves(84, -370, .5)},
+                )
+                for loop in ("wobble", "blink", "spin"):
+                    with self.subTest(mode=mode, loop=loop):
+                        source.loop_motion = loop
+                        saved = deepcopy(source.to_dict())
+                        with (
+                            patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                            patch("app.renderer.native_project_video._probe_video", return_value=10.0),
+                        ):
+                            validate_project_for_gpu_capture(
+                                project, scale=1, source_policy="dynamic-audio", gpu_video=True,
+                            )
+                            native, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+                        scene = CanvasScene()
+                        scene.set_artboard_size(320, 180)
+                        # Capture the real Qt state preparation, not the decoder.
+                        # No actual media decode or GPU access is required.
+                        with patch.object(SourceItem, "_configure_video_preview"):
+                            item = SourceItem(deepcopy(source))
+                        scene.addItem(item)
+                        qt_saved = deepcopy(item.source.to_dict())
+                        initial = (item.x(), item.y(), item.scale(), item.rotation(), item.opacity(), item.transform())
+                        try:
+                            for fps in (30, 60, 120):
+                                indexes = [round(t*fps) for t in (.25, 2.5, 3, 3.5, 5.5)]
+                                indexes.extend((3*fps-1, 3*fps+1, round(2.5*fps)))
+                                for index in indexes:
+                                    seconds = index / fps
+                                    state = resolve_project_frame(project, seconds, plan=plan)
+                                    track = state["track"]
+                                    local = state["track_elapsed_seconds"]
+                                    layer = native.layer_at(seconds, track.id, local, frame_state=state)
+                                    observed = []
+
+                                    def inspect_prepared_band():
+                                        observed.append((item.x(), item.y(), item.scale(), item.rotation(),
+                                                         item.opacity()*item.source.opacity,
+                                                         item.transform().m11()))
+                                        return QImage(1, 1, QImage.Format.Format_RGB32)
+
+                                    CanvasSnapshot.capture_track(
+                                        scene, track, state["track_number"], len(tracks),
+                                        state["window_start_seconds"], elapsed_seconds=local,
+                                        timeline_seconds=seconds, playlist_duration_seconds=plan.duration_seconds,
+                                        playlist_tracks=tracks, compiled_plan=plan,
+                                        animation_phase=state["animation_phase"],
+                                        animation_progress=state["animation_progress"],
+                                        animation_phase_duration=state["animation_phase_duration"],
+                                        junction=state["junction"], render_prepared_band=inspect_prepared_band,
+                                    )
+                                    (x, y, scale, angle, alpha, squeeze), = observed
+                                    rect, _clip = placement_for(x, y, source.width, source.height,
+                                        scale, angle, 1, (320, 180), source=source, scale_x=squeeze)
+                                    # Qt is subpixel; packets round to an integer content box.
+                                    np.testing.assert_allclose(
+                                        (layer.origin_x, layer.origin_y, layer.content_width, layer.content_height),
+                                        rect, atol=1, rtol=0,
+                                    )
+                                    self.assertAlmostEqual((layer.rotation-angle+180)%360-180, 0, places=8)
+                                    self.assertAlmostEqual(layer.frame_draw_opacity, alpha, places=8)
+                                    self.assertAlmostEqual(layer.scale_x, squeeze, places=8)
+                                    self.assertEqual(layer.opacity, 1)
+                                    owner = int(seconds >= 3)
+                                    self.assertEqual(layer.asset, native.assets[owner].index)
+                                    self.assertEqual(layer.media_time, round((seconds-3*owner)*10_000_000))
+                                    self.assertEqual(item.source.to_dict(), qt_saved)
+                                    self.assertEqual((item.x(), item.y(), item.scale(), item.rotation(),
+                                                      item.opacity(), item.transform()), initial)
+                                    self.assertEqual(source.to_dict(), saved)
+                        finally:
+                            item.release_video_decoder()
+                            scene.removeItem(item)
+
     def test_custom_video_motion_holds_intro_and_composes_preset_exit(self):
         from app.animation.custom_motion import CustomMotion, MotionPoint, source_motion
         from app.renderer.native_project_video import video_edge_pose, placement_for, video_scale_keyframe_reason
