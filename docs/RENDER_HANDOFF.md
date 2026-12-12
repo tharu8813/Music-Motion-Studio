@@ -236,3 +236,7 @@ if ($LASTEXITCODE -ne 0) { throw "Native video hardware gate failed or incomplet
 ```
 
 게이트의 video export 호출 25곳은 encoder_selection="nvenc"로 지정해 자동 FFmpeg 인코더 대체가 NVENC 성공으로 집계되지 않도록 한다. 새 --require-no-skips는 positive test count 및 일반 unittest OK를 요구하며 skip, expected failure, 누락 summary, zero tests를 실패 처리한다. 일반 CI는 옵션을 지정하지 않으므로 기존 skip 정책을 유지한다. 결과 JSON, 정확한 Git SHA, worker hash, GPU/driver, FFmpeg 버전 및 실패 로그를 증거로 기록한다. 이 명령은 NVENC+DXVA 비디오 테스트의 실행/정합성 게이트일 뿐이며 QSV/AMF/소프트웨어 인코더, 실제 VRAM·RAM 장시간 A/B, live preview, 저장 왕복 및 STEP 2~5 전체 완료를 증명하지 않는다. 별도 측정 및 승인 전 다중 layout scratch 캐시 도입/레거시 제거/릴리스는 보류한다.
+
+### STEP 7 GPU 비디오 프로젝트 저장 호환성 (검증 대기)
+
+#525/#526 head a8e63df의 등록 워크플로 10/10 성공 확인. 실제 ProjectService의 .pvsproj 참조/내장 저장 및 두 번의 저장·재개방을 통과하는 복합 영상 회귀 검사를 추가했다. 두 트랙 crossfade, Custom intro, Flip outro, wobble, 보존되어야 하는 기존 keyframe, heart mask, Cover, blur, 색상, shadow, frame, opacity 및 rotation을 포함한다. 30/60/120 FPS 각각 7개 경계 시점의 총 21개 video_source 명령을 최초 상태와 정확히 비교한다. 트랙 ID, 소스 속성, 영상/오디오 원본 bytes와 최초 모델의 비변경을 검사한다. 내장 파일 경로가 바뀌어도 fixture 내용으로 mock probe 결과를 일치시킨다. 실제 미디어 디코딩, GPU 픽셀 및 이전 버전의 실제 사용자 파일, 자동저장/복구까지 검증했다는 의미는 아니다. 프로젝트 저장 형식 및 프로덕션 렌더링은 변경하지 않았다. STEP 6, main/legacy/release 보류.
