@@ -225,6 +225,7 @@ mod windows_export {
         binary_v3: bool,
         shared_packet_map: Option<String>,
         parallel_packet_validation: bool,
+        experimental_video_blur_cache: bool,
         /// Shared-map only: acknowledge a packet once its planes are owned,
         /// so the producer writes the next packet during upload and encode.
         early_packet_ack: bool,
@@ -255,6 +256,7 @@ mod windows_export {
         let mut binary_v3 = false;
         let mut shared_packet_map = None;
         let mut parallel_packet_validation = false;
+        let mut experimental_video_blur_cache = false;
         let mut early_packet_ack = false;
         let mut shared_packet_slots = 1usize;
         let mut shared_packet_capacity = SHARED_PACKET_CAPACITY;
@@ -298,6 +300,7 @@ mod windows_export {
                 "--output" => report = Some(PathBuf::from(value)),
                 "--shared-packet-map" => shared_packet_map = Some(value),
                 "--parallel-packet-validation" if value == "1" => parallel_packet_validation = true,
+                "--experimental-video-blur-cache" if value == "1" => experimental_video_blur_cache = true,
                 "--early-packet-ack" if value == "1" => early_packet_ack = true,
                 "--shared-packet-slots" => shared_packet_slots = value.parse::<usize>().ok()
                     .filter(|n| (1..=MAX_SHARED_PACKET_SLOTS).contains(n))
@@ -382,6 +385,7 @@ mod windows_export {
             binary_v3,
             shared_packet_map,
             parallel_packet_validation,
+            experimental_video_blur_cache,
             early_packet_ack,
             shared_packet_slots,
             shared_packet_capacity,
@@ -957,6 +961,9 @@ mod windows_export {
         let mut clock = FrameClock::new(options.frames, fps, options.seconds)?;
         let EncoderResources { mut pool, processor, mut affine, mut flattener, mut encoder, adapter_luid } =
             open_encoder(options.encoding, options.ffmpeg.as_ref())?;
+        if options.experimental_video_blur_cache {
+            affine.enable_experimental_blur_cache()?;
+        }
         let mut processor_composited_frames = 0u64;
         let stdin = io::stdin();
         let mut writer = StagedVideo::open(&options.video)?;
@@ -1274,6 +1281,9 @@ mod windows_export {
         });
         let blur_stats = affine.video_blur_stats.get();
         result["d3d11_video_blur_scratch"] = json!({
+            "cache_mode": if options.experimental_video_blur_cache { "bounded_lru" } else { "single" },
+            "peak_reserved_bytes_estimate": blur_stats.peak_reserved_bytes,
+            "peak_cached_layouts": blur_stats.peak_layouts,
             "filter_calls": blur_stats.filter_calls,
             "shader_passes": blur_stats.shader_passes,
             "layout_allocations": blur_stats.layout_allocations,
