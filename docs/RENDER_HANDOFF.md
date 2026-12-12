@@ -192,3 +192,9 @@ Rust 순수 테스트의 7,200회 서로 다른 layout 교체, 지연 grade allo
 ### #521/#522 Windows 배포 회귀 수정 (재검증 대기)
 
 a3ff443 누적 main 검증의 Windows deployment run 49014747277에서 other-modules-2 95/96 모듈 통과, test_bounded_export_pipeline의 test_finish_pumps_wait_callback_while_consumer_drains만 실패(callback_calls=0). 기존 Timer(0.08)로 consumer를 풀어주던 테스트는 Windows scheduler가 늦게 실행하면 finish callback 전에 consumer가 끝날 수 있다. 두 finish callback 테스트를 이벤트 핸드셰이크로 변경하여 실제 callback이 consumer를 해제하도록 하고, 큐가 찬 EOS 경로와 join 대기 경로를 분리해 확인한다. 제한된 timeout, 실패 시 정리, consumer 종료 및 처리 순서 검사는 유지한다. bounded_pipeline 프로덕션 코드, 블러 필터 및 캐시 정책은 변경하지 않았다. 동일 수정 head를 #522 검증 브랜치로 fast-forward하고 CI 재검증한다. 실 GPU/VRAM 검증 및 STEP 6, main/legacy/release는 계속 보류.
+
+### GPU 비디오 중단·실패 후 복구 회귀 검증 (검증 대기)
+
+#521/#522 수정 head 33c1f98의 워크플로 11/11 성공 확인 후 테스트 전용 후속 변경. 실제 Windows subprocess를 Python protocol worker로 대체해 schema 5 video_source, blur, zero-byte 명령을 확인하고 첫 ACK 이후 취소 또는 다음 프레임에서 비정상 종료시킨다. serial/pipelined 양쪽에서 worker 종료, 3개 pipe close, generator finally 1회, 소유 staging 삭제, finalizer 미호출 및 기존 출력/입력 보존을 검사한다. 실제 GPU를 사용하지 않는 transport 검증이다.
+
+opt-in Windows DXVA/NVENC 테스트는 블러/마스크 영상의 첫 5개 ACK 이후 취소하고 audio/render 임시 디렉터리 및 출력 미생성, 소스 모델 보존을 검사한다. 같은 프로젝트와 출력 경로를 새 cancel event로 재시도해 60프레임, 영상 중앙 픽셀, 성공 종료 scratch 카운터를 검증한다. 실제 GPU 실행 및 취소 직후 VRAM 회수량 측정은 아직 미완료다. 프로덕션 코드 및 캐시 정책은 변경하지 않았다. #522 검증 기록 보존, main/legacy/release 및 STEP 6 보류.
