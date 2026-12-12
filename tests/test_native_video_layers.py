@@ -705,8 +705,12 @@ class NativeVideoLayerTests(unittest.TestCase):
                 MotionPoint(0, dx=-20, scale=.5, opacity=0, interpolation="linear"),
                 MotionPoint(1, dx=20, dy=8, scale=1.1, rotation=30, opacity=.8),
             )).set_field_enabled("dy", False)
-            source.keyframes = KeyframeAnimation(global_curves={"opacity":[
-                Keyframe(.25,.5,"linear"),Keyframe(2.25,.5,"linear")]})
+            source.keyframes = KeyframeAnimation(global_curves={
+                "opacity":[Keyframe(.25,.5,"linear"),Keyframe(2.25,.5,"linear")],
+                "scale":[Keyframe(.25,10,"linear"),Keyframe(2.25,10,"linear")],
+                "x":[Keyframe(.25,999,"linear")],
+                "brightness":[Keyframe(.25,50,"linear")],
+            })
             plan = compile_playlist(project.playlist)
 
             def prepare():
@@ -720,6 +724,11 @@ class NativeVideoLayerTests(unittest.TestCase):
             saved = source.to_dict()
             native = prepare()
             self.assertIsNotNone(native.custom_binding)
+            self.assertFalse(native.transform_animated)
+            self.assertFalse(native.opacity_animated)
+            self.assertEqual((native.layer_at(1).decode_width,native.layer_at(1).decode_height),(240,120))
+            self.assertEqual(native.layer_at(1).brightness,source.brightness)
+            self.assertEqual(resolved_video_pose(source,1).opacity,source.opacity)
             mid = video_edge_pose(source,.5,custom_binding=native.custom_binding)
             self.assertAlmostEqual(mid.dx,0)
             self.assertAlmostEqual(mid.scale,.8)
@@ -732,7 +741,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                     expected = source_motion(source,(t-1.75)/.5,False).combined(expected)
                 layer = native.layer_at(t)
                 self.assertEqual((layer.decode_width,layer.decode_height),(240,120))
-                self.assertAlmostEqual(layer.frame_draw_opacity,.5*expected.opacity)
+                self.assertAlmostEqual(layer.frame_draw_opacity,source.opacity*expected.opacity)
                 rect,clip = placement_for(source.x+expected.dx,source.y+expected.dy,
                     source.width,source.height,source.scale*expected.scale,
                     expected.rotation,1,(320,180),source=source)
@@ -750,9 +759,17 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertAlmostEqual(outro.dx,30)
             self.assertAlmostEqual(outro.scale,.85)
             self.assertAlmostEqual(outro.opacity,.4)
-            self.assertAlmostEqual(native.layer_at(2).frame_draw_opacity,.2)
+            self.assertAlmostEqual(native.layer_at(2).frame_draw_opacity,.4)
             with self.assertRaisesRegex(Exception,"compiled binding"):
                 video_edge_pose(source,1)
+            # Turning off Custom restores the saved legacy keys, including
+            # unsupported fields, instead of deleting or silently accepting them.
+            source.animation_in = source.animation_out = "none"
+            self.assertEqual(resolved_video_pose(source,1).opacity,.5)
+            self.assertEqual(resolved_video_pose(source,1).scale,10)
+            with self.assertRaises(TimelineValidationError):
+                validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
+            source.animation_in = "custom"
             source.custom_intro_keyframes = CustomMotion((
                 MotionPoint(0,scale=1), MotionPoint(1,scale=10),
             ))

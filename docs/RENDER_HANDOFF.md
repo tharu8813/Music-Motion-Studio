@@ -141,3 +141,7 @@ Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12
 ### 비디오 Custom 등장·퇴장 (검증 대기)
 
 #510 실행 CI 10/10 통과 후 후속 구현. 기존 CustomMotionRenderBinding.build를 소스별 한 번 실행하고 motion_windows 및 절대 시간 pose를 재사용한다. Custom intro의 끝 pose 유지, custom outro의 독립 pose, preset outro와의 합성, 전역/트랙 키프레임 조합 및 disabled curve 의미를 유지한다. 기존 GPU affine packet만 사용하며 디코더와 필터 해상도는 고정한다. curve_maximum 및 최대 10배 clamp를 사용해 custom/preset 복합 scale envelope를 사전 검증한다. 자체 timeline window 및 비혼합 트랙 경계만 허용하며 mixed track edge/반복/음악 반응은 기존대로 거부한다. hold/seek/track reset/curve 비활성/scale 거부 및 실제 Qt painter 비교 테스트 추가. Windows GPU 실장치와 main 대상 통합 CI 전 병합 및 STEP 6 보류.
+
+### #511/#512 CI 수정: Custom과 저장된 legacy keyframes
+
+#512 Native packet 271 tests 중 1 failure, 28 skipped; Windows 배포도 동일 실패. Rust compositor/소프트웨어 Vulkan 통과. 기존 keyframes.evaluate는 Custom 활성 시 저장된 legacy curves를 적용하지 않는다. 테스트가 두 opacity를 곱한 값을 기대한 오류를 수정하고, native 사전 검사와 decoder scale envelope 및 animated flags에서도 비활성 legacy curves를 제외한다. Custom 비활성화 시 기존 curves 복원/미지원 필드 거부를 검증한다. 원본 곡선 보존. #512 검증 브랜치에도 동일 수정 커밋 적용. 실장치 검증 대기.

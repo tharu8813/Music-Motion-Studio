@@ -57,7 +57,9 @@ _TRANSFORM_KEYFRAMES = {"x", "y", "scale", "rotation"}
 
 def video_keyframes_fit_native(source):
     """Transform and opacity may change every frame. Other animated fields still fail closed."""
-    if not source.keyframes.animated:
+    # The shared evaluator keeps legacy curves saved but inactive during
+    # Custom entrance/exit. Do not reject inactive properties.
+    if has_custom_motion(source) or not source.keyframes.animated:
         return True
     return _animated_keyframe_names(source) <= _NATIVE_VIDEO_KEYFRAMES
 
@@ -503,7 +505,7 @@ def video_decode_size(source, output_scale):
     A zoom therefore does not reopen the media reader on each frame.
     """
     peak = source.scale
-    if source.keyframes.animated and "scale" in _animated_keyframe_names(source):
+    if not has_custom_motion(source) and source.keyframes.animated and "scale" in _animated_keyframe_names(source):
         groups = [source.keyframes.global_curves, *source.keyframes.single_track_curves.values(),
                   *source.keyframes.per_track_curves.values()]
         for curves in groups:
@@ -674,7 +676,8 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
         if not video_content_fits(rect):
             raise RenderError(video_preflight_reason(source))
         drawable = clip is not None
-        names = _animated_keyframe_names(source) if source.keyframes.animated else set()
+        names = (_animated_keyframe_names(source)
+                 if source.keyframes.animated and not has_custom_motion(source) else set())
         prepared[source.id] = NativeVideoSource(
             first.index if first is not None else 0,
             first.path if first is not None else Path(),
