@@ -2,7 +2,7 @@
 from app.timeline.render_plan import visual_segments, visual_segment_at
 
 
-def frame_window(plan, seconds):
+def frame_window_and_segment(plan, seconds):
     segments = visual_segments(plan)
     segment = visual_segment_at(segments, seconds)
     if segment is None or not segment.start <= seconds < segment.end:
@@ -10,7 +10,11 @@ def frame_window(plan, seconds):
     window = plan.presentation.windows[segment.window_index]
     if seconds >= window.timeline_end:
         raise ValueError("Selected frame is in a playlist presentation gap")
-    return window
+    return window, segment
+
+
+def frame_window(plan, seconds):
+    return frame_window_and_segment(plan, seconds)[0]
 
 
 def transition_preflight_reason(mode, *, resolve_mix=False):
