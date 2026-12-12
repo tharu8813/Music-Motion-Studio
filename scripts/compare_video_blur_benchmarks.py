@@ -154,7 +154,7 @@ def memory_trend(samples):
 def change(before, after):
     a, b = statistics.median(before), statistics.median(after)
     return {"single_median": a, "lru_median": b, "lru_minus_single": b-a,
-            "change_percent": (b-a)/a*100 if a else None,
+            "change_percent": (b-a)/a*100 if a > 0 else None,
             "single_range": [min(before),max(before)],
             "lru_range": [min(after),max(after)]}
 
