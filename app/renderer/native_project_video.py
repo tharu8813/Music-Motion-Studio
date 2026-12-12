@@ -16,7 +16,7 @@ import subprocess
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor
 
-from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframes
+from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframes, resolve_keyframe_transform
 from app.animation.curves import AnimationPose, source_loop_pose
 from app.animation.custom_motion import CustomMotion, compose_source_edge_pose, has_custom_motion, motion_curves
 from app.animation.custom_motion_render import CustomMotionRenderBinding
@@ -87,13 +87,13 @@ class VideoRenderPose:
 
 def resolved_video_pose(source, seconds, track_id="", local_seconds=None):
     values = evaluate_keyframes(source, seconds, track_id, local_seconds)
-    opacity = values.get("opacity", source.opacity)
+    transform = resolve_keyframe_transform(source, values)
     return VideoRenderPose(
-        x=float(values.get("x", source.x)),
-        y=float(values.get("y", source.y)),
-        scale=float(values.get("scale", source.scale)),
-        rotation=_wrap_rotation(values.get("rotation", source.rotation)),
-        opacity=max(0.0, min(1.0, float(opacity))),
+        x=float(transform.x),
+        y=float(transform.y),
+        scale=float(transform.scale),
+        rotation=_wrap_rotation(transform.rotation),
+        opacity=max(0.0, min(1.0, float(transform.opacity))),
     )
 
 
