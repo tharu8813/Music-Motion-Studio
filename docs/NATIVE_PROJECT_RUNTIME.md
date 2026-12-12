@@ -30,7 +30,7 @@ iterator를 정리한다. 프로젝트 원본은 변경하지 않는다.
 생산 전에 오류로 처리한다. 정적 레이어만 있는 프로젝트도 지원한다.
 미지원 기능을 생략하지 않으며 기존 출력 파일을 덮어쓰지 않는다.
 
-개발 기본 경로: `native/gpu_export_core/target/release/d3d11_qt_canvas_stream_export.exe`.
+개발 기본 경로: `native/gpu_export_core/target/release/MusicMotionRenderEngine.exe`.
 패키징 앱은 `_MEIPASS/native/`와 앱 실행 파일 옆 `native/`에서 같은 이름을 찾는다.
 패키징 시 이 실행 파일을 `native/`에 포함해야 한다. spec 연결은 UI 통합 단계다.
 명시적 `native_exe`와 CLI `--native-exe`도 유지한다. PATH로 대체하지 않는다.

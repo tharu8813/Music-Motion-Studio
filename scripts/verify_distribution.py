@@ -27,7 +27,7 @@ REQUIRED_FILES = (
     Path("python314.dll"),
     # The installer must ship the GPU encoder binary, not just its Python
     # Rust extension. Otherwise the GPU engine fails on the end user's PC.
-    Path("native/d3d11_qt_canvas_stream_export.exe"),
+    Path("native/MusicMotionRenderEngine.exe"),
     Path("app/automix/analysis/models/beat_this_final0_int8.onnx"),
     Path("app/automix/analysis/models/umxhq_vocals_int8.onnx"),
     Path("app/automix/analysis/models/BEAT_THIS_LICENSE.txt"),
@@ -48,7 +48,7 @@ REQUIRED_FILES = (
 CRITICAL_HASH_PATHS = (
     Path("Music Motion Studio.exe"),
     Path("_internal/python314.dll"),
-    Path("_internal/native/d3d11_qt_canvas_stream_export.exe"),
+    Path("_internal/native/MusicMotionRenderEngine.exe"),
 )
 
 

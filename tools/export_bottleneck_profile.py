@@ -70,7 +70,8 @@ def classify_process(name: str, command: list[str], root: bool = False) -> str:
     executable = Path(name or "").name.lower()
     if executable in {"ffmpeg.exe", "ffmpeg"}:
         return "ffmpeg"
-    if executable in {"d3d11_qt_canvas_stream_export.exe", "d3d11_qt_canvas_stream_export"}:
+    if executable in {"musicmotionrenderengine.exe", "musicmotionrenderengine",
+                      "d3d11_qt_canvas_stream_export.exe", "d3d11_qt_canvas_stream_export"}:
         return "rust_gpu"
     arguments = " ".join(command).lower()
     if "multiprocessing.spawn" in arguments or "spawn_main(" in arguments or "--multiprocessing-fork" in arguments:

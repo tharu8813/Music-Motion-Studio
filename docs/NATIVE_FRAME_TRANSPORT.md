@@ -263,7 +263,7 @@ Python에서 전체 크기의 투명 BGRA 이미지로 다시 확장해 매번 �
 git switch main
 git pull --ff-only
 # Rust의 새 정수 GPU 복사 경로를 포함하도록 반드시 재빌드
-cargo build --release --manifest-path native/gpu_export_core/Cargo.toml --bin d3d11_qt_canvas_stream_export
+cargo build --release --manifest-path native/gpu_export_core/Cargo.toml --bin MusicMotionRenderEngine
 $env:PLAYLIST_CANVAS_NATIVE_PIPELINED = "1"
 $env:PLAYLIST_CANVAS_NATIVE_PARTIAL_BANDS = "1"
 $env:PLAYLIST_CANVAS_NATIVE_COMPACT_BANDS = "1"

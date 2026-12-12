@@ -428,9 +428,10 @@ jobs:
       - name: Build Rust D3D11 NVENC production export worker for packaging
         shell: pwsh
         run: |
-          cargo build --release --manifest-path native/gpu_export_core/Cargo.toml --bin d3d11_qt_canvas_stream_export
+          cargo build --release --manifest-path native/gpu_export_core/Cargo.toml --bin MusicMotionRenderEngine
           if ($LASTEXITCODE -ne 0) { throw 'Rust GPU export worker build failed.' }
-          if (-not (Test-Path 'native/gpu_export_core/target/release/d3d11_qt_canvas_stream_export.exe')) {
+          ./scripts/verify_render_engine_branding.ps1 -Executable native/gpu_export_core/target/release/MusicMotionRenderEngine.exe
+          if (-not (Test-Path 'native/gpu_export_core/target/release/MusicMotionRenderEngine.exe')) {
             throw 'Rust GPU export worker executable missing after build.'
           }
 

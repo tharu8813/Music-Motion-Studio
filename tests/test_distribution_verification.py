@@ -53,7 +53,7 @@ class DistributionVerificationTests(unittest.TestCase):
                                 "assets/icons/spin_up.svg",
                                 "ctranslate2/_ext.test.pyd", "sentencepiece/_sentencepiece.test.pyd",
                                 "music_motion_native.test.pyd",
-                                "native/d3d11_qt_canvas_stream_export.exe",
+                                "native/MusicMotionRenderEngine.exe",
                                 "assets/icons/spin_up_disabled.svg"):
                     target = distribution / "_internal" / missing
                     target.unlink()
@@ -74,13 +74,13 @@ class DistributionVerificationTests(unittest.TestCase):
             distribution = Path(directory)
             for name in ("Music Motion Studio.exe",
                          "_internal/python314.dll",
-                         "_internal/native/d3d11_qt_canvas_stream_export.exe"):
+                         "_internal/native/MusicMotionRenderEngine.exe"):
                 target = distribution / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(b"verified-payload")
             required = {
                 Path("python314.dll"),
-                Path("native/d3d11_qt_canvas_stream_export.exe"),
+                Path("native/MusicMotionRenderEngine.exe"),
             }
             verify = verify_distribution._verify_integrity_manifest
             self.assertIn("integrity.json (missing or unreadable)",
@@ -95,7 +95,7 @@ class DistributionVerificationTests(unittest.TestCase):
             self._write_manifest(distribution)
             self.assertEqual(verify(distribution, required), [])
             doc = json.loads(manifest.read_text(encoding="utf-8"))
-            del doc["files"]["_internal/native/d3d11_qt_canvas_stream_export.exe"]
+            del doc["files"]["_internal/native/MusicMotionRenderEngine.exe"]
             manifest.write_text(json.dumps(doc), encoding="utf-8")
             self.assertTrue(any(
                 "missing valid SHA-256: _internal/native/" in error
@@ -192,14 +192,14 @@ class DistributionVerificationTests(unittest.TestCase):
             distribution = Path(directory)
             for name in ("Music Motion Studio.exe",
                          "_internal/python314.dll",
-                         "_internal/native/d3d11_qt_canvas_stream_export.exe"):
+                         "_internal/native/MusicMotionRenderEngine.exe"):
                 target = distribution / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(b"original-binary")
             self._write_manifest(distribution)
             required = {
                 Path("python314.dll"),
-                Path("native/d3d11_qt_canvas_stream_export.exe"),
+                Path("native/MusicMotionRenderEngine.exe"),
             }
             verify = verify_distribution._verify_integrity_manifest
             for name in verify_distribution.CRITICAL_HASH_PATHS:

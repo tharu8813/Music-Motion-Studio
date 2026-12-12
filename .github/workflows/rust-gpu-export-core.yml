@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths:
       - 'native/gpu_export_core/**'
+      - 'scripts/verify_render_engine_branding.ps1'
       - '.github/workflows/rust-gpu-export-core.yml'
       - 'docs/architecture/rust-gpu-export-core.md'
   push:
     branches: [main]
     paths:
       - 'native/gpu_export_core/**'
+      - 'scripts/verify_render_engine_branding.ps1'
       - '.github/workflows/rust-gpu-export-core.yml'
       - 'docs/architecture/rust-gpu-export-core.md'
   workflow_dispatch:
@@ -36,10 +38,16 @@ jobs:
       - name: Compile and test full-length native stdin/NVENC producer protocol
         shell: pwsh
         run: |
-          cargo test --manifest-path native/gpu_export_core/Cargo.toml --bin d3d11_qt_canvas_stream_export --verbose
+          cargo test --manifest-path native/gpu_export_core/Cargo.toml --bin MusicMotionRenderEngine --verbose
           if ($LASTEXITCODE -ne 0) { throw 'Native streaming CFR/PTS/memory protocol tests failed' }
-          cargo check --manifest-path native/gpu_export_core/Cargo.toml --bin d3d11_qt_canvas_stream_export
+          cargo check --manifest-path native/gpu_export_core/Cargo.toml --bin MusicMotionRenderEngine
           if ($LASTEXITCODE -ne 0) { throw 'Native streaming Windows D3D11/NVENC binary did not compile' }
+      - name: Verify production render engine Windows branding
+        shell: pwsh
+        run: |
+          cargo build --release --locked --manifest-path native/gpu_export_core/Cargo.toml --bin MusicMotionRenderEngine
+          if ($LASTEXITCODE -ne 0) { throw 'Render engine build failed' }
+          ./scripts/verify_render_engine_branding.ps1 -Executable native/gpu_export_core/target/release/MusicMotionRenderEngine.exe
       - name: Compare CPU receiver fresh allocation and reuse (1080p/4K ABBA)
         shell: pwsh
         run: |

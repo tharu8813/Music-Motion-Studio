@@ -38,7 +38,7 @@ New-Item -ItemType Directory -Force build | Out-Null
 python tools/export_bottleneck_profile.py --output build/gpu-process-auto.json -- python -m tools.native_gpu_full_export `
   --project "C:\Users\wlqor\Desktop\giggles.pvsproj" `
   --output "C:\Users\wlqor\Desktop\giggles-gpu-process-auto.mp4" `
-  --native-exe ".\native\gpu_export_core\target\release\d3d11_qt_canvas_stream_export.exe" `
+  --native-exe ".\native\gpu_export_core\target\release\MusicMotionRenderEngine.exe" `
   --fps 60 --scale 1 --smoke-seconds 30 `
   --gpu-profile automatic --report build/gpu-native-auto.json
 ```
