@@ -351,6 +351,19 @@ struct VideoBlurScratch {
     vertical_view: ID3D11RenderTargetView,
 }
 
+impl VideoBlurScratch {
+    fn payload(&self) -> (u64, u64) {
+        let full = u64::from(self.size.0) * u64::from(self.size.1);
+        let work = u64::from(self.work_size.0) * u64::from(self.work_size.1);
+        let resized = self.size != self.work_size;
+        let grade = u64::from(self.graded.is_some());
+        (2 + if resized { 2 } else { 0 } + grade,
+         work * 20 + if resized { (work + full) * 4 } else { 0 } + full * 4 * grade)
+    }
+}
+
+use crate::video_blur_cache::{BlurLayout, BlurScratchCache, EXPERIMENTAL_MAX_LAYOUTS, EXPERIMENTAL_BUDGET_BYTES};
+
 pub struct AffineLayerRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -364,6 +377,7 @@ pub struct AffineLayerRenderer {
     constants: ID3D11Buffer,
     blur_pixel: RefCell<Option<ID3D11PixelShader>>,
     blur_scratch: RefCell<Option<VideoBlurScratch>>,
+    experimental_blur_cache: RefCell<Option<BlurScratchCache<VideoBlurScratch>>>,
     pub video_blur_stats: Cell<VideoBlurScratchStats>,
     rasterizer: ID3D11RasterizerState,
     sprites: SpriteRenderer,
@@ -417,6 +431,7 @@ impl AffineLayerRenderer {
             unpremultiply_pixel:unpremultiply_pixel.ok_or("Missing unpremultiply pixel shader")?,
             premultiplied_scratch:RefCell::new(HashMap::new()), unpremultiplied_uploads:Cell::new(0),
             blur_pixel:RefCell::new(None), blur_scratch:RefCell::new(None),
+            experimental_blur_cache:RefCell::new(None),
             video_blur_stats:Cell::new(VideoBlurScratchStats::default()),
             constants:constants.ok_or("Missing constants")?,rasterizer:rasterizer.ok_or("Missing rasterizer")?,
             sprites: SpriteRenderer::new(pool)?, particle_layers_drawn:0, particle_sprites_drawn:0, radial_layers_drawn:0, bar_layers_drawn:0,
@@ -424,6 +439,16 @@ impl AffineLayerRenderer {
             atlases:HashMap::new(), atlas_resets:0, atlas_resizes:0, atlas_patch_copies:0, atlas_patch_bytes:0, peak_atlas_bytes:0,
             outputs:HashMap::new(),width,height,draws:0,exact_roi_copies:0,allocations:0,releases:0,peak_output_bytes:0 })
     }
+    /// Opt-in before the first frame. Existing production profiles stay single-layout.
+    pub fn enable_experimental_blur_cache(&mut self) -> Result<(), String> {
+        if self.video_blur_stats.get().filter_calls != 0 {
+            return Err("Cannot switch video blur cache during an export".into());
+        }
+        *self.experimental_blur_cache.get_mut() = Some(BlurScratchCache::new(
+            EXPERIMENTAL_MAX_LAYOUTS, EXPERIMENTAL_BUDGET_BYTES)?);
+        Ok(())
+    }
+
     pub fn create_input(&self, width:u32, height:u32) -> Result<ID3D11Texture2D,String> {
         if width == 0 || height == 0 || width > 3840 || height > 2160 { return Err("Affine input size out of bounds".into()); }
         let desc = D3D11_TEXTURE2D_DESC { Width:width,Height:height,MipLevels:1,ArraySize:1,
@@ -509,7 +534,8 @@ impl AffineLayerRenderer {
         let (work_w,work_h,work_radius) = blur_work_layout(w,h,radius);
         let work_size = (work_w,work_h);
         let needs_grade = grade != [0.0,1.0,1.0];
-        let mut scratch = self.blur_scratch.borrow_mut();
+        let mut single = self.blur_scratch.borrow_mut();
+        let mut multi = self.experimental_blur_cache.borrow_mut();
         let make = |format, (tw,th): (u32,u32)| -> Result<(ID3D11Texture2D,ID3D11RenderTargetView),String> {
                 let desc = D3D11_TEXTURE2D_DESC { Width:tw, Height:th, MipLevels:1, ArraySize:1,
                     Format:format, SampleDesc:DXGI_SAMPLE_DESC { Count:1,Quality:0 },
@@ -525,18 +551,25 @@ impl AffineLayerRenderer {
                     .map_err(|e| format!("Video blur target view: {e}"))?;
                 Ok((texture,view.ok_or("Missing video blur target view")?))
         };
-        let reused = scratch.as_ref().map(|v| (v.size,v.work_size)) == Some((size,work_size));
-        if !reused {
+        let allocate = || -> Result<VideoBlurScratch, String> {
             let (horizontal,horizontal_view) = make(DXGI_FORMAT_R32G32B32A32_FLOAT,work_size)?;
             let (vertical,vertical_view) = make(DXGI_FORMAT_B8G8R8A8_UNORM,work_size)?;
             let (reduced,restored) = if work_size != size {
                 (Some(make(DXGI_FORMAT_B8G8R8A8_UNORM,work_size)?),
                  Some(make(DXGI_FORMAT_B8G8R8A8_UNORM,size)?))
             } else { (None,None) };
-            *scratch = Some(VideoBlurScratch { size, work_size, graded: None, reduced, restored,
-                horizontal, horizontal_view, vertical, vertical_view });
-        }
-        let scratch = scratch.as_mut().ok_or("Missing video blur scratch")?;
+            Ok(VideoBlurScratch { size, work_size, graded: None, reduced, restored,
+                horizontal, horizontal_view, vertical, vertical_view })
+        };
+        let (scratch, reused, evicted) = if let Some(cache) = multi.as_mut() {
+            cache.get_or_try_insert(BlurLayout::new(size, work_size)?, allocate)?
+        } else {
+            let reused = single.as_ref().map(|v| (v.size,v.work_size)) == Some((size,work_size));
+            if !reused {
+                *single = Some(allocate()?);
+            }
+            (single.as_mut().ok_or("Missing video blur scratch")?, reused, 0)
+        };
         let new_grade = needs_grade && scratch.graded.is_none();
         if new_grade {
             scratch.graded = Some(make(DXGI_FORMAT_B8G8R8A8_UNORM,size)?);
@@ -583,10 +616,19 @@ impl AffineLayerRenderer {
                 self.context.OMSetRenderTargets(None,None);
             }
         }
+        let output = scratch.restored.as_ref().map_or_else(|| scratch.vertical.clone(), |(tex,_)| tex.clone());
+        let has_grade = scratch.graded.is_some();
         let mut stats = self.video_blur_stats.get();
-        stats.record_filter(size, work_size, reused, scratch.graded.is_some(), new_grade, needs_grade);
+        if let Some(cache) = multi.as_ref() {
+            let retained = cache.values().map(VideoBlurScratch::payload)
+                .fold((0, 0), |(count, bytes), (n, b)| (count + n, bytes + b));
+            stats.record_cached_filter(size != work_size, reused, evicted, new_grade,
+                needs_grade, retained, cache.len(), cache.reserved_bytes());
+        } else {
+            stats.record_filter(size, work_size, reused, has_grade, new_grade, needs_grade);
+        }
         self.video_blur_stats.set(stats);
-        Ok(scratch.restored.as_ref().map_or_else(|| scratch.vertical.clone(), |(tex,_)| tex.clone()))
+        Ok(output)
     }
 
     pub fn place_video(
@@ -741,6 +783,7 @@ impl AffineLayerRenderer {
         self.releases+=self.outputs.len() as u64; self.outputs.clear();
         self.atlases.clear();
         self.blur_scratch.get_mut().take();
+        if let Some(cache) = self.experimental_blur_cache.get_mut().as_mut() { cache.clear(); }
         let mut stats = self.video_blur_stats.get();
         stats.release();
         self.video_blur_stats.set(stats);
