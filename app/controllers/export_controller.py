@@ -1419,8 +1419,20 @@ class ExportOrchestrator:
         from app.renderer.native_project_frames import GuiProjectFrameSource
         from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 
+        from app.services.video_encoder_service import (
+            AUTO_VIDEO_ENCODER, NVIDIA_H264_ENCODER,
+        )
+
         window = self.window
-        settings = replace(options.app_settings, video_codec="h264_nvenc").render_settings()
+        requested = options.app_settings
+        automatic_encoder = requested.video_codec == AUTO_VIDEO_ENCODER
+        selected_codec = NVIDIA_H264_ENCODER if automatic_encoder else requested.video_codec
+        encoder_selection = (
+            "auto" if automatic_encoder
+            else "nvenc" if selected_codec == NVIDIA_H264_ENCODER
+            else "explicit"
+        )
+        settings = replace(requested, video_codec=selected_codec).render_settings()
         project = deepcopy(window._project_document())
         optimization_profile = NativeGpuOptimizations.for_profile("automatic")
         width, height = project.canvas.width, project.canvas.height
@@ -1428,8 +1440,10 @@ class ExportOrchestrator:
         try:
             if not 1 <= settings.fps <= 120:
                 raise RenderError("Rust GPU supports 1–120 FPS.")
-            if Path(output).suffix.lower() != ".mp4" or Path(output).exists():
-                raise RenderError("Rust GPU requires a new MP4 filename; existing output will not be overwritten.")
+            if Path(output).suffix.lower().lstrip(".") not in {"mp4", "mov", "mkv"} or Path(output).exists():
+                raise RenderError(
+                    "Rust GPU requires a new MP4, MOV, or MKV filename; existing output will not be overwritten."
+                )
             if round(height * scale) != settings.output_height:
                 raise RenderError("GPU output must preserve the project Canvas aspect ratio.")
             validate_project_for_gpu_capture(project, scale=scale, source_policy="dynamic-audio",
@@ -1457,9 +1471,9 @@ class ExportOrchestrator:
             elif "preserve the project Canvas aspect ratio" in reason:
                 detail_ko = "출력 해상도는 프로젝트 캔버스와 가로·세로 비율이 같아야 합니다."
                 detail_en = "The output resolution must match the project Canvas aspect ratio."
-            elif "new MP4 filename" in reason:
-                detail_ko = "GPU 내보내기는 기존 파일을 덮어쓰지 않는 새 MP4 파일이 필요합니다."
-                detail_en = "GPU export requires a new MP4 file and cannot overwrite existing files."
+            elif "new MP4 filename" in reason or "MP4, MOV, or MKV" in reason:
+                detail_ko = "GPU 내보내기는 기존 파일을 덮어쓰지 않는 새 MP4, MOV 또는 MKV 파일이 필요합니다."
+                detail_en = "GPU export requires a new MP4, MOV, or MKV file and cannot overwrite existing files."
             elif "supports 1–120 FPS" in reason:
                 detail_ko = "GPU 내보내기 프레임률은 1~120FPS여야 합니다."
                 detail_en = "GPU export supports 1–120 FPS."
@@ -1539,6 +1553,7 @@ class ExportOrchestrator:
             native_scale=scale, cancel_event=cancel,
             native_optimizations=optimization_profile,
         )
+        worker.native_encoder_selection = encoder_selection
         window._export_notified_steps.clear()
         window._active_export_output_path = Path(output).resolve()
         window._pending_export_result = None
@@ -1548,10 +1563,19 @@ class ExportOrchestrator:
         window._export_dialog = dialog
         dialog.set_korean(window.translator.is_korean)
         dialog.set_native_gpu_export(True)
+        encoder_name = next(
+            (label for label, codec in VIDEO_ENCODERS.items() if codec == settings.video_codec),
+            settings.video_codec,
+        )
+        if automatic_encoder:
+            encoder_name = (
+                f"자동 선택 → {encoder_name}" if window.translator.is_korean
+                else f"Automatic → {encoder_name}"
+            )
         gpu_label = (
-            f"해상도 {settings.output_width} × {settings.output_height} · {settings.fps} FPS\n엔진 Rust GPU (NVENC H.264)"
+            f"해상도 {settings.output_width} × {settings.output_height} · {settings.fps} FPS\n엔진 Rust GPU · {encoder_name}"
             if window.translator.is_korean else
-            f"Resolution {settings.output_width} × {settings.output_height} · {settings.fps} FPS\nEngine Rust GPU (NVENC H.264)"
+            f"Resolution {settings.output_width} × {settings.output_height} · {settings.fps} FPS\nEngine Rust GPU · {encoder_name}"
         )
         korean = window.translator.is_korean
         quality = f"CQ {settings.native_nvenc_cq}" if settings.native_nvenc_cq else ("자동" if korean else "Auto")

@@ -22,4 +22,4 @@
 
 ## 렌더링 경로 변경
 
-[전환 계획](docs/RENDER_HANDOFF.md)과 [호출 경로](docs/architecture/render-unification.md)를 확인합니다. STEP 1~5 검증 전에는 기존 영상 경로를 유지합니다. Rust의 FFmpeg 인코딩과 기존 FFmpeg 영상 엔진을 구분하고, 사전 검사 통과와 실출력 검증을 따로 기록합니다.
+[전환 계획](docs/RENDER_HANDOFF.md)과 [호출 경로](docs/architecture/render-unification.md)를 확인합니다. STEP 1~5 검증 전에는 기존 영상 경로를 유지합니다. Rust GPU 합성과 인코더는 분리합니다. H.264 NVENC 고속 경로를 유지하고, 다른 인코더는 같은 프레임 전송 뒤 Mux만 MP4·MOV·MKV로 나눕니다. 사용자가 고른 인코더를 자동으로 바꾸지 않습니다. Rust의 FFmpeg 인코딩과 기존 FFmpeg 영상 엔진을 구분하고, 사전 검사 통과와 실출력 검증을 따로 기록합니다.

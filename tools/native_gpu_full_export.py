@@ -114,8 +114,8 @@ def export_complete_project(
     output = Path(output_path)
     if not source.is_file() or source.is_symlink() or not is_project_path(source):
         raise ValueError("Choose a regular, existing .pvsproj project file")
-    if output.suffix.lower() != ".mp4" or output.exists():
-        raise ValueError("Choose a new .mp4 output path; existing videos will not be overwritten")
+    if output.suffix.lower() not in {".mp4", ".mov", ".mkv"} or output.exists():
+        raise ValueError("Choose a new .mp4, .mov, or .mkv output path; existing videos will not be overwritten")
     if not 1 <= fps <= 120:
         raise ValueError("Full native export FPS must be 1..120")
     if report_path is not None:

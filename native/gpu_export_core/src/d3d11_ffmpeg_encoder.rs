@@ -4,8 +4,9 @@
 //! NV12 frame (1.5 bytes per pixel) is read back once and streamed to an
 //! FFmpeg child process, whose encoder is chosen by the caller: a hardware
 //! encoder such as h264_qsv / h264_amf / h264_mf, or libx264 as a last resort.
-//! FFmpeg writes an Annex-B H.264 elementary stream to stdout, so the rest of
-//! the native pipeline (staging, SHA-256, mux) is unchanged.
+//! FFmpeg writes an Annex-B H.264 or HEVC elementary stream to stdout, so the
+//! rest of the native pipeline (staging, SHA-256, mux) is unchanged. In-process
+//! NVENC H.264 does not use this module.
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -25,6 +26,24 @@ const MAX_STDERR_BYTES: usize = 16 * 1024;
 /// hardware encoder drivers never finish draining; fail (and let the caller
 /// report or fall back) instead of leaving the export stuck at 100%.
 const FINISH_STALL_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn elementary_stream(codec: &str) -> Result<(&'static str, &'static str), String> {
+    let hevc = codec == "libx265" || codec.starts_with("hevc");
+    let h264 = codec == "libx264" || codec == "h264_mf" || codec.starts_with("h264");
+    if hevc {
+        Ok((
+            "hevc",
+            "hevc_metadata=video_full_range_flag=1:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+        ))
+    } else if h264 {
+        Ok((
+            "h264",
+            "h264_metadata=video_full_range_flag=1:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+        ))
+    } else {
+        Err(format!("Unsupported FFmpeg encoder '{codec}'. Use an H.264 or HEVC encoder."))
+    }
+}
 
 pub struct FfmpegPipeEncoder {
     context: ID3D11DeviceContext,
@@ -68,6 +87,7 @@ impl FfmpegPipeEncoder {
             }, None, Some(&mut readback))
         }.map_err(|e| format!("Cannot allocate NV12 encoder readback texture: {e}"))?;
         let readback = readback.ok_or("D3D11 returned no NV12 readback texture")?;
+        let (elementary, metadata_filter) = elementary_stream(&codec)?;
         let size = format!("{width}x{height}");
         let rate = fps.to_string();
         let mut command = Command::new(ffmpeg);
@@ -82,8 +102,8 @@ impl FfmpegPipeEncoder {
                 "-color_primaries", "bt709", "-color_trc", "bt709",
                 // Not every encoder writes VUI color metadata (Media Foundation
                 // does not): stamp the full-range BT.709 the frames carry.
-                "-bsf:v", "h264_metadata=video_full_range_flag=1:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
-                "-an", "-f", "h264", "pipe:1"])
+                "-bsf:v", metadata_filter,
+                "-an", "-f", elementary, "pipe:1"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
         let mut child = command.spawn()

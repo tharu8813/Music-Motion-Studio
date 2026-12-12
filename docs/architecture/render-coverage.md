@@ -10,7 +10,7 @@
 | video | build_video_occurrences, 여러 클립 가능 | 부분 지원. 자동 프로필에서 단일 H.264 MP4의 once, loop_one, sequence, random 시간 계산. 여러 파일·트랙별 비디오·일부 효과 제한 유지 |
 | Crossfade, AutoMix | prepare_playlist_audio 및 믹스 계획 | 부분 지원. #485·#486 이후 실제 음원과 연속된 표시 구간 필요. [경계 검증](render-unification.md) |
 | Gapless, 오디오 효과 | FFmpeg 오디오 준비 | 계획 전달 코드 확인. 실제 전환 경계 재검증 필요 |
-| 인코딩·출력 | FFmpeg 영상 필터와 인코더 | 부분 지원. D3D11 합성 후 H.264/AAC MP4만 가능. 기존 MOV·MKV, HEVC와 명시적 인코더 선택은 차단 요인 |
+| 인코딩·출력 | FFmpeg 영상 필터와 인코더 | 부분 지원. D3D11 합성 후 H.264·HEVC를 MP4·MOV·MKV로 Mux. 인코더를 직접 고르면 다른 인코더로 바꾸지 않음. AMD·Intel 실장치는 미보유 |
 
 17종 각각 프로젝트 JSON 왕복 후 필드 차이 0개. 영상 경로와 음원명은 사전 검사에서만 쓰는 가상 경로다. 실제 인코딩은 아래 별도의 생성 미디어를 사용했다.
 
@@ -33,7 +33,7 @@ python -m unittest tests.test_render_inventory tests.test_video_timeline tests.t
 | 범위 | 판정 | 다음 확인 |
 |---|---|---|
 | 기존 FFmpeg 영상 경로 | 제거 예정, 현재 필수 | app/services/export_formats.py의 MP4·MOV·MKV와 ffmpeg_renderer.py의 H.264·HEVC 계열, 코덱별 품질 제어, 프리셋을 유지한다. |
-| Rust 영상 최종 저장 | MP4만 지원 | native_gpu_export.finalize_native_gpu_mp4가 정확한 MP4 스트림 필드로 검증한다. MKV는 nb_frames·duration 누락 가능성을 고려해 패킷 수와 실제 PTS를 따로 검사해야 한다. 확장자만 변경하지 않는다. |
+| Rust 영상 최종 저장 | MP4·MOV·MKV | 같은 기본 스트림을 `-f mp4`·`-f mov`·`-f matroska`로 Mux한다. MP4와 MOV는 major_brand(isom / qt)로 구분한다. MKV에 nb_frames가 없으면 디코딩 프레임 수, 패킷 수, PTS·DTS로 길이를 확인한다. |
 | 비디오 소스 | 부분 지원 | 로컬 H.264 MP4, 프로그레시브 SDR, 픽셀 형식·회전·시작 시간 등 _probe_video 조건 확인. 여러 클립, 트랙별 영상, 변환·효과, 동적 레이어와 같은 Z 순서 등은 추가 구현 필요 |
 | 혼합 오디오 | 부분 지원 | 빈 구간, 수동 전환 및 변속 구간의 실제 가사·표지·동적 레이어 비교. 원곡 길이를 잘라낸 길이로 덮어쓰지 않는다. |
 | 오디오·자막 단독 출력 | 보존 | MP3, M4A, WAV, FLAC, OGG와 LRC, SRT는 엔진 전환 후에도 별도 검증한다. |
@@ -42,6 +42,7 @@ python -m unittest tests.test_render_inventory tests.test_video_timeline tests.t
 ## 하드웨어와 오류
 
 - RTX 5060에서 실제 NVENC 경로와 FFmpeg 인코딩 경로를 확인했다. 후보를 libx264만 남겨도 단일 비디오 내보내기가 동작했다. 합성에는 D3D11이 필요했다. GPU 없는 소프트웨어 합성은 미지원이다.
+- 2026-12-12 인코더 프로브: libx264, libx265, hevc_nvenc는 이 PC에서 8프레임 이상 인코딩이 되었다. H.264 NVENC는 프로세스 안 경로라 파이프 프로브 대상이 아니다. h264_qsv, hevc_qsv, h264_amf, hevc_amf는 세션을 열지 못했고 다른 인코더로 바꾸지 않았다. 실제 하드웨어 검증은 NVIDIA와 소프트웨어뿐이다. AMD·Intel은 구현 완료, 장치 검증 필요.
 - AMD·Intel·내장·저사양 장치는 미보유로 실측하지 못했다. 해당 장치에서 같은 프로젝트를 출력해 어댑터와 선택된 인코더, 프레임 수·시각·음성·영역별 차이를 기록해야 한다.
 - 장치 손실, VRAM 부족과 디스크 부족은 실환경 미검증이다. 격리된 시험 환경에서 오류 통지, 대상 파일 보존, 임시 파일과 자식 프로세스 정리, 재시도를 검사한다. 테스트의 모의 취소·실패 결과와 구분한다.
 
