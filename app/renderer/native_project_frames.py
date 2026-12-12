@@ -29,7 +29,7 @@ from app.renderer.native_dynamic_layers import (
     prepare_project_frame_audio, PreparedProjectFrameAudio,
 )
 from app.renderer.native_project_support import (
-    native_crossfade_plan,
+    validate_mix_plan,
     TimelineValidationError, build_native_frame_lookup, resolve_project_frame,
     validate_project_for_gpu_capture,
 )
@@ -207,9 +207,9 @@ def produce_complete_project_frames(
     _check_cancel(cancel)
     gpu_video = bool(video_sources)
     validate_project_for_gpu_capture(project, scale=scale, source_policy="dynamic-audio", gpu_video=gpu_video)
-    if project.settings.transition_mode == "crossfade":
-        if prepared_audio is None or compiled_plan != native_crossfade_plan(project):
-            raise TimelineValidationError("Crossfade frames require the resolved soundtrack and matching plan")
+    validate_mix_plan(project, compiled_plan)
+    if project.settings.transition_mode != "none" and prepared_audio is None:
+        raise TimelineValidationError("Mixed frames require a prepared soundtrack")
     plan = compiled_plan if compiled_plan is not None else compile_playlist(project.playlist, enabled_only=True)
     tracks = [t for t in project.playlist if t.enabled and t.duration_seconds > 0]
     if not tracks or plan.duration_seconds <= 0:
@@ -554,8 +554,10 @@ class GuiProjectFrameSource(QObject):
         if self._iterator is not None or self._closed:
             raise RenderError("Native frame source is already started or closed.")
         _check_cancel(self.cancel_event)
-        if self.project.settings.transition_mode == "crossfade" and compiled_plan != native_crossfade_plan(self.project):
-            raise RenderError("Crossfade frames require the resolved soundtrack and matching plan")
+        try:
+            validate_mix_plan(self.project, compiled_plan)
+        except TimelineValidationError as error:
+            raise RenderError(str(error)) from error
         if (resolved_project is None) != (compiled_plan is None):
             raise RenderError("Resolved native project and audio plan must be provided together.")
         if resolved_project is not None:

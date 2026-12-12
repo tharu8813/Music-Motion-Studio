@@ -1630,7 +1630,7 @@ class FFmpegRenderer:
         automix_settings: "AutoMixTransitionSettings | None" = None,
         audio_codec: str = "aac",
         audio_effects: AudioEffectSettings | None = None,
-        *, sample_accurate: bool = True,
+        *, sample_accurate: bool = True, require_automix: bool = False,
     ) -> Path:
         """Prepare audio and report the exact plan actually rendered, including fallback.
 
@@ -1664,6 +1664,8 @@ class FFmpegRenderer:
                 if plan_callback is not None:
                     plan_callback(resolved_plan)
                 return audio_path
+            if require_automix:
+                raise RenderError("AutoMix audio preparation failed. No substitute transition was rendered.")
         if transition_mode in {"automix", "crossfade"}:
             blended_segments = self._render_fixed_crossfade_audio_segments(
                 active_tracks, output_directory, total_duration, crossfade_seconds,

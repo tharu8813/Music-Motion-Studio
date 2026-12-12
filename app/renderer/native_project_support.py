@@ -57,6 +57,28 @@ def native_crossfade_plan(project):
     return compile_crossfade(tracks, project.settings.crossfade_seconds)
 
 
+def check_mix_windows(tracks, plan):
+    windows = plan.presentation.windows
+    if [w.track_id for w in windows] != [t.id for t in tracks]:
+        raise TimelineValidationError("Mixed presentation does not match playlist order")
+    end = 0.0
+    for window in windows:
+        if window.timeline_start > end + 1e-9:
+            raise TimelineValidationError("Native mix cannot represent presentation gaps")
+        end = window.timeline_end
+
+
+def validate_mix_plan(project, plan):
+    """Require the actual audio plan. AutoMix may trim or change the speed of clips."""
+    mode = project.settings.transition_mode
+    if mode == "crossfade" and plan != native_crossfade_plan(project):
+        raise TimelineValidationError("Crossfade frames require a matching plan")
+    if mode == "automix":
+        if plan is None or not all(clip.clip_id.startswith("automix:") for clip in plan.audio.clips):
+            raise TimelineValidationError("AutoMix frames require a matching plan")
+        check_mix_windows([t for t in project.playlist if t.enabled and t.duration_seconds > 0], plan)
+
+
 def validate_project_for_gpu_capture(
     project: ProjectDocument, *, scale: float, source_policy: str = "strict", gpu_video: bool = False,
 ) -> list[dict[str, str]]:
@@ -69,20 +91,17 @@ def validate_project_for_gpu_capture(
         raise TimelineValidationError("Source policy must be strict, canvas-only, or dynamic-audio")
     # Diagnostic captures have no prepared soundtrack and cannot infer an overlap.
     transition_reason = transition_preflight_reason(
-        project.settings.transition_mode, resolve_crossfade=source_policy == "dynamic-audio",
+        project.settings.transition_mode, resolve_mix=source_policy == "dynamic-audio",
     )
     if transition_reason:
         raise TimelineValidationError(transition_reason)
-    if project.settings.transition_mode == "crossfade":
+    if project.settings.transition_mode in {"crossfade", "automix"}:
         tracks = [t for t in project.playlist if t.enabled and t.duration_seconds > 0]
         if not tracks or any(not t.file_path or not Path(t.file_path).is_file() for t in tracks):
-            raise TimelineValidationError("Crossfade requires accessible track audio")
-        plan = native_crossfade_plan(project)
-        end = 0.0
-        for window in plan.presentation.windows:
-            if window.timeline_start > end + 1e-9:
-                raise TimelineValidationError("Native crossfade cannot represent presentation gaps")
-            end = window.timeline_end
+            raise TimelineValidationError("Mixed export requires accessible track audio")
+        # Both policies preserve explicit gaps. The visual owner during a gap
+        # is not implemented by frame_window yet.
+        check_mix_windows(tracks, native_crossfade_plan(project))
     visible = [source for source in project.sources if source.visible]
     # Native dynamic layers and packet diagnostics address sources by ID.
     # Colliding IDs silently replace the earlier layer in those lookups.
@@ -214,6 +233,8 @@ def resolve_project_frame(
     if not isfinite(global_seconds) or global_seconds < 0:
         raise TimelineValidationError("Invalid nonnegative project presentation timestamp")
     if plan is None:
+        if project.settings.transition_mode == "automix":
+            raise TimelineValidationError("AutoMix requires the resolved soundtrack plan")
         plan = (native_crossfade_plan(project) if project.settings.transition_mode == "crossfade"
                 else compile_playlist(project.playlist, enabled_only=True))
     windows = plan.presentation.windows

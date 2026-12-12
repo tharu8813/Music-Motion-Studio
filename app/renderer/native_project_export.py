@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from uuid import uuid4
 
+from app.automix.settings import automix_settings_for
 from app.models.source import SourceType
 from app.utils.native_staging_owner import record_native_staging_process, native_child_scope
 from app.renderer.ffmpeg_renderer import (
@@ -31,7 +32,7 @@ from app.renderer.native_dynamic_layers import prepare_project_frame_audio
 from app.services.lyrics_intro_service import prepare_instrumental_spans
 from app.services.track_tempo_service import prepare_track_tempos
 from app.renderer.native_dynamic_layers import build_dynamic_stack
-from app.renderer.native_project_support import native_crossfade_plan, validate_project_for_gpu_capture
+from app.renderer.native_project_support import native_crossfade_plan, validate_mix_plan, validate_project_for_gpu_capture
 from app.renderer.native_text_layers import supports_gpu_text
 from app.renderer.native_project_video import prepare_native_video_sources
 from app.services.video_encoder_service import DEFAULT_NATIVE_NVENC_PRESET
@@ -184,6 +185,7 @@ def _export_project_document(
     executable = resolve_native_executable(native_exe)
     renderer = FFmpegRenderer(ffmpeg)
     tracks = [t for t in project.playlist if t.enabled and t.duration_seconds > 0]
+    automix = project.settings.transition_mode == "automix"
     crossfade = project.settings.transition_mode == "crossfade"
     plan = (native_crossfade_plan(project) if crossfade
             else compile_playlist(project.playlist, enabled_only=True))
@@ -273,12 +275,14 @@ def _export_project_document(
             if preparation_progress_callback is not None:
                 preparation_progress_callback("Preparing audio", 0.0, "Preparing GPU export audio and analysis")
             audio_started = monotonic()
-            gapless = not crossfade and uses_gapless_playlist(tracks)
-            needs_plan = gapless or crossfade
+            gapless = not (automix or crossfade) and uses_gapless_playlist(tracks)
+            needs_plan = gapless or crossfade or automix
             resolved_plans = []
             audio = renderer.prepare_playlist_audio(
                 tracks, Path(directory), settings, transition_mode=project.settings.transition_mode,
                 cancel_event=cancel,
+                **({"automix_settings": automix_settings_for(project.settings),
+                    "require_automix": True} if automix else {}),
                 **({"crossfade_seconds": project.settings.crossfade_seconds} if crossfade else {}),
                 progress_callback=preparation_progress_callback,
                 audio_effects=project.settings.audio_effects,
@@ -292,6 +296,11 @@ def _export_project_document(
                 if len(resolved_plans) != 1 or resolved_plans[0] != plan:
                     raise RenderError("Crossfade audio did not match the requested transition plan.")
                 plan = resolved_plans[0]
+            if automix:
+                if len(resolved_plans) != 1:
+                    raise RenderError("AutoMix did not return a resolved soundtrack plan.")
+                plan = resolved_plans[0]
+                validate_mix_plan(project, plan)
             if gapless:
                 if len(resolved_plans) != 1:
                     raise RenderError("Gapless native export did not receive the resolved audio plan.")
@@ -305,12 +314,12 @@ def _export_project_document(
                 project.playlist = [replace(track, duration_seconds=durations[track.id])
                                     if track.id in durations else track for track in project.playlist]
                 tracks = [t for t in project.playlist if t.enabled and t.duration_seconds > 0]
-                if video_sources:
-                    # The preflight probes file paths only; rebuild occurrences
-                    # against the actual duration without changing the GPU inputs.
-                    video_sources = prepare_native_video_sources(project, plan, scale, renderer.executable, cancel)
-                    if frame_source is not None:
-                        frame_source.video_sources = video_sources
+            if (gapless or automix) and video_sources:
+                # The preflight probes file paths only; rebuild occurrences
+                # against the actual duration without changing the GPU inputs.
+                video_sources = prepare_native_video_sources(project, plan, scale, renderer.executable, cancel)
+                if frame_source is not None:
+                    frame_source.video_sources = video_sources
             if preparation_progress_callback is not None:
                 preparation_progress_callback("Preparing visual frames", 1.0, "Analyzing audio for Canvas effects")
             total_frames = math.ceil(plan.duration_seconds * fps - 1e-9)

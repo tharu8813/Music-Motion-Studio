@@ -24,6 +24,10 @@ from app.renderer.native_project_frames import GuiProjectFrameSource, produce_co
 from app.renderer.native_project_support import resolve_project_frame, validate_project_for_gpu_capture
 from app.timeline.compiler import compile_playlist
 from app.timeline.crossfade import compile_crossfade
+from app.timeline.render_plan import (
+    AudioRenderClip, AudioRenderPlan, CompiledRenderPlan, TempoRamp,
+    build_presentation_and_metadata, visual_segments,
+)
 
 
 WORKER = os.getenv("PLAYLIST_NATIVE_VIDEO_WORKER")
@@ -77,6 +81,72 @@ class NativeCrossfadeTests(unittest.TestCase):
         self.project.playlist[1].start_time_seconds = 4
         with self.assertRaisesRegex(ValueError, "presentation gaps"):
             validate_project_for_gpu_capture(self.project, scale=1, source_policy="dynamic-audio")
+
+    def test_automix_ramp_and_trim_preserve_source_time(self):
+        self.project.settings.transition_mode = "automix"
+        first, second = self.project.playlist
+        outgoing = AudioRenderClip(
+            f"automix:{first.id}", first.id, 0, .25, 3, tempo_ramp=TempoRamp(1, 2, 1.2, steps=2),
+        )
+        incoming = AudioRenderClip(f"automix:{second.id}", second.id, outgoing.timeline_end, .5, 3, 1.25)
+        clips = (outgoing, incoming)
+        presentation, metadata, duration = build_presentation_and_metadata(clips)
+        plan = CompiledRenderPlan(AudioRenderPlan(clips, ()), presentation, metadata, duration)
+        bridge = GuiProjectFrameSource(self.project, fps=24, scale=1)
+        self.addCleanup(bridge.close)
+        with self.assertRaisesRegex(RenderError, "matching plan"):
+            bridge.prepare(self.root / "mix.m4a", "unused", resolved_project=self.project,
+                           compiled_plan=compile_playlist(self.project.playlist))
+        for seconds, expected in ((0, .25), (.75, 1), (1, 1.2625), (outgoing.timeline_end + .4, 1)):
+            state = resolve_project_frame(self.project, seconds, plan=plan)
+            self.assertAlmostEqual(state["track_elapsed_seconds"], expected)
+
+    def test_automix_does_not_substitute_a_different_mix(self):
+        self.project.settings.transition_mode = "automix"
+        with self.assertRaisesRegex(ValueError, "resolved soundtrack"):
+            resolve_project_frame(self.project, 0)
+        with (
+            patch.object(FFmpegRenderer, "find_executable", return_value=Path("ffmpeg")),
+            patch.object(FFmpegRenderer, "_render_automix_audio_segments", return_value=None),
+            patch.object(FFmpegRenderer, "_render_fixed_crossfade_audio_segments") as substitute,
+            self.assertRaisesRegex(RenderError, "AutoMix audio preparation failed"),
+        ):
+            FFmpegRenderer("ffmpeg").prepare_playlist_audio(
+                self.project.playlist, self.root, RenderSettings(), transition_mode="automix", require_automix=True,
+            )
+        substitute.assert_not_called()
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg") and shutil.which("ffprobe"), "Native worker required")
+    def test_real_automix_uses_rendered_audio_and_handover(self):
+        def run(*args):
+            return subprocess.run(args, check=True, capture_output=True, timeout=60).stdout
+
+        self.project.settings.transition_mode = "automix"
+        for track, tone in zip(self.project.playlist, (440, 880)):
+            track.duration_seconds = 10
+            run("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"sine=f={tone}:r=48000:d=10", track.file_path)
+        output = self.root / "automix.mp4"
+        plans = []
+        prepared = FFmpegRenderer().prepare_playlist_audio(
+            self.project.playlist, self.root, RenderSettings(fps=24), transition_mode="automix",
+            plan_callback=plans.append, require_automix=True,
+        )
+        plan, = plans
+        self.assertLess(plan.duration_seconds, 20)
+        handover = visual_segments(plan)[1].start
+        export_project_document(
+            self.project, output, native_exe=Path(WORKER), fps=24, scale=1,
+            optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), canvas_workers=2),
+        )
+        raw = run("ffmpeg", "-v", "error", "-i", str(output), "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+        frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 180, 320, 3)
+        self.assertEqual(len(frames), int(np.ceil(plan.duration_seconds * 24 - 1e-9)))
+        boundary = int(np.ceil(handover * 24 - 1e-9))
+        self.assertGreater(frames[boundary - 1, 80, 80, 0], frames[boundary - 1, 80, 80, 2])
+        self.assertGreater(frames[boundary, 80, 80, 2], frames[boundary, 80, 80, 0])
+        pcm = ("-map", "0:a:0", "-f", "s16le", "-")
+        self.assertEqual(run("ffmpeg", "-v", "error", "-i", str(output), *pcm),
+                         run("ffmpeg", "-v", "error", "-i", str(prepared), *pcm))
 
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg") and shutil.which("ffprobe"), "Native worker required")
     def test_real_crossfade_video_pts_cover_and_audio(self):
