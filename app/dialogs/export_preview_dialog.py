@@ -98,7 +98,10 @@ from app.preview.overlay_frame_cache import OverlayFrameCache, OverlaySignature
 from app.preview.overlay_frame_worker import OverlayFrameWorker
 from app.preview.cover_worker import PreviewCoverWorker
 from app.preview.worker_lifecycle import finish_or_detach_worker
-from app.video.timeline import resolve_video_position, source_video_paths, visual_video_origin
+from app.video.timeline import (
+    resolve_video_position, source_video_paths, video_source_elapsed,
+    video_source_window, visual_video_origin,
+)
 from app.video.frame_filter import VideoFrameFilterSettings, filter_video_frame
 from app.video.decoder_backpressure import VideoDecoderBackpressure
 from app.video.preview_proxy import PreviewProxyCache, PreviewProxySpec, PreviewProxyWorker
@@ -1578,10 +1581,8 @@ class ExportPreviewDialog(QDialog):
             if not source.visible or not item.isVisible():
                 item.set_video_preview_position(None)
                 continue
-            timing_end = source.timeline_start + source.timeline_duration
-            if (timeline_seconds < source.timeline_start
-                    or (source.timeline_duration > 0.0
-                        and timeline_seconds >= timing_end)):
+            timing_start, timing_end = video_source_window(source)
+            if not timing_start <= timeline_seconds < timing_end:
                 item.set_video_preview_position(None)
                 continue
             if source.video_timing_mode == "track" and not track_active:
@@ -1603,16 +1604,8 @@ class ExportPreviewDialog(QDialog):
                     else:
                         self._video_duration_cache[path] = 0.0
                 durations[path] = self._video_duration_cache.get(path, 0.0)
-            if source.video_timing_mode == "track":
-                actual_track_start = (
-                    track_start if track_start is not None
-                    else timeline_seconds - elapsed
-                )
-                source_elapsed = timeline_seconds - max(
-                    actual_track_start, source.timeline_start,
-                )
-            else:
-                source_elapsed = timeline_seconds - source.timeline_start
+            actual_track_start = track_start if track_start is not None else timeline_seconds - elapsed
+            source_elapsed = video_source_elapsed(source, timeline_seconds, actual_track_start)
             position = resolve_video_position(source, paths, durations, source_elapsed)
             item.set_video_preview_playback(
                 getattr(self, "_playing", False) and not getattr(self, "_scrubbing", False), source.video_speed,
