@@ -198,3 +198,41 @@ a3ff443 누적 main 검증의 Windows deployment run 49014747277에서 other-mod
 #521/#522 수정 head 33c1f98의 워크플로 11/11 성공 확인 후 테스트 전용 후속 변경. 실제 Windows subprocess를 Python protocol worker로 대체해 schema 5 video_source, blur, zero-byte 명령을 확인하고 첫 ACK 이후 취소 또는 다음 프레임에서 비정상 종료시킨다. serial/pipelined 양쪽에서 worker 종료, 3개 pipe close, generator finally 1회, 소유 staging 삭제, finalizer 미호출 및 기존 출력/입력 보존을 검사한다. 실제 GPU를 사용하지 않는 transport 검증이다.
 
 opt-in Windows DXVA/NVENC 테스트는 블러/마스크 영상의 첫 5개 ACK 이후 취소하고 audio/render 임시 디렉터리 및 출력 미생성, 소스 모델 보존을 검사한다. 같은 프로젝트와 출력 경로를 새 cancel event로 재시도해 60프레임, 영상 중앙 픽셀, 성공 종료 scratch 카운터를 검증한다. 실제 GPU 실행 및 취소 직후 VRAM 회수량 측정은 아직 미완료다. 프로덕션 코드 및 캐시 정책은 변경하지 않았다. #522 검증 기록 보존, main/legacy/release 및 STEP 6 보류.
+
+### 누적 GPU 비디오 통합 및 실장치 검증 게이트 (2026-12-13 KST)
+
+#523/#524 head e786263의 등록 워크플로 10/10 성공. Windows native packet run [49017208995](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/49017208995)에서 새 video_packet_cancel_and_worker_failure_release_owned_resources가 ok였으며, main 대상 Windows deployment [49017209009](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/49017209009)의 모든 job이 성공했다. 실제 RTX 출력은 이번 원격 작업에서 실행하지 않았다.
+
+#### 병합 대기열 (자동 병합 금지)
+
+2026-12-13 조회 시 아래 21개 구현/회귀 PR 모두 열린 Draft이며 각 하위 PR의 base branch와 부모 HEAD가 일치했다. #496의 base metadata는 a24da0e, 누적 #524는 main c0cb709f로 보고되어 첫 PR의 최신 main 재검증이 필요하다. #498은 이미 병합된 CI 의존성 수정으로 대기열에 포함하지 않는다.
+
+- 변환·마스크·테두리: #496 → #497 → #499 → #500
+- 블러·색·Cover·scale: #501 → #502 → #503 → #504 → #505 → #506
+- 그림자·모션: #507 → #508 → #509 → #510 → #511 → #513 → #515
+- 회귀·진단·복구: #517 → #519 → #521 → #523
+- 검증 전용 #512, #514, #516, #518, #520, #522, #524는 병합하지 않는다. 모든 이력 보존.
+
+새 실장치 게이트 PR도 마지막에 추가되므로 실제 병합 전 전체 목록과 HEAD를 다시 확인한다. 현재 main에 대한 정확한 누적 HEAD CI, 실장치 결과 및 승인 후에만 순차 병합을 검토한다. 각 PR을 최신 main 대상으로 재검증하고 동일 diff만 반영되는지 확인한다. squash 방식이면 부모 커밋이 main의 조상이 되지 않으므로 단순 base 변경으로 기존 변경이 중복 포함되지 않는지 반드시 확인하고 필요하면 자식의 고유 커밋을 새 branch에서 재적용한다. 재검증 실패, 충돌 또는 예상 외 diff가 있으면 중단한다. 브랜치 삭제, 릴리스, STEP 6 진행은 금지한다.
+
+#### 실장치 실행 (검증할 정확한 HEAD의 별도 깨끗한 Windows worktree)
+
+기존 작업 중인 checkout을 변경하지 않는다. 현재 검증 HEAD를 별도 worktree에서 체크아웃하고 해당 checkout의 개발 환경과 Rust Python wheel을 준비한다. FFmpeg 및 FFprobe PATH를 확인한다. 이전 빌드의 exe를 그대로 재사용하지 않는다.
+
+```powershell
+git status --short
+git rev-parse HEAD
+python scripts/rust_prerequisites.py
+cargo build --locked --release --manifest-path native/gpu_export_core/Cargo.toml --bin MusicMotionRenderEngine
+if ($LASTEXITCODE -ne 0) { throw "Worker build failed" }
+$env:QT_QPA_PLATFORM = 'windows'
+$env:PLAYLIST_NATIVE_VIDEO_WORKER = (Resolve-Path native/gpu_export_core/target/release/MusicMotionRenderEngine.exe).Path
+$env:PLAYLIST_NATIVE_VIDEO_STRESS = '1'
+Get-FileHash $env:PLAYLIST_NATIVE_VIDEO_WORKER -Algorithm SHA256
+Get-Command ffmpeg.exe, ffprobe.exe
+nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
+python scripts/run_tests.py native_video_layers --require-no-skips --verbose --timeout 1800 --report "$env:TEMP/mms-native-video-hardware-results.json"
+if ($LASTEXITCODE -ne 0) { throw "Native video hardware gate failed or incomplete" }
+```
+
+게이트의 video export 호출 25곳은 encoder_selection="nvenc"로 지정해 자동 FFmpeg 인코더 대체가 NVENC 성공으로 집계되지 않도록 한다. 새 --require-no-skips는 positive test count 및 일반 unittest OK를 요구하며 skip, expected failure, 누락 summary, zero tests를 실패 처리한다. 일반 CI는 옵션을 지정하지 않으므로 기존 skip 정책을 유지한다. 결과 JSON, 정확한 Git SHA, worker hash, GPU/driver, FFmpeg 버전 및 실패 로그를 증거로 기록한다. 이 명령은 NVENC+DXVA 비디오 테스트의 실행/정합성 게이트일 뿐이며 QSV/AMF/소프트웨어 인코더, 실제 VRAM·RAM 장시간 A/B, live preview, 저장 왕복 및 STEP 2~5 전체 완료를 증명하지 않는다. 별도 측정 및 승인 전 다중 layout scratch 캐시 도입/레거시 제거/릴리스는 보류한다.
