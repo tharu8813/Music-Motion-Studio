@@ -5,7 +5,9 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 from app.preview.cadence import screen_preview_fps
-from app.video.timeline import resolve_video_position, source_video_paths
+from app.video.timeline import (
+    resolve_video_position, source_video_paths, video_source_elapsed, video_source_window,
+)
 from app.video.preview_proxy import PreviewProxyCache
 
 
@@ -41,8 +43,8 @@ class MotionPreviewMedia(QObject):
                 item.set_video_preview_playback(False, source.video_speed*clock_rate)
                 self.states[source.id] = "still"
                 continue  # Keep the last frame as the explicit still fallback.
-            outside = global_time < source.timeline_start or (source.timeline_duration > 0 and
-                global_time >= source.timeline_start + source.timeline_duration)
+            timing_start, timing_end = video_source_window(source)
+            outside = not timing_start <= global_time < timing_end
             if outside or not source.visible or not item.isVisible():
                 self.states[source.id] = "inactive"
                 self.last_requests.pop(source.id, None)
@@ -57,7 +59,7 @@ class MotionPreviewMedia(QObject):
                         self.queue.append(path)
                     else:
                         self.durations[path] = 0
-            elapsed = global_time - max(track_start, source.timeline_start) if source.video_timing_mode == "track" else global_time-source.timeline_start
+            elapsed = video_source_elapsed(source, global_time, track_start)
             position = resolve_video_position(source, paths, self.durations, elapsed)
             # While a duration is being probed, retain the seeded poster. Once
             # known, the production scheduler owns loop/once/rate decisions.
