@@ -11,7 +11,7 @@ from app.timeline.crossfade import compile_crossfade
 from app.services.native_gpu_limits import supports_native_gpu_dimensions
 from app.renderer.native_dynamic_layers import DYNAMIC_TYPES
 from app.renderer.native_project_transitions import frame_window, transition_preflight_reason
-from app.renderer.native_project_video import native_video_rect, supports_native_video, video_preflight_reason
+from app.renderer.native_project_video import supports_native_video, video_placement, video_preflight_reason
 
 class TimelineValidationError(ValueError):
     """Project cannot be represented faithfully by native GPU capture."""
@@ -190,10 +190,14 @@ def validate_project_for_gpu_capture(
     if gpu_video and source_policy == "dynamic-audio":
         for source in visible:
             if source.source_type is SourceType.VIDEO:
-                x, y, w, h = native_video_rect(source, scale)
+                placement = video_placement(source, scale, (width, height))
                 # FFmpeg's YUV 4:2:0 overlay aligns positions to a two-pixel grid.
+                # A rotated box that leaves the canvas is refused, not cropped.
+                if placement is None:
+                    raise TimelineValidationError(video_preflight_reason(source))
+                (x, y, w, h), clip = placement
                 if not (0 <= x <= width - w and 0 <= y <= height - h
-                        and all(value % 2 == 0 for value in (x, y, w, h))):
+                        and all(value % 2 == 0 for value in (x, y, w, h, *clip))):
                     raise TimelineValidationError(video_preflight_reason(source))
     if not any(track.enabled and track.duration_seconds > 0 for track in project.playlist):
         raise TimelineValidationError("Project has no enabled tracks with positive duration")

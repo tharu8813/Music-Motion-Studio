@@ -9,6 +9,7 @@ from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from fractions import Fraction
 import json
+from math import ceil, cos, floor, radians, sin
 from pathlib import Path
 import subprocess
 
@@ -38,8 +39,8 @@ def supports_native_video(source):
 
     Timeline mode needs at least one file. Track mode reads files from the
     playlist, so a source list may be empty. Several files and several video
-    sources are scheduled independently. Transform and effect fields that the
-    GPU video shader does not apply yet still fail closed.
+    sources are scheduled independently. Effects the GPU video shader does not
+    draw yet still fail closed instead of being dropped.
     """
     if source.video_timing_mode not in {"timeline", "track"}:
         return False
@@ -50,9 +51,11 @@ def supports_native_video(source):
         and source.video_muted and 0.05 <= source.video_speed <= 5.0
         and source.image_fit_mode in {"stretch", "cover"}
         and source.animation_in == source.animation_out == source.loop_motion == source.mask_shape == "none"
-        and not (source.keyframes.animated or source.rotation or source.frame_width
-                 or source.brightness or source.contrast or source.blur
-                 or source.shadow.enabled or source.uses_bass_reaction)
+        and not (source.keyframes.animated or source.frame_width or source.blur
+                 or source.shadow.enabled or source.music_reactive_enabled
+                 or source.uses_bass_reaction)
+        and -100.0 <= source.brightness <= 100.0 and -100.0 <= source.contrast <= 100.0
+        and -360.0 <= source.rotation <= 360.0
         and 0.0 <= source.video_saturation <= 3.0
     )
 
@@ -75,6 +78,7 @@ class NativeVideoSource:
     occurrences: tuple[VideoClipOccurrence, ...]
     assets: tuple[NativeVideoAsset, ...]
     rect: tuple[int, int, int, int]
+    clip: tuple[int, int, int, int]
     speed: float
     opacity: float
     crop: bool
@@ -82,6 +86,9 @@ class NativeVideoSource:
     flip_vertical: bool
     border_radius: float
     saturation: float
+    brightness: float
+    contrast: float
+    rotation: float
 
     def layer_at(self, seconds):
         occurrence = next((
@@ -103,11 +110,13 @@ class NativeVideoSource:
             media_time = round((occurrence.media_start_seconds + elapsed) * 10_000_000)
         x, y, w, h = self.rect
         return NativeCanvasVideoLayer(
-            "pending", 1, 1, b"", self.opacity, clip=(x, y, x + w, y + h),
+            "pending", 1, 1, b"", self.opacity, clip=self.clip,
             asset=asset, media_time=media_time, media_limit=media_limit, crop=self.crop,
             flip_horizontal=self.flip_horizontal, flip_vertical=self.flip_vertical,
             border_radius=self.border_radius,
             saturation=self.saturation,
+            brightness=self.brightness, contrast=self.contrast, rotation=self.rotation,
+            origin_x=x, origin_y=y, content_width=w, content_height=h,
         )
 
 
@@ -129,6 +138,47 @@ def native_video_rect(source, scale):
     x = round(source.x + (source.width - width) / 2)
     y = round(source.y + (source.height - height) / 2)
     return round(x * scale), round(y * scale), max(8, round(width * scale)), max(8, round(height * scale))
+
+
+def _snap_pixel(value):
+    nearest = round(value)
+    return nearest if abs(value - nearest) < 1e-4 else value
+
+
+def video_placement(source, scale, canvas):
+    """Return the unrotated content box and the even draw clip.
+
+    Rotation uses the same centre as the preview item. If the rotated box
+    leaves the canvas, the placement is refused instead of cropping it.
+    """
+    x, y, width, height = native_video_rect(source, scale)
+    if abs(source.rotation) < 1e-3:
+        return (x, y, width, height), (x, y, x + width, y + height)
+    angle = radians(source.rotation)
+    cosine, sine = cos(angle), sin(angle)
+    center_x, center_y = x + width / 2, y + height / 2
+    corners = []
+    for local_x, local_y in ((0, 0), (width, 0), (width, height), (0, height)):
+        offset_x, offset_y = local_x - width / 2, local_y - height / 2
+        corners.append((
+            _snap_pixel(center_x + offset_x * cosine - offset_y * sine),
+            _snap_pixel(center_y + offset_x * sine + offset_y * cosine),
+        ))
+    left = floor(min(point[0] for point in corners))
+    top = floor(min(point[1] for point in corners))
+    right = ceil(max(point[0] for point in corners))
+    bottom = ceil(max(point[1] for point in corners))
+    left -= left % 2
+    top -= top % 2
+    if right % 2:
+        right += 1
+    if bottom % 2:
+        bottom += 1
+    canvas_width, canvas_height = canvas
+    if (left < 0 or top < 0 or right > canvas_width or bottom > canvas_height
+            or right - left < 8 or bottom - top < 8):
+        return None
+    return (x, y, width, height), (left, top, right, bottom)
 
 
 def _visibility_window(source, start, end):
@@ -234,7 +284,11 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
                     source, path_strings, local_durations, start, available,
                 ))
         first = assets[0] if assets else None
-        rect = native_video_rect(source, scale)
+        canvas = (round(project.canvas.width * scale), round(project.canvas.height * scale))
+        placement = video_placement(source, scale, canvas)
+        if placement is None:
+            raise RenderError(video_preflight_reason(source))
+        rect, clip = placement
         prepared[source.id] = NativeVideoSource(
             first.index if first is not None else 0,
             first.path if first is not None else Path(),
@@ -242,10 +296,11 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
             next(iter(occurrences), None),
             tuple(occurrences),
             tuple(assets),
-            rect, source.video_speed, source.opacity, source.image_fit_mode == "cover",
+            rect, clip, source.video_speed, source.opacity, source.image_fit_mode == "cover",
             source.flip_horizontal, source.flip_vertical,
             max(0.0, min(source.border_radius * source.scale * scale, min(rect[2:]) / 2)),
             0.0 if source.video_grayscale else source.video_saturation,
+            source.brightness, source.contrast, source.rotation,
         )
     return prepared
 

@@ -163,17 +163,33 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
     flip_vertical: bool = False
     border_radius: float = 0.0
     saturation: float = 1.0
+    brightness: float = 0.0
+    contrast: float = 0.0
+    rotation: float = 0.0
+    origin_x: int = 0
+    origin_y: int = 0
+    content_width: int = 0
+    content_height: int = 0
 
     @property
     def payload_bytes(self) -> int:
         return 0
 
     def __post_init__(self) -> None:
+        if self.clip is not None and self.content_width == 0 and self.content_height == 0:
+            object.__setattr__(self, "origin_x", self.clip[0])
+            object.__setattr__(self, "origin_y", self.clip[1])
+            object.__setattr__(self, "content_width", self.clip[2] - self.clip[0])
+            object.__setattr__(self, "content_height", self.clip[3] - self.clip[1])
         NativeCanvasBgraLayer.__post_init__(self)
         if ((self.width, self.height) != (1, 1) or self.inverse_transform is not None
                 or self.clip is None or not 0 <= self.asset < MAX_NATIVE_VIDEO_ASSETS
                 or not math.isfinite(self.border_radius) or self.border_radius < 0
                 or not 0.0 <= self.saturation <= 3.0
+                or not -100.0 <= self.brightness <= 100.0 or not -100.0 <= self.contrast <= 100.0
+                or not -360.0 <= self.rotation <= 360.0
+                or self.content_width < 8 or self.content_height < 8
+                or self.content_width % 2 or self.content_height % 2
                 or (self.media_limit is not None and not 0 < self.media_limit <= 86400 * 10_000_000)
                 or (self.media_time is not None and not 0 <= self.media_time <= 86400 * 10_000_000)):
             raise ValueError("Invalid native video decoder request")
@@ -472,7 +488,10 @@ def save_native_canvas_frame(
                     info.update(asset=layer.asset, media_time=layer.media_time, media_limit=layer.media_limit,
                                 crop=layer.crop,
                                 flip_horizontal=layer.flip_horizontal, flip_vertical=layer.flip_vertical,
-                                border_radius=layer.border_radius, saturation=layer.saturation)
+                                border_radius=layer.border_radius, saturation=layer.saturation,
+                                brightness=layer.brightness, contrast=layer.contrast, rotation=layer.rotation,
+                                origin_x=layer.origin_x, origin_y=layer.origin_y,
+                                content_width=layer.content_width, content_height=layer.content_height)
                 if layer.inverse_transform is not None:
                     info["inverse_transform"] = layer.inverse_transform
                 if layer.clip is not None:
