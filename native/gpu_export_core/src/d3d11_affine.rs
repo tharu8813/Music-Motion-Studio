@@ -63,6 +63,52 @@ float4 fetch(int2 p) {
     float4 c = source.Load(int3(p, 0));
     return float4(c.rgb * c.a, c.a);
 }
+// Normalized star vertices from mask_shapes._regular(5, inner=0.45).
+// The center is (0,0); the first outer vertex points up.
+static const float2 STAR_VERTICES[10] = {
+    float2(0.000000000, -1.000000000),
+    float2(0.264503364, -0.364057647),
+    float2(0.951056516, -0.309016994),
+    float2(0.427975432, 0.139057647),
+    float2(0.587785252, 0.809016994),
+    float2(0.000000000, 0.450000000),
+    float2(-0.587785252, 0.809016994),
+    float2(-0.427975432, 0.139057647),
+    float2(-0.951056516, -0.309016994),
+    float2(-0.264503364, -0.364057647)
+};
+bool inside_star(float2 p) {
+    bool inside = false;
+    [unroll] for (int i = 0; i < 10; ++i) {
+        float2 a = STAR_VERTICES[i];
+        float2 b = STAR_VERTICES[(i + 1) % 10];
+        if ((a.y > p.y) != (b.y > p.y)) {
+            float crossing = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if (p.x < crossing) inside = !inside;
+        }
+    }
+    return inside;
+}
+float cubic_y(float t, float a, float b, float c, float d) {
+    float u = 1.0 - t;
+    return u*u*u*a + 3.0*u*u*t*b + 3.0*u*t*t*c + t*t*t*d;
+}
+bool inside_heart(float2 uv) {
+    // Both halves of Qt mask_path's heart are symmetric. Reverse the upper
+    // left cubic so both left curves start at (0,0.3) and end at x=0.5.
+    // Their common monotonic x(t) is 0.5*(3*t*t-2*t*t*t).
+    float x = min(uv.x, 1.0 - uv.x);
+    float lo = 0.0, hi = 1.0;
+    [loop] for (int i = 0; i < 16; ++i) {
+        float t = (lo + hi) * 0.5;
+        if (0.5 * t*t*(3.0 - 2.0*t) < x) lo = t;
+        else hi = t;
+    }
+    float t = (lo + hi) * 0.5;
+    float top = cubic_y(t, 0.3, 0.0, 0.0, 0.25);
+    float bottom = cubic_y(t, 0.3, 0.6, 0.8, 1.0);
+    return uv.y >= top && uv.y <= bottom;
+}
 // Match app/utils/mask_shapes.py in unrotated, mirrored content coordinates.
 bool inside_video_mask(float2 local, float2 extent, float shape) {
     if (any(local < 0.0) || any(local >= extent)) return false;
@@ -82,6 +128,13 @@ bool inside_video_mask(float2 local, float2 extent, float shape) {
         float2 arch = float2(centered.x, local.y / radius - 1.0);
         return dot(arch, arch) <= 1.0;
     }
+    if (shape == 6.0) {
+        // Qt _regular(6, rotation=0): horizontal vertices, not point-up.
+        float2 a = abs(centered);
+        return a.y <= 0.866025404 && a.x + a.y / 1.732050808 <= 1.0;
+    }
+    if (shape == 7.0) return inside_star(centered);
+    if (shape == 8.0) return inside_heart(uv);
     return false;
 }
 float4 pixel(float4 position : SV_Position) : SV_Target {

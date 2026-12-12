@@ -282,7 +282,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual((layer.brightness, layer.contrast, layer.rotation), (40, -25, 90))
             blocked = (
                 ("blur", 4), ("frame_width", 2), ("animation_in", "fade"),
-                ("animation_out", "fade"), ("loop_motion", "pulse"), ("mask_shape", "star"),
+                ("animation_out", "fade"), ("loop_motion", "pulse"), ("mask_shape", "unknown"),
                 ("music_reactive_enabled", True),
             )
             for name, value in blocked:
@@ -406,14 +406,14 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual(overflowing[0][2:], (80, 40))
             self.assertTrue(all(0 <= overflowing[1][i] <= (320 if i % 2 == 0 else 180) for i in range(4)))
 
-    def test_basic_video_masks_are_forwarded_without_pixel_payload(self):
+    def test_all_video_masks_are_forwarded_without_pixel_payload(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "clip.mp4"
             path.touch()
             project = project_for_video(path, "unused.wav")
             source = project.sources[1]
             plan = compile_playlist(project.playlist)
-            for shape in ("none", "circle", "pill", "diamond", "triangle", "arch"):
+            for shape in ("none", "circle", "pill", "diamond", "triangle", "arch", "hexagon", "star", "heart"):
                 with self.subTest(shape=shape):
                     source.mask_shape = shape
                     with (
@@ -429,7 +429,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                     frame = NativeCanvasFrame(320, 180, (base, layer), 5)
                     manifest = json.loads(list(frame_chunks(frame, 0, reuse_state=FrameReuseState(), v3_wire=True))[1])
                     self.assertEqual(manifest["layers"][1]["mask_shape"], shape)
-            for shape in ("hexagon", "star", "heart", "unknown"):
+            for shape in ("ellipse", "unknown"):
                 source.mask_shape = shape
                 with self.assertRaises(TimelineValidationError):
                     validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
@@ -809,7 +809,7 @@ class NativeVideoLayerTests(unittest.TestCase):
 
 
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
-    def test_real_gpu_basic_video_masks_match_qt_renderer_away_from_edges(self):
+    def test_real_gpu_video_masks_match_qt_renderer_away_from_edges(self):
         """Compare actual video output to the real Qt video painter on the same decoded first frame.
 
         This is a raster parity test, not a live preview decoder or timing test.
@@ -848,7 +848,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 ],
             )
             source = project.sources[1]
-            for shape in ("circle", "pill", "diamond", "triangle", "arch"):
+            for shape in ("circle", "pill", "diamond", "triangle", "arch", "hexagon", "star", "heart"):
                 with self.subTest(shape=shape):
                     source.mask_shape = shape
                     source.flip_vertical = shape == "triangle"

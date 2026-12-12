@@ -66,7 +66,8 @@ pub struct VideoRequest {
     pub content_height: u32,
     pub decode_width: u32,
     pub decode_height: u32,
-    // 0: none; 1: ellipse; 2: pill; 3: diamond; 4: triangle; 5: arch.
+    // 0: none; 1: ellipse; 2: pill; 3: diamond; 4: triangle; 5: arch;
+    // 6: hexagon; 7: star; 8: heart.
     pub mask_shape: u32,
 }
 
@@ -787,6 +788,9 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     Some(Some("diamond")) => 3,
                     Some(Some("triangle")) => 4,
                     Some(Some("arch")) => 5,
+                    Some(Some("hexagon")) => 6,
+                    Some(Some("star")) => 7,
+                    Some(Some("heart")) => 8,
                     _ => return Err("Unsupported native video mask shape".into()),
                 };
                 let border_radius = entry["border_radius"].as_f64()

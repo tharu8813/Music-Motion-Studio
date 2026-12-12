@@ -38,8 +38,9 @@ MAX_NATIVE_CANVAS_LAYERS = 8
 # many files, and the same file can be opened twice when two sources play it
 # on different clocks. Decoders are still opened one frame ahead, not stored.
 MAX_NATIVE_VIDEO_ASSETS = 64
-# Keep this subset synchronized with the Rust packet mask decoder.
-NATIVE_VIDEO_MASK_SHAPES = frozenset({"none", "circle", "pill", "diamond", "triangle", "arch"})
+# Keep this set synchronized with the source model and Rust packet mask decoder.
+NATIVE_VIDEO_MASK_SHAPES = frozenset({"none", "circle", "pill", "diamond", "triangle", "arch",
+                                     "hexagon", "star", "heart"})
 MAX_NATIVE_TEXT_QUADS = 64  # Keep all eight layers inside the 64 KiB wire header.
 _MAX_DIMENSION = (3840, 2160)
 _SAFE_STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
