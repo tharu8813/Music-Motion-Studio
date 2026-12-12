@@ -57,6 +57,105 @@ impl VideoDecodeTotals {
     }
 }
 
+/// Logical texture payload only; excludes alignment, driver allocations and
+/// transient old/new overlap during replacement. One scratch layout at a time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VideoBlurScratchStats {
+    pub filter_calls: u64,
+    pub shader_passes: u64,
+    pub layout_allocations: u64,
+    pub layout_reuses: u64,
+    pub layout_replacements: u64,
+    pub grade_allocations: u64,
+    pub texture_allocations: u64,
+    pub texture_releases: u64,
+    pub retained_textures: u64,
+    pub retained_bytes: u64,
+    pub peak_retained_bytes: u64,
+}
+
+impl VideoBlurScratchStats {
+    pub fn record_filter(&mut self, size: (u32, u32), work: (u32, u32),
+                         reused: bool, has_grade: bool, new_grade: bool, needs_grade: bool) {
+        let resized = size != work;
+        self.filter_calls += 1;
+        self.shader_passes += 2 + if resized { 2 } else { 0 } + u64::from(needs_grade);
+        if reused {
+            self.layout_reuses += 1;
+        } else {
+            if self.retained_textures > 0 {
+                self.layout_replacements += 1;
+                self.release();
+            }
+            self.layout_allocations += 1;
+            self.texture_allocations += if resized { 4 } else { 2 };
+        }
+        if new_grade {
+            self.grade_allocations += 1;
+            self.texture_allocations += 1;
+        }
+        let full_pixels = u64::from(size.0) * u64::from(size.1);
+        let work_pixels = u64::from(work.0) * u64::from(work.1);
+        // Horizontal RGBA32F, vertical BGRA8; optional reduced/restored BGRA8
+        // and lazy full-resolution grade BGRA8.
+        self.retained_textures = 2 + if resized { 2 } else { 0 } + u64::from(has_grade);
+        self.retained_bytes = work_pixels * 20
+            + if resized { (work_pixels + full_pixels) * 4 } else { 0 }
+            + if has_grade { full_pixels * 4 } else { 0 };
+        self.peak_retained_bytes = self.peak_retained_bytes.max(self.retained_bytes);
+    }
+
+    pub fn release(&mut self) {
+        self.texture_releases += self.retained_textures;
+        self.retained_textures = 0;
+        self.retained_bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod video_blur_scratch_stats_tests {
+    use super::VideoBlurScratchStats;
+
+    #[test]
+    fn scratch_reuse_grade_and_resize_account_for_actual_texture_formats() {
+        let mut stats = VideoBlurScratchStats::default();
+        stats.record_filter((160,80), (160,80), false, false, false, false);
+        assert_eq!((stats.texture_allocations, stats.retained_bytes), (2, 256000));
+        stats.record_filter((160,80), (160,80), true, true, true, true);
+        stats.record_filter((160,80), (160,80), true, true, false, false);
+        assert_eq!((stats.texture_allocations, stats.grade_allocations, stats.retained_bytes),
+                   (3, 1, 307200));
+        stats.record_filter((1920,1080), (540,304), false, true, true, true);
+        assert_eq!(stats.texture_releases, 3);
+        assert_eq!(stats.retained_textures, 5);
+        assert_eq!(stats.retained_bytes, 540 * 304 * 24 + 1920 * 1080 * 8);
+        assert_eq!((stats.layout_allocations, stats.layout_reuses, stats.layout_replacements),
+                   (2, 2, 1));
+        assert_eq!((stats.filter_calls, stats.shader_passes), (4, 12));
+        let peak = stats.peak_retained_bytes;
+        stats.release();
+        stats.release();
+        assert_eq!(stats.texture_allocations, stats.texture_releases);
+        assert_eq!(stats.retained_bytes, 0);
+        assert_eq!(stats.peak_retained_bytes, peak);
+    }
+
+    #[test]
+    fn alternating_layouts_report_churn_without_unbounded_retained_payload() {
+        let mut stats = VideoBlurScratchStats::default();
+        for index in 0..7200 {
+            let size = if index % 2 == 0 { (160,80) } else { (80,160) };
+            stats.record_filter(size, size, false, false, false, false);
+            assert_eq!(stats.retained_textures, 2);
+            assert_eq!(stats.retained_bytes, 256000);
+        }
+        assert_eq!(stats.layout_replacements, 7199);
+        assert_eq!(stats.peak_retained_bytes, 256000);
+        stats.release();
+        assert_eq!(stats.texture_allocations, stats.texture_releases);
+    }
+}
+
 pub(crate) const MAX_TEXT_QUADS: usize = 64;
 pub const MAX_FRAME_BYTES: usize = 3840 * 2160 * 4;
 pub const CANVAS_PACKET_SCHEMAS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
