@@ -94,7 +94,7 @@ class ProjectExportPreferencesTests(TestCase):
             factory.assert_not_called()
 
     def test_unknown_identity_with_no_snapshot_uses_app_defaults(self) -> None:
-        for identity in ("", " ", "\\t"):
+        for identity in ("", " ", "\t"):
             with self.subTest(identity=identity), patch(
                 "app.services.project_export_preferences.QSettings"
             ) as factory:
