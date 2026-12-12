@@ -11,7 +11,7 @@ from app.preview.native_canvas_layer_packets import NativeCanvasVideoLayer
 from app.renderer.ffmpeg_renderer import RenderCancelledError, RenderError
 from app.services.export_validation_service import _find_ffprobe
 from app.utils.cancellable_subprocess import run_probe
-from app.video.timeline import VideoClipOccurrence, build_video_occurrences
+from app.video.timeline import VideoClipOccurrence, build_video_occurrences, video_cycle_position
 
 
 def video_preflight_reason(source):
@@ -25,7 +25,7 @@ def video_preflight_reason(source):
 def supports_native_video(source):
     return (
         source.video_timing_mode == "timeline" and len(source.video_paths) == 1
-        and source.video_repeat_mode in {"once", "loop_one"}
+        and source.video_repeat_mode in {"once", "loop_one", "sequence", "random"}
         and source.video_muted and 0.05 <= source.video_speed <= 5.0
         and source.image_fit_mode in {"stretch", "cover"}
         and source.animation_in == source.animation_out == source.loop_motion == source.mask_shape == "none"
@@ -59,8 +59,7 @@ class NativeVideoSource:
                 < occurrence.timeline_start + occurrence.duration_seconds - 1e-9):
             elapsed = max(0.0, seconds - occurrence.timeline_start) * self.speed
             if occurrence.loop_media:
-                cycle = round(elapsed / self.duration)
-                elapsed = 0.0 if abs(elapsed - cycle * self.duration) < 1e-8 else elapsed % self.duration
+                _, elapsed = video_cycle_position(elapsed, self.duration)
             else:
                 media_limit = round(occurrence.duration_seconds * self.speed * 10_000_000)
             media_time = round((occurrence.media_start_seconds + elapsed) * 10_000_000)
@@ -103,12 +102,19 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
         available = plan.duration_seconds - start
         if source.timeline_duration > 0:
             available = min(source.timeline_duration, available)
-        occurrences = build_video_occurrences(
-            source, [str(path)], {str(path): duration}, start, available,
-        )
+        if source.video_repeat_mode in {"sequence", "random"}:
+            # One asset per cycle. Keep a single GPU command even on long timelines.
+            if not source.video_cycle_unlimited:
+                available = min(available, duration / source.video_speed * source.video_cycle_count)
+            occurrence = VideoClipOccurrence(str(path), start, available, loop_media=True) if available > 0 else None
+        else:
+            occurrences = build_video_occurrences(
+                source, [str(path)], {str(path): duration}, start, available,
+            )
+            occurrence = next(iter(occurrences), None)
         rect = native_video_rect(source, scale)
         prepared[source.id] = NativeVideoSource(
-            len(prepared), path, duration, next(iter(occurrences), None),
+            len(prepared), path, duration, occurrence,
             rect, source.video_speed, source.opacity, source.image_fit_mode == "cover",
             source.flip_horizontal, source.flip_vertical,
             max(0.0, min(source.border_radius * source.scale * scale, min(rect[2:]) / 2)),

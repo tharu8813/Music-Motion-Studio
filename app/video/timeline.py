@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import random
+from math import floor
 from collections.abc import Mapping, Sequence
 
 from app.models.source import Source
@@ -28,6 +29,15 @@ class VideoClipOccurrence:
     duration_seconds: float
     media_start_seconds: float = 0.0
     loop_media: bool = False
+
+
+def video_cycle_position(elapsed: float, duration: float) -> tuple[int, float]:
+    """Split a media clock at a loop boundary, including decimal frame times."""
+    nearest = round(elapsed / duration)
+    if abs(elapsed - nearest * duration) < 1e-8:
+        return nearest, 0.0
+    cycle = floor(elapsed / duration)
+    return cycle, elapsed - cycle * duration
 
 
 def resolve_video_position(
@@ -57,20 +67,19 @@ def resolve_video_position(
         if elapsed_seconds >= duration:
             return None
         return VideoFramePosition(path, elapsed_seconds * source.video_speed, 0, 0)
-    if mode == "loop_one":
-        path, duration = usable[0]
-        return VideoFramePosition(
-            path, (elapsed_seconds % duration) * source.video_speed,
-            int(elapsed_seconds // duration), 0,
-        )
+    if len(usable) == 1:
+        path, _ = usable[0]
+        cycle, seconds = video_cycle_position(elapsed_seconds * source.video_speed, float(durations[path]))
+        if mode != "loop_one" and not source.video_cycle_unlimited and cycle >= source.video_cycle_count:
+            return None
+        return VideoFramePosition(path, seconds, cycle, 0)
 
     cycle_duration = sum(duration for _path, duration in usable)
     if cycle_duration <= 0.0:
         return None
-    cycle = int(elapsed_seconds // cycle_duration)
+    cycle, within = video_cycle_position(elapsed_seconds, cycle_duration)
     if not source.video_cycle_unlimited and cycle >= source.video_cycle_count:
         return None
-    within = elapsed_seconds - cycle * cycle_duration
     ordered = list(enumerate(usable))
     if mode == "random":
         random.Random(source.video_random_seed + cycle).shuffle(ordered)
