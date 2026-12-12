@@ -567,6 +567,24 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
         self.assertEqual(accelerated["frame_reused_planes"], 5)
         self.assertEqual(accelerated["native_optimization_profile"], "accelerated")
 
+    def test_experimental_video_blur_cache_flag_is_explicit_and_per_export(self):
+        for name in ("standard", "accelerated", "cpu_parallel", "automatic"):
+            self.assertFalse(NativeGpuOptimizations.for_profile(name).experimental_video_blur_cache)
+
+        marker = 'count = int(flags["--expected-frames"])'
+        for enabled in (False, True, False):
+            expected = "1" if enabled else None
+            worker = MOCK_NATIVE_SOURCE.replace(
+                marker,
+                'assert flags.get("--experimental-video-blur-cache") == '
+                + repr(expected) + '\n' + marker,
+                1,
+            )
+            with self.subTest(enabled=enabled):
+                result = self._run_mock(count=2, worker_source=worker,
+                    optimizations=NativeGpuOptimizations(experimental_video_blur_cache=enabled))
+                self.assertEqual(result["frames_encoded"], 2)
+
     def test_automatic_profile_keeps_bounded_pipeline_and_adaptive_wire(self):
         automatic = NativeGpuOptimizations.for_profile("automatic")
         self.assertTrue(automatic.adaptive_bgra)
