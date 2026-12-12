@@ -240,3 +240,7 @@ if ($LASTEXITCODE -ne 0) { throw "Native video hardware gate failed or incomplet
 ### STEP 7 GPU 비디오 프로젝트 저장 호환성 (검증 대기)
 
 #525/#526 head a8e63df의 등록 워크플로 10/10 성공 확인. 실제 ProjectService의 .pvsproj 참조/내장 저장 및 두 번의 저장·재개방을 통과하는 복합 영상 회귀 검사를 추가했다. 두 트랙 crossfade, Custom intro, Flip outro, wobble, 보존되어야 하는 기존 keyframe, heart mask, Cover, blur, 색상, shadow, frame, opacity 및 rotation을 포함한다. 30/60/120 FPS 각각 7개 경계 시점의 총 21개 video_source 명령을 최초 상태와 정확히 비교한다. 트랙 ID, 소스 속성, 영상/오디오 원본 bytes와 최초 모델의 비변경을 검사한다. 내장 파일 경로가 바뀌어도 fixture 내용으로 mock probe 결과를 일치시킨다. 실제 미디어 디코딩, GPU 픽셀 및 이전 버전의 실제 사용자 파일, 자동저장/복구까지 검증했다는 의미는 아니다. 프로젝트 저장 형식 및 프로덕션 렌더링은 변경하지 않았다. STEP 6, main/legacy/release 보류.
+
+### #527/#528 저장 회귀 실패 수정 (재검증 대기)
+
+5684cec의 등록 CI 7/10 성공, Native packet 49019540711과 Windows deployment 49019540956/49019532327 실패. 신규 test_video_project_package_roundtrip_preserves_cfr_commands의 reference/embed 양쪽 소스 속성 비교 실패였다. 테스트 fixture가 keyframe registry PROPERTIES에 없는 brightness curve를 직접 생성했다. KeyframeAnimation.from_dict의 normalize_curves는 미등록 속성을 의도적으로 제외한다. 정적 brightness는 유지하고 유효한 rotation curve로 fixture를 수정했다. 저장 전 Source.from_dict(...).keyframes의 정확 비교를 추가하고 로드 이후 각 소스 필드 및 keyframes를 비교한다. 기존 21개 CFR command, media bytes, track IDs, 반복 저장/로드 검증은 그대로 둔다. 프로덕션 loader의 정규화 정책은 변경하지 않는다. 재검증 전 실제 프로젝트 데이터 유실 또는 수정 성공으로 단정하지 않는다.
