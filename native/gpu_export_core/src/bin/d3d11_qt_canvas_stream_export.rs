@@ -392,11 +392,12 @@ mod windows_export {
         if options.parallel_packet_validation && !(options.binary_v2 || options.binary_v3) {
             return Err("Parallel Canvas validation requires binary-v2 or binary-v3 input".into());
         }
-        if options.video.extension().and_then(|x| x.to_str()) != Some("h264")
+        let video_extension = options.video.extension().and_then(|value| value.to_str());
+        if !matches!(video_extension, Some("h264" | "hevc"))
             || options.report.extension().and_then(|x| x.to_str()) != Some("json")
             || options.video == options.report
         {
-            return Err("Native export needs distinct .h264 video and .json report paths".into());
+            return Err("Native export needs distinct .h264 or .hevc video and .json report paths".into());
         }
         if options.video.exists() || options.report.exists()
             || options.report.with_extension("json.part").exists()
@@ -579,8 +580,11 @@ mod windows_export {
                 .map_err(|e| format!("Cannot prepare native video folder: {e}"))?;
             let parent = fs::canonicalize(parent)
                 .map_err(|e| format!("Cannot resolve native video folder: {e}"))?;
-            let target = parent.join(video.file_name().ok_or("Native H264 filename missing")?);
-            let partial = target.with_extension("h264.part");
+            let target = parent.join(video.file_name().ok_or("Native video filename missing")?);
+            let extension = target.extension().and_then(|value| value.to_str())
+                .filter(|value| *value == "h264" || *value == "hevc")
+                .ok_or("Native video output must be .h264 or .hevc")?;
+            let partial = target.with_extension(format!("{extension}.part"));
             let file = OpenOptions::new().write(true).create_new(true)
                 .open(&partial)
                 .map_err(|e| format!("Cannot create native H264 staging file: {e}"))?;

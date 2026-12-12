@@ -23,7 +23,7 @@
 
 ## 최종 저장에서 공유되는 코드
 
-native_gpu_stream.render_native_gpu_playlist → native_gpu_export.finalize_native_gpu_mp4 → FFmpegRenderer.render(PreparedVideoInput, prepared_audio_path, compiled_plan) → direct_mux에서 영상과 오디오 모두 copy → FFprobe 검사 → 대상 파일 게시. render 메서드 자체를 삭제하면 Rust 저장도 깨진다. 중복 영상 필터 그래프와 파이프 입력을 분리할 때 이 경로 및 기존 파일 보호·취소 계약을 별도 테스트한다.
+native_gpu_stream.render_native_gpu_playlist → native_gpu_export.finalize_native_gpu_mp4 → FFmpegRenderer.render(PreparedVideoInput, prepared_audio_path, compiled_plan) → direct_mux에서 영상과 오디오 모두 copy → FFprobe 검사 → 대상 파일 게시. 목적지는 MP4·MOV·MKV이며 Muxer는 확장자가 아니라 `-f`로 고른다. H.264 NVENC는 합성 프로세스 안에서 인코딩하고, HEVC와 소프트웨어·QSV·AMF는 같은 GPU 프레임을 NV12로 한 번 읽어 FFmpeg에 넘긴다. render 메서드 자체를 삭제하면 Rust 저장도 깨진다. 중복 영상 필터 그래프와 파이프 입력을 분리할 때 이 경로 및 기존 파일 보호·취소 계약을 별도 테스트한다.
 
 ## 제거를 막는 차이
 

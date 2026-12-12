@@ -154,6 +154,60 @@ class NativeGpuPreflightTests(unittest.TestCase):
         with patch.object(choice, "_works", return_value=False), self.assertRaises(RuntimeError):
             choice.ffmpeg_encoder_arguments("ffmpeg.exe")
         choice._select.cache_clear()
+        settings = RenderSettings(video_codec="libx265", crf=22, preset="fast")
+        with patch.object(choice, "_failure_detail", return_value=None) as check, \
+             patch.object(choice, "_works") as works:
+            arguments = choice.explicit_ffmpeg_arguments("ffmpeg.exe", settings)
+        works.assert_not_called()
+        selected = json.loads(arguments[3])
+        self.assertEqual(selected[:4], ["-c:v", "libx265", "-crf", "22"])
+        self.assertIn("-bf", selected)
+        self.assertEqual(check.call_args.args[1][1], "libx265")
+        with patch.object(choice, "_failure_detail", return_value="encoder missing"), \
+             self.assertRaisesRegex(RuntimeError, "cannot be used"):
+            choice.explicit_ffmpeg_arguments("ffmpeg.exe", settings)
+
+    def test_explicit_encoder_is_not_replaced_when_it_cannot_start(self):
+        settings = RenderSettings(video_codec="libx264", output_width=320, output_height=180, fps=30)
+        with patch("app.renderer.native_gpu_stream.run_probe") as run, \
+             patch("app.renderer.native_ffmpeg_encoder.explicit_ffmpeg_arguments",
+                   side_effect=RuntimeError("The selected encoder 'libx264' cannot be used on this PC. missing")):
+            with self.assertRaisesRegex(NativeGpuPreflightError, "libx264"):
+                probe_native_gpu(Path("worker.exe"), settings, cancel_event=Event(),
+                                 ffmpeg="ffmpeg.exe", selection="explicit")
+        run.assert_not_called()
+
+    def test_direct_nvenc_selection_does_not_fall_back(self):
+        settings = RenderSettings(video_codec="h264_nvenc")
+        failure = subprocess.CompletedProcess([], 1, b"", b"NVENC session unavailable")
+        with patch("app.renderer.native_gpu_stream.run_probe", return_value=failure) as run, \
+             patch("app.renderer.native_ffmpeg_encoder.ffmpeg_encoder_arguments") as fallback:
+            with self.assertRaisesRegex(NativeGpuPreflightError, "selected encoder 'h264_nvenc'"):
+                probe_native_gpu(Path("worker.exe"), settings, cancel_event=Event(),
+                                 ffmpeg="ffmpeg.exe", selection="nvenc")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][-2:], ["--encoder", "nvenc"])
+        fallback.assert_not_called()
+
+    def test_explicit_encoder_uses_only_that_ffmpeg_pipe(self):
+        settings = RenderSettings(video_codec="hevc_nvenc", crf=20, preset="fast")
+        ready = subprocess.CompletedProcess(
+            [], 0, b'{"status":"ready","adapter_luid":9,"video_encoder":"ffmpeg:hevc_nvenc"}', b"",
+        )
+        extra = ["--ffmpeg", "ffmpeg.exe", "--ffmpeg-encoder-args", '["-c:v","hevc_nvenc"]']
+        encoder = {}
+        with patch("app.renderer.native_gpu_stream.run_probe", return_value=ready) as run, \
+             patch("app.renderer.native_ffmpeg_encoder.explicit_ffmpeg_arguments", return_value=extra) as choose:
+            self.assertEqual(probe_native_gpu(
+                Path("worker.exe"), settings, cancel_event=Event(),
+                ffmpeg="ffmpeg.exe", encoder=encoder, selection="explicit",
+            ), 9)
+        choose.assert_called_once()
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][-2:], ["--encoder", "ffmpeg"])
+        self.assertNotIn("--encoder", run.call_args.args[0][:-2])
+        self.assertEqual(encoder["arguments"], (*extra, "--encoder", "ffmpeg"))
+        self.assertEqual(encoder["name"], "ffmpeg:hevc_nvenc")
 
     def test_probe_timeout_fails_and_cancellation_stays_cancellation(self):
         for cause, error in (

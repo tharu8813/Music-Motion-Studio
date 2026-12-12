@@ -36,7 +36,9 @@ from app.renderer.ffmpeg_renderer import (
 )
 from app.renderer.native_gpu_export import finalize_native_gpu_mp4
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
-from app.services.video_encoder_service import DEFAULT_NATIVE_NVENC_PRESET, NATIVE_NVENC_PRESETS
+from app.services.video_encoder_service import (
+    DEFAULT_NATIVE_NVENC_PRESET, NATIVE_NVENC_PRESETS, elementary_stream_suffix,
+)
 from app.utils.cancellable_subprocess import run_probe
 from app.utils.native_staging_owner import record_native_staging_process, native_child_scope
 
@@ -74,29 +76,58 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
                      query_bars: bool = False,
                      query_unpremultiply: bool = False,
                      query_fast_digest: bool = False,
-                     ffmpeg: str | Path | None = None, encoder: dict | None = None) -> int:
+                     ffmpeg: str | Path | None = None, encoder: dict | None = None,
+                     selection: str = "auto") -> int:
     """Open the requested GPU pipeline and return its Windows adapter identity.
 
-    NVENC (NVIDIA) is tried first. When it cannot be used and ``ffmpeg`` is
-    given, the probe is repeated with an FFmpeg H.264 encoder so AMD/Intel
-    GPUs can still composite natively; the chosen worker options are stored
-    in ``encoder["arguments"]`` for the export itself.
+    ``selection="auto"`` tries in-process NVENC H.264 first, then the defined
+    FFmpeg H.264 candidate list. ``selection="nvenc"`` uses only in-process
+    NVENC and reports the reason when it cannot start. ``selection="explicit"``
+    uses the encoder named by ``settings.video_codec`` and does not substitute
+    another encoder. GPU composition stays on the same path either way.
     """
+    if selection not in {"auto", "nvenc", "explicit"}:
+        raise NativeGpuPreflightError(f"Unknown native encoder selection: {selection}")
+    probe_kwargs = dict(
+        required_canvas_schema=required_canvas_schema, capabilities=capabilities,
+        video_sources=video_sources, query_radial=query_radial, query_bars=query_bars,
+        query_unpremultiply=query_unpremultiply, query_fast_digest=query_fast_digest,
+        encoder=encoder,
+    )
+    if selection == "explicit":
+        if ffmpeg is None:
+            raise NativeGpuPreflightError(
+                f"The selected encoder '{settings.video_codec}' needs FFmpeg, but FFmpeg was not found."
+            )
+        from app.renderer.native_ffmpeg_encoder import explicit_ffmpeg_arguments
+        try:
+            extra = explicit_ffmpeg_arguments(ffmpeg, settings)
+        except RuntimeError as error:
+            raise NativeGpuPreflightError(str(error)) from error
+        adapter = _probe_native_gpu(
+            executable, settings, cancel_event=cancel_event,
+            extra=(*extra, "--encoder", "ffmpeg"), **probe_kwargs,
+        )
+        if encoder is not None:
+            encoder["arguments"] = (*extra, "--encoder", "ffmpeg")
+        return adapter
     try:
-        # Developer diagnostic: exercise the AMD/Intel path on an NVIDIA PC.
-        if ffmpeg is not None and os.environ.get(_FORCE_ENCODER_ENVIRONMENT, "").strip().lower() == "ffmpeg":
+        # Developer diagnostic: exercise the non-NVENC path on an NVIDIA PC.
+        # A directly selected NVENC encoder is not replaced by this override.
+        if (selection == "auto" and ffmpeg is not None
+                and os.environ.get(_FORCE_ENCODER_ENVIRONMENT, "").strip().lower() == "ffmpeg"):
             raise NativeGpuPreflightError("NVENC skipped by developer override.")
         return _probe_native_gpu(
-            executable, settings, cancel_event=cancel_event,
-            required_canvas_schema=required_canvas_schema, capabilities=capabilities,
-            video_sources=video_sources, query_radial=query_radial,
-            query_bars=query_bars,
-            query_unpremultiply=query_unpremultiply,
-            query_fast_digest=query_fast_digest, extra=(),
-            encoder=encoder,
+            executable, settings, cancel_event=cancel_event, extra=(), **probe_kwargs,
         )
     except NativeGpuPreflightError as nvenc_error:
-        if ffmpeg is None:
+        if selection == "nvenc" or ffmpeg is None:
+            if selection == "nvenc":
+                raise NativeGpuPreflightError(
+                    "The selected encoder 'h264_nvenc' cannot be used on this PC. "
+                    "Automatic fallback is disabled because this encoder was selected directly.\n"
+                    f"{nvenc_error}"
+                ) from nvenc_error
             raise
         from app.renderer.native_ffmpeg_encoder import ffmpeg_encoder_arguments
         try:
@@ -109,12 +140,7 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
         try:
             adapter = _probe_native_gpu(
                 executable, settings, cancel_event=cancel_event,
-                required_canvas_schema=required_canvas_schema, capabilities=capabilities,
-                video_sources=video_sources, query_radial=query_radial,
-                query_bars=query_bars,
-                query_unpremultiply=query_unpremultiply,
-                query_fast_digest=query_fast_digest,
-                extra=(*extra, "--encoder", "ffmpeg"), encoder=encoder,
+                extra=(*extra, "--encoder", "ffmpeg"), **probe_kwargs,
             )
         except NativeGpuPreflightError as error:
             raise NativeGpuPreflightError(f"{nvenc_error}\n{error}") from error
@@ -283,10 +309,10 @@ def stream_native_canvas_h264(
             and math.isfinite(acknowledgement_timeout) and acknowledgement_timeout > 0
             and math.ceil(duration_seconds * fps - 1e-9) == expected_frames):
         raise RenderError("Native GPU export settings do not match its complete CFR timeline.")
-    if video.suffix.lower() != ".h264" or report.suffix.lower() != ".json":
-        raise RenderError("Native export requires .h264 and .json output paths.")
+    if video.suffix.lower() not in {".h264", ".hevc"} or report.suffix.lower() != ".json":
+        raise RenderError("Native export requires .h264 or .hevc and .json output paths.")
     if video == report or any(path.exists() or path.is_symlink()
-                              for path in (video, report, video.with_suffix(".h264.part"),
+                              for path in (video, report, video.with_name(video.name + ".part"),
                                            report.with_suffix(".json.part"))):
         raise RenderError("Native export refuses to replace existing output or report.")
     with tempfile.TemporaryDirectory(prefix="mms-native-stream-") as stream_directory, ExitStack() as resources:
@@ -825,7 +851,10 @@ def render_native_gpu_playlist(
         record_native_staging_process(root, job_id=job_id)
         if storage_path_callback is not None:
             storage_path_callback("render", root)
-        video = root / "complete.h264"
+        try:
+            video = root / f"complete{elementary_stream_suffix(settings.video_codec)}"
+        except ValueError as error:
+            raise RenderError(str(error)) from error
         report = root / "complete.json"
         native_report = stream_native_canvas_h264(
             frames, executable=executable, video_path=video, report_path=report,

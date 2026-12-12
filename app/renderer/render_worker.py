@@ -94,6 +94,7 @@ class RenderWorker(QThread):
         self._native_last_progress_at = 0.0
         self.native_scale = native_scale
         self.native_optimizations = native_optimizations
+        self.native_encoder_selection = "auto"
 
     def cancel(self) -> None:
         """Request a cooperative FFmpeg stop at the next process polling interval."""
@@ -128,6 +129,9 @@ class RenderWorker(QThread):
                     audio_bitrate=self.settings.audio_bitrate,
                     native_nvenc_preset=self.settings.native_nvenc_preset,
                     native_nvenc_cq=self.settings.native_nvenc_cq,
+                    video_codec=self.settings.video_codec,
+                    encoder_selection=self.native_encoder_selection,
+                    crf=self.settings.crf, preset=self.settings.preset,
                     optimizations=self.native_optimizations,
                     storage_path_callback=self.storage_path_changed.emit,
                     preparation_progress_callback=lambda stage, fraction, message: self.progress.emit(

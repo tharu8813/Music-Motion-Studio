@@ -576,23 +576,24 @@ class FFmpegRenderer:
                 visual_sequence = [
                     (prepared_path, prepared_video.duration_seconds),
                 ]
+                elementary = prepared_path.suffix.lower()
+                elementary_input = []
+                if prepared_video.ready_for_mux and elementary in {".h264", ".hevc"}:
+                    # Raw Annex-B has no container PTS. Some encoders' VUI
+                    # produces a doubled ffprobe r_frame_rate. Name the
+                    # elementary format explicitly and stamp the CFR timeline
+                    # so stream-copy muxing keeps the real duration.
+                    elementary_input = [
+                        "-f", "hevc" if elementary == ".hevc" else "h264",
+                        "-r", str(prepared_video.fps),
+                    ]
                 base_input_arguments = [
                     # Offload the lossless intermediate's decode to any working
                     # GPU decoder; FFmpeg falls back to software when the RGB /
                     # 4:4:4 stream has no hardware path, and downloads frames to
                     # system memory automatically before the software filters.
                     "-hwaccel", "auto",
-                    # Raw Annex-B H264 has no container PTS. Some encoders'
-                    # SPS/VUI produces a doubled ffprobe r_frame_rate (e.g.
-                    # 60 for a true 30-FPS sequence). Stamp the PREPARED
-                    # GPU stream with the actual CFR timeline on input, so
-                    # output stream-copy muxing preserves the real duration.
-                    *(
-                        ["-r", str(prepared_video.fps)]
-                        if prepared_video.ready_for_mux
-                        and prepared_path.suffix.lower() == ".h264"
-                        else []
-                    ),
+                    *elementary_input,
                     "-i", str(prepared_path),
                 ]
             else:
@@ -967,10 +968,19 @@ class FFmpegRenderer:
                     *metadata_arguments,
                 ])
             if direct_mux:
+                hevc_in_iso = (
+                    prepared_video is not None
+                    and prepared_video.encoded_codec in {
+                        "libx265", "hevc_nvenc", "hevc_qsv", "hevc_amf",
+                    }
+                    and target.suffix.lower() in {".mp4", ".mov"}
+                )
                 video_arguments.extend([
                     # Both streams were already encoded once at their selected
-                    # final settings. This pass only writes the MP4 container.
+                    # final settings. This pass only writes the container.
                     "-c:v", "copy", "-c:a", "copy",
+                    # ISO BMFF players distinguish HEVC sample entries by tag.
+                    *(["-tag:v", "hvc1"] if hevc_in_iso else []),
                     # Do not use -shortest here. Sparse Canvas inputs and framesync
                     # filters can disagree by a fraction of a frame at EOF, causing
                     # FFmpeg to retain queued frames while the UI appears stuck at

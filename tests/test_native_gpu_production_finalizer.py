@@ -33,6 +33,25 @@ from app.renderer.native_gpu_export import (
 from app.timeline.compiler import compile_playlist
 
 
+def _real_ffmpeg():
+    configured = os.environ.get("PLAYLIST_CANVAS_TEST_FFMPEG")
+    ffmpeg = Path(configured) if configured else None
+    if ffmpeg is None or not ffmpeg.is_file():
+        from shutil import which
+        found = which("ffmpeg")
+        ffmpeg = Path(found) if found else None
+    if ffmpeg is None or not ffmpeg.is_file():
+        return None, None
+    ffprobe = ffmpeg.with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+    if not ffprobe.is_file():
+        from shutil import which
+        found = which("ffprobe")
+        ffprobe = Path(found) if found else None
+    if ffprobe is None or not ffprobe.is_file():
+        return None, None
+    return ffmpeg, ffprobe
+
+
 def fixture(root: Path, *, duration: float = 1.0, fps: int = 30):
     audio = root / "original.wav"
     with wave.open(str(audio), "wb") as wav:
@@ -81,19 +100,42 @@ def fake_ffprobe(fps: int = 30, frames: int = 30, *, packets: bool = False):
 
 
 def fake_mp4_probe():
-    return SimpleNamespace(returncode=0, stdout=json.dumps({"streams": [
-        {"codec_type": "video", "codec_name": "h264", "width": 64, "height": 64,
-         "nb_frames": "30", "avg_frame_rate": "30/1", "start_time": "0.0", "duration": "1.0"},
-        {"codec_type": "audio", "codec_name": "aac", "start_time": "0.0", "duration": "1.0"},
-    ]}).encode(), stderr=b"")
+    return SimpleNamespace(returncode=0, stdout=json.dumps({
+        "format": {
+            "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+            "duration": "1.0",
+            "tags": {"major_brand": "isom"},
+        },
+        "streams": [
+            {"codec_type": "video", "codec_name": "h264", "width": 64, "height": 64,
+             "pix_fmt": "yuv420p", "nb_frames": "30", "avg_frame_rate": "30/1",
+             "start_time": "0.0", "duration": "1.0", "has_b_frames": 0},
+            {"codec_type": "audio", "codec_name": "aac", "start_time": "0.0", "duration": "1.0"},
+        ],
+    }).encode(), stderr=b"")
+
+
+class ContainerMuxArgumentTests(unittest.TestCase):
+    def test_each_suffix_selects_its_muxer(self):
+        from app.services.export_formats import video_container_arguments
+        self.assertEqual(video_container_arguments("clip.mp4"), ["-f", "mp4", "-movflags", "+faststart"])
+        self.assertEqual(video_container_arguments("clip.mov"), ["-f", "mov", "-movflags", "+faststart"])
+        self.assertEqual(video_container_arguments("clip.mkv"), ["-f", "matroska"])
+        with self.assertRaises(ValueError):
+            video_container_arguments("clip.avi")
 
 
 class NativeGpuProductionFinalizerTests(unittest.TestCase):
     def _call(self, root, *, report_update=None, probe=None, mux_probe=None, progress=None,
               integrity=False, corrupt=None, duration=1.0, cancel_event=None,
-              staging_job_id=None, storage_path_callback=None):
+              staging_job_id=None, storage_path_callback=None, codec=None,
+              output_name="final.mp4", extra_probes=()):
         params = fixture(root, duration=duration)
         video, prepared, report_file, report, track, plan, settings = params
+        if codec:
+            settings = RenderSettings(
+                fps=settings.fps, output_width=64, output_height=64, video_codec=codec,
+            )
         if integrity:
             original = video.read_bytes()
             report.update(h264_sha256=sha256(original).hexdigest(), compressed_h264_bytes=len(original))
@@ -114,6 +156,7 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
         probes = iter([
             probe if probe is not None else fake_ffprobe(packets=integrity),
             fake_mp4_probe() if mux_probe is None else mux_probe,
+            *extra_probes,
         ])
         def run_probe(args, **kwargs):
             if "-f" in args:
@@ -128,7 +171,7 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
             result = finalize_native_gpu_mp4(
                 renderer, h264_path=video, gpu_report_path=report_file,
                 prepared_audio_path=prepared, tracks=[track],
-                compiled_plan=plan, output_path=root / "final.mp4",
+                compiled_plan=plan, output_path=root / output_name,
                 settings=settings, metadata=ExportMetadata(title="My Playlist"),
                 progress_callback=progress, cancel_event=cancel_event,
                 staging_job_id=staging_job_id, storage_path_callback=storage_path_callback,
@@ -190,7 +233,9 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
         ffmpeg = {"video_encoder": "ffmpeg:h264_qsv", "nvenc_output_synchronously_completed": False,
                   "gpu_nv12_to_cpu_readbacks": frames}
         with TemporaryDirectory() as temp:
-            result, _renderer, _params = self._call(Path(temp), report_update=ffmpeg)
+            result, _renderer, _params = self._call(
+                Path(temp), report_update=ffmpeg, codec="h264_qsv",
+            )
             self.assertEqual(result.output_path, Path(temp) / "final.mp4")
         for diff in ({"gpu_nv12_to_cpu_readbacks": frames - 1}, {"video_encoder": "vaapi"},
                      {"video_encoder": "nvenc"}):
@@ -516,6 +561,137 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
             video_stream = next(x for x in streams if x["codec_name"] == "h264")
             self.assertEqual(video_stream["nb_frames"], "30")
             self.assertEqual(Fraction(video_stream["avg_frame_rate"]), 30)
+
+    def test_quicktime_brand_is_not_accepted_as_mp4(self):
+        with TemporaryDirectory() as temp:
+            probe = fake_mp4_probe()
+            payload = json.loads(probe.stdout)
+            payload["format"]["tags"]["major_brand"] = "qt"
+            probe.stdout = json.dumps(payload).encode()
+            with self.assertRaisesRegex(RenderError, r"does not match \.mp4"):
+                self._call(Path(temp), mux_probe=probe)
+
+    def test_mkv_without_nb_frames_uses_decoded_frames_and_packet_timestamps(self):
+        container = fake_mp4_probe()
+        payload = json.loads(container.stdout)
+        payload["format"] = {"format_name": "matroska,webm", "duration": "1.0", "tags": {}}
+        payload["streams"][0]["nb_frames"] = "N/A"
+        payload["streams"][0]["avg_frame_rate"] = "0/0"
+        container.stdout = json.dumps(payload).encode()
+        decoded = SimpleNamespace(returncode=0, stderr=b"", stdout=json.dumps({"streams": [{
+            "nb_read_frames": "30", "nb_read_packets": "30",
+            "avg_frame_rate": "0/0", "start_time": "0.000000", "duration": "1.000000",
+            "start_pts": "0", "duration_ts": "30", "time_base": "1/30",
+        }]}).encode())
+        packets = SimpleNamespace(returncode=0, stderr=b"", stdout=json.dumps({
+            "packets": [{"pts_time": "0.000000", "dts_time": "0.000000"}],
+        }).encode())
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            result, renderer, _params = self._call(
+                root, mux_probe=container, output_name="final.mkv",
+                extra_probes=(decoded, packets),
+            )
+            self.assertEqual(result.output_path, root / "final.mkv")
+            self.assertEqual(renderer.render.call_args.args[2].suffix, ".mkv")
+        shifted = SimpleNamespace(returncode=0, stderr=b"", stdout=json.dumps({
+            "packets": [{"pts_time": "0.033333", "dts_time": "0.000000"}],
+        }).encode())
+        with TemporaryDirectory() as temp, self.assertRaisesRegex(RenderError, "PTS/DTS"):
+            self._call(
+                Path(temp), mux_probe=container, output_name="final.mkv",
+                extra_probes=(decoded, shifted),
+            )
+
+    def test_real_ffmpeg_muxes_mp4_mov_and_mkv_without_reencoding(self):
+        ffmpeg, ffprobe = _real_ffmpeg()
+        if ffmpeg is None:
+            self.skipTest("FFmpeg and FFprobe are required for container mux verification")
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            video, prepared, report_file, report, track, plan, settings = fixture(root)
+            video.unlink()
+            prepared.unlink()
+            subprocess.run([
+                str(ffmpeg), "-v", "error", "-f", "lavfi", "-i",
+                "color=c=blue:s=64x64:r=30", "-frames:v", "30",
+                "-c:v", "libx264", "-bf", "0", "-pix_fmt", "yuv420p", "-f", "h264",
+                str(video),
+            ], check=True, timeout=40)
+            subprocess.run([
+                str(ffmpeg), "-v", "error", "-f", "lavfi", "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=44100",
+                "-t", "1", "-c:a", "aac", "-b:a", "192k", str(prepared),
+            ], check=True, timeout=40)
+            contents = video.read_bytes()
+            report.update(h264_sha256=sha256(contents).hexdigest(), compressed_h264_bytes=len(contents))
+            report_file.write_text(json.dumps(report), encoding="utf8")
+            renderer = FFmpegRenderer(ffmpeg)
+            for suffix, format_marker, brand in (
+                ("mp4", "mp4", "isom"),
+                ("mov", "mov", "qt"),
+                ("mkv", "matroska", None),
+            ):
+                with self.subTest(container=suffix):
+                    output = root / f"playlist.{suffix}"
+                    result = finalize_native_gpu_mp4(
+                        renderer, h264_path=video, gpu_report_path=report_file,
+                        prepared_audio_path=prepared, tracks=[track],
+                        compiled_plan=plan, output_path=output, settings=settings,
+                        ffprobe=ffprobe,
+                    )
+                    self.assertEqual(result.output_path, output)
+                    described = json.loads(subprocess.run([
+                        str(ffprobe), "-v", "error", "-show_entries",
+                        "format=format_name:format_tags=major_brand",
+                        "-of", "json", str(output),
+                    ], capture_output=True, check=True, timeout=40).stdout)
+                    self.assertIn(format_marker, described["format"]["format_name"])
+                    if brand is not None:
+                        self.assertEqual(str(described["format"]["tags"]["major_brand"]).strip().lower(), brand)
+                    decoded = subprocess.run([
+                        str(ffprobe), "-v", "error", "-count_frames", "-select_streams", "v:0",
+                        "-show_entries", "stream=nb_read_frames,codec_name",
+                        "-of", "json", str(output),
+                    ], capture_output=True, check=True, timeout=40)
+                    stream = json.loads(decoded.stdout)["streams"][0]
+                    self.assertEqual(stream["codec_name"], "h264")
+                    self.assertEqual(stream["nb_read_frames"], "30")
+            hevc = root / "native.hevc"
+            encoded = subprocess.run([
+                str(ffmpeg), "-v", "error", "-f", "lavfi", "-i",
+                "color=c=green:s=64x64:r=30", "-frames:v", "30",
+                "-c:v", "libx265", "-x265-params", "bframes=0", "-tag:v", "hvc1",
+                "-pix_fmt", "yuv420p", "-f", "hevc", str(hevc),
+            ], capture_output=True, timeout=60)
+            if encoded.returncode != 0:
+                self.skipTest("libx265 is not available for the HEVC mux check")
+            hevc_settings = RenderSettings(
+                fps=30, output_width=64, output_height=64, video_codec="libx265",
+            )
+            hevc_report = dict(report)
+            hevc_report.update(
+                h264_file=str(hevc), video_encoder="ffmpeg:libx265",
+                h264_sha256=sha256(hevc.read_bytes()).hexdigest(),
+                compressed_h264_bytes=hevc.stat().st_size,
+                gpu_nv12_to_cpu_readbacks=report["expected_frames"],
+                nvenc_output_synchronously_completed=False,
+            )
+            hevc_report_path = root / "hevc-report.json"
+            hevc_report_path.write_text(json.dumps(hevc_report), encoding="utf8")
+            hevc_output = root / "playlist-hevc.mp4"
+            finalize_native_gpu_mp4(
+                renderer, h264_path=hevc, gpu_report_path=hevc_report_path,
+                prepared_audio_path=prepared, tracks=[track], compiled_plan=plan,
+                output_path=hevc_output, settings=hevc_settings, ffprobe=ffprobe,
+            )
+            hevc_decoded = json.loads(subprocess.run([
+                str(ffprobe), "-v", "error", "-count_frames", "-select_streams", "v:0",
+                "-show_entries", "stream=nb_read_frames,codec_name",
+                "-of", "json", str(hevc_output),
+            ], capture_output=True, check=True, timeout=40).stdout)["streams"][0]
+            self.assertEqual(hevc_decoded["codec_name"], "hevc")
+            self.assertEqual(hevc_decoded["nb_read_frames"], "30")
 
 
 if __name__ == "__main__":

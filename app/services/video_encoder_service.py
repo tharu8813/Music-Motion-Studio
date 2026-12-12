@@ -10,9 +10,31 @@ from app.utils.subprocess_utils import hidden_process_kwargs
 
 AUTO_VIDEO_ENCODER = "auto"
 CPU_H264_ENCODER = "libx264"
+CPU_HEVC_ENCODER = "libx265"
 NVIDIA_H264_ENCODER = "h264_nvenc"
+NVIDIA_HEVC_ENCODER = "hevc_nvenc"
+H264_ENCODERS = frozenset({
+    "libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf",
+})
+HEVC_ENCODERS = frozenset({
+    "libx265", "hevc_nvenc", "hevc_qsv", "hevc_amf",
+})
+NATIVE_VIDEO_ENCODERS = H264_ENCODERS | HEVC_ENCODERS
 NATIVE_NVENC_PRESETS = ("p1", "p3", "p5")
 DEFAULT_NATIVE_NVENC_PRESET = "p3"
+
+
+def elementary_stream_format(codec: str) -> str:
+    """FFmpeg elementary-stream demuxer for a native encoder name."""
+    if codec in HEVC_ENCODERS:
+        return "hevc"
+    if codec in H264_ENCODERS:
+        return "h264"
+    raise ValueError(f"Unsupported native video encoder: {codec}")
+
+
+def elementary_stream_suffix(codec: str) -> str:
+    return f".{elementary_stream_format(codec)}"
 
 
 class VideoEncoderAdvisor:

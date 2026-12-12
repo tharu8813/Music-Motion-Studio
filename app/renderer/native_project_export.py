@@ -131,6 +131,7 @@ def export_project_document(
     mux_progress_callback=None, audio_bitrate="192k", storage_path_callback=None,
     preparation_progress_callback=None, optimizations=None,
     native_nvenc_preset=DEFAULT_NATIVE_NVENC_PRESET, native_nvenc_cq=0,
+    video_codec="h264_nvenc", encoder_selection="auto", crf=18, preset="medium",
 ):
     """Render a detached project; always release the supplied GUI frame source."""
     try:
@@ -143,6 +144,8 @@ def export_project_document(
             preparation_progress_callback=preparation_progress_callback,
             optimizations=optimizations,
             native_nvenc_preset=native_nvenc_preset, native_nvenc_cq=native_nvenc_cq,
+            video_codec=video_codec, encoder_selection=encoder_selection,
+            crf=crf, preset=preset,
         )
     finally:
         if frame_source is not None:
@@ -155,6 +158,7 @@ def _export_project_document(
     mux_progress_callback=None, audio_bitrate="192k", storage_path_callback=None,
     preparation_progress_callback=None, optimizations=None,
     native_nvenc_preset=DEFAULT_NATIVE_NVENC_PRESET, native_nvenc_cq=0,
+    video_codec="h264_nvenc", encoder_selection="auto", crf=18, preset="medium",
 ):
     """Render the entire detached document and return the usual RenderResult.
 
@@ -165,9 +169,22 @@ def _export_project_document(
     started = monotonic()
     cancel = cancel_event or Event()
     _check_cancel(cancel)
+    from app.services.export_formats import VIDEO_FORMATS
+    from app.services.video_encoder_service import NATIVE_VIDEO_ENCODERS, NVIDIA_H264_ENCODER
+
     output = Path(output_path)
-    if output.suffix.lower() != ".mp4" or output.exists():
-        raise ValueError("Choose a new .mp4 output path; existing videos will not be overwritten")
+    if output.suffix.lower().lstrip(".") not in VIDEO_FORMATS or output.exists():
+        raise ValueError(
+            "Choose a new .mp4, .mov, or .mkv output path; existing videos will not be overwritten"
+        )
+    if video_codec not in NATIVE_VIDEO_ENCODERS:
+        raise ValueError(f"Unsupported Rust GPU encoder: {video_codec}")
+    if encoder_selection not in {"auto", "nvenc", "explicit"}:
+        raise ValueError(f"Unsupported encoder selection: {encoder_selection}")
+    if encoder_selection == "nvenc" and video_codec != NVIDIA_H264_ENCODER:
+        raise ValueError("The in-process NVENC path only encodes H.264.")
+    if encoder_selection == "explicit" and video_codec == NVIDIA_H264_ENCODER:
+        raise ValueError("In-process NVENC is selected with encoder_selection='nvenc'.")
     if not isinstance(fps, int) or isinstance(fps, bool) or not 1 <= fps <= 120:
         raise ValueError("Full native export FPS must be 1..120")
     project = deepcopy(project)
@@ -196,7 +213,7 @@ def _export_project_document(
     except RenderError as error:
         raise NativeGpuPreflightError(str(error)) from error
     settings = RenderSettings(
-        fps=fps, video_codec="h264_nvenc",
+        fps=fps, video_codec=video_codec, crf=crf, preset=preset,
         audio_bitrate=audio_bitrate,
         native_nvenc_preset=native_nvenc_preset, native_nvenc_cq=native_nvenc_cq,
         output_width=round(project.canvas.width * scale),
@@ -236,7 +253,7 @@ def _export_project_document(
     encoder: dict = {}
     adapter_luid = probe_native_gpu(
         executable, settings, cancel_event=cancel, required_canvas_schema=required_schema,
-        ffmpeg=str(renderer.executable), encoder=encoder,
+        ffmpeg=str(renderer.executable), encoder=encoder, selection=encoder_selection,
         **({"capabilities": capabilities} if capabilities is not None else {}),
         **({"video_sources": tuple(video_sources.values())} if video_sources else {}),
         **({"query_radial": True} if query_radial else {}),
@@ -244,6 +261,23 @@ def _export_project_document(
         **({"query_unpremultiply": True} if query_unpremultiply else {}),
         **({"query_fast_digest": True} if query_fast_digest else {}),
     )
+    chosen = str(encoder.get("name") or "nvenc")
+    if chosen == "nvenc":
+        actual_codec = "h264_nvenc"
+    elif chosen.startswith("ffmpeg:"):
+        actual_codec = chosen.split(":", 1)[1]
+    else:
+        raise NativeGpuPreflightError(f"Native GPU reported an unknown encoder: {chosen}")
+    if encoder_selection == "auto":
+        # Automatic mode may use the defined H.264 fallback. The file is then
+        # checked as that encoder, not labeled as NVENC.
+        if actual_codec != settings.video_codec:
+            settings = replace(settings, video_codec=actual_codec)
+    elif actual_codec != settings.video_codec:
+        raise NativeGpuPreflightError(
+            f"The selected encoder '{settings.video_codec}' was not used. "
+            f"The worker reported '{actual_codec}'."
+        )
     if capabilities is not None:
         layer_limit = (capabilities["canvas_layer_limit"] if required_schema >= 4
                        else optimizations.canvas_layer_limit)

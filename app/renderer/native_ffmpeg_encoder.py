@@ -69,3 +69,44 @@ def ffmpeg_encoder_arguments(ffmpeg: str | Path, native_cq: int = 0, *,
     quality = native_cq if native_cq else _DEFAULT_QUALITY
     selected = _select(str(ffmpeg), quality, _bitrate(width, height, fps, quality))
     return ["--ffmpeg", str(ffmpeg), "--ffmpeg-encoder-args", json.dumps(list(selected))]
+
+
+def _failure_detail(ffmpeg: str, arguments: list[str]) -> str | None:
+    """Return FFmpeg's error when this exact encoder cannot produce frames."""
+    try:
+        completed = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30", "-frames:v", "8",
+             *arguments, "-f", "null", "-"],
+            capture_output=True, timeout=20, check=False, **hidden_process_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return str(error)
+    if completed.returncode == 0:
+        return None
+    detail = completed.stderr.decode("utf-8", "replace").strip()
+    return detail[-500:] or f"FFmpeg exited with code {completed.returncode}."
+
+
+def explicit_ffmpeg_arguments(ffmpeg: str | Path, settings) -> list[str]:
+    """Pipe options for one user-selected encoder. Never substitutes another.
+
+    In-process NVENC H.264 is not configured here. HEVC NVENC, QSV, AMF and
+    the software encoders share the same GPU-composited NV12 pipe.
+    """
+    from app.renderer.ffmpeg_renderer import FFmpegRenderer
+    from app.services.video_encoder_service import NATIVE_VIDEO_ENCODERS, NVIDIA_H264_ENCODER
+
+    codec = settings.video_codec
+    if codec not in NATIVE_VIDEO_ENCODERS or codec == NVIDIA_H264_ENCODER:
+        raise RuntimeError(f"Encoder '{codec}' is not an FFmpeg pipe encoder.")
+    arguments = [
+        "-c:v", codec, *FFmpegRenderer._video_encoding_arguments(settings),
+        "-bf", "0", "-pix_fmt", "nv12",
+    ]
+    detail = _failure_detail(str(ffmpeg), arguments)
+    if detail is not None:
+        raise RuntimeError(
+            f"The selected encoder '{codec}' cannot be used on this PC. {detail}"
+        )
+    return ["--ffmpeg", str(ffmpeg), "--ffmpeg-encoder-args", json.dumps(arguments)]
