@@ -105,6 +105,7 @@ impl VideoBlurScratchStats {
             + if resized { (work_pixels + full_pixels) * 4 } else { 0 }
             + if has_grade { full_pixels * 4 } else { 0 };
         self.peak_retained_bytes = self.peak_retained_bytes.max(self.retained_bytes);
+        self.peak_layouts = self.peak_layouts.max(1);
     }
 
     /// Successful multi-layout filter; retained payload is the sum of all
@@ -171,13 +172,13 @@ mod video_blur_scratch_stats_tests {
         stats.record_cached_filter(false, true, 0, true, true, (5,563200), 2,614400);
         stats.record_cached_filter(false, false, 1, false, false, (5,563200), 2,614400);
         stats.record_cached_filter(true, false, 2, true, true,
-            (5,20597760), 1,20597760);
+            (5,20528640), 1,20528640);
         assert_eq!((stats.layout_allocations, stats.layout_reuses, stats.layout_replacements),
             (4,1,3));
         assert_eq!((stats.filter_calls, stats.shader_passes), (5,14));
         assert_eq!((stats.texture_allocations, stats.texture_releases), (12,7));
         assert_eq!(stats.peak_layouts, 2);
-        assert_eq!(stats.peak_reserved_bytes, 20597760);
+        assert_eq!(stats.peak_reserved_bytes, 20528640);
         stats.release();
         assert_eq!(stats.texture_allocations, stats.texture_releases);
         assert_eq!((stats.retained_textures, stats.retained_bytes), (0,0));
