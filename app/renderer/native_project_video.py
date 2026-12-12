@@ -20,7 +20,7 @@ from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframe
 from app.animation.curves import AnimationPose, source_loop_pose
 from app.animation.custom_motion import CustomMotion, has_custom_motion, motion_curves, source_motion
 from app.animation.custom_motion_render import CustomMotionRenderBinding
-from app.preview.frame_state import resolve_edge_animation, resolve_timeline_window_phase
+from app.preview.frame_state import resolve_source_edge_animation
 from app.models.source import LOOP_MOTIONS, SourceType
 from app.preview.native_canvas_layer_packets import (
     MAX_NATIVE_VIDEO_ASSETS, NATIVE_VIDEO_MASK_SHAPES, NativeCanvasVideoLayer,
@@ -194,14 +194,14 @@ def video_edge_pose(source, seconds, frame_state=None, *, custom_binding=None):
     if not has_video_edge_motion(source):
         return AnimationPose()
     if video_has_window(source):
-        phase, progress = resolve_timeline_window_phase(source, seconds)
-        edge = (phase, source.animation_in if phase == "in" else source.animation_out,
-                max(0.0, min(1.0, progress))) if phase is not None else None
+        edge = resolve_source_edge_animation(
+            source, seconds, None, elapsed_seconds=0.0, track_duration=0.0,
+        )
     else:
         if frame_state is None:
             raise RenderError("Native video track edge requires the compiled frame state")
-        edge = resolve_edge_animation(
-            source, frame_state["animation_phase"],
+        edge = resolve_source_edge_animation(
+            source, seconds, frame_state["animation_phase"],
             elapsed_seconds=frame_state["track_elapsed_seconds"],
             track_duration=frame_state["track"].duration_seconds,
             phase_progress=frame_state["animation_progress"],
