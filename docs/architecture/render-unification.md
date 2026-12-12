@@ -33,3 +33,15 @@
 공통 평가 입력을 프로젝트 스냅샷, 해석된 속성, compiled plan, 트랙·전역 시각, 분석 원본과 프로필로 고정한다. 같은 시점에서 레이어 순서·변환·클립·알파·가사 슬롯·반응값을 먼저 대조하고 이후 CPU/GPU 및 인코딩 ROI를 대조한다. 기존 GPU 명령과 레이어 재사용은 유지한다.
 
 STEP 1~5 통과 후 엔진 선택·설정 읽기/쓰기, 재시도, 기존 영상 세션과 전용 테스트 도구의 호출자를 다시 검색한다. 설정 읽기는 구버전 호환 검사를 먼저 추가한다. 현재 삭제를 승인할 파일은 없다. FFmpeg 실행 파일, Qt, RenderWorker, FFmpegRenderer 전체, Canvas 전송, 오디오 및 비교 fixture는 보존한다. 별도 레거시 전용 실행 파일은 위 경로에서 확인되지 않았다.
+
+## STEP 2 후속 검증 · 고정 Crossfade
+
+위 제거 차이 목록은 조사 기준 커밋의 상태다. 이제 dynamic-audio 정식 경로에서 실제 음원이 있고 표시 시간에 빈 구간이 없는 고정 Crossfade를 처리한다. native_crossfade_plan으로 요청한 구간과 prepare_playlist_audio의 반환 계획을 대조한다. 순차 오디오로 대체되거나 계획이 누락되면 출력 전에 실패한다. Gapless에만 적용하던 원곡 길이 보정은 겹친 트랙에 적용하지 않는다. GUI 브리지, 직렬·병렬 공급자와 최종 mux가 같은 계획을 소비한다. AutoMix, 빈 구간 및 믹스를 준비하지 않는 진단 경로는 계속 제한한다.
+
+RTX 5060에서 3초짜리 440 Hz·880 Hz 두 곡을 0.5초 겹쳤다. 320×180, 24 FPS, 5.5초 출력의 132개 PTS, 66번 프레임에서 바뀌는 표지의 중앙 색상, 별도 FFmpeg 믹스와 디코딩 PCM 일치를 확인했다. 보고서에서 직렬과 병렬 워커 2개를 구분했다. 24·30·60·120 FPS는 전환 근처의 곡 번호와 로컬 시간도 비교했다. 전체 프로젝트 성능, 실제 AutoMix와 복합 효과는 미검증이다.
+
+Windows의 QT_QPA_PLATFORM=windows와 PLAYLIST_NATIVE_VIDEO_WORKER, PLAYLIST_CANVAS_TEST_NATIVE_GPU_EXE에 release 워커 경로, PLAYLIST_CANVAS_TEST_FFMPEG에 FFmpeg 경로를 지정한다. 가상환경에서 다음 명령으로 실제 가사 출력까지 포함해 64개를 검증했다.
+
+```powershell
+python -m unittest tests.test_native_project_runtime tests.test_native_dynamic_motion tests.test_native_canvas_project_probe tests.test_gpu_export_ui tests.test_native_crossfade
+```

@@ -13,12 +13,14 @@ def frame_window(plan, seconds):
     return window
 
 
-def transition_preflight_reason(mode):
+def transition_preflight_reason(mode, *, resolve_crossfade=False):
+    if mode == "crossfade" and resolve_crossfade:
+        return None
     if mode == "none":
         return None
     return (
         f"Native GPU export cannot reproduce transition_mode={mode}: "
-        "crossfade/AutoMix require the same compiled audio plan and junction "
+        "mixed transitions require the same compiled audio plan and junction "
         "frame evaluation as the existing engine. Use the existing FFmpeg "
         "export engine for this entire project; no partial GPU output is supported."
     )

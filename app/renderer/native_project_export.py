@@ -31,7 +31,7 @@ from app.renderer.native_dynamic_layers import prepare_project_frame_audio
 from app.services.lyrics_intro_service import prepare_instrumental_spans
 from app.services.track_tempo_service import prepare_track_tempos
 from app.renderer.native_dynamic_layers import build_dynamic_stack
-from app.renderer.native_project_support import validate_project_for_gpu_capture
+from app.renderer.native_project_support import native_crossfade_plan, validate_project_for_gpu_capture
 from app.renderer.native_text_layers import supports_gpu_text
 from app.renderer.native_project_video import prepare_native_video_sources
 from app.services.video_encoder_service import DEFAULT_NATIVE_NVENC_PRESET
@@ -184,7 +184,9 @@ def _export_project_document(
     executable = resolve_native_executable(native_exe)
     renderer = FFmpegRenderer(ffmpeg)
     tracks = [t for t in project.playlist if t.enabled and t.duration_seconds > 0]
-    plan = compile_playlist(project.playlist, enabled_only=True)
+    crossfade = project.settings.transition_mode == "crossfade"
+    plan = (native_crossfade_plan(project) if crossfade
+            else compile_playlist(project.playlist, enabled_only=True))
     try:
         video_sources = prepare_native_video_sources(project, plan, scale, renderer.executable, cancel) if has_video else {}
     except RenderCancelledError:
@@ -271,16 +273,25 @@ def _export_project_document(
             if preparation_progress_callback is not None:
                 preparation_progress_callback("Preparing audio", 0.0, "Preparing GPU export audio and analysis")
             audio_started = monotonic()
-            gapless = uses_gapless_playlist(tracks)
+            gapless = not crossfade and uses_gapless_playlist(tracks)
+            needs_plan = gapless or crossfade
             resolved_plans = []
             audio = renderer.prepare_playlist_audio(
-                tracks, Path(directory), settings, transition_mode="none", cancel_event=cancel,
+                tracks, Path(directory), settings, transition_mode=project.settings.transition_mode,
+                cancel_event=cancel,
+                **({"crossfade_seconds": project.settings.crossfade_seconds} if crossfade else {}),
                 progress_callback=preparation_progress_callback,
                 audio_effects=project.settings.audio_effects,
-                **({"plan_callback": resolved_plans.append} if gapless else {}),
+                **({"plan_callback": resolved_plans.append} if needs_plan else {}),
             )
             audio_seconds = monotonic() - audio_started
             _check_cancel(cancel)
+            if crossfade:
+                # Audio preparation can fall back to sequential audio. Never attach
+                # overlap visuals or publish a silently shortened/extended export.
+                if len(resolved_plans) != 1 or resolved_plans[0] != plan:
+                    raise RenderError("Crossfade audio did not match the requested transition plan.")
+                plan = resolved_plans[0]
             if gapless:
                 if len(resolved_plans) != 1:
                     raise RenderError("Gapless native export did not receive the resolved audio plan.")
@@ -318,13 +329,13 @@ def _export_project_document(
                         raster_counters=raster_counters,
                         optimizations=optimizations,
                         video_sources=video_sources,
-                        **({"compiled_plan": plan} if gapless else {}),
+                        **({"compiled_plan": plan} if needs_plan else {}),
                     )
                 if not worker_count:
                     frames = serial_frames_factory()
             else:
                 frames.prepare(audio, str(renderer.executable),
-                               **({"resolved_project": project, "compiled_plan": plan} if gapless else {}))
+                               **({"resolved_project": project, "compiled_plan": plan} if needs_plan else {}))
 
                 def serial_frames_factory():
                     return serial_frames
@@ -354,7 +365,7 @@ def _export_project_document(
                         ffmpeg=str(renderer.executable), analysis=analysis,
                         instrumental_by_track=instrumental, track_tempos=track_tempos,
                         optimizations=optimizations, video_sources=video_sources,
-                        compiled_plan=plan if gapless else None, cancel_event=cancel,
+                        compiled_plan=plan if needs_plan else None, cancel_event=cancel,
                     )
                 except ParallelCanvasStartupError as error:
                     LOGGER.warning("Parallel Canvas workers unavailable, using one Qt producer: %s", error)
