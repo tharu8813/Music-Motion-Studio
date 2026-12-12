@@ -206,6 +206,7 @@ def video_edge_pose(source, seconds, frame_state=None, *, custom_binding=None):
             track_duration=frame_state["track"].duration_seconds,
             phase_progress=frame_state["animation_progress"],
             phase_duration=frame_state["animation_phase_duration"],
+            junction=frame_state.get("junction"),
         )
     pose = AnimationPose()
     if has_custom_motion(source):
