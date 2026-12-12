@@ -13,13 +13,14 @@ import json
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from threading import Event, Timer, enumerate as active_threads
 import unittest
 from unittest.mock import MagicMock, patch
 
 from app.preview.native_canvas_layer_packets import (
     DeferredNativeCanvasFrame, DeferredNativeCanvasLayer,
-    NativeCanvasBgraLayer, NativeCanvasFrame,
+    NativeCanvasBgraLayer, NativeCanvasFrame, NativeCanvasVideoLayer,
 )
 from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderCancelledError, RenderError, RenderSettings, RenderResult
 from app.renderer.native_gpu_stream import (
@@ -945,6 +946,95 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
                     self.assertFalse(owned[0].exists())
                     self.assertFalse((root / "result.mp4").exists())
                     finalizer.assert_not_called()
+
+    def test_video_packet_cancel_and_worker_failure_release_owned_resources(self):
+        if os.name != "nt":
+            self.skipTest("The native export transport is Windows-only")
+        original_popen = subprocess.Popen
+        for pipelined in (False, True):
+            for cancel_instead in (False, True):
+                with self.subTest(pipelined=pipelined, cancel=cancel_instead), TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    media = root / "input.mp4"
+                    media.write_bytes(b"mock video; not decoded by the test double")
+                    output = root / "existing.mp4"
+                    output.write_bytes(b"existing user output")
+                    track = PlaylistTrack(str(root / "song.wav"), "Sine", duration_seconds=1)
+                    plan = compile_playlist([track])
+                    renderer = MagicMock(spec=FFmpegRenderer)
+                    renderer.executable = root / "ffmpeg.exe"
+                    cancel = Event()
+                    workers, closed, staging, accepted = [], [], [], []
+                    source = SimpleNamespace(assets=(SimpleNamespace(index=0, path=media),))
+                    base = NativeCanvasBgraLayer("base", 64, 64, bytes(64 * 64 * 4))
+
+                    def frames():
+                        try:
+                            for index in range(30):
+                                video = NativeCanvasVideoLayer(
+                                    "layer:0", 1, 1, b"", clip=(0, 0, 64, 64),
+                                    asset=0, media_time=round(index * 10_000_000 / 30),
+                                    blur_radius=4, mask_shape="circle",
+                                )
+                                yield NativeCanvasFrame(64, 64, (base, video), 5)
+                        finally:
+                            closed.append(True)
+
+                    script = MOCK_NATIVE_SOURCE.replace(
+                        '    print(f"MMS_FRAME_ACCEPTED {index}", flush=True)',
+                        '    assert data["layers"][1]["kind"] == "video_source"\n'
+                        '    assert data["layers"][1]["bytes"] == 0\n'
+                        '    assert data["layers"][1]["asset"] == 0\n'
+                        '    assert data["layers"][1]["blur_radius"] == 4\n'
+                        '    if index == 0:\n'
+                        '        output.with_name(output.name + ".part").write_bytes(b"owned video")\n'
+                        '        report.with_suffix(".json.part").write_bytes(b"owned report")\n'
+                        + ('    if index == 1:\n        raise SystemExit(7)\n' if not cancel_instead else '')
+                        + '    print(f"MMS_FRAME_ACCEPTED {index}", flush=True)',
+                    )
+                    self.assertNotEqual(script, MOCK_NATIVE_SOURCE)
+                    worker_path = root / "worker.py"
+                    worker_path.write_text(script, encoding="utf-8")
+
+                    def launch(arguments, **kwargs):
+                        self.assertIn(str(media), arguments)
+                        process = original_popen(
+                            [sys.executable, "-u", str(worker_path), *arguments[1:]], **kwargs,
+                        )
+                        workers.append(process)
+                        return process
+
+                    def progress(done, total):
+                        accepted.append(done)
+                        if cancel_instead and done == 1:
+                            cancel.set()
+
+                    expected_error = RenderCancelledError if cancel_instead else RenderError
+                    with patch("app.renderer.native_gpu_stream.subprocess.Popen", side_effect=launch), patch(
+                        "app.renderer.native_gpu_stream.finalize_native_gpu_mp4"
+                    ) as finalizer:
+                        with self.assertRaises(expected_error):
+                            render_native_gpu_playlist(
+                                renderer, frames(), executable=Path(sys.executable),
+                                tracks=[track], compiled_plan=plan,
+                                prepared_audio_path=root / "prepared.m4a", output_path=output,
+                                settings=RenderSettings(fps=30, output_width=64, output_height=64),
+                                cancel_event=cancel, progress_callback=progress,
+                                storage_path_callback=lambda stage, directory: staging.append(directory),
+                                optimizations=NativeGpuOptimizations(pipelined=pipelined, reuse_layers=True),
+                                video_sources=(source,),
+                            )
+                        finalizer.assert_not_called()
+                    self.assertEqual(accepted, [1])
+                    self.assertEqual(closed, [True])
+                    self.assertEqual(len(workers), 1)
+                    self.assertIsNotNone(workers[0].poll())
+                    self.assertTrue(all(pipe.closed for pipe in
+                                        (workers[0].stdin, workers[0].stdout, workers[0].stderr)))
+                    self.assertEqual(len(staging), 1)
+                    self.assertFalse(staging[0].exists())
+                    self.assertEqual(output.read_bytes(), b"existing user output")
+                    self.assertEqual(media.read_bytes(), b"mock video; not decoded by the test double")
 
     def test_cancelled_request_fails_without_starting_native_process(self):
         flag = Event()
