@@ -153,3 +153,16 @@ Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12
 ### 비디오 혼합 트랙 경계 애니메이션 (검증 대기)
 
 #513/#514 head 5f4bf3dd 워크플로 10/10 성공 후 후속 구현. 기존 frame_window의 시각 소유권 선택에서 segment를 함께 반환하고 segment_junction을 native frame state에 전달한다. 비디오 track-edge pose가 Qt resolve_edge_animation의 동일 junction과 animation_fit_mix를 사용하며 명시적 자체 timeline window는 그대로 독립 평가한다. Custom binding은 기존 visual_segments 기반 hold 및 ramp clock을 재사용한다. Crossfade 및 trim/ramp AutoMix의 중간점 전후, fit-mix on/off, 영상 asset/PTS/고정 decode size, seek, Custom hold/reset 회귀 테스트를 추가한다. 새 CI와 실 GPU 출력 검증 대기. 기존 비디오 Source 모델은 BPM sync 및 음악 반응을 지원하지 않으므로 이 PR에서 제품 기능을 확장하지 않는다. STEP 6/legacy/release 변경 없음.
+
+### 비디오 복합 효과 회귀 및 실장치 비교 준비 (검증 대기)
+
+#515/#516 head 615b661의 CI 10/10 성공 후 테스트 전용 후속 변경. Custom hold, Flip 퇴장, Wobble/Blink, Crossfade 시각 소유권, Cover, heart mask, blur, grade, 반전, 내부 테두리와 그림자를 동시에 적용한 30/60/120fps 패킷 검사 추가. 공통 시간의 패킷 동등성, handover 전후 asset/PTS와 파일별 고정 필터 크기, 별도 draw opacity, 저장된 legacy keyframe 비활성 및 seek를 검증한다. 실제 DXVA/NVENC 실행 시 Qt CPU 필터 및 페인터 결과와 합성된 인코딩 프레임의 내부 픽셀을 비교하는 테스트도 추가한다. 경계 AA와 리샘플링/인코더 오차는 bit-exact 검증에서 제외한다.
+
+Windows 실장치에서 기존 Rust 개발 환경 및 FFmpeg 설정을 완료한 뒤 저장소 루트에서 실행:
+
+```powershell
+$env:PLAYLIST_NATIVE_VIDEO_WORKER = (Resolve-Path 'native/gpu_export_core/target/release/MusicMotionRenderEngine.exe').Path
+python scripts/run_tests.py native_video_layers
+```
+
+GPU 없는 hosted CI에서 opt-in 실장치 테스트가 skip되면 통과로 계산하지 않는다. 새 CI와 실출력 비교/성능 측정은 아직 대기 중. 구현 로직과 main, legacy, release는 변경하지 않는다. STEP 6 보류.
