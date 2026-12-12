@@ -311,3 +311,16 @@ python scripts/run_tests.py native_video_layers native_gpu_stream --require-no-s
 #541 HEAD 04875067 등록 pull_request workflow 2/2 성공. #542/#543 HEAD 9717152 최초 확인 12/13 성공, Windows installer acceptance 49032660161 진행 중. 실제 RTX 최종 D 재실행은 미완료.
 
 00f2c1ea에서 수정한 exclusive media_limit 및 기존 microsecond PTS 비교 조건을 video_sample_clock.rs의 순수 함수로 분리하고 실제 d3d11_video_source.frame_with_limit에서 사용한다. 기존 음수 요청 거부, seek/convert, timestamp rounding, decode budget 및 EOF 유지 동작은 변경하지 않는다. 10 FPS 원본 × 24/30/60/120 FPS × 음수/0/양수 first PTS, 마지막 표시 표면의 시간 구간, 종료 100ns 전/정각/이후, 같은 microsecond에 반올림되는 trim 외부 sample 거부, 순서 독립적인 시각 선택 및 unlimited request를 Rust lib 테스트로 검증하도록 추가했다. 비 Windows에서도 순수 테스트를 컴파일할 수 있다. 실제 decoder seek/EOF/표면 수명이나 GPU 출력 픽셀의 증명은 아니며 실장치 검증을 대체하지 않는다. 캐시 최적화 및 main/legacy/release/STEP 6 보류.
+
+### STEP 9 동일/혼합 해상도 블러 벤치마크 재현 도구 (검증 대기)
+
+#544/#545 HEAD bdd54fb 최초 확인 13/14 workflow 성공, 추가 installer 49033844338 진행 중. 새 scripts/benchmark_video_blur_layouts.py는 실제 Windows DXVA/NVENC를 강제하고 서로 같은 픽셀 수의 640×360 + 640×360 / 640×360 + 360×640 두 workload를 1280×720 30 FPS, blur=4, automatic에서 교차 순서로 최소 2회 반복한다. 기본 3회, 10초. FFmpeg synthetic source 생성/FFprobe 프레임 검사, Qt Windows, multiprocessing main guard, 새 출력 디렉터리, clean checkout 확인, 정확한 Git SHA/worker SHA256/GPU driver/FFmpeg 버전을 기록한다. 단, hash 기록 자체가 worker의 build provenance를 증명하는 것은 아니므로 실행 전 해당 HEAD 빌드가 필수다.
+
+각 실행의 원본 native JSON, frame count, wall seconds/FPS, decode/placement/scratch counters, median summary를 저장한다. NVENC fallback, frame loss, CPU video transfers, scratch accounting/종료 retained 오류는 실패 처리한다. 테스트 fixture와 검증 로직의 CPU 단위 테스트를 추가했다. 실제 RTX 실행은 원격 환경에서 수행하지 않았다.
+
+~~~powershell
+$worker = (Resolve-Path native/gpu_export_core/target/release/MusicMotionRenderEngine.exe).Path
+python scripts/benchmark_video_blur_layouts.py --worker $worker --output-dir "$env:TEMP/mms-blur-layouts-$(Get-Date -Format yyyyMMdd-HHmmss)" --seconds 10 --repeats 3
+~~~
+
+이 비교는 layout churn 관찰용이며 다른 영상 배치/방향에 의한 비용 차이도 포함한다. 최적화 전후 동일 workload A/B가 아니며 GPU 성능 개선, 출력 픽셀 동등성, 실제 VRAM/장시간 메모리 누수에 대한 증거가 아니다. 다중 scratch 캐시 도입 전에 이 baseline을 확보하고 같은 fixture로 A/B해야 한다. 캐시 정책/프로덕션 코드/main/legacy/release/STEP 6 변경 없음.
