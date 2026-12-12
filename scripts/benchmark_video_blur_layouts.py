@@ -6,6 +6,7 @@ All generated media and outputs are kept in a NEW user-specified directory.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import hashlib
 import json
 import multiprocessing
@@ -73,6 +74,7 @@ def main():
                         help="Must not already exist; keep outputs outside the checkout.")
     parser.add_argument("--seconds", type=int, default=10, choices=range(1, 121))
     parser.add_argument("--repeats", type=int, default=3, choices=range(2, 11))
+    parser.add_argument("--cache", choices=("single", "bounded_lru"), default="single")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("Actual DXVA/NVENC benchmark requires Windows")
@@ -114,6 +116,7 @@ def main():
         "seconds": args.seconds, "fps": FPS, "canvas": CANVAS,
         "repeats": args.repeats, "layouts": LAYOUTS,
         "optimization_profile": "automatic", "encoder_selection": "nvenc",
+        "cache_mode": args.cache,
         "memory_scope": "logical scratch payload; not measured VRAM",
         "comparison_scope": "different layout workloads; not cache A/B or pixel parity",
     }
@@ -148,7 +151,8 @@ def main():
         result = export_project_document(
             projects[case], path, native_exe=worker, fps=FPS, scale=1,
             ffmpeg=ffmpeg, encoder_selection="nvenc",
-            optimizations=NativeGpuOptimizations.for_profile("automatic"),
+            optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),
+                                  experimental_video_blur_cache=args.cache == "bounded_lru"),
         )
         elapsed = perf_counter() - started
         report = result.native_report
@@ -158,6 +162,12 @@ def main():
                           "-count_frames", "-show_entries", "stream=nb_read_frames",
                           "-of", "default=noprint_wrappers=1:nokey=1", str(path)))
         video, blur = validate_report(report, frames, counted)
+        if blur.get("cache_mode") != args.cache:
+            raise RuntimeError("Worker did not use the requested blur cache mode")
+        if args.cache == "bounded_lru" and (blur["peak_cached_layouts"] > 2
+                or blur["peak_reserved_bytes_estimate"] > 32 * 1024 * 1024
+                or blur["peak_retained_bytes_estimate"] > blur["peak_reserved_bytes_estimate"]):
+            raise RuntimeError("Experimental scratch budget exceeded")
         sample = {"case": case, "repeat": index+1, "seconds": elapsed,
                   "wall_fps": frames / elapsed, "frames": counted,
                   "video": video, "blur": blur, "native_report": path.with_suffix(".native.json").name}
