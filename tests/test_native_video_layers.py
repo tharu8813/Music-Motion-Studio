@@ -834,9 +834,10 @@ class NativeVideoLayerTests(unittest.TestCase):
                         qt_saved = deepcopy(item.source.to_dict())
                         initial = (item.x(), item.y(), item.scale(), item.rotation(), item.opacity(), item.transform())
                         try:
-                            for fps in (30, 60, 120):
+                            for fps in (24, 30, 60, 120):
                                 indexes = [round(t*fps) for t in (.25, 2.5, 3, 3.5, 5.5)]
                                 indexes.extend((3*fps-1, 3*fps+1, round(2.5*fps)))
+                                indexes.extend(round(t*fps) for t in (5, .5, 4, 1.5, 3, .5))
                                 for index in indexes:
                                     seconds = index / fps
                                     state = resolve_project_frame(project, seconds, plan=plan)
