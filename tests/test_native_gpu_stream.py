@@ -403,8 +403,76 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
 
     def test_large_stdout_report_does_not_block_worker_exit_after_last_ack(self):
         worker = MOCK_NATIVE_SOURCE + '\nprint(json.dumps(dict(payload, diagnostics="x"*262144), indent=2))\n'
-        result = self._run_mock(count=3, worker_source=worker)
-        self.assertEqual(result["frames_encoded"], 3)
+        profiles = {
+            "serial": NativeGpuOptimizations(),
+            "pipeline": NativeGpuOptimizations(pipelined=True),
+            "shared_early_ack": NativeGpuOptimizations(
+                pipelined=True, reuse_layers=True, shared_packet_transport=True,
+                early_packet_ack=True,
+            ),
+        }
+        for name, profile in profiles.items():
+            for count in (1, 6):
+                with self.subTest(profile=name, count=count):
+                    accepted, flushed = [], []
+                    flag = Event()
+                    watchdog = Timer(30, flag.set)
+                    try:
+                        def flush():
+                            flushed.append(list(accepted))
+                            watchdog.start()
+
+                        result = self._run_mock(
+                            count=count, worker_source=worker, cancel=flag,
+                            optimizations=profile, timeout=30,
+                            progress_callback=lambda done, total: accepted.append(done),
+                            encoder_flush_callback=flush,
+                        )
+                    finally:
+                        watchdog.cancel()
+                        if watchdog.ident is not None:
+                            watchdog.join()
+                    self.assertFalse(flag.is_set(), "Worker blocked while draining final stdout")
+                    self.assertEqual(result["frames_encoded"], count)
+                    self.assertEqual(accepted, list(range(1, count+1)))
+                    self.assertEqual(flushed, [accepted])
+                    self.assertEqual(result["frame_pipeline_enabled"], profile.pipelined)
+                    if profile.shared_packet_transport:
+                        self.assertTrue(result["frame_shared_packet_enabled"])
+
+    def test_large_final_stdout_does_not_override_invalid_file_report(self):
+        # A valid-looking stdout report must never replace the authoritative
+        # report file or turn an unsuccessful worker exit into success.
+        diagnostic = '\nprint(json.dumps(dict(payload, diagnostics="x"*262144), indent=2))\n'
+        cases = (
+            ('report.write_text("{broken", encoding="utf8")', "unreadable final report"),
+            ('report.write_text(json.dumps(dict(payload, frames_encoded=count-1)), encoding="utf8")',
+             "did not complete the entire timeline"),
+            ('report.unlink()', "without both final outputs"),
+            ('sys.stderr.write("final encoder failed\\n"); raise SystemExit(7)', "final encoder failed"),
+        )
+        for tail, message in cases:
+            with self.subTest(tail=tail):
+                flag = Event()
+                watchdog = Timer(30, flag.set)
+                accepted = []
+                with patch("app.renderer.native_gpu_stream._publish_enriched_report") as publish:
+                    try:
+                        with self.assertRaisesRegex(RenderError, message):
+                            self._run_mock(
+                                count=3, worker_source=MOCK_NATIVE_SOURCE+diagnostic+tail+"\n",
+                                cancel=flag, timeout=30,
+                                optimizations=NativeGpuOptimizations(pipelined=True),
+                                progress_callback=lambda done, total: accepted.append(done),
+                                encoder_flush_callback=watchdog.start,
+                            )
+                    finally:
+                        watchdog.cancel()
+                        if watchdog.ident is not None:
+                            watchdog.join()
+                    self.assertFalse(flag.is_set(), "Worker blocked while draining final stdout")
+                    self.assertEqual(accepted, [1, 2, 3])
+                    publish.assert_not_called()
 
     def test_named_mapping_keeps_frame_order_reuse_and_worker_acknowledgements(self):
         result = self._run_mock(count=8, optimizations=NativeGpuOptimizations(
