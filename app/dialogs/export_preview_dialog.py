@@ -275,7 +275,8 @@ class ExportPreviewDialog(QDialog):
             self._blended_audio_controller.start(
                 self.tracks, Path(self._blended_audio_temp_dir.name),
                 self._transition_mode, self._crossfade_seconds, automix_settings=automix_settings,
-                audio_effects=audio_effects, force_mix=bool(self.overlays),
+                audio_effects=audio_effects,
+                **({"force_mix": True} if self.overlays else {}),
             )
         self._image = QImage()
         self._base_image = QImage()
@@ -3330,15 +3331,18 @@ class ExportPreviewDialog(QDialog):
         )
         self._analysis_worker = worker
         self._analysis_track_id = track.id
-        worker.ready.connect(
-            lambda _id, fps, payload: self._store_mixed_overlay_analysis(path, fps, payload)
-        )
-        worker.failed.connect(lambda message: self._mixed_overlay_analysis_failed(path, message))
+        worker.ready.connect(self._store_mixed_overlay_analysis)
+        worker.failed.connect(self._mixed_overlay_analysis_failed)
         worker.finished.connect(self._analysis_finished)
         worker.start()
         self._sync_background_activity()
 
-    def _store_mixed_overlay_analysis(self, path, fps, payload) -> None:
+    def _store_mixed_overlay_analysis(self, track_id, fps, payload) -> None:
+        worker = self.sender()
+        if (not isinstance(worker, AudioAnalysisWorker) or worker is not self._analysis_worker
+                or worker.track.id != track_id or not worker.prepared_mix):
+            return
+        path = Path(worker.track.file_path)
         if (self._closing or fps != self.preview_fps
                 or path != self._final_overlay_mix_path()):
             return
@@ -3347,7 +3351,12 @@ class ExportPreviewDialog(QDialog):
         self._last_composition_key = None
         self._schedule_refresh()
 
-    def _mixed_overlay_analysis_failed(self, path, message) -> None:
+    def _mixed_overlay_analysis_failed(self, message) -> None:
+        worker = self.sender()
+        if (not isinstance(worker, AudioAnalysisWorker) or worker is not self._analysis_worker
+                or not worker.prepared_mix):
+            return
+        path = Path(worker.track.file_path)
         if self._closing or path != self._final_overlay_mix_path():
             return
         self._mixed_overlay_failed_path = path
@@ -4362,7 +4371,7 @@ class ExportPreviewDialog(QDialog):
         mix_changed = (path != self._blended_audio_path
                        or covered_until != self._blended_audio_until)
         self._blended_audio_until = covered_until
-        if mix_changed and self.overlays:
+        if mix_changed and getattr(self, "overlays", ()):
             self._mixed_overlay_analysis = None
             self._mixed_overlay_failed_path = None
             if getattr(self._analysis_worker, "prepared_mix", False):
