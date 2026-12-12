@@ -34,7 +34,7 @@ class LyricsAnimationDialog(QDialog):
         "subtitle_flow_direction": ("다음 가사가 현재 위치로 들어오고 이전 가사가 나가는 방향입니다.", "Direction in which upcoming cues enter and previous cues leave."),
         "subtitle_motion_easing": ("이동 속도가 변하는 방식입니다. 효과에 맞게는 선택한 효과에 권장되는 속도 곡선을 사용합니다.", "How transition speed changes. Match effect selects the effect's default easing."),
         "subtitle_motion_distance": ("기본 줄 이동에 추가되는 거리입니다. 라이즈·슬라이드·바운스에 적용합니다.", "Extra travel added to the cue flow for Rise, Slide and Bounce."),
-        "subtitle_stagger": ("순차 이동에서 다음 가사에 줄별 지연을 줍니다. 0이면 함께 이동하며 전체 이동은 전환 시간 안에 끝납니다.", "Delay between upcoming cues in staggered flow. Zero moves them together; all finish within the transition duration."),
+        "subtitle_stagger": ("순차 이동에서 다음 가사 묶음마다 지연을 줍니다. 0이면 함께 이동합니다. 실제 가사 간격이 짧으면 다음 가사가 시작되기 전에 전환을 끝냅니다.", "Delay between upcoming cue groups. Zero moves them together. Short real cue intervals can shorten the transition so it finishes before the next cue."),
         "subtitle_stagger_order": ("순차 이동에서 현재 가사에 가까운 줄 또는 먼 줄부터 이동시킵니다.", "Move nearest or farthest upcoming cues first in staggered flow."),
         "subtitle_zoom_amount": ("전환 중 크기가 변하는 정도입니다. 글로우·줌 효과에 적용합니다.", "Scale change during Glow and Zoom transitions."),
         "subtitle_glow_strength": ("글로우 효과의 빛 밝기입니다. 줄 자체의 투명도와 별도로 적용합니다.", "Brightness of the Glow halo, separate from lyric opacity."),
@@ -577,6 +577,15 @@ class LyricsAnimationDialog(QDialog):
         cue_height = self._item._lyric_line_height() * (2 if self.preview_multiline.isChecked() else 1)
         cue_height += self._preview_source.subtitle_cue_spacing - self._preview_source.subtitle_line_spacing
         self._normal_preview_height = max(300, (2 * max(previous, upcoming) + 1) * cue_height + 24) if not horizontal else 300
+        # Auto context is geometry-dependent. In staggered flow, the sample's
+        # invented 680x300 viewport could imply a different number of delayed
+        # cue groups than the actual source, even with identical settings.
+        # Respect the real source geometry in Auto; an explicit sample count
+        # remains a freely sized demonstration.
+        if (not count and effective.subtitle_animation == "cascade"
+                and (effective.subtitle_context_lines < 0 or effective.subtitle_next_lines < 0)):
+            self._preview_source.width = effective.width
+            self._normal_preview_height = effective.height
         self._preview_source.height = self._normal_preview_height
         self._item.apply_source()
         self._scene.set_artboard_size(self._preview_source.width, self._preview_source.height)

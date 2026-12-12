@@ -103,16 +103,23 @@ def role_style(source: Source, role: str) -> dict[str, object]:
                        if key in {"scale", "opacity", "blur"}}
 
 
-def cascade_slot_count(source: Source, axis: float, line_height: float) -> int:
-    """Use configured/viewport capacity, never the number of remaining cues."""
+def cascade_slot_count(source: Source, axis: float, line_height: float, *,
+                       cue_extent: float = 1.0) -> int:
+    """Estimate automatic capacity in cue groups, not physical lyric rows.
+
+    Use the anchor group's extent as the representative cue size. Keep the
+    clock independent of the remaining cue count so the tail does not jump.
+    Explicit context counts remain exact.
+    """
     if source.subtitle_next_lines >= 0:
         return max(1, int(source.subtitle_next_lines))
     if source.subtitle_flow_direction in {"left", "right"}:
         return 1
     fraction = source.subtitle_anchor if source.subtitle_flow_direction == "down" else 1 - source.subtitle_anchor
-    # One extra slot covers the partially visible row at the edge. Keep this
-    # independent of the current cue's wrapped height and the virtual window.
-    return max(1, ceil(axis * fraction / max(1.0, line_height)) + 1)
+    # One extra group covers the partially visible cue at the edge.
+    # A two-line/translated/wrapped cue is one stagger unit, not two slots.
+    cue_height = max(1.0, line_height * max(1.0, cue_extent))
+    return max(1, ceil(axis * fraction / cue_height) + 1)
 
 
 def stagger_progress(source: Source, raw: float, slot: int, first: int, last: int) -> float:
