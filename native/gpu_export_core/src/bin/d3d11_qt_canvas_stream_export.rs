@@ -1272,6 +1272,20 @@ mod windows_export {
             "patch_copies": affine.atlas_patch_copies, "patch_bytes": affine.atlas_patch_bytes,
             "peak_resident_bytes": affine.peak_atlas_bytes,
         });
+        let blur_stats = affine.video_blur_stats.get();
+        result["d3d11_video_blur_scratch"] = json!({
+            "filter_calls": blur_stats.filter_calls,
+            "shader_passes": blur_stats.shader_passes,
+            "layout_allocations": blur_stats.layout_allocations,
+            "layout_reuses": blur_stats.layout_reuses,
+            "layout_replacements": blur_stats.layout_replacements,
+            "grade_allocations": blur_stats.grade_allocations,
+            "texture_allocations": blur_stats.texture_allocations,
+            "texture_releases": blur_stats.texture_releases,
+            "retained_textures_at_finish": blur_stats.retained_textures,
+            "retained_bytes_at_finish_estimate": blur_stats.retained_bytes,
+            "peak_retained_bytes_estimate": blur_stats.peak_retained_bytes,
+        });
         let mut video_totals = retired_video_totals;
         for video in videos.values() {
             video_totals.add_instance(video.decoder.decoded_frames,
