@@ -97,6 +97,33 @@ def source_video_paths(source: Source, track_video_paths: Sequence[str]) -> list
     return list(track_video_paths if source.video_timing_mode == "track" else source.video_paths)
 
 
+def video_source_window(
+    source: Source, start: float = 0.0, end: float = float("inf"),
+) -> tuple[float, float]:
+    """Intersect the source's visibility with a half-open timeline window.
+
+    An empty intersection has end <= start. Callers retain their own
+    scheduling tolerance and visibility/decoder policies.
+    """
+    visible_start = max(start, 0.0, source.timeline_start)
+    visible_end = end
+    if source.timeline_duration > 0:
+        visible_end = min(visible_end, source.timeline_start + source.timeline_duration)
+    return visible_start, visible_end
+
+
+def video_source_elapsed(source: Source, seconds: float, track_start: float) -> float:
+    """Local playback clock; a track begins at its visual handover.
+
+    Negative values deliberately remain negative for the position resolver.
+    Timeline sources never restart when the visible track changes.
+    """
+    start, _ = video_source_window(
+        source, track_start if source.video_timing_mode == "track" else 0.0,
+    )
+    return seconds - start
+
+
 def visual_video_origin(plan, seconds: float) -> float | None:
     """Start of the video clock for the track that owns the Canvas at ``seconds``.
 
