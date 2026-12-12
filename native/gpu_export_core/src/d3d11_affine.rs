@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC};
 use crate::d3d11_frame_pool::NativeNv12FramePool;
 use crate::d3d11_sprites::SpriteRenderer;
-use crate::qt_canvas_packet::{AtlasPatch, CanvasPacketFrame, LayerGeometry, MAX_TEXT_ATLASES};
+use crate::qt_canvas_packet::{AtlasPatch, CanvasPacketFrame, LayerGeometry, VideoBlurScratchStats, MAX_TEXT_ATLASES};
 use crate::resident_layer_cache::ResidentLayerCache;
 
 /// For an integer-positioned ROI, a D3D11 GPU copy is pixel-exact (no
@@ -364,6 +364,7 @@ pub struct AffineLayerRenderer {
     constants: ID3D11Buffer,
     blur_pixel: RefCell<Option<ID3D11PixelShader>>,
     blur_scratch: RefCell<Option<VideoBlurScratch>>,
+    pub video_blur_stats: Cell<VideoBlurScratchStats>,
     rasterizer: ID3D11RasterizerState,
     sprites: SpriteRenderer,
     outputs: HashMap<String, (ID3D11Texture2D, ID3D11RenderTargetView)>,
@@ -416,6 +417,7 @@ impl AffineLayerRenderer {
             unpremultiply_pixel:unpremultiply_pixel.ok_or("Missing unpremultiply pixel shader")?,
             premultiplied_scratch:RefCell::new(HashMap::new()), unpremultiplied_uploads:Cell::new(0),
             blur_pixel:RefCell::new(None), blur_scratch:RefCell::new(None),
+            video_blur_stats:Cell::new(VideoBlurScratchStats::default()),
             constants:constants.ok_or("Missing constants")?,rasterizer:rasterizer.ok_or("Missing rasterizer")?,
             sprites: SpriteRenderer::new(pool)?, particle_layers_drawn:0, particle_sprites_drawn:0, radial_layers_drawn:0, bar_layers_drawn:0,
             text_layers_drawn:0, text_quads_drawn:0,
@@ -523,7 +525,8 @@ impl AffineLayerRenderer {
                     .map_err(|e| format!("Video blur target view: {e}"))?;
                 Ok((texture,view.ok_or("Missing video blur target view")?))
         };
-        if scratch.as_ref().map(|v| (v.size,v.work_size)) != Some((size,work_size)) {
+        let reused = scratch.as_ref().map(|v| (v.size,v.work_size)) == Some((size,work_size));
+        if !reused {
             let (horizontal,horizontal_view) = make(DXGI_FORMAT_R32G32B32A32_FLOAT,work_size)?;
             let (vertical,vertical_view) = make(DXGI_FORMAT_B8G8R8A8_UNORM,work_size)?;
             let (reduced,restored) = if work_size != size {
@@ -534,7 +537,8 @@ impl AffineLayerRenderer {
                 horizontal, horizontal_view, vertical, vertical_view });
         }
         let scratch = scratch.as_mut().ok_or("Missing video blur scratch")?;
-        if needs_grade && scratch.graded.is_none() {
+        let new_grade = needs_grade && scratch.graded.is_none();
+        if new_grade {
             scratch.graded = Some(make(DXGI_FORMAT_B8G8R8A8_UNORM,size)?);
         }
         let mut passes = Vec::with_capacity(5);
@@ -579,6 +583,9 @@ impl AffineLayerRenderer {
                 self.context.OMSetRenderTargets(None,None);
             }
         }
+        let mut stats = self.video_blur_stats.get();
+        stats.record_filter(size, work_size, reused, scratch.graded.is_some(), new_grade, needs_grade);
+        self.video_blur_stats.set(stats);
         Ok(scratch.restored.as_ref().map_or_else(|| scratch.vertical.clone(), |(tex,_)| tex.clone()))
     }
 
@@ -733,6 +740,10 @@ impl AffineLayerRenderer {
     pub fn clear(&mut self) {
         self.releases+=self.outputs.len() as u64; self.outputs.clear();
         self.atlases.clear();
+        self.blur_scratch.get_mut().take();
+        let mut stats = self.video_blur_stats.get();
+        stats.release();
+        self.video_blur_stats.set(stats);
     }
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
