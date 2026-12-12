@@ -72,12 +72,15 @@ pub struct VideoRequest {
     pub frame_width: f32,
     pub frame_inset: f32,
     pub frame_rgba: [f32; 4],
+    pub frame_draw_opacity: f32,
+    pub frame_fill_rgba: [f32; 4],
 }
 
 impl VideoRequest {
     /// GPU copy is exact only when the shader would not change a pixel.
     pub fn is_axis_aligned_copy(self) -> bool {
-        self.mask_shape == 0 && self.frame_width == 0.0 && !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
+        self.mask_shape == 0 && self.frame_width == 0.0
+            && self.frame_draw_opacity == 1.0 && self.frame_fill_rgba[3] == 0.0 && !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
             && self.saturation == 1.0 && self.brightness == 0.0 && self.contrast == 0.0
             && self.rotation.abs() < 1e-3
     }
@@ -810,6 +813,24 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     || (frame_width > 0.0 && entry["opacity"].as_f64() != Some(1.0)) {
                     return Err("Invalid native video frame geometry or opacity".into());
                 }
+                let frame_draw_opacity = match entry.get("frame_draw_opacity") {
+                    None => 1.0,
+                    Some(value) => value.as_f64().filter(|v| (0.0..=1.0).contains(v))
+                        .ok_or("Invalid native video frame draw opacity")? as f32,
+                };
+                let mut frame_fill_rgba = [0.0f32; 4];
+                if let Some(value) = entry.get("frame_fill_rgba") {
+                    let channels = value.as_array().filter(|a| a.len() == 4)
+                        .ok_or("Invalid native video frame fill color")?;
+                    for (output, channel) in frame_fill_rgba.iter_mut().zip(channels) {
+                        *output = channel.as_f64().filter(|v| (0.0..=1.0).contains(v))
+                            .ok_or("Invalid native video frame fill channel")? as f32;
+                    }
+                }
+                if (frame_draw_opacity != 1.0 || frame_fill_rgba[3] > 0.0)
+                    && entry["opacity"].as_f64() != Some(1.0) {
+                    return Err("Native video framed draws must not apply outer opacity twice".into());
+                }
                 let mut frame_rgba = [0.0f32; 4];
                 if let Some(value) = entry.get("frame_rgba") {
                     let channels = value.as_array().filter(|a| a.len() == 4)
@@ -830,6 +851,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     brightness, contrast, rotation, origin_x, origin_y, content_width, content_height,
                     decode_width, decode_height, mask_shape,
                     frame_width: frame_width as f32, frame_inset: frame_inset as f32, frame_rgba,
+                    frame_draw_opacity, frame_fill_rgba,
                 }))
             }
             _ => return Err("Unsupported Canvas layer kind".into()),

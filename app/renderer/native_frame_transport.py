@@ -369,7 +369,8 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
                             decode_width=layer.decode_width, decode_height=layer.decode_height,
                             mask_shape=layer.mask_shape,
                             frame_width=layer.frame_width, frame_inset=layer.frame_inset,
-                            frame_rgba=layer.frame_rgba)
+                            frame_rgba=layer.frame_rgba,
+                            frame_draw_opacity=layer.frame_draw_opacity, frame_fill_rgba=layer.frame_fill_rgba)
             if layer.inverse_transform is not None:
                 info["inverse_transform"] = layer.inverse_transform
             if layer.clip is not None:

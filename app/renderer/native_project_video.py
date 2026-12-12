@@ -95,12 +95,12 @@ def resolved_video_opacity(source, seconds, track_id="", local_seconds=None):
 
 
 def _frame_supported(source):
-    """Qt applies item opacity to separate draws; do not silently group those draws."""
+    """The framed path implements solid fill, video and stroke as separate draws."""
     if not source.frame_width:
         return True
     return (
-        source.opacity == 1.0
-        and not (source.keyframes.animated and "opacity" in _animated_keyframe_names(source))
+        not source.gradient.enabled and not source.outline_width
+        and QColor(source.fill_color).isValid()
         and QColor(source.frame_color).isValid()
     )
 
@@ -234,8 +234,14 @@ class NativeVideoSource:
             # Hidden geometry need not fit the signed packet coordinate bound.
             x, y = 0, 0
         stroke, inset, rgba = _frame_parameters(self.source, w, h, frame_scale)
+        # Qt paints the fill, video and stroke with the evaluated item opacity
+        # separately. Precompose these draws in the shader, then use outer
+        # opacity 1 so the compositor does not attenuate them a second time.
+        framed = bool(self.source.frame_width)
+        draw_opacity = opacity if framed else 1.0
+        fill_rgba = tuple(QColor(self.source.fill_color).getRgbF()) if framed else (0.0,) * 4
         return NativeCanvasVideoLayer(
-            "pending", 1, 1, b"", opacity, clip=clip,
+            "pending", 1, 1, b"", 1.0 if framed else opacity, clip=clip,
             asset=asset, media_time=media_time, media_limit=media_limit, crop=self.crop,
             flip_horizontal=self.flip_horizontal, flip_vertical=self.flip_vertical,
             border_radius=radius,
@@ -245,6 +251,7 @@ class NativeVideoSource:
             decode_width=self.decode_size[0], decode_height=self.decode_size[1],
             mask_shape=self.source.mask_shape,
             frame_width=stroke, frame_inset=inset, frame_rgba=rgba,
+            frame_draw_opacity=draw_opacity, frame_fill_rgba=fill_rgba,
         )
 
 

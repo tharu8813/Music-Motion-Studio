@@ -406,7 +406,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual(overflowing[0][2:], (80, 40))
             self.assertTrue(all(0 <= overflowing[1][i] <= (320 if i % 2 == 0 else 180) for i in range(4)))
 
-    def test_inside_frame_geometry_color_and_unsupported_opacity_are_checked(self):
+    def test_inside_frame_geometry_color_and_per_draw_opacity_are_checked(self):
         from app.models.source import MASK_SHAPES
         from app.renderer.native_project_video import _frame_parameters
         from app.preview.native_canvas_layer_packets import NATIVE_VIDEO_MASK_SHAPES
@@ -438,13 +438,35 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual(manifest["layers"][1]["frame_rgba"], list(layer.frame_rgba))
             source.frame_width, source.frame_inset = 80, 6
             self.assertEqual(_frame_parameters(source, 80, 40, 1)[:2], (14.0, 6.0))
+            source.frame_width = 8
+            source.fill_color = "#0000FF"
             source.opacity = .5
-            with self.assertRaises(TimelineValidationError):
-                validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+            def prepared():
+                with (
+                    patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                    patch("app.renderer.native_project_video._probe_video", return_value=1.0),
+                ):
+                    validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+                    return next(iter(prepare_native_video_sources(project, plan, 1.0, None, Event()).values()))
+            translucent = prepared().layer_at(0.5)
+            self.assertEqual(translucent.opacity, 1.0)
+            self.assertEqual(translucent.frame_draw_opacity, .5)
+            self.assertEqual(translucent.frame_fill_rgba, (0.0, 0.0, 1.0, 1.0))
+            with self.assertRaises(ValueError):
+                replace(translucent, opacity=.5)
             source.opacity = 1.0
             source.keyframes = KeyframeAnimation(global_curves={"opacity": [
                 Keyframe(0.0, 1.0, "linear"), Keyframe(0.3, 0.5, "linear"),
             ]})
+            animated = prepared()
+            self.assertAlmostEqual(animated.layer_at(0.15).frame_draw_opacity, .75)
+            self.assertEqual(animated.layer_at(0.15).opacity, 1.0)
+            self.assertAlmostEqual(animated.layer_at(0.3).frame_draw_opacity, .5)
+            source.gradient.enabled = True
+            with self.assertRaises(TimelineValidationError):
+                validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+            source.gradient.enabled = False
+            source.outline_width = 2
             with self.assertRaises(TimelineValidationError):
                 validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
 
@@ -951,3 +973,76 @@ class NativeVideoLayerTests(unittest.TestCase):
                         self.assertGreater(framed, 5)
                     else:
                         self.assertEqual(framed, 0)
+
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_framed_video_opacity_matches_separate_qt_draws(self):
+        from app.canvas.renderers.video_renderer import render as paint_video
+
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio, output = root / "red.mp4", root / "audio.wav", root / "framed.mp4"
+
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args], check=True,
+                                      capture_output=True, timeout=60).stdout
+
+            ffmpeg("-f", "lavfi", "-i", "color=c=red:s=160x80:r=20:d=0.3",
+                   "-c:v", "libx264", "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
+                   "-colorspace", "bt709", str(video))
+            ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.3", str(audio))
+            raw = ffmpeg("-i", str(video), "-frames:v", "1", "-pix_fmt", "rgb24",
+                         "-f", "rawvideo", "pipe:1")
+            decoded = QImage(raw, 160, 80, 160 * 3, QImage.Format.Format_RGB888).copy()
+            project = ProjectDocument(
+                canvas=CanvasSettings(320, 180),
+                playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=0.3)],
+                sources=[
+                    Source(SourceType.BACKGROUND, "Canvas", width=320, height=180,
+                           fill_color="#14233f", z_index=0),
+                    Source(SourceType.VIDEO, "Framed video", x=80, y=50, width=160, height=80,
+                           z_index=1, video_paths=[str(video)], image_fit_mode="stretch",
+                           fill_color="#0000FF", frame_width=12, frame_inset=6, frame_color="#8000FF00",
+                           keyframes=KeyframeAnimation(global_curves={"opacity": [
+                               Keyframe(0.0, 1.0, "linear"), Keyframe(0.1, 0.5, "linear"),
+                               Keyframe(0.2, 0.0, "linear"),
+                           ]})),
+                ],
+            )
+            source = project.sources[1]
+            export_project_document(
+                project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
+            )
+            pixels = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0", "-pix_fmt", "rgb24",
+                                           "-f", "rawvideo", "pipe:1"), dtype=np.uint8).reshape(-1, 180, 320, 3)
+            self.assertEqual(len(pixels), 6)
+            for index, opacity in ((0, 1.0), (2, .5), (4, 0.0)):
+                reference = QImage(320, 180, QImage.Format.Format_RGB32)
+                reference.fill(QColor("#14233f"))
+                item = SimpleNamespace(
+                    source=source, content_rect=lambda: QRectF(0, 0, 160, 80),
+                    _pixmap=QPixmap(), _video_presented_frame=decoded,
+                    _video_timeline_preview_active=True, isSelected=lambda: False,
+                    _editor_keyframe_opacity=opacity,
+                )
+                painter = QPainter(reference)
+                try:
+                    painter.translate(80, 50)
+                    paint_video(item, painter, None)
+                finally:
+                    painter.end()
+                # Interior, stroke and background; avoid lossy edge samples.
+                for x, y in ((160, 90), (92, 90), (160, 62), (20, 20)):
+                    expected = reference.pixelColor(x, y)
+                    np.testing.assert_allclose(pixels[index, y, x].astype(float),
+                                               [expected.red(), expected.green(), expected.blue()], atol=22)
+            # Independent check: at half opacity, the blue fill contributes
+            # below the red video and the green stroke changes the interior.
+            self.assertGreater(int(pixels[2, 90, 160, 2]), int(pixels[0, 90, 160, 2]) + 35)
+            self.assertGreater(int(pixels[2, 90, 92, 1]), int(pixels[2, 90, 160, 1]) + 25)
+            self.assertGreater(int(pixels[2, 90, 160, 0]), int(pixels[4, 90, 160, 0]) + 65)
