@@ -170,6 +170,8 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
     origin_y: int = 0
     content_width: int = 0
     content_height: int = 0
+    decode_width: int = 0
+    decode_height: int = 0
 
     @property
     def payload_bytes(self) -> int:
@@ -181,6 +183,9 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
             object.__setattr__(self, "origin_y", self.clip[1])
             object.__setattr__(self, "content_width", self.clip[2] - self.clip[0])
             object.__setattr__(self, "content_height", self.clip[3] - self.clip[1])
+        if self.decode_width == self.decode_height == 0:
+            object.__setattr__(self, "decode_width", self.content_width + self.content_width % 2)
+            object.__setattr__(self, "decode_height", self.content_height + self.content_height % 2)
         NativeCanvasBgraLayer.__post_init__(self)
         if ((self.width, self.height) != (1, 1) or self.inverse_transform is not None
                 or self.clip is None or not 0 <= self.asset < MAX_NATIVE_VIDEO_ASSETS
@@ -188,8 +193,9 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
                 or not 0.0 <= self.saturation <= 3.0
                 or not -100.0 <= self.brightness <= 100.0 or not -100.0 <= self.contrast <= 100.0
                 or not -360.0 <= self.rotation <= 360.0
-                or self.content_width < 8 or self.content_height < 8
-                or self.content_width % 2 or self.content_height % 2
+                or not 8 <= self.content_width <= 3840 or not 8 <= self.content_height <= 2160
+                or not 8 <= self.decode_width <= 3840 or not 8 <= self.decode_height <= 2160
+                or self.decode_width % 2 or self.decode_height % 2
                 or (self.media_limit is not None and not 0 < self.media_limit <= 86400 * 10_000_000)
                 or (self.media_time is not None and not 0 <= self.media_time <= 86400 * 10_000_000)):
             raise ValueError("Invalid native video decoder request")
@@ -491,7 +497,8 @@ def save_native_canvas_frame(
                                 border_radius=layer.border_radius, saturation=layer.saturation,
                                 brightness=layer.brightness, contrast=layer.contrast, rotation=layer.rotation,
                                 origin_x=layer.origin_x, origin_y=layer.origin_y,
-                                content_width=layer.content_width, content_height=layer.content_height)
+                                content_width=layer.content_width, content_height=layer.content_height,
+                                decode_width=layer.decode_width, decode_height=layer.decode_height)
                 if layer.inverse_transform is not None:
                     info["inverse_transform"] = layer.inverse_transform
                 if layer.clip is not None:

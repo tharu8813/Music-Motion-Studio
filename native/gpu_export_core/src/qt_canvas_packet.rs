@@ -64,6 +64,8 @@ pub struct VideoRequest {
     pub origin_y: i32,
     pub content_width: u32,
     pub content_height: u32,
+    pub decode_width: u32,
+    pub decode_height: u32,
 }
 
 impl VideoRequest {
@@ -74,10 +76,18 @@ impl VideoRequest {
             && self.rotation.abs() < 1e-3
     }
 
+    /// Ignore the media clock when checking whether the cached placement changed.
+    pub fn same_placement(self, other: Self) -> bool {
+        Self { media_time: None, media_limit: None, ..self }
+            == Self { media_time: None, media_limit: None, ..other }
+    }
+
     /// Copy the decoded texture only when it lands entirely inside the clip.
     /// A partial or negative origin stays on the sampled shader path.
     pub fn is_exact_copy(self, clip: [u32; 4]) -> bool {
         self.is_axis_aligned_copy()
+            && self.decode_width == self.content_width
+            && self.decode_height == self.content_height
             && self.origin_x >= 0
             && self.origin_y >= 0
             && clip[0] == self.origin_x as u32
@@ -752,11 +762,22 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 let origin_y = entry["origin_y"].as_i64().filter(|value| (-100_000..=100_000).contains(value))
                     .ok_or("Invalid native video origin")? as i32;
                 let content_width = entry["content_width"].as_u64()
-                    .filter(|value| (8..=3840).contains(value) && value % 2 == 0)
+                    .filter(|value| (8..=3840).contains(value))
                     .ok_or("Invalid native video content size")? as u32;
                 let content_height = entry["content_height"].as_u64()
-                    .filter(|value| (8..=2160).contains(value) && value % 2 == 0)
+                    .filter(|value| (8..=2160).contains(value))
                     .ok_or("Invalid native video content size")? as u32;
+                let decode_extent = |key: &str, content: u32, maximum: u32| -> Result<u32, String> {
+                    match entry.get(key) {
+                        None => Ok(content + content % 2),
+                        Some(value) => value.as_u64()
+                            .filter(|v| (8..=u64::from(maximum)).contains(v) && v % 2 == 0)
+                            .map(|v| v as u32)
+                            .ok_or_else(|| "Invalid native video decoder size".into()),
+                    }
+                };
+                let decode_width = decode_extent("decode_width", content_width, 3840)?;
+                let decode_height = decode_extent("decode_height", content_height, 2160)?;
                 let border_radius = entry["border_radius"].as_f64()
                     .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))
                     .ok_or("Invalid native video corner radius")? as f32;
@@ -764,6 +785,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     asset, media_time, media_limit, crop,
                     flip_horizontal, flip_vertical, border_radius, saturation,
                     brightness, contrast, rotation, origin_x, origin_y, content_width, content_height,
+                    decode_width, decode_height,
                 }))
             }
             _ => return Err("Unsupported Canvas layer kind".into()),

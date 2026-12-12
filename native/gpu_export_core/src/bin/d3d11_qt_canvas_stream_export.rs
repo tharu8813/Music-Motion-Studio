@@ -1021,8 +1021,8 @@ mod windows_export {
                 }
                 let clip = layer.geometry.clip;
                 let size_changed = videos.get(&request.asset).is_some_and(|existing| {
-                    existing.placement.content_width != request.content_width
-                        || existing.placement.content_height != request.content_height
+                    existing.placement.decode_width != request.decode_width
+                        || existing.placement.decode_height != request.decode_height
                         || existing.placement.crop != request.crop
                 });
                 if size_changed {
@@ -1034,7 +1034,7 @@ mod windows_export {
                         let runtime = runtime.as_ref().ok_or("Missing native video runtime")?;
                         let decoder = GpuVideoSource::open(
                             runtime, &pool, path,
-                            (request.content_width, request.content_height), request.crop,
+                            (request.decode_width, request.decode_height), request.crop,
                         )?;
                         let (texture, view) = affine.create_output()?;
                         affine.clear_output(&view);
@@ -1045,7 +1045,7 @@ mod windows_export {
                 // Static frames keep the same placement, so the copy path still
                 // runs only when the decoded picture changes. A keyframe updates
                 // the placed rectangle without reopening that decoder.
-                let moved = entry.clip != clip || entry.placement != request;
+                let moved = entry.clip != clip || !entry.placement.same_placement(request);
                 if moved {
                     affine.clear_output(&entry.view);
                 }
@@ -1075,7 +1075,7 @@ mod windows_export {
             let mut layers = Vec::with_capacity(current.layers.len());
             for source in &current.layers {
                 let texture = if let Some(request) = source.video {
-                    if !active_video.contains(&request.asset) { continue; }
+                    if request.media_time.is_none() || !active_video.contains(&request.asset) { continue; }
                     &videos.get(&request.asset).ok_or("Native video output was not prepared")?.texture
                 } else if source.uses_resident_texture(width, height) {
                     resident.resource(&source.stream_key)?

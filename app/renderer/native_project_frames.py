@@ -284,7 +284,6 @@ def produce_complete_project_frames(
                 )
             )
             video_sources = video_sources or {}
-            sources_by_id = {source.id: source for source in project.sources}
             if len(overlays) + len(video_sources) != len(stack.source_ids):
                 raise TimelineValidationError("Dynamic overlay count differs from original project")
             envelopes = analysis.envelopes if analysis is not None else analyze_reactive_canvas_tracks(

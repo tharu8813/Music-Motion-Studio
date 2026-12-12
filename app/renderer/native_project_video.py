@@ -152,6 +152,7 @@ class NativeVideoSource:
     drawable: bool
     transform_animated: bool
     opacity_animated: bool
+    decode_size: tuple[int, int]
 
     def layer_at(self, seconds, track_id="", local_seconds=None):
         occurrence = next((
@@ -206,6 +207,7 @@ class NativeVideoSource:
             saturation=self.saturation,
             brightness=self.brightness, contrast=self.contrast, rotation=rotation,
             origin_x=x, origin_y=y, content_width=w, content_height=h,
+            decode_width=self.decode_size[0], decode_height=self.decode_size[1],
         )
 
 
@@ -265,20 +267,14 @@ def _rotated_bounds(rect, rotation):
 
 
 def _clip_even(left, top, right, bottom, canvas_width, canvas_height):
-    """Intersect a draw box with the canvas and shrink onto even pixels inside it."""
+    """Enclose the visible intersection on the even grid, without losing edge pixels."""
     left, top = max(0, left), max(0, top)
     right, bottom = min(canvas_width, right), min(canvas_height, bottom)
-    if left % 2:
-        left += 1
-    if top % 2:
-        top += 1
-    if right % 2:
-        right -= 1
-    if bottom % 2:
-        bottom -= 1
-    if right - left < 2 or bottom - top < 2:
+    if right <= left or bottom <= top:
         return None
-    return (left, top, right, bottom)
+    return (left - left % 2, top - top % 2,
+            min(canvas_width, right + right % 2),
+            min(canvas_height, bottom + bottom % 2))
 
 
 def _placeholder_clip(canvas):
@@ -302,9 +298,6 @@ def placement_for(x, y, item_width, item_height, item_scale, rotation, output_sc
     rect = content_rect(x, y, item_width, item_height, item_scale, output_scale)
     left, top, right, bottom = _rotated_bounds(rect, rotation)
     canvas_width, canvas_height = canvas
-    if (left >= 0 and top >= 0 and right <= canvas_width and bottom <= canvas_height
-            and right - left >= 8 and bottom - top >= 8):
-        return rect, (left, top, right, bottom)
     return rect, _clip_even(left, top, right, bottom, canvas_width, canvas_height)
 
 
@@ -323,28 +316,37 @@ def video_placement(source, scale, canvas):
 
 def video_content_fits(rect):
     _x, _y, width, height = rect
-    return 8 <= width <= 3840 and 8 <= height <= 2160 and width % 2 == height % 2 == 0
+    return 8 <= width <= 3840 and 8 <= height <= 2160
+
+
+def video_decode_size(source, output_scale):
+    """Reserve one even decoder target for the whole scale curve.
+
+    Keep the per-frame content geometry independent of the GPU decode size.
+    A zoom therefore does not reopen the media reader on each frame.
+    """
+    peak = source.scale
+    if source.keyframes.animated and "scale" in _animated_keyframe_names(source):
+        groups = [source.keyframes.global_curves, *source.keyframes.single_track_curves.values(),
+                  *source.keyframes.per_track_curves.values()]
+        for curves in groups:
+            points = curves.get("scale")
+            if points:
+                # evaluate_keyframes clamps Bezier overshoot to the registry maximum.
+                peak = max(peak, min(10.0, curve_maximum(points)))
+    _, _, width, height = content_rect(source.x, source.y, source.width, source.height,
+                                       peak, output_scale)
+    return width + width % 2, height + height % 2
 
 
 def video_scale_keyframe_reason(source, output_scale):
-    """Reject a scale curve the decoder cannot place, instead of clamping it."""
-    if not source.keyframes.animated or "scale" not in _animated_keyframe_names(source):
-        return None
-    peaks = [source.scale]
-    groups = [source.keyframes.global_curves, *source.keyframes.single_track_curves.values(),
-              *source.keyframes.per_track_curves.values()]
-    for curves in groups:
-        points = curves.get("scale")
-        if points:
-            peaks.append(curve_maximum(points))
-            peaks.append(min(point.value for point in points))
-    for item_scale in peaks:
-        rect = content_rect(source.x, source.y, source.width, source.height, item_scale, output_scale)
-        if not video_content_fits(rect):
-            return (
-                f"{source.name or source.id} [video; {source.id}]: "
-                "scale keyframes do not fit the native even 8..3840×2160 placement"
-            )
+    """Reject a scale envelope larger than the supported decoder target."""
+    width, height = video_decode_size(source, output_scale)
+    if not (8 <= width <= 3840 and 8 <= height <= 2160):
+        return (
+            f"{source.name or source.id} [video; {source.id}]: "
+            "video scale exceeds the native 8..3840×2160 decoder placement"
+        )
     return None
 
 
@@ -475,6 +477,7 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
             source.brightness, source.contrast, source.rotation,
             source, scale, canvas, drawable,
             bool(names & _TRANSFORM_KEYFRAMES), "opacity" in names,
+            video_decode_size(source, scale),
         )
     return prepared
 

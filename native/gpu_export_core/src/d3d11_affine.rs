@@ -59,7 +59,7 @@ float4 vertex(uint id : SV_VertexID) : SV_Position {
     return float4(id == 2 ? 3.0 : -1.0, id == 1 ? 3.0 : -1.0, 0.0, 1.0);
 }
 float4 fetch(int2 p) {
-    if (any(p < 0) || any(p >= int2(sourceSize.xy))) return 0;
+    if (any(p < 0) || any(p >= int2(grade.zw))) return 0;
     float4 c = source.Load(int3(p, 0));
     return float4(c.rgb * c.a, c.a);
 }
@@ -75,6 +75,13 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         float2 fromEdge = min(local, sourceSize.xy - local) - 0.5;
         float2 corner = max(radius - fromEdge, 0.0);
         if (dot(corner, corner) > radius * radius) return 0;
+    }
+    // For animated scale the decoded texture has a fixed even extent.
+    // Evaluate corners in display space, then map the visible pixel into it.
+    if (any(grade.zw != sourceSize.xy)) {
+        float2 local = p + 0.5;
+        if (any(local < 0.0) || any(local >= sourceSize.xy)) return 0;
+        p = clamp(local * grade.zw / sourceSize.xy - 0.5, 0.0, grade.zw - 1.0);
     }
     int2 lo = int2(floor(p)); float2 f = frac(p);
     float4 c = lerp(lerp(fetch(lo),fetch(lo+int2(1,0)),f.x),
@@ -267,7 +274,8 @@ impl AffineLayerRenderer {
             inverse: video_inverse_transform(request),
             clip,
         }, request.border_radius, [luma[0], luma[1], luma[2], request.saturation],
-        [request.brightness / 100.0, 1.0 + request.contrast / 100.0])
+        [request.brightness / 100.0, 1.0 + request.contrast / 100.0,
+         request.decode_width as f32, request.decode_height as f32])
     }
     pub fn prepare(&mut self, frame:&CanvasPacketFrame, resident:&ResidentLayerCache<ID3D11Texture2D>) -> Result<(),String> {
         let keys:HashSet<_> = frame.layers.iter().filter(|l|l.video.is_none() && !l.uses_resident_texture(self.width,self.height))
@@ -312,7 +320,8 @@ impl AffineLayerRenderer {
                 self.copy_input(output, source, x, y);
                 self.exact_roi_copies += 1;
             } else {
-                self.draw(source,view,&layer.geometry, 0.0, [0.0, 0.0, 0.0, 1.0], [0.0, 1.0])?;
+                self.draw(source,view,&layer.geometry, 0.0, [0.0, 0.0, 0.0, 1.0],
+                    [0.0, 1.0, layer.geometry.width as f32, layer.geometry.height as f32])?;
                 self.draws+=1;
             }
         }
@@ -387,11 +396,11 @@ impl AffineLayerRenderer {
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
     }
-    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, color:[f32;4], grade:[f32;2]) -> Result<(),String> {
+    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, color:[f32;4], grade:[f32;4]) -> Result<(),String> {
         let mut srv=None;
         unsafe { self.device.CreateShaderResourceView(source,None,Some(&mut srv)) }.map_err(|e|format!("Affine input view: {e}"))?;
         let m=g.inverse; let c=g.clip;
-        let data:[f32;24]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,0.,color[0],color[1],color[2],color[3],grade[0],grade[1],0.,0.];
+        let data:[f32;24]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,0.,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3]];
         unsafe {
             self.context.UpdateSubresource(&self.constants,0,None,data.as_ptr().cast(),0,0);
             self.context.IASetInputLayout(None); self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -447,8 +456,16 @@ mod compact_roi_tests {
             flip_horizontal: false, flip_vertical: false, border_radius: 0.0, saturation: 1.0,
             brightness: 0.0, contrast: 0.0, rotation: 0.0,
             origin_x: 40, origin_y: 60, content_width: 160, content_height: 80,
+            decode_width: 160, decode_height: 80,
         };
         assert_eq!(super::video_inverse_transform(request), [1.0, 0.0, 0.0, 1.0, -40.0, -60.0]);
+        assert!(request.is_exact_copy([40, 60, 200, 140]));
+        let mut later = request;
+        later.media_time = Some(100);
+        assert!(request.same_placement(later));
+        later.content_width = 159;
+        assert!(!request.same_placement(later));
+        assert!(!later.is_exact_copy([40, 60, 199, 140]));
         request.rotation = 90.0;
         let inverse = super::video_inverse_transform(request);
         let sample = |x: f32, y: f32| (

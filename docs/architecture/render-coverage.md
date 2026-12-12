@@ -7,7 +7,7 @@
 | image, logo, watermark, background, album_cover | Qt Canvas | Canvas 계획 통과. PNG 샘플과 기본 설정 기준. 표지 교체·반응은 추가 확인 |
 | text, time, shape, lyrics, track_list, now_playing, progress_bar | Qt Canvas | 일반 텍스트는 벡터 외곽선으로 Qt 캔버스와 GPU 타일을 맞춘다. 시간·목록·재생 중은 GPU 타일로 분리하지 않는다. 글꼴·고급 가사·그룹·마스크·변환·키프레임 조합은 추가 확인 |
 | audio_visualizer, audio_waveform, audio_level_meter, particle_overlay | 별도 동적 오버레이 | Canvas와 dynamic 계획 통과. FFT·효과·개별 GPU 명령의 출력은 추가 확인 |
-| video | build_video_occurrences, 여러 클립 가능 | 부분 지원. 여러 H.264 MP4와 트랙별 영상을 소스마다 다른 시계로 디코딩한다. 밝기·대비·정적 회전과 투명도 키프레임은 GPU에서 픽셀이 바뀐다. 그 외 키프레임·마스크·블러·그림자·테두리·애니메이션·음악 반응은 거부 |
+| video | build_video_occurrences, 여러 클립 가능 | 부분 지원. 여러 H.264 MP4와 트랙별 영상을 소스마다 다른 시계로 디코딩한다. 밝기·대비·정적 회전과 투명도 키프레임은 GPU에서 픽셀이 바뀐다. 위치·크기·회전 키프레임 및 캔버스 클리핑은 후속 브랜치 구현, 실제 정합성·성능 검증 대기. 마스크·블러·그림자·테두리·애니메이션·음악 반응은 거부 |
 | Crossfade, AutoMix | prepare_playlist_audio 및 믹스 계획 | 부분 지원. #485·#486 이후 실제 음원과 연속된 표시 구간 필요. [경계 검증](render-unification.md) |
 | Gapless, 오디오 효과 | FFmpeg 오디오 준비 | 계획 전달 코드 확인. 실제 전환 경계 재검증 필요 |
 | 인코딩·출력 | FFmpeg 영상 필터와 인코더 | 부분 지원. D3D11 합성 후 H.264·HEVC를 MP4·MOV·MKV로 Mux. 인코더를 직접 고르면 다른 인코더로 바꾸지 않음. AMD·Intel 실장치는 미보유 |

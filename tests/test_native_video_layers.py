@@ -364,6 +364,18 @@ class NativeVideoLayerTests(unittest.TestCase):
             scaled = resolved_video_pose(source, 0.5)
             self.assertEqual(scaled.scale, 1.5)
             self.assertAlmostEqual(scaled.opacity, 0.5)
+            with (
+                patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                patch("app.renderer.native_project_video._probe_video", return_value=1.0),
+            ):
+                zoom, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+            # At 1.0375x the content width is odd, but the decode target stays even.
+            odd = zoom.layer_at(0.0375)
+            self.assertEqual(odd.content_width, 83)
+            self.assertEqual((odd.decode_width, odd.decode_height), (160, 80))
+            self.assertEqual((zoom.layer_at(0).decode_width, zoom.layer_at(1).decode_width), (160, 160))
+            self.assertEqual(odd.clip[0] % 2, 0)
+            self.assertGreaterEqual(odd.clip[2], odd.origin_x + odd.content_width)
             # Seeking back to the same instant repeats the pose at every FPS boundary.
             for fps in (24, 30, 60, 120):
                 instant = 2 / fps
@@ -408,6 +420,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                              ("video_source", 0, 0, timestamp))
             self.assertEqual((command["brightness"], command["contrast"], command["rotation"]), (0, 0, 0))
             self.assertEqual((command["origin_x"], command["content_width"], command["content_height"]), (2, 60, 56))
+            self.assertEqual((command["decode_width"], command["decode_height"]), (60, 56))
 
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
     def test_real_gpu_export_preserves_repeat_z_order_mask_and_audio(self):
