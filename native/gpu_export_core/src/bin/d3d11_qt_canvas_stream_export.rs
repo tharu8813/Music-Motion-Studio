@@ -117,7 +117,7 @@ mod windows_export {
     use music_motion_gpu_core::d3d11_ffmpeg_encoder::FfmpegPipeEncoder;
     use music_motion_gpu_core::d3d11_flatten::CanvasLayerFlattener;
     use music_motion_gpu_core::qt_canvas_packet::{
-        idle_video_decoders_to_release, load_qt_canvas_packet, CanvasPacketFrame, VideoRequest,
+        idle_video_decoders_to_release, load_qt_canvas_packet, CanvasPacketFrame, VideoRequest, VideoDecodeTotals,
         CANVAS_PACKET_SCHEMAS, MAX_RESIDENT_VIDEO_DECODERS, MAX_VIDEO_ASSETS,
     };
     use music_motion_gpu_core::canvas_stream::{
@@ -987,6 +987,12 @@ mod windows_export {
         let mut video_frames = 0u64;
         let mut video_peak_decoders = 0usize;
         let mut video_decoder_releases = 0u64;
+        let mut video_decoder_opens = 0u64;
+        let mut video_decoder_resets = 0u64;
+        let mut video_placement_draws = 0u64;
+        let mut video_placement_reuse_hits = 0u64;
+        let mut video_peak_retained_decoders = 0usize;
+        let mut retired_video_totals = VideoDecodeTotals::default();
         let mut video_decode_seconds = 0.0;
         let adapter = pool.adapter_name().to_string();
         let mut pending: VecDeque<(usize, i64)> = VecDeque::with_capacity(slots);
@@ -1026,7 +1032,11 @@ mod windows_export {
                         || existing.placement.decoder_crop() != request.decoder_crop()
                 });
                 if size_changed {
-                    videos.remove(&request.asset);
+                    if let Some(retired) = videos.remove(&request.asset) {
+                        retired_video_totals.add_instance(retired.decoder.decoded_frames,
+                            retired.decoder.converted_frames, retired.decoder.seeks);
+                        video_decoder_resets += 1;
+                    }
                 }
                 let entry = match videos.entry(request.asset) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -1038,6 +1048,7 @@ mod windows_export {
                         )?;
                         let (texture, view) = affine.create_output()?;
                         affine.clear_output(&view);
+                        video_decoder_opens += 1;
                         entry.insert(VideoLayer { decoder, texture, view, clip,
                             placement: request, last_pts: None, last_used: 0 })
                     }
@@ -1057,6 +1068,9 @@ mod windows_export {
                     entry.last_pts = Some(actual);
                     entry.clip = clip;
                     entry.placement = request;
+                    video_placement_draws += 1;
+                } else {
+                    video_placement_reuse_hits += 1;
                 }
                 entry.last_used = clock.submitted;
                 active_video.insert(request.asset);
@@ -1066,9 +1080,13 @@ mod windows_export {
             let open_decoders: Vec<(usize, u64)> = videos.iter().map(|(asset, layer)| (*asset, layer.last_used)).collect();
             let active: Vec<usize> = active_video.iter().copied().collect();
             for asset in idle_video_decoders_to_release(&open_decoders, &active, MAX_RESIDENT_VIDEO_DECODERS) {
-                videos.remove(&asset);
-                video_decoder_releases += 1;
+                if let Some(retired) = videos.remove(&asset) {
+                    retired_video_totals.add_instance(retired.decoder.decoded_frames,
+                        retired.decoder.converted_frames, retired.decoder.seeks);
+                    video_decoder_releases += 1;
+                }
             }
+            video_peak_retained_decoders = video_peak_retained_decoders.max(videos.len());
             if !options.video_sources.is_empty() {
                 video_decode_seconds += video_started.elapsed().as_secs_f64();
             }
@@ -1254,16 +1272,32 @@ mod windows_export {
             "patch_copies": affine.atlas_patch_copies, "patch_bytes": affine.atlas_patch_bytes,
             "peak_resident_bytes": affine.peak_atlas_bytes,
         });
+        let mut video_totals = retired_video_totals;
+        for video in videos.values() {
+            video_totals.add_instance(video.decoder.decoded_frames,
+                video.decoder.converted_frames, video.decoder.seeks);
+        }
         result["d3d11_video_sources"] = json!({
             "composited_frames": video_frames,
-            "decoded_samples": videos.values().map(|v| v.decoder.decoded_frames).sum::<u64>(),
-            "converted_samples": videos.values().map(|v| v.decoder.converted_frames).sum::<u64>(),
-            "seeks": videos.values().map(|v| v.decoder.seeks).sum::<u64>(),
+            "decoded_samples": video_totals.decoded_samples,
+            "converted_samples": video_totals.converted_samples,
+            "seeks": video_totals.seeks,
+            "retired_decoded_samples": retired_video_totals.decoded_samples,
+            "retired_converted_samples": retired_video_totals.converted_samples,
+            "retired_seeks": retired_video_totals.seeks,
             "cpu_pixel_bytes": 0,
             "cpu_readbacks": 0,
             "decode_and_submit_seconds": video_decode_seconds,
             "peak_open_decoders": video_peak_decoders,
             "decoder_releases": video_decoder_releases,
+            "decoder_opens": video_decoder_opens,
+            "decoder_configuration_resets": video_decoder_resets,
+            "retained_decoders_at_finish": videos.len(),
+            "peak_retained_decoders": video_peak_retained_decoders,
+            "placement_draws": video_placement_draws,
+            "placement_reuse_hits": video_placement_reuse_hits,
+            // This is a logical BGRA payload estimate, not device VRAM usage.
+            "peak_video_output_bgra_bytes_estimate": video_peak_decoders as u64 * width as u64 * height as u64 * 4,
         });
         if let VideoEncoder::Ffmpeg(pipe) = &encoder {
             result["ffmpeg_encoder_diagnostics"] = json!({
