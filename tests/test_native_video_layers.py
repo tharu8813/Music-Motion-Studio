@@ -612,7 +612,8 @@ class NativeVideoLayerTests(unittest.TestCase):
                     KeyframeAnimation(mode="per_track", per_track_curves={track_id:curves}),
                 ):
                     source.keyframes = animation
-                    with self.subTest(fit=fit,mode=animation.mode), (
+                    with (
+                        self.subTest(fit=fit,mode=animation.mode),
                         patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
                         patch("app.renderer.native_project_video._probe_video", return_value=(2.0,(240,120))) as probe,
                     ):
