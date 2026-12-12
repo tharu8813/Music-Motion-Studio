@@ -717,3 +717,62 @@ class NativeVideoLayerTests(unittest.TestCase):
             # t=0.2 has moved the same uncropped frame to x=80.
             self.assertGreater(int(frames[4, 90, 40, 2]), int(frames[4, 90, 40, 0]))
             self.assertGreater(int(frames[4, 90, 160, 0]), int(frames[4, 90, 160, 2]) + 40)
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_export_zoom_and_inactive_asset_zero_do_not_duplicate_video(self):
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio = root / "red.mp4", root / "audio.wav"
+
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args], check=True,
+                                      capture_output=True, timeout=60).stdout
+
+            ffmpeg("-f", "lavfi", "-i", "color=c=red:s=160x80:r=20:d=0.3",
+                   "-c:v", "libx264", "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
+                   "-colorspace", "bt709", str(video))
+            ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.3", str(audio))
+            project = ProjectDocument(
+                canvas=CanvasSettings(320, 180),
+                playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=0.3)],
+                sources=[
+                    Source(SourceType.BACKGROUND, "Canvas", width=320, height=180,
+                           fill_color="#14233f", z_index=0),
+                    Source(SourceType.VIDEO, "Zoom", x=80, y=50, width=160, height=80, z_index=1,
+                           opacity=0.5, video_paths=[str(video)], image_fit_mode="stretch",
+                           keyframes=KeyframeAnimation(global_curves={"scale": [
+                               Keyframe(0.0, 1.0, "linear"), Keyframe(0.2, 0.53, "linear"),
+                           ]})),
+                ],
+            )
+            def export(name):
+                output = root / (name + ".mp4")
+                export_project_document(
+                    project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                    optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
+                )
+                return np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0", "-pix_fmt", "rgb24",
+                                             "-f", "rawvideo", "pipe:1"), dtype=np.uint8).reshape(-1, 180, 320, 3)
+
+            baseline = export("zoom")
+            # No track video: this source uses the inactive asset-zero placeholder.
+            # It must not composite the active asset-zero texture a second time.
+            project.sources.append(Source(SourceType.VIDEO, "Empty track video", x=20, y=20,
+                                          width=80, height=40, z_index=2, video_timing_mode="track",
+                                          image_fit_mode="stretch"))
+            hidden = export("zoom-with-empty-track")
+            self.assertEqual(baseline.shape, hidden.shape)
+            self.assertEqual(len(hidden), 6)
+            # Compare the interiors, avoiding codec differences at shape edges.
+            for i in (0, 1, 4):
+                np.testing.assert_allclose(hidden[i, 80:100, 150:170].astype(float),
+                                           baseline[i, 80:100, 150:170].astype(float), atol=12)
+            # At 0.05s the displayed width is 141 (odd); it still renders.
+            self.assertGreater(int(hidden[1, 90, 160, 0]), int(hidden[1, 90, 160, 2]) + 40)
+            # Zoom is centred: the left interior is visible initially, then background.
+            self.assertGreater(int(hidden[0, 90, 95, 0]), int(hidden[0, 90, 95, 2]) + 40)
+            self.assertLess(abs(int(hidden[4, 90, 95, 0]) - int(hidden[4, 20, 20, 0])), 25)

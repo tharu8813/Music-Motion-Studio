@@ -199,6 +199,9 @@ class NativeVideoSource:
             media_time = None
             media_limit = None
         x, y, w, h = rect
+        if not drawable:
+            # Hidden geometry need not fit the signed packet coordinate bound.
+            x, y = 0, 0
         return NativeCanvasVideoLayer(
             "pending", 1, 1, b"", opacity, clip=clip,
             asset=asset, media_time=media_time, media_limit=media_limit, crop=self.crop,
