@@ -258,3 +258,7 @@ if ($LASTEXITCODE -ne 0) { throw "Native video hardware gate failed or incomplet
 ### STEP 4 소스 등장·퇴장 상태 선택 공통화 (검증 대기)
 
 #531/#532 head 572569e 최초 확인 11/12 workflow 성공, installer 진행 중. CanvasSnapshot 실제 그리기, ExportCanvasCapturer 프레임 coalescing key, NativeVideoSource edge pose에서 중복 선택하던 source window vs track/mix edge를 resolve_source_edge_animation으로 통일한다. 기존 resolve_timeline_window_phase/resolve_edge_animation을 그대로 사용하며 명시적 window는 그 내부에서 motion이 없는 경우에도 track/mix edge보다 우선한다. 미디어 시계, Custom binding/hold, preset 합성 순서, loop 및 음악 반응, native의 compiled frame state 누락 거부는 유지한다. fade/flip window 경계와 duration 0, handover, fit-mix, none, native pose 비교를 추가했다. legacy 제거, 픽셀 실측 및 전체 STEP 4 완료는 별도 검증이다.
+
+### STEP 4 Custom 및 preset 모션 합성 공통화 (검증 대기)
+
+#533/#534 head 6740247 등록 workflow 13/13 성공. CanvasSnapshot과 native video edge pose의 Custom hold 및 preset 합성 정책을 app/animation/custom_motion.py의 compose_source_edge_pose로 공유한다. compiled binding이 Custom phase/hold를 소유하고, isolated capture는 직접 Custom phase를 평가하며 preset exit 아래에는 entrance hold를 적용한다. 편집기 override는 identity pose라도 전체 edge보다 우선한다. 기존 Canvas의 idle/reactive base에 Custom→preset 순서로 합성하는 방식, native의 edge 계산 뒤 idle 합성 순서, native binding 누락 오류, 키프레임 및 decoder/cache 정책을 유지한다. 서로 다른 부동소수점 결합 순서를 강제로 바꾸지 않는다. 3×3 entrance/exit 조합, 3개 구간, compiled/isolated/override 및 모델 비변경 검사를 추가했다. 실장치 픽셀, 전체 STEP 4 및 성능 검증은 별도이며 main/legacy/release 보류.
