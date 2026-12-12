@@ -1110,6 +1110,121 @@ class NativeVideoLayerTests(unittest.TestCase):
                 source.animation_in = "flip"
                 source.custom_intro_keyframes = None
 
+    def test_video_project_package_roundtrip_preserves_cfr_commands(self):
+        from app.animation.custom_motion import CustomMotion, MotionPoint
+        from app.renderer.native_project_support import resolve_project_frame
+        from app.services.project_service import ProjectService
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tracks = []
+            for name in ("a", "b"):
+                audio, video = root / f"{name}.wav", root / f"{name}.mp4"
+                audio.write_bytes(("audio-" + name).encode())
+                video.write_bytes(("video-" + name).encode())
+                tracks.append(PlaylistTrack(str(audio), name, duration_seconds=4,
+                                            video_paths=[str(video)]))
+            project = project_for_video(root / "a.mp4", root / "a.wav")
+            project.playlist = tracks
+            project.settings.transition_mode = "crossfade"
+            project.settings.crossfade_seconds = 2
+            source = project.sources[1]
+            source.timeline_start = source.timeline_duration = 0
+            source.video_timing_mode = "track"
+            source.video_repeat_mode = "once"
+            source.video_speed = 1
+            source.image_fit_mode = "cover"
+            source.mask_shape = "heart"
+            source.blur = 6
+            source.brightness, source.contrast, source.video_saturation = 15, -20, .65
+            source.flip_horizontal = True
+            source.rotation = 15
+            source.opacity = .75
+            source.frame_color = "#80FFFFFF"
+            source.frame_width, source.frame_inset = 5, 2
+            source.shadow.enabled = True
+            source.shadow.color = "#8000FF00"
+            source.shadow.opacity = .6
+            source.shadow.offset_x, source.shadow.offset_y, source.shadow.blur_radius = 12, 8, 10
+            source.animation_in, source.animation_out = "custom", "flip"
+            source.animation_in_duration = source.animation_out_duration = .5
+            source.animation_fit_mix = True
+            source.custom_intro_keyframes = CustomMotion((
+                MotionPoint(0, dx=-12, scale=.8, opacity=0, interpolation="linear"),
+                MotionPoint(1, dx=12, scale=1.1, rotation=10, opacity=.8),
+            ))
+            source.keyframes = KeyframeAnimation(global_curves={
+                "scale": [Keyframe(0, 10, "linear")],
+                "opacity": [Keyframe(0, .1, "linear")],
+                "brightness": [Keyframe(0, 90, "linear")],
+            })
+            source.loop_motion = "wobble"
+            source.loop_motion_period, source.loop_motion_amount = 1.3, 1.5
+            base = NativeCanvasBgraLayer("base", 320, 180, bytes(320 * 180 * 4))
+
+            def probe(_probe, path, _cancel, *, filter_box):
+                # Embedded assets may receive a new filename. Identify the
+                # original fixture by bytes, not by its extracted filename.
+                self.assertEqual(filter_box, (240, 120))
+                return 10.0, (240, 120) if path.read_bytes() == b"video-a" else (120, 120)
+
+            def commands(document):
+                plan = compile_crossfade(document.playlist, 2)
+                validate_project_for_gpu_capture(
+                    document, scale=1, source_policy="dynamic-audio", gpu_video=True,
+                )
+                with patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")), patch(
+                    "app.renderer.native_project_video._probe_video", side_effect=probe,
+                ):
+                    native, = prepare_native_video_sources(document, plan, 1.0, None, Event()).values()
+                result = []
+                for fps in (30, 60, 120):
+                    reuse = FrameReuseState()
+                    indexes = sorted({round(t * fps) for t in (2, 2.5, 3, 3.5, 4)}
+                                     | {3 * fps - 1, 3 * fps + 1})
+                    for index in indexes:
+                        seconds = index / fps
+                        state = resolve_project_frame(document, seconds, plan=plan)
+                        layer = replace(native.layer_at(
+                            seconds, state["track"].id, state["track_elapsed_seconds"],
+                            frame_state=state,
+                        ), stream_key="layer:0")
+                        chunks = list(frame_chunks(NativeCanvasFrame(320, 180, (base, layer), 5),
+                                                   index, reuse_state=reuse, v3_wire=True))
+                        result.append(json.loads(chunks[1])["layers"][1])
+                return result
+
+            def source_fields(document):
+                fields = document.sources[1].to_dict()
+                # Paths are intentionally relocated by embedded project load.
+                fields.pop("video_paths")
+                return fields
+
+            expected = commands(project)
+            self.assertEqual(len(expected), 21)
+            self.assertEqual({command["asset"] for command in expected}, {0, 1})
+            for mode in ("reference", "embed"):
+                with self.subTest(mode=mode):
+                    project.settings.content_mode = mode
+                    original = project.to_dict()
+                    path = ProjectService.save(root / f"{mode}.pvsproj", project)
+                    restored = ProjectService.load(path)
+                    self.assertEqual(project.to_dict(), original)
+                    self.assertEqual(source_fields(restored), source_fields(project))
+                    self.assertEqual(restored.settings.transition_mode, "crossfade")
+                    self.assertEqual(restored.settings.crossfade_seconds, 2)
+                    self.assertEqual([track.id for track in restored.playlist], [track.id for track in tracks])
+                    for restored_track, track in zip(restored.playlist, tracks):
+                        self.assertEqual(Path(restored_track.file_path).read_bytes(), Path(track.file_path).read_bytes())
+                        self.assertEqual([Path(p).read_bytes() for p in restored_track.video_paths],
+                                         [Path(p).read_bytes() for p in track.video_paths])
+                    self.assertEqual([Path(p).read_bytes() for p in restored.sources[1].video_paths],
+                                     [Path(p).read_bytes() for p in source.video_paths])
+                    self.assertEqual(commands(restored), expected)
+                    again = ProjectService.load(ProjectService.save(root / f"{mode}-again.pvsproj", restored))
+                    self.assertEqual(source_fields(again), source_fields(restored))
+                    self.assertEqual(commands(again), expected)
+
     def test_combined_mixed_video_effects_keep_cfr_packet_and_asset_invariants(self):
         from app.animation.curves import source_loop_pose
         from app.animation.custom_motion import CustomMotion, MotionPoint, source_motion
