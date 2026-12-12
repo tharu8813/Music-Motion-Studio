@@ -20,9 +20,9 @@ from app.models.source import Source, SourceType
 from app.preview.album_art import AMBIENT_FLOW_HZ
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.frame_state import (
-    album_disc_angle, album_disc_label, resolve_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state, resolve_now_playing_exit_state,
+    album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state, resolve_now_playing_exit_state,
     resolve_lyrics_timed_words, resolve_lyrics_overlapping_word_ranges,
-    resolve_lyrics_word_reveal, resolve_timeline_window_phase,
+    resolve_lyrics_word_reveal,
     lyrics_display_groups, resolve_lyrics_prefetch_progress,
 )
 from app.preview.text_template import expand_track_template
@@ -397,29 +397,16 @@ class ExportCanvasCapturer:
             return None
 
         animation_state: tuple[object, ...] = ("stable",)
-        source_has_window = source.timeline_start > 0.0 or source.timeline_duration > 0.0
-        if source_has_window:
-            window_phase, window_progress = resolve_timeline_window_phase(
-                source, global_seconds,
-            )
-            style = (
-                source.animation_in if window_phase == "in" else source.animation_out
-            )
-            if window_phase is not None and style != "none":
-                animation_state = (
-                    window_phase, style, max(0.0, min(1.0, window_progress)),
-                )
-        else:
-            edge = resolve_edge_animation(
-                source, sample.animation_phase,
-                elapsed_seconds=sample.elapsed_seconds,
-                track_duration=sample.track.duration_seconds,
-                phase_progress=sample.animation_progress,
-                phase_duration=sample.animation_phase_duration,
-                junction=sample.junction,
-            )
-            if edge is not None:
-                animation_state = edge
+        edge = resolve_source_edge_animation(
+            source, global_seconds, sample.animation_phase,
+            elapsed_seconds=sample.elapsed_seconds,
+            track_duration=sample.track.duration_seconds,
+            phase_progress=sample.animation_progress,
+            phase_duration=sample.animation_phase_duration,
+            junction=sample.junction,
+        )
+        if edge is not None:
+            animation_state = edge
         if source.loop_motion != "none":
             # A looping motion changes every frame; key on the exact time.
             animation_state = (*animation_state, "loop", round(global_seconds, 4))
