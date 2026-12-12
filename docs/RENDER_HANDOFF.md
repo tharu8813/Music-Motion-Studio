@@ -149,3 +149,7 @@ Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12
 ### 비디오 반복 모션 11종 (검증 대기)
 
 #511/#512 수정 head d491c204의 워크플로 10/10 통과 후 후속 구현. Qt와 동일한 source_loop_pose를 절대 timeline 초로 평가하고 기존 Custom hold/edge pose와 합성한다. Float, Breathe, Pulse, Sway, Spin, Drift, Wobble, Orbit, Shake, Nod, Blink를 지원한다. 기존 affine packet, 별도 fill/texture/stroke/shadow opacity 및 고정 디코더/필터 크기를 재사용한다. Breathe/Pulse/Wobble 최대 배율과 Custom/preset 최대 배율을 합성해 사전 검사한다. 11종 pose/clip/media clock/seek/decoder 고정 및 배율 한계 회귀 테스트 추가. 비디오의 BPM sync는 기존 Source 모델에서 비지원이며 음악 반응, 혼합 트랙 경계의 등장/퇴장, 미지원 색상 조합은 그대로 제한한다. 이 변경의 CI와 실제 GPU 픽셀·성능 검증은 아직 완료되지 않았으며 STEP 6, 릴리스, legacy 변경은 보류한다.
+
+### 비디오 혼합 트랙 경계 애니메이션 (검증 대기)
+
+#513/#514 head 5f4bf3dd 워크플로 10/10 성공 후 후속 구현. 기존 frame_window의 시각 소유권 선택에서 segment를 함께 반환하고 segment_junction을 native frame state에 전달한다. 비디오 track-edge pose가 Qt resolve_edge_animation의 동일 junction과 animation_fit_mix를 사용하며 명시적 자체 timeline window는 그대로 독립 평가한다. Custom binding은 기존 visual_segments 기반 hold 및 ramp clock을 재사용한다. Crossfade 및 trim/ramp AutoMix의 중간점 전후, fit-mix on/off, 영상 asset/PTS/고정 decode size, seek, Custom hold/reset 회귀 테스트를 추가한다. 새 CI와 실 GPU 출력 검증 대기. 기존 비디오 Source 모델은 BPM sync 및 음악 반응을 지원하지 않으므로 이 PR에서 제품 기능을 확장하지 않는다. STEP 6/legacy/release 변경 없음.
