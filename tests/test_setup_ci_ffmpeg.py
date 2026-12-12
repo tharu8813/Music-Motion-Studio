@@ -54,7 +54,10 @@ class TestCiFFmpegSetupTests(unittest.TestCase):
     def test_ci_release_uses_one_dated_series_and_checksum_manifest(self) -> None:
         release = setup_ci_ffmpeg.ci_release()
         self.assertEqual(release.series, "9.0")
-        self.assertNotEqual(release.release_tag, "latest")
+        self.assertEqual(release.release_tag, "autobuild-2026-10-31-12-59")
+        self.assertEqual(release.build, "n9.0.2-39-g7adfbe40dc")
+        self.assertEqual(release.published_at, "2026-10-31")
+        self.assertEqual(release.archive_name, "ffmpeg-n9.0.2-39-g7adfbe40dc-win64-gpl-9.0.zip")
         self.assertIn("/" + release.release_tag + "/", release.archive_url)
         self.assertTrue(release.archive_url.endswith(release.archive_name))
         self.assertEqual(release.checksum_url.rsplit("/", 1)[0],
