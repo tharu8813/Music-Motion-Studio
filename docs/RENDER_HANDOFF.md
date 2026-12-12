@@ -356,3 +356,17 @@ python scripts/benchmark_video_blur_layouts.py --worker $worker --output-dir "$e
 실장치 test_real_gpu_blur_cache_grade_and_hd_budget_match_single를 추가했다. shared-grade fixture는 160×80 neutral/graded 두 소스와 80×160 graded 소스, 480×180 canvas, 10 FPS 4 frames. 두 scratch layout, grade lazy allocation 2회, 예상 6개 texture allocation 및 10 layout hits, 총 614400 bytes reserved를 검사한다. hd-budget fixture는 1920×1080 및 1600×900 graded clip, 3520×1080 canvas, 10 FPS 4 frames. 32 MiB reserve 한도 때문에 두 layout 동시 보관 불가, 예상 8 alloc/7 evictions/40 texture allocations, peak layout 1 및 최대 reserve 20528640 bytes를 확인한다. 두 fixture 모두 실제 single vs bounded_lru 동일 프로젝트를 NVENC로 내보내고 4프레임 전체 RGB(프레임 단위 차이, atol=3), shader pass count, 모든 layer 합성, 모델 불변, allocation/release 일치 및 zero retained를 검사하도록 작성했다. 이 수치는 테스트 기대값이며 GPU 실측이 아니다. 실제 driver와 NVENC reconstruction 오차는 실행 후 검증한다.
 
 프로덕션 코드 및 기본 cache mode는 변경하지 않았다. 새 CI, RTX D 전체 재실행, GPU A/B 시간/실제 VRAM 측정 및 기본 활성화 승인 대기. main/legacy/release/STEP 6 보류.
+
+### STEP 9 장시간 블러 benchmark 메모리 telemetry (검증 대기)
+
+#552/#553 head fb0ee87 최초 확인 12/13 workflow 성공, installer 49038600108 진행 중. scripts/video_blur_memory_sampler.py를 신규 추가하고 benchmark_video_blur_layouts.py --memory-interval(0.5..60초) opt-in과 연결했다. 개발 전용 psutil을 명시적으로 별도 설치하며 앱 배포 requirements는 변경하지 않는다. export 전/중/직후의 monotonic sample timestamp, sampling cost, root+recursive child RSS 합계/프로세스 수, nvidia-smi UUID별 whole-device memory.used/total MiB를 수집한다. RSS는 공유 페이지 중복 계산 가능, GPU는 다른 프로세스를 포함하는 전체 장치 사용량이며 worker 전용 VRAM이나 D3D11 논리 texture budget과 다르다. 샘플 사이 peak 및 단명 프로세스는 놓칠 수 있다. telemetry subprocess에는 5초 timeout을 적용하며 export 종료/예외 시 sampler thread stop/join 후 after sample을 수집한다. 측정 자체의 CPU 비용이 export 시간에 영향을 줄 수 있어 성능 A/B는 동일 sampling 조건 또는 별도 비활성 run을 사용한다.
+
+각 export .memory.json에 원본 sample과 baseline/peak/final 및 baseline 대비 변화량을 기록한다. export 실패에도 finally에서 원본 telemetry를 보존한다. 오류/장치 UUID 또는 capacity 변화/중간 sample 부재는 측정 완료로 처리하지 않는다. parser/summary/optional dependency/exception cleanup을 실제 GPU 없이 모의 데이터로 검증하는 테스트를 추가했다. --seconds 최대 1800, --repeats 1..10; 10초 초과 workload는 최대 10초 synthetic clip을 loop_one으로 재생해 장시간 fixture 생성을 제한한다. 출력은 실제 전체 길이이며 disk space와 실행 시간은 별도 확보해야 한다. 긴 clip looping 및 실제 memory sampling은 아직 장치에서 실행하지 않았다.
+
+~~~powershell
+python -m pip install psutil
+$worker = (Resolve-Path native/gpu_export_core/target/release/MusicMotionRenderEngine.exe).Path
+python scripts/benchmark_video_blur_layouts.py --worker $worker --output-dir "$env:TEMP/mms-blur-soak-lru-$(Get-Date -Format yyyyMMdd-HHmmss)" --cache bounded_lru --seconds 600 --repeats 1 --memory-interval 2
+~~~
+
+같은 HEAD/worker, 같은 workload 및 sampling 조건으로 --cache single도 별도 새 디렉터리에 실행한다. 1회는 soak 관찰용이며 반복 성능 결론에 충분하지 않다. 두 mode 및 장기 trace를 비교하고, 이후 일정한 부하의 시간 구간별 추세/여러 반복과 충분한 cooldown으로 누수 여부를 별도 검증한다. 현재 출력은 leak 판정기가 아니다. production/default cache/main/legacy/release/STEP 6 변경 없음.
