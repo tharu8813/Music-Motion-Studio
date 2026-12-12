@@ -15,7 +15,7 @@ from app.preview.overlay_frame_cache import OverlayFrameCache
 from app.dialogs.export_preview_dialog import ExportPreviewDialog  # noqa: E402
 from app.inspector.source_inspector import SourceInspector  # noqa: E402
 from app.models.source import Source, SourceType  # noqa: E402
-from app.preview.frame_state import MixJunction, resolve_edge_animation  # noqa: E402
+from app.preview.frame_state import MixJunction, resolve_edge_animation, resolve_source_edge_animation  # noqa: E402
 from app.renderer.export_timeline import ExportTimelinePlanner  # noqa: E402
 from app.renderer.python_visualizer import PythonVisualizerRenderer  # noqa: E402
 from app.services.source_store import SourceStore  # noqa: E402
@@ -76,6 +76,43 @@ class MixVisualTransitionTests(unittest.TestCase):
         )
         # After the entrance, the plain track-start phase never replays there.
         self.assertIsNone(resolve_edge_animation(source, "in", junction=MixJunction(2.0, None), **kwargs))
+
+    def test_shared_source_edge_preserves_window_precedence_and_native_pose(self):
+        from app.animation.curves import AnimationPose
+        from app.animation.custom_motion import source_motion
+        from app.renderer.native_project_video import video_edge_pose
+
+        source = Source(SourceType.VIDEO, "Video", animation_in="fade",
+                        animation_out="flip", animation_in_duration=1,
+                        animation_out_duration=1)
+        kwargs = dict(elapsed_seconds=4.25, track_duration=60, phase_duration=1,
+                      junction=MixJunction(.25, None))
+        state = dict(animation_phase="in", track_elapsed_seconds=4.25,
+                     track=SimpleNamespace(duration_seconds=60),
+                     animation_progress=1, animation_phase_duration=1,
+                     junction=kwargs["junction"])
+        for seconds, window, expected in (
+            (56.25, (0, 0), ("in", "fade", .25)),
+            (55, (55, 4), ("in", "fade", 0.0)),
+            (55.5, (55, 4), ("in", "fade", .5)),
+            (56.25, (55, 4), None),
+            (58.5, (55, 4), ("out", "flip", .5)),
+            (59, (55, 4), None),
+            (58.5, (55, 0), None),
+        ):
+            with self.subTest(seconds=seconds, window=window):
+                source.timeline_start, source.timeline_duration = window
+                self.assertEqual(resolve_source_edge_animation(source, seconds, "in", **kwargs), expected)
+                pose = (source_motion(source, expected[2], expected[0] == "in")
+                        if expected else AnimationPose())
+                self.assertEqual(video_edge_pose(source, seconds, state), pose)
+        source.timeline_start = source.timeline_duration = 0
+        source.animation_fit_mix = True
+        kwargs["junction"] = MixJunction(2, None, mix_in_seconds=4)
+        self.assertEqual(resolve_source_edge_animation(source, 58, "in", **kwargs),
+                         ("in", "fade", .5))
+        source.animation_in = source.animation_out = "none"
+        self.assertIsNone(resolve_source_edge_animation(source, 58, "in", **kwargs))
 
     def test_fit_to_mix_stretches_over_each_half_of_the_overlap(self) -> None:
         source = _fading_text()
