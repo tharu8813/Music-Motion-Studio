@@ -347,6 +347,8 @@ def stream_native_canvas_h264(
             args.extend(("--compositor", "shader"))
         for path in native_video_asset_paths(video_sources):
             args.extend(("--video-source", str(path)))
+        if optimizations is not None and optimizations.experimental_video_blur_cache:
+            args.extend(("--experimental-video-blur-cache", "1"))
         shared_packets: list[mmap.mmap] = []
         if reuse_enabled and optimizations is not None and optimizations.parallel_packet_validation:
             args.extend(("--parallel-packet-validation", "1"))
