@@ -8,6 +8,31 @@ from app.renderer.export_timeline import ExportTimelinePlanner
 
 
 class ExportTimelinePlannerTests(unittest.TestCase):
+    def test_fractional_lyric_transitions_follow_global_frame_times(self):
+        from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
+
+        first = PlaylistTrack("first.wav", "First", duration_seconds=1.013)
+        second = PlaylistTrack("next.wav", "Next", duration_seconds=4,
+                               lyrics_timing_offset_seconds=.017, lyrics=[
+                                   {"start": 1.01, "end": 3, "text": "First\nTranslation"},
+                                   {"start": 2.75, "end": 4, "text": "Overlap"},
+                               ])
+        source = Source(SourceType.LYRICS, "Lyrics", subtitle_animation="none",
+                        subtitle_intro_enabled=False, subtitle_timing_offset=.025,
+                        subtitle_advanced_categories=["motion"],
+                        subtitle_advanced_settings={"subtitle_animation": "cascade",
+                                                    "subtitle_animation_duration": .71})
+        before = second.to_dict()
+        for fps in (24, 30, 60, 120):
+            samples = ExportTimelinePlanner.build([first, second], [source], fps)
+            emitted = {s.cfr_target_frame_count - 1: s for s in iter_cfr_emitting_samples(samples, fps)}
+            for frame in range(2 * fps, int(2.69 * fps)):
+                with self.subTest(fps=fps, frame=frame):
+                    sample = emitted[frame]
+                    self.assertAlmostEqual(sample.timeline_seconds, frame / fps)
+                    self.assertAlmostEqual(sample.elapsed_seconds, frame / fps - first.duration_seconds)
+        self.assertEqual(second.to_dict(), before)
+
     def test_progress_motion_uses_every_selected_output_frame(self) -> None:
         track = PlaylistTrack(
             file_path="progress.mp3", title="Progress", duration_seconds=1.0,
