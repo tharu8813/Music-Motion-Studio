@@ -20,7 +20,9 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QTransform
 
 from app.canvas.live_canvas import CanvasScene
 from app.animation.lyrics import lyric_progress
-from app.animation.keyframes import evaluate as evaluate_keyframes
+from app.animation.keyframes import (
+    evaluate as evaluate_keyframes, active_track_keyframe_seconds, resolve_keyframe_transform,
+)
 from app.animation.custom_motion import compose_source_edge_pose, has_custom_motion
 from app.animation.canvas_keyframes import keyframe_source
 from app.canvas.source_item import SourceItem
@@ -1046,8 +1048,11 @@ class CanvasSnapshot:
                 graphics_item.setPos(source.x, source.y)
                 graphics_item.setScale(source.scale)
                 graphics_item.setRotation(source.rotation)
-            key_values = evaluate_keyframes(source, global_seconds, track.id,
-                elapsed_seconds if keyframe_active and global_seconds >= start_seconds and 0 <= elapsed_seconds < track.duration_seconds else None)
+            key_values = evaluate_keyframes(
+                source, global_seconds, track.id,
+                active_track_keyframe_seconds(global_seconds, start_seconds, elapsed_seconds,
+                                              track.duration_seconds, active=keyframe_active),
+            )
             # Most sources have no active numeric keyframes. Their scope
             # would only enter/leave an inert context manager every frame.
             # Preserve it for animated sources and editor blur restoration.
@@ -1666,15 +1671,16 @@ class CanvasSnapshot:
                     graphics_item.pos().x() + pose.dx, graphics_item.pos().y() + pose.dy,
                 )
                 if key_values:
-                    graphics_item.setPos(graphics_item.x() + key_values.get("x", source.x) - source.x,
-                                         graphics_item.y() + key_values.get("y", source.y) - source.y)
+                    transform = resolve_keyframe_transform(source, key_values)
+                    graphics_item.setPos(graphics_item.x() + transform.x - source.x,
+                                         graphics_item.y() + transform.y - source.y)
                     if "scale" in key_values:
-                        graphics_item.setScale(graphics_item.scale() * key_values["scale"] / source.scale
-                                               if source.scale else key_values["scale"] * pose.scale)
-                    graphics_item.setRotation(graphics_item.rotation() + key_values.get("rotation", source.rotation) - source.rotation)
+                        graphics_item.setScale(graphics_item.scale() * transform.scale / source.scale
+                                               if source.scale else transform.scale * pose.scale)
+                    graphics_item.setRotation(graphics_item.rotation() + transform.rotation - source.rotation)
                     if "opacity" in key_values:
                         original_keyframe_opacity.append((source, source.opacity))
-                        source.opacity = key_values["opacity"]
+                        source.opacity = transform.opacity
                 if pose.scale_x != 1.0:
                     center_x = source.width / 2.0
                     graphics_item.setTransform(
