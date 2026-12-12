@@ -396,3 +396,9 @@ python scripts/run_local_gpu_validation.py --output-dir "$env:TEMP/mms-gpu-valid
 ~~~
 
 출력 디렉터리는 신규 경로이고 checkout 밖이어야 한다. 기존 native Python wheel/Rust/FFmpeg/FFprobe/NVIDIA driver 및 충분한 disk space가 필요하다. 단계별 로그에 실제 stderr/stdout을 보존하므로 오류 시 validation.json 및 해당 .log를 함께 확인한다. 이 실행기는 실제 GPU가 없는 환경에서 stage plan/strict coverage/failure 기록을 모의 테스트로 검증하도록 추가했다. 아직 새 CI 및 RTX 장치 실행은 미완료. main/legacy/release/STEP 6 보류.
+
+### STEP 7 생성 정보 없는 구버전 프로젝트 내보내기 설정 격리 (CI 대기)
+
+#558/#559 HEAD c042726 최초 확인 12/13 workflow 성공, installer 49042013263 진행 중. ProjectDocument.from_dict는 구버전의 누락된 created_at을 의도적으로 빈 문자열로 유지한다. 기존 project_export_preferences는 created_at의 SHA256을 QSettings key로 사용하여 생성 정보가 없는 서로 다른 프로젝트가 동일한 로컬 export 설정을 공유했다. 해당 경우 로컬 QSettings key를 생성/조회하지 않고 문서 자체의 export_preferences만 읽고 갱신한다. 이전 버전의 충돌 key는 어떤 프로젝트의 것인지 판별 불가능하므로 삭제하거나 이전하지 않고 무시한다. 알려진 생성 시간의 기존 key 동작은 유지한다. 파일 버전/생성 메타데이터/엔진 기본값 및 기존 engine key는 변경하지 않는다.
+
+구버전 두 문서에 서로 다른 ffmpeg/native_gpu와 FPS를 넣고 기존 공용 key가 있는 상황에서 격리, 설정 갱신, 모델 roundtrip, 빈 생성 정보 및 전역 기본값 보존을 검증하는 테스트를 추가했다. 생성 시간 없는 프로젝트는 파일을 저장하지 않고 종료하면 로컬 영속 설정이 남지 않는 의도적인 제한이 있다. 저장 후에는 프로젝트 내부 값이 유지된다. 같은 유효 created_at을 공유하는 프로젝트 복제본의 기존 로컬 key 정책 및 실제 구버전 사용자 파일/패키지 테스트는 별도 범위다. 신규 CI 대기, main/legacy/release/STEP 6 변경 없음.
