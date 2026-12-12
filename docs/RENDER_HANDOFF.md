@@ -370,3 +370,16 @@ python scripts/benchmark_video_blur_layouts.py --worker $worker --output-dir "$e
 ~~~
 
 같은 HEAD/worker, 같은 workload 및 sampling 조건으로 --cache single도 별도 새 디렉터리에 실행한다. 1회는 soak 관찰용이며 반복 성능 결론에 충분하지 않다. 두 mode 및 장기 trace를 비교하고, 이후 일정한 부하의 시간 구간별 추세/여러 반복과 충분한 cooldown으로 누수 여부를 별도 검증한다. 현재 출력은 leak 판정기가 아니다. production/default cache/main/legacy/release/STEP 6 변경 없음.
+
+### STEP 9 동일 workload A/B 결과 검증 및 비교 (CI 대기)
+
+#554/#555 HEAD 49c63a0 등록 workflow 13/13 성공. 신규 benchmark schema 2는 GPU UUID/driver/Python 버전/원본 audio+4 video SHA256을 기록한다. 기존 schema 1 결과와 혼합 비교하지 않는다. scripts/compare_video_blur_benchmarks.py는 완료된 single/bounded_lru 디렉터리의 metadata, summary, 개별 sample/raw native JSON 및 원본 fixture 해시를 대조하고, 같은 worker SHA/Git SHA/환경/샘플링 설정/프레임 및 decode/placement/filter workload일 때만 비교한다. 원본 memory trace summary도 다시 계산하고 GPU UUID 일치를 확인한다. 실제 출력 파일의 픽셀이나 FFprobe를 재실행하는 도구는 아니므로 기존 실제 GPU parity gate는 별도 필요하다.
+
+각 same/mixed case별 wall seconds 중앙값/범위, speedup ratio(single/lru), allocation/reuse/eviction/논리적 payload 변화 및 RSS/전체 GPU device memory의 baseline/peak/final/delta 중앙값과 범위를 JSON으로 기록한다. 메모리 trace의 during sample이 8개 이상이고 시간 중간점 기준 양쪽 4개 이상일 때 early/late 중앙값 차이를 기술적으로 집계한다. 이는 메모리 누수 판정이 아니다. 반복 3회 미만은 경고하며 환경 차이 및 별도 실행의 thermal/background load bias는 자동 제거하지 않는다. 자동 기본 활성화 없음. CPU fixture 단위 테스트에서 환경 불일치, 원본 fixture 변경, 보고서 누락/변경, workload 불일치 및 추세/0 분모를 검증하도록 작성했다.
+
+~~~powershell
+# 같은 clean HEAD에서 새 worker 빌드 후 동일 조건으로 두 모드를 실행
+python scripts/compare_video_blur_benchmarks.py --single "$env:TEMP/mms-single" --lru "$env:TEMP/mms-lru" --output "$env:TEMP/mms-blur-comparison.json"
+~~~
+
+출력 JSON은 새 파일만 허용한다. 현재 RTX 실제 결과 없음; 최종 D, pixel parity, 짧은 반복 A/B 및 장기 memory trace 실행 필요. production/default cache/main/legacy/release/STEP 6 변경 없음.
