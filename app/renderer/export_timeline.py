@@ -110,6 +110,8 @@ class ExportTimelinePlanner:
         if compiled_plan is not None and compiled_plan != compile_playlist(tracks):
             yield from ExportTimelinePlanner._iter_compiled(tracks, sources, animation_fps, compiled_plan)
             return
+        animated_lyrics = any(s.source_type is SourceType.LYRICS and s.subtitle_animation != "none"
+                              for s in sources)
         previous_track: PlaylistTrack | None = None
         previous_start = 0.0
         previous_number = 1
@@ -203,6 +205,12 @@ class ExportTimelinePlanner:
             )
             for point, next_point in pairwise(sample_points):
                 elapsed = min(next_point - 0.0005, point + 0.0005)
+                if animated_lyrics:
+                    # On a CFR boundary the preview evaluates the exact PTS.
+                    # Do not advance fast lyric motion by the usual event nudge.
+                    pts = round((start + point) * animation_fps) / animation_fps
+                    if abs(pts - (start + point)) < 1e-9:
+                        elapsed = point
                 yield ExportFrameSample(
                     track=track,
                     track_number=number,
@@ -628,20 +636,14 @@ class ExportTimelinePlanner:
                     for lyric_source in lyric_sources:
                         if lyric_source.subtitle_animation == "none":
                             continue
-                        steps = max(
-                            1,
-                            round(
-                                lyric_source.subtitle_animation_duration
-                                * animation_fps
-                            ),
-                        )
-                        for step in range(steps + 1):
-                            point = (
-                                edge - track_offset
-                                - lyric_source.subtitle_timing_offset
-                                + lyric_source.subtitle_animation_duration
-                                * step / steps
-                            )
+                        # Keep frame cadence independent of the transition duration.
+                        # Dividing .71 s by round(.71 * fps) shifted every sample.
+                        begin = edge - track_offset - lyric_source.subtitle_timing_offset
+                        duration = lyric_source.subtitle_animation_duration
+                        first = ceil((start + begin) * animation_fps - 1e-9)
+                        stop = ceil((start + begin + duration) * animation_fps - 1e-9)
+                        for frame in range(first, stop + 1):
+                            point = frame / animation_fps - start
                             if intro < point < intro + stable:
                                 sample_points.add(point)
 

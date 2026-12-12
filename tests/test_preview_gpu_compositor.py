@@ -322,7 +322,7 @@ class GpuCompositorOptimizationTests(unittest.TestCase):
         self.assertIn(source.id, preview._cached_step_lyric_ids)
         self.assertEqual(key(5.22), key(5.28))
 
-    def test_applied_cascade_stagger_and_order_change_real_preview_pixels(self):
+    def _cascade_preview(self, *, audio="", next_lines=2):
         from app.dialogs.export_preview_dialog import TIMELINE_SCALE
         scene = CanvasScene()
         scene.set_artboard_size(600, 420)
@@ -331,7 +331,7 @@ class GpuCompositorOptimizationTests(unittest.TestCase):
             fill_color="#00000000", outline_color="#FFFFFF",
             subtitle_animation="none", subtitle_karaoke_enabled=False,
             subtitle_intro_enabled=False, subtitle_context_lines=1,
-            subtitle_next_lines=2, subtitle_previous_blur=0,
+            subtitle_next_lines=next_lines, subtitle_previous_blur=0,
             subtitle_previous_distance_fade=0, subtitle_next_distance_fade=0,
             subtitle_role_styles={role: {"scale": 1, "opacity": 1, "blur": 0}
                                   for role in ("previous", "current", "next")},
@@ -351,7 +351,7 @@ class GpuCompositorOptimizationTests(unittest.TestCase):
         )))
         source.z_index = 1
         scene.addItem(SourceItem(source))
-        track = PlaylistTrack("", "Preview", duration_seconds=12, lyrics=[
+        track = PlaylistTrack(audio, "Preview", duration_seconds=12, lyrics=[
             {"start": i * 2, "end": (i + 1) * 2, "text": f"Cue {i} A\\nCue {i} B"}
             for i in range(6)
         ])
@@ -382,6 +382,10 @@ class GpuCompositorOptimizationTests(unittest.TestCase):
                 preview._invalidate_source_partitions()
             refresh.assert_called_once_with()
 
+        return render, apply, track, [item.source for item in scene.items() if isinstance(item, SourceItem)]
+
+    def test_applied_cascade_stagger_and_order_change_real_preview_pixels(self):
+        render, apply, _, _ = self._cascade_preview()
         near = render(4.17)
         apply(subtitle_stagger_order="far_first")
         far = render(4.17)
@@ -394,6 +398,57 @@ class GpuCompositorOptimizationTests(unittest.TestCase):
         apply(subtitle_stagger=.30, subtitle_stagger_order="near_first")
         self.assertEqual(render(4.17), near)
         self.assertEqual(render(4.8), settled)
+
+    @unittest.skipUnless(os.getenv("PLAYLIST_CANVAS_TEST_NATIVE_GPU_EXE")
+                         and os.getenv("PLAYLIST_CANVAS_TEST_FFMPEG"), "Requires Windows worker and FFmpeg")
+    def test_multiline_cascade_matches_decoded_lyric_region(self):
+        import json
+        from pathlib import Path
+        import subprocess
+        from tempfile import TemporaryDirectory
+
+        import numpy as np
+
+        from app.models.project import CanvasSettings, ProjectDocument
+        from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
+        from app.renderer.native_project_export import export_project_document
+        from app.utils.subprocess_utils import hidden_process_kwargs
+
+        ffmpeg = os.environ["PLAYLIST_CANVAS_TEST_FFMPEG"]
+        worker = Path(os.environ["PLAYLIST_CANVAS_TEST_NATIVE_GPU_EXE"])
+
+        def run(*args):
+            return subprocess.run([ffmpeg, "-v", "error", "-nostdin", *args], capture_output=True,
+                                  timeout=60, check=True, **hidden_process_kwargs()).stdout
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio = str(root / "tone.wav")
+            run("-f", "lavfi", "-i", "sine=f=440:r=48000:d=12", audio)
+            render, apply, track, sources = self._cascade_preview(audio=audio, next_lines=-1)
+            for order in ("near_first", "far_first"):
+                apply(subtitle_stagger_order=order)
+                project = ProjectDocument(canvas=CanvasSettings(600, 420), sources=sources, playlist=[track])
+                restored = ProjectDocument.from_dict(json.loads(json.dumps(project.to_dict())))
+                output = root / f"{order}.mp4"
+                export_project_document(
+                    restored, output, native_exe=worker, ffmpeg=ffmpeg, fps=30, scale=1,
+                    optimizations=NativeGpuOptimizations.for_profile("automatic"),
+                )
+                indices = (120, 125, 129, 135, 144, 305, 324)
+                selection = "+".join(f"eq(n\\,{i})" for i in indices)
+                raw = run("-i", str(output), "-vf", "select=" + selection, "-fps_mode", "passthrough",
+                          "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+                frames = np.frombuffer(raw, np.uint8).reshape(-1, 420, 600, 3)
+                for index, frame in zip(indices, frames, strict=True):
+                    image = render(index / 30).convertToFormat(QImage.Format.Format_RGB888)
+                    expected = np.frombuffer(image.constBits(), np.uint8).reshape(420, 600, 3)
+                    delta = np.abs(expected[:, 210:390].astype(np.int16) - frame[:, 210:390])
+                    # Existing native GPU RGB limits, applied to the lyric strip.
+                    self.assertGreater(expected[:, 210:390].max(), 150)
+                    with self.subTest(order=order, frame=index):
+                        self.assertLessEqual(delta.mean(), 5)
+                        self.assertLessEqual(np.percentile(delta, 95), 20)
 
     def test_advanced_final_lyric_tail_updates_ordered_preview_layers(self):
         from app.dialogs.export_preview_dialog import TIMELINE_SCALE
