@@ -188,3 +188,7 @@ python scripts/run_tests.py native_video_layers
 native report의 d3d11_video_blur_scratch에 filter_calls, shader_passes, layout_allocations/reuses/replacements, grade_allocations, texture_allocations/releases, retained_textures_at_finish, retained_bytes_at_finish_estimate, peak_retained_bytes_estimate를 추가한다. 논리적 크기는 horizontal RGBA32F 16B/pixel + vertical BGRA8 4B/pixel, 필요 시 reduced/restored/grade BGRA8을 합산한다. peak은 교체가 끝난 뒤 유지하는 텍스처의 payload만 의미하며 교체 중 잠시 공존하는 이전/새 texture, pitch/alignment, GPU driver/DXVA 및 실제 VRAM은 포함하지 않는다. 성공한 export의 종료 시 allocations와 releases가 동일하며 retained는 0이어야 한다.
 
 Rust 순수 테스트의 7,200회 서로 다른 layout 교체, 지연 grade allocation 및 재사용, HD 논리 크기 계산을 추가했다. opt-in Windows GPU의 동일 해상도/HD/서로 다른 두 비디오 해상도 테스트에서 실제 통계와 기존 픽셀 회귀 검사를 확인한다. CI 및 실장치 검증 전에는 캐시 메모리 누수 여부나 성능 향상을 확정하지 않는다. 별도 다중-layout 캐시 도입은 실제 재할당 비용과 메모리 예산 측정 후 결정한다. main/legacy/release 변경 없음.
+
+### #521/#522 Windows 배포 회귀 수정 (재검증 대기)
+
+a3ff443 누적 main 검증의 Windows deployment run 49014747277에서 other-modules-2 95/96 모듈 통과, test_bounded_export_pipeline의 test_finish_pumps_wait_callback_while_consumer_drains만 실패(callback_calls=0). 기존 Timer(0.08)로 consumer를 풀어주던 테스트는 Windows scheduler가 늦게 실행하면 finish callback 전에 consumer가 끝날 수 있다. 두 finish callback 테스트를 이벤트 핸드셰이크로 변경하여 실제 callback이 consumer를 해제하도록 하고, 큐가 찬 EOS 경로와 join 대기 경로를 분리해 확인한다. 제한된 timeout, 실패 시 정리, consumer 종료 및 처리 순서 검사는 유지한다. bounded_pipeline 프로덕션 코드, 블러 필터 및 캐시 정책은 변경하지 않았다. 동일 수정 head를 #522 검증 브랜치로 fast-forward하고 CI 재검증한다. 실 GPU/VRAM 검증 및 STEP 6, main/legacy/release는 계속 보류.
