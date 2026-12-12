@@ -39,10 +39,10 @@ from app.preview.album_art import (
     extract_track_personal_color,
 )
 from app.preview.frame_state import (
-    MixJunction, album_disc_angle, album_disc_label, resolve_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state,
+    MixJunction, album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state,
     resolve_lyrics_word_reveal, resolve_lyrics_overlapping_word_ranges, resolve_lyrics_timed_words,
     lyrics_display_groups, resolve_lyrics_prefetch_progress,
-    resolve_now_playing_exit_state, resolve_timeline_window_phase,
+    resolve_now_playing_exit_state,
 )
 from app.preview.text_template import (
     TEXT_TEMPLATE_TOKEN_NAMES,
@@ -1612,22 +1612,11 @@ class CanvasSnapshot:
                     strength=shadow.personal_color_strength,
                 )
                 graphics_item.update()
-            window_phase, window_progress = resolve_timeline_window_phase(
-                source, global_seconds,
+            edge = resolve_source_edge_animation(
+                source, global_seconds, animation_phase, elapsed_seconds=elapsed_seconds,
+                track_duration=track.duration_seconds, phase_progress=animation_progress,
+                phase_duration=animation_phase_duration, junction=junction,
             )
-            source_has_window = source.timeline_start > 0.0 or source.timeline_duration > 0.0
-            if source_has_window:
-                edge = (
-                    (window_phase, source.animation_in if window_phase == "in" else source.animation_out,
-                     max(0.0, min(1.0, window_progress)))
-                    if window_phase is not None else None
-                )
-            else:
-                edge = resolve_edge_animation(
-                    source, animation_phase, elapsed_seconds=elapsed_seconds,
-                    track_duration=track.duration_seconds, phase_progress=animation_progress,
-                    phase_duration=animation_phase_duration, junction=junction,
-                )
             pose = source_loop_pose(source, global_seconds, elapsed_seconds, track_tempo)
             if (source.source_type is SourceType.BACKGROUND
                     and source.background_bass_reactive):
