@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QWidget
 
 from app.models.playlist import PlaylistTrack
 from app.renderer.ffmpeg_renderer import VisualizerOverlay
-from app.renderer.python_visualizer import PythonVisualizerRenderer
+from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, PythonVisualizerRenderer
 from app.services.audio_decode import AudioDecodeError, read_pcm
 from app.services.track_tempo_service import analyze_track_tempos
 
@@ -30,7 +30,8 @@ class AudioAnalysisWorker(QThread):
                  overlays: tuple[VisualizerOverlay, ...] = (),
                  parent: QWidget | None = None, *, music_profiles: tuple = (),
                  cached_analysis: dict | None = None, needs_tempo: bool = False,
-                 needs_levels: bool = True, prepared_mix: bool = False) -> None:
+                 needs_levels: bool = True, prepared_mix: bool = False,
+                 canvas_reactive: bool = False) -> None:
         super().__init__(parent)
         self.renderer = renderer
         self.track = track
@@ -44,6 +45,7 @@ class AudioAnalysisWorker(QThread):
         self.needs_tempo = needs_tempo
         self.needs_levels = needs_levels
         self.prepared_mix = prepared_mix
+        self.canvas_reactive = canvas_reactive or bool(music_profiles)
 
     def cancel(self) -> None:
         """Request cancellation before the next analysis block."""
@@ -59,8 +61,9 @@ class AudioAnalysisWorker(QThread):
                     [self.track], self.renderer.ffmpeg_executable, self.cancel_event,
                 )
                 payload["tempo"] = tempos.get(self.track.id)
+            reaction = payload.get("reaction_levels", payload.get("levels"))
             payload["music_envelopes"] = {
-                profile: self.renderer.music_envelope(payload["levels"], self.fps, profile, self.cancel_event)
+                profile: self.renderer.music_envelope(reaction, self.fps, profile, self.cancel_event)
                 for profile in self.music_profiles
             }
         except Exception as error:
@@ -104,7 +107,14 @@ class AudioAnalysisWorker(QThread):
             pcm /= 32768.0
         stereo = pcm if needs_meter else None
         samples = pcm.mean(axis=1, dtype=np.float32) if needs_meter else pcm[:, 0]
-        levels = self.renderer._analyze_levels(samples, self.fps, self.bands, self.cancel_event)
+        reaction = None
+        if self.canvas_reactive and self.bands != CANVAS_REACTION_BANDS:
+            layouts = self.renderer._analyze_level_layouts(
+                samples, self.fps, (self.bands, CANVAS_REACTION_BANDS), self.cancel_event,
+            )
+            levels, reaction = layouts[self.bands], layouts[CANVAS_REACTION_BANDS]
+        else:
+            levels = self.renderer._analyze_levels(samples, self.fps, self.bands, self.cancel_event)
         waveform = (
             self.renderer._analyze_waveform(samples, self.fps, max(32, self.bands), self.cancel_event)
             if self.needs_waveform else np.zeros((1, max(32, self.bands)), dtype=np.float32)
@@ -116,9 +126,9 @@ class AudioAnalysisWorker(QThread):
             ))
             if stereo is not None else None
         )
-        return self._processed_analysis(levels, waveform, raw_meter)
+        return self._processed_analysis(levels, waveform, raw_meter, reaction)
 
-    def _processed_analysis(self, levels, waveform, raw_meter) -> dict:
+    def _processed_analysis(self, levels, waveform, raw_meter, reaction=None) -> dict:
         processed = tuple(
             (
                 np.zeros((1, 1), dtype=np.float32)
@@ -136,6 +146,7 @@ class AudioAnalysisWorker(QThread):
             if overlay.kind == "level_meter" and raw_meter is not None else None
             for overlay in self.overlays
         )
-        return {"levels": levels, "waveform": waveform,
-                "bass": self.renderer.bass_envelope(levels, self.fps),
+        reaction = levels if reaction is None else reaction
+        return {"levels": levels, "reaction_levels": reaction, "waveform": waveform,
+                "bass": self.renderer.bass_envelope(reaction, self.fps),
                 "processed": processed, "meters": meters}

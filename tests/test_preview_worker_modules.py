@@ -23,6 +23,55 @@ from app.video.duration_probe_worker import VideoDurationProbeWorker as Isolated
 
 
 class PreviewWorkerModuleTests(TestCase):
+    def test_enabling_canvas_reaction_discards_overlay_only_spectrum(self):
+        from types import SimpleNamespace
+        from app.dialogs.export_preview_dialog import ExportPreviewDialog
+
+        track = PlaylistTrack("song.wav", "Song")
+        preview = SimpleNamespace(
+            _cached_music_reaction_items=(), _bass_reactive=True, _tempo_sync=True,
+            overlays=[SimpleNamespace(kind="visualizer", bar_count=64)],
+            _track_levels={track.id: {"levels": np.ones((10, 64)), "tempo": None}},
+            visualizer_renderer=PythonVisualizerRenderer(None), preview_fps=60,
+            _closing=False, _analysis_worker=None, _sync_background_activity=Mock(),
+            _store_track_levels=Mock(), _preview_worker_failed=Mock(), _analysis_finished=Mock(),
+        )
+        with patch("app.dialogs.export_preview_dialog.AudioAnalysisWorker") as worker:
+            ExportPreviewDialog._ensure_track_analysis(preview, track, 24)
+        self.assertNotIn(track.id, preview._track_levels)
+        self.assertEqual(worker.call_args.args[2], 64)
+        self.assertTrue(worker.call_args.kwargs["canvas_reactive"])
+        self.assertIsNone(worker.call_args.kwargs["cached_analysis"])
+
+    def test_canvas_reaction_uses_export_bands_without_repeating_fft(self):
+        renderer = PythonVisualizerRenderer(None)
+        profile = ("bass", .1, .3, 1.0, .05, "linear")
+        t = np.arange(renderer.sample_rate) / renderer.sample_rate
+        tone = .4 * np.sin(2 * np.pi * (55 * t + 90 * t ** 2))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "sweep.wav"
+            soundfile.write(path, tone, renderer.sample_rate, subtype="PCM_16")
+            samples, _ = soundfile.read(path, dtype="float32")
+            for fps in (24, 30, 60, 120):
+                for count in (8, 24, 96):
+                    with self.subTest(fps=fps, bars=count):
+                        track = PlaylistTrack(str(path), "Sweep")
+                        worker = AudioAnalysisWorker(renderer, track, count, fps, music_profiles=(profile,))
+                        results = []
+                        worker.ready.connect(lambda _id, _fps, data: results.append(data))
+                        with patch.object(np.fft, "rfft", wraps=np.fft.rfft) as fft:
+                            worker.run()
+                        self.assertEqual(fft.call_count, 1)
+                        data, = results
+                        expected = renderer._analyze_levels(samples, fps, 24, worker.cancel_event)
+                        overlay = renderer._analyze_levels(samples, fps, count, worker.cancel_event)
+                        np.testing.assert_array_equal(data["levels"], overlay)
+                        np.testing.assert_array_equal(data["bass"], renderer.bass_envelope(expected, fps))
+                        np.testing.assert_array_equal(data["music_envelopes"][profile],
+                                                      renderer.music_envelope(expected, fps, profile))
+                        if count != 24:
+                            self.assertFalse(np.array_equal(data["bass"], renderer.bass_envelope(overlay, fps)))
+
     def test_existing_dialog_imports_reexport_identical_worker_types(self):
         self.assertIs(AudioAnalysisWorker, IsolatedAudioWorker)
         self.assertIs(VideoDurationProbeWorker, IsolatedVideoWorker)

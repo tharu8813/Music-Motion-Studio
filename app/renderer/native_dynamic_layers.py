@@ -19,7 +19,7 @@ from app.preview.native_canvas_layer_packets import (
     NativeCanvasVideoLayer, NativeCanvasRadialLayer, NativeCanvasRoundedRectLayer,
 )
 from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderSettings
-from app.renderer.python_visualizer import PythonVisualizerRenderer
+from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, PythonVisualizerRenderer
 from app.timeline.render_plan import reactive_layer_windows
 from app.utils.visualizer_geometry import visualizer_export_rect
 from app.renderer.native_dynamic_motion import dynamic_layer_frame, dynamic_gpu_layer
@@ -213,7 +213,7 @@ def analyze_reactive_canvas_tracks(
             )
         if path not in by_path:
             samples = analyzer._decode_mono_audio(path, cancel)
-            levels = analyzer._analyze_levels(samples, fps, 24, cancel)
+            levels = analyzer._analyze_levels(samples, fps, CANVAS_REACTION_BANDS, cancel)
             bass = analyzer.bass_envelope(levels, fps)
             per_profile = {
                 profile: analyzer.music_envelope(levels, fps, profile, cancel)
