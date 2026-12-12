@@ -18,7 +18,7 @@ from PySide6.QtGui import QColor
 
 from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframes
 from app.animation.curves import AnimationPose, source_loop_pose
-from app.animation.custom_motion import CustomMotion, has_custom_motion, motion_curves, source_motion
+from app.animation.custom_motion import CustomMotion, compose_source_edge_pose, has_custom_motion, motion_curves
 from app.animation.custom_motion_render import CustomMotionRenderBinding
 from app.preview.frame_state import resolve_source_edge_animation
 from app.models.source import LOOP_MOTIONS, SourceType
@@ -208,16 +208,14 @@ def video_edge_pose(source, seconds, frame_state=None, *, custom_binding=None):
             phase_duration=frame_state["animation_phase_duration"],
             junction=frame_state.get("junction"),
         )
-    pose = AnimationPose()
+    compiled_pose = None
     if has_custom_motion(source):
         if custom_binding is None:
             raise RenderError("Native video custom motion requires the compiled binding")
-        pose = custom_binding.pose(seconds)
-    # The binding owns all custom phases and the held intro. A preset
-    # exit is relative to that hold, not a reset to the source's base pose.
-    if edge and edge[1] not in {"none", "custom"}:
-        pose = source_motion(source, edge[2], edge[0] == "in").combined(pose)
-    return pose
+        compiled_pose = custom_binding.pose(seconds)
+    return compose_source_edge_pose(
+        source, edge, AnimationPose(), compiled=True, compiled_pose=compiled_pose,
+    )
 
 
 def has_video_loop_motion(source):
