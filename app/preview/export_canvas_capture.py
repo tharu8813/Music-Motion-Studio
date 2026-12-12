@@ -12,7 +12,7 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QImage
 
 from app.animation.curves import TrackTempo, ease_in_out_cubic
-from app.animation.keyframes import evaluate as evaluate_keyframes
+from app.animation.keyframes import evaluate as evaluate_keyframes, active_track_keyframe_seconds
 from app.canvas.live_canvas import CanvasScene
 from app.canvas.source_item import SourceItem
 from app.models.playlist import PlaylistTrack
@@ -426,8 +426,11 @@ class ExportCanvasCapturer:
             )
             if source.uses_personal_color else None
         )
-        keyframe_state = tuple(evaluate_keyframes(source, global_seconds, sample.track.id,
-            sample.elapsed_seconds if sample.keyframe_active and global_seconds >= sample.track_start_seconds and 0 <= sample.elapsed_seconds < sample.track.duration_seconds else None).items())
+        keyframe_state = tuple(evaluate_keyframes(
+            source, global_seconds, sample.track.id,
+            active_track_keyframe_seconds(global_seconds, sample.track_start_seconds, sample.elapsed_seconds,
+                                          sample.track.duration_seconds, active=sample.keyframe_active),
+        ).items())
         return (source.id, content_state, personal_color_state, animation_state, keyframe_state)
 
     def _stream_parameters(
