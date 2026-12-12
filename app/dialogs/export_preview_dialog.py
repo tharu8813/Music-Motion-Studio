@@ -74,7 +74,7 @@ from app.controllers.preview_audio_controller import PreviewAudioController
 from app.widgets.audio_sync_warning import AudioSyncWarning
 from app.models.audio_effects import has_audio_effects
 from app.renderer.ffmpeg_renderer import FFmpegRenderer, VisualizerOverlay, uses_gapless_playlist
-from app.renderer.python_visualizer import PythonVisualizerRenderer
+from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, PythonVisualizerRenderer
 from app.services.source_store import SourceStore
 from app.services.preview_audio_settings import preview_volume, save_preview_volume
 from app.services.playlist_service import PlaylistService
@@ -3383,6 +3383,12 @@ class ExportPreviewDialog(QDialog):
             and item.source.uses_bass_reaction
         })
         cached = self._track_levels.get(track.id)
+        if self._bass_reactive and isinstance(cached, dict) and "levels" in cached:
+            reaction = cached.get("reaction_levels", cached["levels"])
+            if reaction.shape[1] != CANVAS_REACTION_BANDS:
+                # A visualizer-only analysis can predate enabling a Canvas reaction.
+                self._track_levels.pop(track.id)
+                cached = None
         needs_levels = bool(self.overlays or self._bass_reactive)
         needs_tempo = self._tempo_sync
         if self.visualizer_renderer is None or (not needs_levels and not needs_tempo):
@@ -3396,12 +3402,15 @@ class ExportPreviewDialog(QDialog):
         if self._closing or self._analysis_worker is not None:
             return
         self._analysis_track_id = track.id
+        if self._bass_reactive:
+            # Tempo, Canvas and overlay requests can arrive in any order.
+            bands = max((max(4, min(96, o.bar_count)) for o in self.overlays), default=CANVAS_REACTION_BANDS)
         self._analysis_worker = AudioAnalysisWorker(
             self.visualizer_renderer, track, bands, self.preview_fps,
             needs_waveform=any(overlay.kind == "waveform" for overlay in self.overlays),
             overlays=tuple(self.overlays),
             parent=self, music_profiles=profiles, cached_analysis=cached,
-            needs_tempo=needs_tempo, needs_levels=needs_levels,
+            needs_tempo=needs_tempo, needs_levels=needs_levels, canvas_reactive=self._bass_reactive,
         )
         self._analysis_worker.ready.connect(self._store_track_levels)
         self._analysis_worker.failed.connect(self._preview_worker_failed)

@@ -34,6 +34,9 @@ from app.renderer.canvas_pipe import CanvasPipeError, PipedCanvasStream, piped_e
 from app.renderer.native_export import analyze_pcm_windows, reduce_frequency_bands
 
 
+CANVAS_REACTION_BANDS = 24
+
+
 class PythonVisualizerError(RuntimeError):
     """Raised when Python visualizer analysis or layer encoding fails."""
 
@@ -571,12 +574,19 @@ class PythonVisualizerRenderer:
     def _analyze_levels(self, samples: np.ndarray, fps: int, bands: int,
                         cancel_event: threading.Event) -> np.ndarray:
         """Return smooth logarithmic-frequency levels for every output frame."""
+        return self._analyze_level_layouts(samples, fps, (bands,), cancel_event)[bands]
+
+    def _analyze_level_layouts(self, samples, fps, band_counts, cancel_event):
+        """Reduce one FFT batch into independent Canvas and overlay band layouts."""
         frame_count = max(1, math.ceil(len(samples) * fps / self.sample_rate))
         window = np.hanning(self.fft_size).astype(np.float32)
         frequencies = np.fft.rfftfreq(self.fft_size, 1 / self.sample_rate)
-        edges = np.geomspace(35.0, self.sample_rate / 2, bands + 1)
-        bins, probes = self._frequency_band_layout(frequencies, edges)
-        result = np.zeros((frame_count, bands), dtype=np.float32)
+        layouts = {}
+        results = {}
+        for count in dict.fromkeys(band_counts):
+            edges = np.geomspace(35.0, self.sample_rate / 2, count + 1)
+            layouts[count] = self._frequency_band_layout(frequencies, edges)
+            results[count] = np.zeros((frame_count, count), dtype=np.float32)
         # Construct and transform several independent FFT windows at once.
         # Keeping the established per-spectrum band reducer preserves the exact
         # float32 output while removing thousands of Python-level FFT calls.
@@ -604,24 +614,26 @@ class PythonVisualizerRenderer:
             # Preserve np.interp's exact per-spectrum math, but reduce each
             # frequency band across the batch instead of issuing a Python/NumPy
             # reduction for every (frame, band) pair. Storage stays batch-bounded.
-            accelerated = reduce_frequency_bands(spectra, frequencies, bins, probes)
-            if accelerated is not None:
-                result[batch_start:batch_end] = accelerated
-                continue
-            values = np.stack([
-                np.max(np.interp(probes.reshape(-1), frequencies, spectrum)
-                       .reshape(probes.shape), axis=1)
-                for spectrum in spectra
-            ])
-            for band_index, band in enumerate(bins):
-                if len(band):
-                    values[:, band_index] = np.maximum(
-                        values[:, band_index], np.max(spectra[:, band], axis=1),
-                    )
-            # The scalar reducer returned float32 before clipping. Keep that
-            # rounding order for byte-identical bass/music reaction envelopes.
-            result[batch_start:batch_end] = np.clip(values.astype(np.float32), 0.0, 2.0)
-        return result
+            for count, (bins, probes) in layouts.items():
+                result = results[count]
+                accelerated = reduce_frequency_bands(spectra, frequencies, bins, probes)
+                if accelerated is not None:
+                    result[batch_start:batch_end] = accelerated
+                    continue
+                values = np.stack([
+                    np.max(np.interp(probes.reshape(-1), frequencies, spectrum)
+                           .reshape(probes.shape), axis=1)
+                    for spectrum in spectra
+                ])
+                for band_index, band in enumerate(bins):
+                    if len(band):
+                        values[:, band_index] = np.maximum(
+                            values[:, band_index], np.max(spectra[:, band], axis=1),
+                        )
+                # The scalar reducer returned float32 before clipping. Keep that
+                # rounding order for byte-identical bass/music reaction envelopes.
+                result[batch_start:batch_end] = np.clip(values.astype(np.float32), 0.0, 2.0)
+        return results
 
     @staticmethod
     def _frequency_band_layout(
