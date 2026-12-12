@@ -126,7 +126,7 @@ def main():
         "worker": str(worker), "worker_sha256": worker_hash,
         "ffmpeg": run(ffmpeg, "-version").splitlines()[0],
         "ffprobe": run(ffprobe, "-version").splitlines()[0],
-        "gpu": run(nvidia_smi, "--query-gpu=name,driver_version,memory.total",
+        "gpu": run(nvidia_smi, "--query-gpu=uuid,name,driver_version,memory.total",
                    "--format=csv"),
         "seconds": args.seconds, "fps": FPS, "canvas": CANVAS,
         "repeats": args.repeats, "layouts": LAYOUTS,
@@ -135,9 +135,10 @@ def main():
         "memory_interval_seconds": args.memory_interval,
         "source_clip_seconds": min(args.seconds, 10),
         "memory_scope": "logical scratch payload; optional sampled whole-device memory and process-tree RSS",
-        "comparison_scope": "different layout workloads; not cache A/B or pixel parity",
+        "comparison_scope": "compare same workload across cache modes; not pixel parity",
+        "python_version": sys.version,
+        "benchmark_schema": 2,
     }
-    write_json(output / "metadata.json", metadata)
     audio = output / "audio.wav"
     run(ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i",
         f"sine=f=440:r=48000:d={args.seconds}", str(audio))
@@ -158,6 +159,13 @@ def main():
         projects[case] = ProjectDocument(canvas=CanvasSettings(*CANVAS),
             playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=args.seconds)],
             sources=sources)
+
+    metadata["fixture_sha256"] = {}
+    for fixture in (audio, *(output / f"{case}-{index}.mp4"
+                             for case, sizes in LAYOUTS.items() for index in range(len(sizes)))):
+        with fixture.open("rb") as data:
+            metadata["fixture_sha256"][fixture.name] = hashlib.file_digest(data, "sha256").hexdigest()
+    write_json(output / "metadata.json", metadata)
 
     frames = FPS * args.seconds
     samples = {"same": [], "mixed": []}
