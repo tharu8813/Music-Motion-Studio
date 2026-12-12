@@ -348,3 +348,11 @@ python scripts/benchmark_video_blur_layouts.py --worker $worker --output-dir "$e
 ~~~
 
 두 실행의 thermal/driver 상태 차이와 실제 VRAM은 별도 확인한다. 최종 RTX D 및 실제 A/B 실행, CI, 기본값 전환 승인 전 최적화 성과로 간주하지 않는다. main/legacy/release/STEP 6 보류.
+
+### STEP 9 실험용 scratch grade 공유 및 HD 예산 퇴거 회귀 (검증 대기)
+
+#550/#551 head 760989c 최초 확인 12/14 workflow 성공, Windows installer acceptance 49037551882/49037542296 진행 중. 기본 4개 optimization profile이 실험 플래그 False임을 확인하고 실제 Python mock worker에서 False→True→False 세 export의 CLI flag 격리를 검사한다.
+
+실장치 test_real_gpu_blur_cache_grade_and_hd_budget_match_single를 추가했다. shared-grade fixture는 160×80 neutral/graded 두 소스와 80×160 graded 소스, 480×180 canvas, 10 FPS 4 frames. 두 scratch layout, grade lazy allocation 2회, 예상 6개 texture allocation 및 10 layout hits, 총 614400 bytes reserved를 검사한다. hd-budget fixture는 1920×1080 및 1600×900 graded clip, 3520×1080 canvas, 10 FPS 4 frames. 32 MiB reserve 한도 때문에 두 layout 동시 보관 불가, 예상 8 alloc/7 evictions/40 texture allocations, peak layout 1 및 최대 reserve 20528640 bytes를 확인한다. 두 fixture 모두 실제 single vs bounded_lru 동일 프로젝트를 NVENC로 내보내고 4프레임 전체 RGB(프레임 단위 차이, atol=3), shader pass count, 모든 layer 합성, 모델 불변, allocation/release 일치 및 zero retained를 검사하도록 작성했다. 이 수치는 테스트 기대값이며 GPU 실측이 아니다. 실제 driver와 NVENC reconstruction 오차는 실행 후 검증한다.
+
+프로덕션 코드 및 기본 cache mode는 변경하지 않았다. 새 CI, RTX D 전체 재실행, GPU A/B 시간/실제 VRAM 측정 및 기본 활성화 승인 대기. main/legacy/release/STEP 6 보류.
