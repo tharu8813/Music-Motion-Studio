@@ -1110,6 +1110,152 @@ class NativeVideoLayerTests(unittest.TestCase):
                 source.animation_in = "flip"
                 source.custom_intro_keyframes = None
 
+    def test_combined_mixed_video_effects_keep_cfr_packet_and_asset_invariants(self):
+        from app.animation.curves import source_loop_pose
+        from app.animation.custom_motion import CustomMotion, MotionPoint, source_motion
+        from app.renderer.native_project_support import resolve_project_frame
+        from app.renderer.native_project_video import placement_for, video_scale_keyframe_reason
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tracks = []
+            for name in ("a", "b"):
+                audio, video = root / f"{name}.wav", root / f"{name}.mp4"
+                audio.touch()
+                video.touch()
+                tracks.append(PlaylistTrack(str(audio), name, duration_seconds=4,
+                                            video_paths=[str(video)]))
+            project = project_for_video(root / "a.mp4", root / "a.wav")
+            project.playlist = tracks
+            project.settings.transition_mode = "crossfade"
+            project.settings.crossfade_seconds = 2
+            source = project.sources[1]
+            source.timeline_start = source.timeline_duration = 0
+            source.video_timing_mode = "track"
+            source.video_repeat_mode = "once"
+            source.video_speed = 1
+            source.image_fit_mode = "cover"
+            source.mask_shape = "heart"
+            source.blur = 6
+            source.brightness, source.contrast, source.video_saturation = 15, -20, .65
+            source.flip_horizontal = True
+            source.rotation = 15
+            source.opacity = .75
+            source.fill_color, source.frame_color = "#204080", "#80FFFFFF"
+            source.frame_width, source.frame_inset = 5, 2
+            source.shadow.enabled = True
+            source.shadow.color = "#8000FF00"
+            source.shadow.opacity = .6
+            source.shadow.offset_x, source.shadow.offset_y, source.shadow.blur_radius = 12, 8, 10
+            source.animation_in, source.animation_out = "custom", "flip"
+            source.animation_in_duration = source.animation_out_duration = .5
+            source.animation_fit_mix = True
+            custom = CustomMotion((
+                MotionPoint(0, dx=-12, scale=.8, opacity=0, interpolation="linear"),
+                MotionPoint(1, dx=12, scale=1.1, rotation=10, opacity=.8),
+            ))
+            source.custom_intro_keyframes = custom
+            # Stored legacy fields must not alter the active Custom motion.
+            source.keyframes = KeyframeAnimation(global_curves={
+                "scale": [Keyframe(0, 10, "linear")],
+                "opacity": [Keyframe(0, .1, "linear")],
+                "brightness": [Keyframe(0, 90, "linear")],
+            })
+            source.loop_motion_period, source.loop_motion_amount = 1.3, 1.5
+            plan = compile_crossfade(tracks, 2)
+            base = NativeCanvasBgraLayer("base", 320, 180, bytes(320 * 180 * 4))
+
+            for loop in ("wobble", "blink"):
+                source.loop_motion = loop
+                saved = source.to_dict()
+                def probe(_probe, path, _cancel, *, filter_box):
+                    self.assertEqual(filter_box, (240, 120))
+                    return 10.0, (240, 120) if path.stem == "a" else (120, 120)
+                with (
+                    self.subTest(loop=loop),
+                    patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                    patch("app.renderer.native_project_video._probe_video", side_effect=probe),
+                ):
+                    validate_project_for_gpu_capture(
+                        project, scale=1, source_policy="dynamic-audio", gpu_video=True,
+                    )
+                    native, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+                self.assertFalse(native.transform_animated)
+                self.assertFalse(native.opacity_animated)
+                common = {}
+                for fps in (30, 60, 120):
+                    reuse = FrameReuseState()
+                    # Common CFR instants plus the immediately adjacent frames.
+                    indexes = sorted({round(t * fps) for t in (2, 2.5, 3, 3.5, 4)}
+                                     | {3 * fps - 1, 3 * fps + 1})
+                    for index in indexes:
+                        seconds = index / fps
+                        with self.subTest(loop=loop, fps=fps, index=index):
+                            state = resolve_project_frame(project, seconds, plan=plan)
+                            idle = source_loop_pose(source, seconds, 0.0, None)
+                            if seconds < 3:
+                                edge = source_motion(source, seconds - 2, False)
+                                expected = edge.combined(custom.at(1)).combined(idle)
+                            else:
+                                expected = custom.at(min(1, seconds - 3)).combined(idle)
+                            layer = replace(native.layer_at(
+                                seconds, state["track"].id, state["track_elapsed_seconds"],
+                                frame_state=state,
+                            ), stream_key="layer:0")
+                            owner = int(seconds >= 3)
+                            rotation = source.rotation + expected.rotation
+                            rect, clip = placement_for(
+                                source.x + expected.dx, source.y + expected.dy,
+                                source.width, source.height, source.scale * expected.scale,
+                                rotation, 1, (320, 180), source=source, scale_x=expected.scale_x,
+                            )
+                            self.assertEqual((layer.origin_x, layer.origin_y,
+                                              layer.content_width, layer.content_height), rect)
+                            self.assertEqual(layer.clip, clip)
+                            self.assertEqual(layer.asset, native.assets[owner].index)
+                            self.assertEqual(layer.media_time, round((seconds - 3 * owner) * 10_000_000))
+                            self.assertEqual((layer.decode_width, layer.decode_height),
+                                             (240, 120) if owner == 0 else (120, 120))
+                            self.assertEqual(layer.opacity, 1)
+                            self.assertAlmostEqual(layer.frame_draw_opacity, .75 * expected.opacity)
+                            self.assertAlmostEqual(layer.scale_x, expected.scale_x)
+                            self.assertAlmostEqual(layer.rotation, rotation)
+                            self.assertAlmostEqual(layer.shadow_geometry[0], 12 * expected.scale)
+                            self.assertAlmostEqual(layer.shadow_rgba[3], 128 / 255 * .6, places=4)
+                            self.assertEqual((layer.blur_radius, layer.mask_shape, layer.crop,
+                                              layer.flip_horizontal), (6, "heart", True, True))
+                            self.assertEqual((layer.brightness, layer.contrast, layer.saturation),
+                                             (15, -20, .65))
+                            self.assertGreater(layer.frame_width, 0)
+                            chunks = list(frame_chunks(NativeCanvasFrame(320, 180, (base, layer), 5),
+                                                       index, reuse_state=reuse, v3_wire=True))
+                            command = json.loads(chunks[1])["layers"][1]
+                            self.assertEqual((command["kind"], command["bytes"], command["wire_bytes"]),
+                                             ("video_source", 0, 0))
+                            self.assertEqual(command["media_time"], layer.media_time)
+                            self.assertEqual(command["asset"], layer.asset)
+                            self.assertEqual(command["mask_shape"], "heart")
+                            self.assertEqual(command["blur_radius"], 6)
+                            self.assertAlmostEqual(command["frame_draw_opacity"], layer.frame_draw_opacity)
+                            self.assertEqual(command["shadow_geometry"], list(layer.shadow_geometry))
+                            self.assertEqual(layer, replace(native.layer_at(
+                                seconds, state["track"].id, state["track_elapsed_seconds"],
+                                frame_state=state,
+                            ), stream_key="layer:0"))
+                            if seconds in common:
+                                self.assertEqual(layer, common[seconds])
+                            common[seconds] = layer
+                    # A backward seek must reproduce the exact earlier packet.
+                    state = resolve_project_frame(project, 2.5, plan=plan)
+                    self.assertEqual(replace(native.layer_at(
+                        2.5, state["track"].id, state["track_elapsed_seconds"],
+                        frame_state=state,
+                    ), stream_key="layer:0"), common[2.5])
+                self.assertEqual(source.to_dict(), saved)
+            source.loop_motion = "pulse"
+            source.width = 3840
+            self.assertIsNotNone(video_scale_keyframe_reason(source, 1))
+
     def test_shadow_opacity_is_separate_from_outer_composition_with_or_without_frame(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "clip.mp4"
