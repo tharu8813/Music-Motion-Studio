@@ -35,6 +35,7 @@ from app.renderer.ffmpeg_renderer import (
     RenderResult, RenderSettings,
 )
 from app.renderer.native_gpu_export import finalize_native_gpu_mp4
+from app.renderer.native_project_video import native_video_asset_paths
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.services.video_encoder_service import (
     DEFAULT_NATIVE_NVENC_PRESET, NATIVE_NVENC_PRESETS, elementary_stream_suffix,
@@ -160,8 +161,8 @@ def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_even
     ), *extra]
     if not extra:
         arguments.extend(("--encoder", "nvenc"))
-    for source in video_sources:
-        arguments.extend(("--video-source", str(source.path)))
+    for path in native_video_asset_paths(video_sources):
+        arguments.extend(("--video-source", str(path)))
     try:
         result = run_probe(arguments, cancel_event=cancel_event, timeout=10, output_limit=8192)
     except CancelledError as exc:
@@ -344,8 +345,8 @@ def stream_native_canvas_h264(
         args.extend(encoder_arguments)
         if os.environ.get(_COMPOSITOR_ENVIRONMENT, "").strip().lower() == "shader":
             args.extend(("--compositor", "shader"))
-        for source in video_sources:
-            args.extend(("--video-source", str(source.path)))
+        for path in native_video_asset_paths(video_sources):
+            args.extend(("--video-source", str(path)))
         shared_packets: list[mmap.mmap] = []
         if reuse_enabled and optimizations is not None and optimizations.parallel_packet_validation:
             args.extend(("--parallel-packet-validation", "1"))

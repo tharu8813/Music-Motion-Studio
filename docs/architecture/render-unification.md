@@ -28,7 +28,7 @@ native_gpu_stream.render_native_gpu_playlist → native_gpu_export.finalize_nati
 ## 제거를 막는 차이
 
 - native_project_transitions.transition_preflight_reason은 none만 허용한다. native_project_export도 오디오에 none을 전달한다. Crossfade·AutoMix를 허용하려면 기존 믹스 계획과 junction 시각 구간을 GUI·병렬·직렬 공급자 모두에 전달하고 경계 전후의 가사, 비디오, 분석과 PTS를 검증해야 한다. 검사만 해제하면 다른 결과가 나온다.
-- native_project_video.supports_native_video는 timeline, 단일 무음 파일, once/loop_one, 속도 0.05~5, stretch/cover 등으로 제한한다. 키프레임·회전·마스크·블러·그림자 등은 거부한다. gpu_video 활성화와 짝수 좌표·크기, 화면 내부 배치도 필요하다.
+- native_project_video.supports_native_video는 timeline과 track, 여러 파일, 속도 0.05~5, stretch/cover를 받는다. 같은 파일이라도 소스마다 디코더를 따로 연다. 키프레임·회전·마스크·블러·그림자 등은 아직 거부한다. gpu_video 활성화와 짝수 좌표·크기, 화면 내부 배치도 필요하다. 트랙 영상은 오디오 겹침의 시작이 아니라 화면 전환 시점부터 재생한다.
 - native_project_support는 표시 소스 1~64개, 고유 ID, 이미지 디코딩, 활성 트랙, 배율 0.25~64 및 짝수 64×64~3840×2160을 검사한다. 프로젝트 API는 정수 1~120 FPS를 받는다. UI 노출 범위와 별개다.
 - Windows 워커의 실제 진입점은 native/gpu_export_core/Cargo.toml이 지정한 src/bin/d3d11_qt_canvas_stream_export.rs다. native_gpu_stream.probe_native_gpu는 NVENC 실패 시 native_ffmpeg_encoder에서 QSV → AMF → Media Foundation 하드웨어 → libx264 순으로 시험한다. 이때도 D3D11이 필요하다. 320×180 시험 성공으로 실제 해상도·장시간 성공을 단정할 수 없다. UI의 고정 NVENC 표기와 실제 선택 결과를 구분해야 한다.
 

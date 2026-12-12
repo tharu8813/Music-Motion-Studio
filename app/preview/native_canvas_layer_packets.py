@@ -34,6 +34,10 @@ from app.preview.canvas_snapshot import CanvasSnapshot
 
 
 MAX_NATIVE_CANVAS_LAYERS = 8
+# Distinct from the eight Canvas packet layers. One source can switch among
+# many files, and the same file can be opened twice when two sources play it
+# on different clocks. Decoders are still opened one frame ahead, not stored.
+MAX_NATIVE_VIDEO_ASSETS = 64
 MAX_NATIVE_TEXT_QUADS = 64  # Keep all eight layers inside the 64 KiB wire header.
 _MAX_DIMENSION = (3840, 2160)
 _SAFE_STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
@@ -167,7 +171,7 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
     def __post_init__(self) -> None:
         NativeCanvasBgraLayer.__post_init__(self)
         if ((self.width, self.height) != (1, 1) or self.inverse_transform is not None
-                or self.clip is None or not 0 <= self.asset < MAX_NATIVE_CANVAS_LAYERS
+                or self.clip is None or not 0 <= self.asset < MAX_NATIVE_VIDEO_ASSETS
                 or not math.isfinite(self.border_radius) or self.border_radius < 0
                 or not 0.0 <= self.saturation <= 3.0
                 or (self.media_limit is not None and not 0 < self.media_limit <= 86400 * 10_000_000)
