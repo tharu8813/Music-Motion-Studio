@@ -559,7 +559,7 @@ class PythonVisualizerRenderer:
             values = PythonVisualizerRenderer._resample_levels(levels, count)
         else:
             values = PythonVisualizerRenderer.process_level_sequence(
-                np.asarray(levels, dtype=np.float32).reshape(1, -1), overlay, count,
+                np.asarray(levels, dtype=np.float32).reshape(1, -1), overlay, count, fps=frame_rate,
             )[0]
         return PythonVisualizerRenderer._draw_frame(
             width, height, overlay, values, frame_index,
@@ -797,7 +797,7 @@ class PythonVisualizerRenderer:
         processed_levels = (
             np.zeros((len(all_levels), 1), dtype=np.float32)
             if getattr(overlay, "kind", "") in {"particles", "level_meter"}
-            else self.process_level_sequence(all_levels, overlay, bar_count)
+            else self.process_level_sequence(all_levels, overlay, bar_count, fps=fps)
         )
         meter_levels: np.ndarray | None = None
         meter_peaks: np.ndarray | None = None
@@ -1056,8 +1056,10 @@ class PythonVisualizerRenderer:
 
     @staticmethod
     def process_level_sequence(all_levels: np.ndarray, overlay: object,
-                               count: int) -> np.ndarray:
-        """Apply gain, gate, dynamics, smoothing, and temporal response controls."""
+                               count: int, *, fps: float = 60) -> np.ndarray:
+        """Apply response controls in time, using 60 FPS as the legacy reference."""
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError("Visualizer FPS must be positive and finite.")
         levels = np.asarray(all_levels, dtype=np.float32)
         if levels.ndim == 1:
             levels = levels.reshape(1, -1)
@@ -1075,7 +1077,7 @@ class PythonVisualizerRenderer:
         # then independently shape upward and downward motion around its legacy
         # default of 0.22.
         reactivity = max(0.05, min(0.8, float(getattr(overlay, "reactivity", 0.22))))
-        response_scale = reactivity / 0.22
+        response_scale = (reactivity / 0.22) * (60.0 / fps)
         attack = max(0.01, min(1.0, float(getattr(overlay, "attack", 0.55))))
         release = max(0.01, min(1.0, float(getattr(overlay, "release", 0.16))))
         attack_alpha = 1.0 - (1.0 - attack) ** response_scale

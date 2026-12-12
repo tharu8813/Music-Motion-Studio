@@ -30,7 +30,7 @@ class AudioAnalysisWorker(QThread):
                  overlays: tuple[VisualizerOverlay, ...] = (),
                  parent: QWidget | None = None, *, music_profiles: tuple = (),
                  cached_analysis: dict | None = None, needs_tempo: bool = False,
-                 needs_levels: bool = True) -> None:
+                 needs_levels: bool = True, prepared_mix: bool = False) -> None:
         super().__init__(parent)
         self.renderer = renderer
         self.track = track
@@ -43,6 +43,7 @@ class AudioAnalysisWorker(QThread):
         self.cached_analysis = cached_analysis
         self.needs_tempo = needs_tempo
         self.needs_levels = needs_levels
+        self.prepared_mix = prepared_mix
 
     def cancel(self) -> None:
         """Request cancellation before the next analysis block."""
@@ -70,6 +71,16 @@ class AudioAnalysisWorker(QThread):
             self.ready.emit(self.track.id, self.fps, payload)
 
     def _analyze_audio(self) -> dict:
+        if self.prepared_mix:
+            # The final soundtrack is already normalized, filtered and mixed.
+            # Use the export decoder and analysis path (not per-track decoding).
+            levels, waveform, stereo = self.renderer._audio_levels(
+                Path(self.track.file_path), self.overlays, self.fps, self.cancel_event, None,
+            )
+            if waveform is None:
+                waveform = np.zeros((1, max(32, self.bands)), dtype=np.float32)
+            raw_meter = np.column_stack(stereo) if stereo is not None else None
+            return self._processed_analysis(levels, waveform, raw_meter)
         needs_meter = any(overlay.kind == "level_meter" for overlay in self.overlays)
         path = Path(self.track.file_path)
         channels = 2 if needs_meter else 1
@@ -98,6 +109,16 @@ class AudioAnalysisWorker(QThread):
             self.renderer._analyze_waveform(samples, self.fps, max(32, self.bands), self.cancel_event)
             if self.needs_waveform else np.zeros((1, max(32, self.bands)), dtype=np.float32)
         )
+        raw_meter = (
+            np.column_stack((
+                self.renderer._analyze_rms(stereo[:, 0], self.fps, self.cancel_event),
+                self.renderer._analyze_rms(stereo[:, 1], self.fps, self.cancel_event),
+            ))
+            if stereo is not None else None
+        )
+        return self._processed_analysis(levels, waveform, raw_meter)
+
+    def _processed_analysis(self, levels, waveform, raw_meter) -> dict:
         processed = tuple(
             (
                 np.zeros((1, 1), dtype=np.float32)
@@ -105,17 +126,10 @@ class AudioAnalysisWorker(QThread):
                 self.renderer.process_level_sequence(
                     waveform if overlay.kind == "waveform" else levels,
                     overlay,
-                    max(4, min(96, overlay.bar_count)),
+                    max(4, min(96, overlay.bar_count)), fps=self.fps,
                 )
             )
             for overlay in self.overlays
-        )
-        raw_meter = (
-            np.column_stack((
-                self.renderer._analyze_rms(stereo[:, 0], self.fps, self.cancel_event),
-                self.renderer._analyze_rms(stereo[:, 1], self.fps, self.cancel_event),
-            ))
-            if stereo is not None else None
         )
         meters = tuple(
             self.renderer.process_meter_sequence(raw_meter, overlay, self.fps)

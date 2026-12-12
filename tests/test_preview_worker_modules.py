@@ -85,6 +85,59 @@ class PreviewWorkerModuleTests(TestCase):
         decode.assert_called_once_with(source, worker.cancel_event)
         self.assertEqual(result["levels"].shape, (3, 32))
 
+    def test_prepared_master_uses_export_analysis_and_overlay_controls(self):
+        renderer = PythonVisualizerRenderer(Path("ffmpeg"))
+        overlay = VisualizerOverlay(kind="visualizer", width=100, height=100,
+                                    x=0, y=0, style="bars", color="#ffffff",
+                                    sensitivity=2.3, attack=0.4, release=0.2,
+                                    bar_count=8)
+        raw = np.full((12, 8), 0.08, dtype=np.float32)
+        worker = AudioAnalysisWorker(renderer, PlaylistTrack("master.flac", "Mix"),
+                                     8, 60, overlays=(overlay,), prepared_mix=True)
+        with patch.object(renderer, "_audio_levels", return_value=(raw, None, None)) as analyze:
+            result = worker._analyze_audio()
+        analyze.assert_called_once_with(Path("master.flac"), (overlay,), 60,
+                                        worker.cancel_event, None)
+        np.testing.assert_allclose(
+            result["processed"][0],
+            renderer.process_level_sequence(raw, overlay, 8, fps=60),
+        )
+
+    def test_attack_release_have_same_wall_clock_response_at_multiple_fps(self):
+        from types import SimpleNamespace
+        overlay = SimpleNamespace(kind="visualizer", sensitivity=1.8, attack=0.21,
+                                  release=0.12, reactivity=0.31, smoothing=0.4)
+        def response(fps):
+            raw = np.concatenate((np.full((fps, 8), 0.1), np.zeros((fps, 8))))
+            return PythonVisualizerRenderer.process_level_sequence(raw, overlay, 8, fps=fps)
+        reference = response(60)
+        np.testing.assert_allclose(response(30), reference[1::2], atol=2e-6, rtol=2e-6)
+        np.testing.assert_allclose(response(120)[1::2], reference, atol=2e-6, rtol=2e-6)
+
+    def test_preview_overlay_uses_absolute_master_time_and_keeps_track_fallback(self):
+        from types import SimpleNamespace
+        from app.dialogs.export_preview_dialog import ExportPreviewDialog
+        path = Path("master.flac")
+        track = PlaylistTrack("original.wav", "Track")
+        master, original, idle = object(), object(), object()
+        preview = SimpleNamespace(
+            _blended_audio_path=path, _blended_audio_until=float("inf"),
+            _mixed_overlay_analysis=(path, master), _mixed_overlay_failed_path=None,
+            _track_levels={track.id: original}, preview_fps=60,
+            _ensure_track_analysis=Mock(), _ensure_mixed_overlay_analysis=Mock(),
+            _idle_overlay_analysis=Mock(return_value=idle),
+        )
+        preview._final_overlay_mix_path = lambda: ExportPreviewDialog._final_overlay_mix_path(preview)
+        at = lambda: ExportPreviewDialog._overlay_audio_at(preview, track, 2, 12, 8)
+        self.assertEqual(at(), (master, 720))
+        preview._ensure_track_analysis.assert_not_called()
+        preview._mixed_overlay_analysis = None
+        self.assertEqual(at(), (idle, 720))
+        preview._ensure_mixed_overlay_analysis.assert_called_once_with(path, 8)
+        preview._blended_audio_until = 20
+        self.assertEqual(at(), (original, 120))
+        preview._ensure_track_analysis.assert_called_once_with(track, 8)
+
     def test_video_probe_runs_container_probe_before_ffprobe(self):
         worker = VideoDurationProbeWorker("video.mp4")
         received = []
