@@ -7,7 +7,7 @@
 | image, logo, watermark, background, album_cover | Qt Canvas | Canvas 계획 통과. PNG 샘플과 기본 설정 기준. 표지 교체·반응은 추가 확인 |
 | text, time, shape, lyrics, track_list, now_playing, progress_bar | Qt Canvas | 일반 텍스트는 벡터 외곽선으로 Qt 캔버스와 GPU 타일을 맞춘다. 시간·목록·재생 중은 GPU 타일로 분리하지 않는다. 글꼴·고급 가사·그룹·마스크·변환·키프레임 조합은 추가 확인 |
 | audio_visualizer, audio_waveform, audio_level_meter, particle_overlay | 별도 동적 오버레이 | Canvas와 dynamic 계획 통과. FFT·효과·개별 GPU 명령의 출력은 추가 확인 |
-| video | build_video_occurrences, 여러 클립 가능 | 부분 지원. 자동 프로필에서 단일 H.264 MP4의 once, loop_one, sequence, random 시간 계산. 여러 파일·트랙별 비디오·일부 효과 제한 유지 |
+| video | build_video_occurrences, 여러 클립 가능 | 부분 지원. 여러 H.264 MP4와 트랙별 영상을 소스마다 다른 시계로 디코딩한다. 같은 파일도 시계가 다르면 디코더를 따로 연다. 키프레임·회전·마스크·블러·그림자 등은 아직 거부 |
 | Crossfade, AutoMix | prepare_playlist_audio 및 믹스 계획 | 부분 지원. #485·#486 이후 실제 음원과 연속된 표시 구간 필요. [경계 검증](render-unification.md) |
 | Gapless, 오디오 효과 | FFmpeg 오디오 준비 | 계획 전달 코드 확인. 실제 전환 경계 재검증 필요 |
 | 인코딩·출력 | FFmpeg 영상 필터와 인코더 | 부분 지원. D3D11 합성 후 H.264·HEVC를 MP4·MOV·MKV로 Mux. 인코더를 직접 고르면 다른 인코더로 바꾸지 않음. AMD·Intel 실장치는 미보유 |
@@ -26,7 +26,9 @@ python -m unittest tests.test_render_inventory tests.test_video_timeline tests.t
 - 11개 통과. 합성 영상 320×180, 20 FPS, 2.5초, 50프레임. 0.25초부터 1초짜리 두 색상 클립을 1.25배속으로 재생했다. loop_one은 40프레임, sequence 2회는 32프레임 합성. 후자는 36번까지 표시되고 37번부터 배경으로 돌아왔다. 영역별 색상, 겹침 순서, 둥근 모서리, 준비된 오디오와 디코딩 PCM 일치를 확인했다.
 - 별도 실행에서 PLAYLIST_CANVAS_NATIVE_ENCODER=ffmpeg 경로와 테스트 프로세스에서 native_ffmpeg_encoder._candidates를 libx264 한 개로 제한한 경로 모두 비디오 테스트 5개 통과. 실제 FFmpeg와 D3D11을 사용했다. 기본 FFmpeg 후보 검사 결과는 h264_mf였다. GPU 없는 환경이나 AMD·Intel 검증으로 계산하지 않는다.
 - 기존 미리보기의 부동소수점 나머지 연산이 0.1초 영상을 0.3초에서 이전 주기 끝으로 보낼 수 있었다. Rust 공급자와 같은 경계 계산을 사용한다. sequence/random 단일 파일은 반복 횟수와 표시 시간을 제한한 하나의 명령으로 처리한다. 무작위 순서는 파일이 하나일 때만 순차와 같다.
-- [성능 초기 측정](benchmarks/2026-12-12-render-abba.md)과 [음악 반응 비교](render-audio-parity.md)는 별도 기록했다. 장시간, 모든 속성 조합, 여러 비디오 파일, 장치 실패 검증이 남아 있다.
+- 같은 조건에서 비디오 소스 3개, 같은 파일의 1배·2배 시계, 10 FPS와 20 FPS, 이미지 위 합성을 320×180 20 FPS로 출력했다. 0.30초 프레임에서 느린 쪽은 빨강, 빠른 쪽은 파랑, 세 번째 영상은 초록, 겹친 이미지는 노랑이었다. 트랙 영상은 0.95초까지 빨강이고 1.00초부터 파랑이었다. 열린 디코더 수는 3 이상이었다. 전체 프레임을 메모리에 미리 두지 않는다.
+- 전체 범위 4:2:0인 `yuvj420p`는 타임라인 불일치로 거절하지 않는다. 프레임 수·PTS·음성 길이 검사는 그대로다.
+- [성능 초기 측정](benchmarks/2026-12-12-render-abba.md)과 [음악 반응 비교](render-audio-parity.md)는 별도 기록했다. 장시간, VFR 파일, 키프레임·회전·마스크·블러·그림자, 장치 실패 검증이 남아 있다.
 
 ## 배포 전 보존해야 하는 기능
 
@@ -34,7 +36,7 @@ python -m unittest tests.test_render_inventory tests.test_video_timeline tests.t
 |---|---|---|
 | 기존 FFmpeg 영상 경로 | 제거 예정, 현재 필수 | app/services/export_formats.py의 MP4·MOV·MKV와 ffmpeg_renderer.py의 H.264·HEVC 계열, 코덱별 품질 제어, 프리셋을 유지한다. |
 | Rust 영상 최종 저장 | MP4·MOV·MKV | 같은 기본 스트림을 `-f mp4`·`-f mov`·`-f matroska`로 Mux한다. MP4와 MOV는 major_brand(isom / qt)로 구분한다. MKV에 nb_frames가 없으면 디코딩 프레임 수, 패킷 수, PTS·DTS로 길이를 확인한다. |
-| 비디오 소스 | 부분 지원 | 로컬 H.264 MP4, 프로그레시브 SDR, 픽셀 형식·회전·시작 시간 등 _probe_video 조건 확인. 여러 클립, 트랙별 영상, 변환·효과, 동적 레이어와 같은 Z 순서 등은 추가 구현 필요 |
+| 비디오 소스 | 부분 지원 | 로컬 H.264 MP4, 프로그레시브 SDR. 여러 소스·여러 파일·트랙별 영상·빈 트랙·화면 전환 시점의 첫 프레임을 스케줄 테스트와 RTX 5060 짧은 출력으로 확인. 같은 Z, 키프레임·회전·마스크·블러·그림자, VFR 파일은 아직 미확인 |
 | 혼합 오디오 | 부분 지원 | 빈 구간, 수동 전환 및 변속 구간의 실제 가사·표지·동적 레이어 비교. 원곡 길이를 잘라낸 길이로 덮어쓰지 않는다. |
 | 오디오·자막 단독 출력 | 보존 | MP3, M4A, WAV, FLAC, OGG와 LRC, SRT는 엔진 전환 후에도 별도 검증한다. |
 | 그룹·키프레임·반복·마스크·그림자·블러·테두리·그라데이션·투명도 | 추가 검증 필요 | 모델 왕복과 개별 렌더러 검사만으로 조합을 승인하지 않는다. 움직이는 영역에서 변환 행렬·클립·알파·픽셀을 비교한다. |
