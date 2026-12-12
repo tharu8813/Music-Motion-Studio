@@ -324,3 +324,11 @@ python scripts/benchmark_video_blur_layouts.py --worker $worker --output-dir "$e
 ~~~
 
 이 비교는 layout churn 관찰용이며 다른 영상 배치/방향에 의한 비용 차이도 포함한다. 최적화 전후 동일 workload A/B가 아니며 GPU 성능 개선, 출력 픽셀 동등성, 실제 VRAM/장시간 메모리 누수에 대한 증거가 아니다. 다중 scratch 캐시 도입 전에 이 baseline을 확보하고 같은 fixture로 A/B해야 한다. 캐시 정책/프로덕션 코드/main/legacy/release/STEP 6 변경 없음.
+
+### STEP 9 제한된 다중 레이아웃 scratch cache 후보 (검증 대기)
+
+#546/#547 HEAD 76e49ef 최초 확인 12/13 workflow 성공, installer 49035146180 진행 중. 신규 video_blur_cache.rs는 장치 독립 generic owning cache로 최대 2 layouts, 32 MiB logical reserved payload의 실험 후보를 구현한다. 이 값은 실측으로 확정된 제품 정책이 아니다. layout key는 source size/work size이며 radius/grade 값 자체는 key에 넣지 않는다. 기존 필터 텍스처 형식의 실제 payload 공식을 사용하고 lazy full-size grade BGRA8까지 사전 예약해 이후 grade 생성에도 예약 용량이 늘지 않도록 한다. 실제 VRAM, driver alignment, D3D11 command queue의 참조 및 다른 렌더링 자원은 포함하지 않는다.
+
+LRU 순서 갱신, entry count/byte budget 양쪽 제한, 새 할당 전에 오래된 항목 drop, oversized 요청의 기존 항목 보존, allocation 실패 후 예약 일관성 및 clear를 검증한다. 160×80/80×160의 교차 7200 요청 시 single-entry 정책의 예상 할당 7200/재사용 0과 two-entry 후보의 예상 할당 2/재사용 7198을 순수 Rust 테스트로 비교한다. 두 HD layout의 예약 총합이 예산을 넘으면 entry limit보다 먼저 퇴거한다. 이 수치는 synthetic cache test의 기대값이며 실제 D3D11 allocation/성능 결과가 아니다.
+
+현재 D3D11 AffineLayerRenderer는 기존 단일 scratch 경로 그대로다. 이 모듈을 실제 텍스처 소유 구조와 연결하기 전에 baseline 및 동일 workload A/B 실험 경로, 성공/실패 lifetime accounting, output texture 외부 참조 수명 및 픽셀 검증을 확보해야 한다. 이 환경에는 로컬 Rust toolchain/RTX가 없어 새 CI와 실장치 검증 대기. main/legacy/release/STEP 6 변경 없음.
