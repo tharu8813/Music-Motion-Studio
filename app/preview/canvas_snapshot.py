@@ -21,7 +21,7 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QTransform
 from app.canvas.live_canvas import CanvasScene
 from app.animation.lyrics import lyric_progress
 from app.animation.keyframes import evaluate as evaluate_keyframes
-from app.animation.custom_motion import source_motion, has_custom_motion
+from app.animation.custom_motion import compose_source_edge_pose, has_custom_motion
 from app.animation.canvas_keyframes import keyframe_source
 from app.canvas.source_item import SourceItem
 from app.canvas.renderers.lyrics_renderer import lyric_cue_extent, lyric_display_lines, lyric_wrapped_rows
@@ -1639,20 +1639,17 @@ class CanvasSnapshot:
                     source.music_reactive_strength, source.font_size,
                 ))
             overridden = motion_pose_overrides is not None and source.id in motion_pose_overrides
-            if overridden:
-                pose = motion_pose_overrides[source.id].combined(pose)
-            elif has_custom_motion(source) and compiled_plan is not None:
+            compiled_pose = None
+            if not overridden and has_custom_motion(source) and compiled_plan is not None:
                 from app.animation.custom_motion_render import CustomMotionRenderBinding, motion_windows
                 project_sources = [item.source for item in scene.items() if isinstance(item, SourceItem) and item.source.visible]
                 motion_binding = CustomMotionRenderBinding(source, motion_windows(source, compiled_plan, project_sources))
-                pose = motion_binding.pose(global_seconds).combined(pose)
-            elif source.animation_in == "custom" and (edge is None or (edge[0] == "out" and edge[1] != "custom")):
-                # Isolated captures follow the same hold/composition policy as
-                # the compiled plan and the main Canvas animation preview.
-                pose = source_motion(source, 1, True).combined(pose)
-            if not overridden and edge is not None and edge[1] != "none" and not (edge[1] == "custom" and compiled_plan is not None):
-                phase, style, local_progress = edge
-                pose = source_motion(source, local_progress, phase == "in").combined(pose)
+                compiled_pose = motion_binding.pose(global_seconds)
+            pose = compose_source_edge_pose(
+                source, edge, pose, compiled=compiled_plan is not None,
+                compiled_pose=compiled_pose,
+                override=motion_pose_overrides[source.id] if overridden else None,
+            )
             if not pose.is_identity or key_values:
                 original_transforms.append((
                     graphics_item, graphics_item.pos(), graphics_item.scale(),
