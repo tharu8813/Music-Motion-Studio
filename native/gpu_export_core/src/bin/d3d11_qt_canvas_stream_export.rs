@@ -1023,7 +1023,7 @@ mod windows_export {
                 let size_changed = videos.get(&request.asset).is_some_and(|existing| {
                     existing.placement.decode_width != request.decode_width
                         || existing.placement.decode_height != request.decode_height
-                        || existing.placement.crop != request.crop
+                        || existing.placement.decoder_crop() != request.decoder_crop()
                 });
                 if size_changed {
                     videos.remove(&request.asset);
@@ -1034,7 +1034,7 @@ mod windows_export {
                         let runtime = runtime.as_ref().ok_or("Missing native video runtime")?;
                         let decoder = GpuVideoSource::open(
                             runtime, &pool, path,
-                            (request.decode_width, request.decode_height), request.crop,
+                            (request.decode_width, request.decode_height), request.decoder_crop(),
                         )?;
                         let (texture, view) = affine.create_output()?;
                         affine.clear_output(&view);

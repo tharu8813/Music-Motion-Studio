@@ -121,11 +121,11 @@ def _frame_parameters(source, width, height, scale):
 def _blur_supported(source):
     if not source.blur:
         return True
-    # The filtered decoder extent is chosen independently for each asset.
-    # Cover crops before filtering in the current decoder, unlike Qt; keep
-    # that combination and animated scale fail-closed for now.
+    # Filter the whole aspect-preserving decoded image. For Cover the
+    # native compositor crops only after the blur, just like QPainter.
+    # Animated filter extent remains unsupported.
     return (
-        0 < source.blur <= 40 and source.image_fit_mode == "stretch"
+        0 < source.blur <= 40 and source.image_fit_mode in {"stretch", "cover"}
         and not (source.keyframes.animated and "scale" in _animated_keyframe_names(source))
     )
 

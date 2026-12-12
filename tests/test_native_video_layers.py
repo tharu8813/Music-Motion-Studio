@@ -500,7 +500,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                                                      0, reuse_state=FrameReuseState(), v3_wire=True))[1])
             self.assertEqual(manifest["layers"][1]["blur_radius"], 5)
             for changes in ({"blur_radius": 41}, {"blur_radius": 1.5}, {"brightness": 101},
-                            {"crop": True}, {"decode_width": 1922}, {"decode_width": 241}):
+                            {"decode_width": 1922}, {"decode_width": 241}):
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     replace(layer, **changes)
             validate_project_for_gpu_capture(project, scale=2, source_policy="dynamic-audio", gpu_video=True)
@@ -573,8 +573,20 @@ class NativeVideoLayerTests(unittest.TestCase):
                 self.assertEqual((command["brightness"],command["contrast"],command["saturation"],command["blur_radius"]),
                                  (40,100,0.0 if grayscale else .5,4))
             source.image_fit_mode = "cover"
-            with self.assertRaises(TimelineValidationError):
+            with (
+                patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                patch("app.renderer.native_project_video._probe_video", return_value=(1.0,(240,120))),
+            ):
                 validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+                covered, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+            layer = replace(covered.layer_at(.5), stream_key="layer:0")
+            self.assertTrue(layer.crop)
+            self.assertEqual(layer.blur_radius,4)
+            self.assertEqual((layer.decode_width,layer.decode_height),(240,120))
+            command = json.loads(list(frame_chunks(NativeCanvasFrame(320,180,(base,layer),5),
+                0,reuse_state=FrameReuseState(),v3_wire=True))[1])["layers"][1]
+            self.assertTrue(command["crop"])
+            self.assertEqual(command["blur_radius"],4)
 
     def test_blur_filter_extent_is_per_asset_even_when_display_is_shared(self):
         with TemporaryDirectory() as directory:
@@ -1378,3 +1390,79 @@ class NativeVideoLayerTests(unittest.TestCase):
                             # Saturation must see the unclipped affine grade.
                             # Premature clipping makes the red interior much darker.
                             self.assertGreater(int(pixels[h//2,w//4,0]),220)
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_cover_crops_after_blur_and_grade_like_qt(self):
+        from app.video.frame_filter import filter_video_frame, VideoFrameFilterSettings
+        from app.canvas.renderers.video_renderer import render as paint_video
+
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "audio.wav"
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg","-v","error","-nostdin",*args],check=True,
+                    capture_output=True,timeout=120).stdout
+            ffmpeg("-f","lavfi","-i","sine=f=440:r=48000:d=0.3",str(audio))
+            # Wide and tall originals. White strips just OUTSIDE the covered
+            # region must still influence the blurred pixels at its edges.
+            for mw,mh in ((320,160),(160,320)):
+                with self.subTest(media=(mw,mh)):
+                    video = root / f"cover-{mw}.mp4"
+                    pattern = ("drawbox=x=0:y=0:w=80:h=160:color=white:t=fill,"
+                               "drawbox=x=240:y=0:w=80:h=160:color=red:t=fill" if mw>mh else
+                               "drawbox=x=0:y=0:w=160:h=80:color=white:t=fill,"
+                               "drawbox=x=0:y=240:w=160:h=80:color=red:t=fill")
+                    ffmpeg("-f","lavfi","-i",f"color=black:s={mw}x{mh}:r=20:d=0.3",
+                           "-vf",pattern,"-c:v","libx264","-bf","0","-g","1","-pix_fmt","yuv420p",
+                           "-colorspace","bt709",str(video))
+                    raw = ffmpeg("-i",str(video),"-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1")
+                    decoded = QImage(raw,mw,mh,mw*3,QImage.Format.Format_RGB888).copy()
+                    project = ProjectDocument(canvas=CanvasSettings(320,180),
+                        playlist=[PlaylistTrack(str(audio),"Tone",duration_seconds=.3)],
+                        sources=[Source(SourceType.BACKGROUND,"Canvas",width=320,height=180,
+                                        fill_color="#14233f",z_index=0),
+                                 Source(SourceType.VIDEO,"Cover",x=80,y=10,width=160,height=160,z_index=1,
+                                    video_paths=[str(video)],image_fit_mode="cover",blur=12)])
+                    source = project.sources[1]
+                    for index,(brightness,contrast,saturation,flip) in enumerate(
+                            ((0,0,1,False),(20,40,.5,False),(0,0,1,True))):
+                        source.brightness,source.contrast,source.video_saturation = brightness,contrast,saturation
+                        source.flip_horizontal = flip and mw>mh
+                        source.flip_vertical = flip and mh>mw
+                        filtered = filter_video_frame(decoded,VideoFrameFilterSettings(width=160,height=160,
+                            brightness=brightness,contrast=contrast,saturation=saturation,blur=12))
+                        reference = QImage(320,180,QImage.Format.Format_RGB32)
+                        reference.fill(QColor("#14233f"))
+                        item = SimpleNamespace(source=source,content_rect=lambda: QRectF(0,0,160,160),
+                            _pixmap=QPixmap(),_video_presented_frame=filtered,_video_timeline_preview_active=True,
+                            isSelected=lambda: False)
+                        painter = QPainter(reference)
+                        try:
+                            painter.translate(80,10)
+                            if source.flip_horizontal:
+                                painter.translate(160,0)
+                                painter.scale(-1,1)
+                            if source.flip_vertical:
+                                painter.translate(0,160)
+                                painter.scale(1,-1)
+                            paint_video(item,painter,None)
+                        finally:
+                            painter.end()
+                        output = root / f"cover-{mw}-{index}.mp4"
+                        export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                            optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
+                        pixels = np.frombuffer(ffmpeg("-i",str(output),"-frames:v","1","-pix_fmt","rgb24",
+                            "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(180,320,3)
+                        coords = ([(x,90) for x in range(84,237,4)] if mw>mh else
+                                  [(160,y) for y in range(14,167,4)])
+                        expected = [reference.pixelColor(x,y).getRgb()[:3] for x,y in coords]
+                        np.testing.assert_allclose([pixels[y,x,:].astype(float) for x,y in coords],expected,atol=22)
+                        if index == 0:
+                            x,y = (84,90) if mw>mh else (160,14)
+                            # A crop-before-blur would discard the white strip.
+                            self.assertGreater(int(pixels[y,x,0]),65)
+                            self.assertLess(int(pixels[90,160,0]),25)

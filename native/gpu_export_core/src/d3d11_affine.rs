@@ -160,8 +160,15 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     if (!contentPixel && !framePixel) return 0;
     // For animated scale the decoded texture has a fixed even extent.
     // Evaluate corners in display space, then map the visible pixel into it.
-    if (any(grade.zw != sourceSize.xy)) {
-        float2 local = p + 0.5;
+    if (frameGeometry.w != 0.0) {
+        // Cover after filtering: use one uniform scale, centred on the
+        // unrotated content box. The inverse transform already applies
+        // rotation and flips, so masks and the stroke stay in display space.
+        if (any(local < 0.0) || any(local >= sourceSize.xy)) return 0;
+        float ratio = min(grade.z / sourceSize.x, grade.w / sourceSize.y);
+        p = clamp((local - sourceSize.xy * 0.5) * ratio + grade.zw * 0.5 - 0.5,
+                  0.0, grade.zw - 1.0);
+    } else if (any(grade.zw != sourceSize.xy)) {
         if (any(local < 0.0) || any(local >= sourceSize.xy)) return 0;
         p = clamp(local * grade.zw / sourceSize.xy - 0.5, 0.0, grade.zw - 1.0);
     }
@@ -578,7 +585,8 @@ impl AffineLayerRenderer {
         [luma[0], luma[1], luma[2], saturation],
         [brightness, contrast,
          request.decode_width as f32, request.decode_height as f32],
-        [request.frame_width, request.frame_inset, request.frame_draw_opacity],
+        [request.frame_width, request.frame_inset, request.frame_draw_opacity,
+         if request.filtered_cover() { 1.0 } else { 0.0 }],
         request.frame_rgba, request.frame_fill_rgba)
     }
     pub fn prepare(&mut self, frame:&CanvasPacketFrame, resident:&ResidentLayerCache<ID3D11Texture2D>) -> Result<(),String> {
@@ -626,7 +634,7 @@ impl AffineLayerRenderer {
             } else {
                 self.draw(source,view,&layer.geometry, 0.0, 0.0, [0.0, 0.0, 0.0, 1.0],
                     [0.0, 1.0, layer.geometry.width as f32, layer.geometry.height as f32],
-                    [0.0, 0.0, 1.0], [0.0;4], [0.0;4])?;
+                    [0.0, 0.0, 1.0, 0.0], [0.0;4], [0.0;4])?;
                 self.draws+=1;
             }
         }
@@ -701,11 +709,11 @@ impl AffineLayerRenderer {
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
     }
-    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, mask_shape:f32, color:[f32;4], grade:[f32;4], frame:[f32;3], frame_color:[f32;4], frame_fill:[f32;4]) -> Result<(),String> {
+    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, mask_shape:f32, color:[f32;4], grade:[f32;4], frame:[f32;4], frame_color:[f32;4], frame_fill:[f32;4]) -> Result<(),String> {
         let mut srv=None;
         unsafe { self.device.CreateShaderResourceView(source,None,Some(&mut srv)) }.map_err(|e|format!("Affine input view: {e}"))?;
         let m=g.inverse; let c=g.clip;
-        let data:[f32;36]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3],frame[0],frame[1],frame[2],0.,
+        let data:[f32;36]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3],frame[0],frame[1],frame[2],frame[3],
             frame_color[0],frame_color[1],frame_color[2],frame_color[3],
             frame_fill[0],frame_fill[1],frame_fill[2],frame_fill[3]];
         unsafe {
@@ -804,6 +812,15 @@ mod compact_roi_tests {
         graded_blur.saturation = 0.5;
         assert!(!graded_blur.same_placement(blurred));
         assert!(!graded_blur.is_exact_copy([40,60,200,140]));
+        let mut covered = request;
+        covered.crop = true;
+        assert!(covered.decoder_crop());
+        assert!(!covered.filtered_cover());
+        covered.blur_radius = 12;
+        assert!(!covered.decoder_crop());
+        assert!(covered.filtered_cover());
+        assert!(!covered.same_placement(blurred));
+        assert!(!covered.is_exact_copy([40,60,200,140]));
         assert!(!faded.is_exact_copy([40, 60, 200, 140]));
         let mut later = request;
         later.media_time = Some(100);

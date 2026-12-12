@@ -78,6 +78,16 @@ pub struct VideoRequest {
 }
 
 impl VideoRequest {
+    /// Blur must see the complete image. Cover is applied to filtered pixels
+    /// by the affine shader, not by the decoder, when a blur is active.
+    pub fn decoder_crop(self) -> bool {
+        self.crop && self.blur_radius == 0
+    }
+
+    pub fn filtered_cover(self) -> bool {
+        self.crop && self.blur_radius > 0
+    }
+
     /// GPU copy is exact only when the shader would not change a pixel.
     pub fn is_axis_aligned_copy(self) -> bool {
         self.mask_shape == 0 && self.frame_width == 0.0 && self.blur_radius == 0
@@ -848,8 +858,8 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     Some(value) => value.as_u64().filter(|v| *v <= 40)
                         .ok_or("Invalid native video blur radius")? as u32,
                 };
-                if blur_radius > 0 && (crop || decode_width > 1920 || decode_height > 1080) {
-                    return Err("Unsupported native video blur dimensions or fit mode".into());
+                if blur_radius > 0 && (decode_width > 1920 || decode_height > 1080) {
+                    return Err("Unsupported native video blur dimensions".into());
                 }
                 let border_radius = entry["border_radius"].as_f64()
                     .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))
