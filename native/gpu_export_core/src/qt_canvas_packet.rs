@@ -164,6 +164,26 @@ mod video_blur_scratch_stats_tests {
     }
 
     #[test]
+    fn cached_accounting_includes_grade_growth_eviction_and_clear() {
+        let mut stats = VideoBlurScratchStats::default();
+        stats.record_cached_filter(false, false, 0, false, false, (2,256000), 1,307200);
+        stats.record_cached_filter(false, false, 0, false, false, (4,512000), 2,614400);
+        stats.record_cached_filter(false, true, 0, true, true, (5,563200), 2,614400);
+        stats.record_cached_filter(false, false, 1, false, false, (5,563200), 2,614400);
+        stats.record_cached_filter(true, false, 2, true, true,
+            (5,20597760), 1,20597760);
+        assert_eq!((stats.layout_allocations, stats.layout_reuses, stats.layout_replacements),
+            (4,1,3));
+        assert_eq!((stats.filter_calls, stats.shader_passes), (5,14));
+        assert_eq!((stats.texture_allocations, stats.texture_releases), (12,7));
+        assert_eq!(stats.peak_layouts, 2);
+        assert_eq!(stats.peak_reserved_bytes, 20597760);
+        stats.release();
+        assert_eq!(stats.texture_allocations, stats.texture_releases);
+        assert_eq!((stats.retained_textures, stats.retained_bytes), (0,0));
+    }
+
+    #[test]
     fn alternating_layouts_report_churn_without_unbounded_retained_payload() {
         let mut stats = VideoBlurScratchStats::default();
         for index in 0..7200 {
