@@ -2076,8 +2076,22 @@ class NativeVideoLayerTests(unittest.TestCase):
             for radius in (0, 4, 12):
                 project.sources[1].blur = radius
                 output = root / f"blur-{radius}.mp4"
-                export_project_document(project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                result = export_project_document(project, output, native_exe=Path(WORKER), fps=20, scale=1,
                     optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True))
+                stats = result.native_report["d3d11_video_blur_scratch"]
+                if radius:
+                    self.assertEqual(stats["layout_allocations"], 1)
+                    self.assertGreater(stats["layout_reuses"], 0)
+                    self.assertEqual(stats["filter_calls"], stats["layout_reuses"] + 1)
+                    self.assertEqual(stats["shader_passes"], stats["filter_calls"] * 2)
+                    self.assertEqual(stats["texture_allocations"], 2)
+                    self.assertEqual(stats["peak_retained_bytes_estimate"], 160 * 80 * 20)
+                else:
+                    self.assertEqual(stats["filter_calls"], 0)
+                    self.assertEqual(stats["texture_allocations"], 0)
+                self.assertEqual(stats["texture_releases"], stats["texture_allocations"])
+                self.assertEqual(stats["retained_textures_at_finish"], 0)
+                self.assertEqual(stats["retained_bytes_at_finish_estimate"], 0)
                 pixels = np.frombuffer(ffmpeg("-i", str(output), "-frames:v", "1", "-pix_fmt", "rgb24",
                     "-f", "rawvideo", "pipe:1"), dtype=np.uint8).reshape(180,320,3)
                 reference = filter_video_frame(decoded, VideoFrameFilterSettings(width=160,height=80,blur=radius))
@@ -2126,8 +2140,18 @@ class NativeVideoLayerTests(unittest.TestCase):
             for radius in (0,12,40):
                 project.sources[1].blur = radius
                 output = root / f"hd-blur-{radius}.mp4"
-                export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                result = export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
                     optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
+                stats = result.native_report["d3d11_video_blur_scratch"]
+                if radius:
+                    self.assertEqual(stats["layout_allocations"], 1)
+                    self.assertEqual(stats["texture_allocations"], 4)
+                    self.assertEqual(stats["shader_passes"], stats["filter_calls"] * 4)
+                    self.assertEqual(stats["peak_retained_bytes_estimate"], 540 * 304 * 24 + w * h * 4)
+                else:
+                    self.assertEqual(stats["texture_allocations"], 0)
+                self.assertEqual(stats["texture_allocations"], stats["texture_releases"])
+                self.assertEqual(stats["retained_bytes_at_finish_estimate"], 0)
                 actual = np.frombuffer(ffmpeg("-i",str(output),"-frames:v","1","-pix_fmt","rgb24",
                     "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(h,w,3)
                 qt = filter_video_frame(decoded,VideoFrameFilterSettings(width=w,height=h,blur=radius))
@@ -2139,6 +2163,44 @@ class NativeVideoLayerTests(unittest.TestCase):
                 outputs[radius] = actual[270,900:1020,0].copy()
             self.assertGreater(int(outputs[40][40]),int(outputs[12][40])+25)
             self.assertLess(int(outputs[40][80]),int(outputs[12][80])-25)
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_blur_scratch_reports_alternating_layouts(self):
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args],
+                                      check=True, capture_output=True, timeout=60).stdout
+            sources = [Source(SourceType.BACKGROUND, "Canvas", width=320, height=180)]
+            for i, (w, h, color) in enumerate(((160, 80, "red"), (80, 160, "blue"))):
+                video = root / f"layout-{i}.mp4"
+                ffmpeg("-f", "lavfi", "-i", f"color={color}:s={w}x{h}:r=20:d=0.5",
+                       "-c:v", "libx264", "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
+                       "-colorspace", "bt709", str(video))
+                sources.append(Source(SourceType.VIDEO, f"Layer {i}", x=i * 180, y=0,
+                                      width=w, height=h, z_index=i+1, blur=4,
+                                      video_paths=[str(video)], image_fit_mode="stretch"))
+            audio = root / "audio.wav"
+            ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.5", str(audio))
+            project = ProjectDocument(canvas=CanvasSettings(320, 180),
+                playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=.5)], sources=sources)
+            output = root / "mixed-layouts.mp4"
+            result = export_project_document(project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True))
+            stats = result.native_report["d3d11_video_blur_scratch"]
+            video_stats = result.native_report["d3d11_video_sources"]
+            self.assertGreater(stats["layout_replacements"], 0)
+            self.assertEqual(stats["layout_allocations"], stats["layout_replacements"] + 1)
+            self.assertEqual(stats["filter_calls"], stats["layout_allocations"] + stats["layout_reuses"])
+            self.assertEqual(stats["filter_calls"], video_stats["placement_draws"])
+            self.assertEqual(stats["texture_allocations"], stats["layout_allocations"] * 2)
+            self.assertEqual(stats["texture_releases"], stats["texture_allocations"])
+            self.assertEqual(stats["peak_retained_bytes_estimate"], 160 * 80 * 20)
+            self.assertEqual(stats["retained_bytes_at_finish_estimate"], 0)
 
 
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
