@@ -14,7 +14,7 @@ import numpy as np
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QApplication
 
-from app.animation.keyframes import Keyframe, KeyframeAnimation
+from app.animation.keyframes import Keyframe, KeyframeAnimation, evaluate_curve
 from app.models.playlist import PlaylistTrack
 from app.models.project import CanvasSettings, ProjectDocument
 from app.models.source import Source, SourceType
@@ -28,8 +28,9 @@ from app.renderer.native_dynamic_layers import build_dynamic_stack
 from app.renderer.native_project_export import export_project_document
 from app.renderer.native_project_support import TimelineValidationError, validate_project_for_gpu_capture
 from app.renderer.native_project_video import (
-    prepare_native_video_sources, resolved_video_opacity, video_placement,
+    prepare_native_video_sources, resolved_video_opacity, resolved_video_pose, video_placement,
 )
+from app.video.frame_filter import _brightness_contrast_lut
 from app.timeline.compiler import compile_playlist
 from app.timeline.crossfade import compile_crossfade
 from app.video.timeline import resolve_video_position, visual_video_origin
@@ -297,13 +298,99 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual(resolved_video_opacity(source, 0.0), 1.0)
             self.assertAlmostEqual(resolved_video_opacity(source, 0.15), 0.5)
             self.assertEqual(resolved_video_opacity(source, 0.3), 0.0)
-            source.keyframes = KeyframeAnimation(global_curves={"x": [Keyframe(0.0, 40), Keyframe(1.0, 80)]})
-            with self.assertRaises(TimelineValidationError):
-                validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
             source.shadow.enabled = True
             source.keyframes = KeyframeAnimation()
             with self.assertRaises(TimelineValidationError):
                 validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+
+    def test_grade_formula_matches_cpu_preview_and_export_shader(self):
+        """Independent of either renderer: contrast about 128, then brightness."""
+        for brightness in (-100, -40, 0, 40, 100):
+            for contrast in (-100, -50, 0, 50, 100):
+                table = _brightness_contrast_lut(brightness, contrast)
+                factor = 1.0 + contrast / 100.0
+                for level in (0, 16, 128, 180, 235, 255):
+                    independent = (level - 128.0) * factor + 128.0 + brightness * 2.55
+                    cpu_expected = int(np.clip(independent, 0, 255))
+                    # float32 LUT rounding and the 0..1 shader form stay within one level.
+                    self.assertLessEqual(abs(int(table[level]) - cpu_expected), 1)
+                    shader = float(np.clip(
+                        (level / 255.0 - 128.0 / 255.0) * factor + (128.0 / 255.0 + brightness / 100.0),
+                        0.0, 1.0,
+                    ) * 255.0)
+                    self.assertLessEqual(abs(int(table[level]) - shader), 1.0)
+
+    def test_transform_keyframes_share_preview_clock_and_clip_to_the_canvas(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, Path("unused.wav"))
+            source = project.sources[1]
+            source.x, source.y, source.width, source.height = 40, 20, 80, 40
+            source.rotation = 0
+            source.keyframes = KeyframeAnimation(global_curves={
+                "x": [Keyframe(0.0, 40, "linear"), Keyframe(1.0, 120, "linear")],
+                "y": [Keyframe(0.0, 20, "linear"), Keyframe(1.0, 60, "linear")],
+                "rotation": [Keyframe(0.0, 0, "linear"), Keyframe(1.0, 90, "linear")],
+                "opacity": [Keyframe(0.0, 1.0, "linear"), Keyframe(1.0, 0.0, "linear")],
+            })
+            plan = compile_playlist(project.playlist)
+            with (
+                patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                patch("app.renderer.native_project_video._probe_video", return_value=1.0),
+            ):
+                validate_project_for_gpu_capture(
+                    project, scale=1, source_policy="dynamic-audio", gpu_video=True,
+                )
+                video, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+            start, mid = video.layer_at(0.0), video.layer_at(0.5)
+            self.assertEqual((start.origin_x, start.origin_y, start.rotation, start.opacity), (40, 20, 0, 1))
+            self.assertEqual((start.content_width, start.content_height), (80, 40))
+            self.assertEqual((mid.origin_x, mid.origin_y), (80, 40))
+            self.assertEqual(mid.rotation, 45)
+            self.assertAlmostEqual(mid.opacity, 0.5)
+            # One keyframe holds. Easing and bezier use the shared evaluator.
+            source.keyframes = KeyframeAnimation(global_curves={
+                "x": [Keyframe(0.0, 64, "linear")],
+            })
+            held = resolved_video_pose(source, 2.0)
+            self.assertEqual(held.x, 64)
+            ease = [Keyframe(0.0, 0, "ease_in_out"), Keyframe(1.0, 100, "ease_in_out")]
+            bezier = [Keyframe(0.0, 0, "bezier", (0.9, 0.05, 0.1, 0.95)), Keyframe(1.0, 100, "bezier")]
+            self.assertNotEqual(evaluate_curve(ease, 0.25, 0), evaluate_curve(bezier, 0.25, 0))
+            source.keyframes = KeyframeAnimation(global_curves={"scale": [
+                Keyframe(0.0, 1, "linear"), Keyframe(1.0, 2, "linear"),
+            ], "opacity": [Keyframe(0.0, 1, "linear"), Keyframe(1.0, 0, "linear")]})
+            scaled = resolved_video_pose(source, 0.5)
+            self.assertEqual(scaled.scale, 1.5)
+            self.assertAlmostEqual(scaled.opacity, 0.5)
+            # Seeking back to the same instant repeats the pose at every FPS boundary.
+            for fps in (24, 30, 60, 120):
+                instant = 2 / fps
+                forward = resolved_video_pose(source, instant)
+                backward = resolved_video_pose(source, instant)
+                self.assertEqual((forward.x, forward.scale, forward.opacity),
+                                 (backward.x, backward.scale, backward.opacity))
+            source.keyframes = KeyframeAnimation()
+            source.x, source.rotation = -40, 0
+            rect, clip = video_placement(source, 1, (320, 180))
+            self.assertEqual(rect, (-40, 20, 80, 40))
+            self.assertEqual(clip, (0, 20, 40, 60))
+            validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+            source.x = -400
+            self.assertIsNone(video_placement(source, 1, (320, 180))[1])
+            validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+            with (
+                patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                patch("app.renderer.native_project_video._probe_video", return_value=1.0),
+            ):
+                hidden, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+            self.assertIsNone(hidden.layer_at(0.5).media_time)
+            source.x, source.y, source.rotation = 0, 0, 45
+            overflowing = video_placement(source, 1, (320, 180))
+            self.assertIsNotNone(overflowing[1])
+            self.assertEqual(overflowing[0][2:], (80, 40))
+            self.assertTrue(all(0 <= overflowing[1][i] <= (320 if i % 2 == 0 else 180) for i in range(4)))
 
     def test_video_packets_keep_commands_and_send_no_video_pixels(self):
         base = NativeCanvasBgraLayer("base", 64, 64, bytes([0, 0, 0, 255]) * 64 * 64)
@@ -574,3 +661,46 @@ class NativeVideoLayerTests(unittest.TestCase):
             # After the keyframe reaches 0, the video pixel matches the background, not red.
             self.assertLess(abs(int(frames[4, 90, 160, 0]) - int(frames[4, 20, 20, 0])), 25)
             self.assertLess(int(frames[4, 90, 160, 0]), 80)
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_export_clips_and_moves_with_position_keyframes(self):
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio, output = root / "red.mp4", root / "audio.wav", root / "move.mp4"
+
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args], check=True,
+                                      capture_output=True, timeout=60).stdout
+
+            ffmpeg("-f", "lavfi", "-i", "color=c=red:s=160x80:r=20:d=0.3",
+                   "-c:v", "libx264", "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
+                   "-colorspace", "bt709", str(video))
+            ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.3", str(audio))
+            project = ProjectDocument(
+                canvas=CanvasSettings(320, 180),
+                playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=0.3)],
+                sources=[
+                    Source(SourceType.BACKGROUND, "Canvas", width=320, height=180,
+                           fill_color="#14233f", z_index=0),
+                    Source(SourceType.VIDEO, "Clip", x=-80, y=50, width=160, height=80, z_index=1,
+                           video_paths=[str(video)], image_fit_mode="stretch",
+                           keyframes=KeyframeAnimation(global_curves={"x": [
+                               Keyframe(0.0, -80, "linear"), Keyframe(0.2, 80, "linear"),
+                           ]})),
+                ],
+            )
+            export_project_document(
+                project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
+            )
+            frames = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0", "-pix_fmt", "rgb24",
+                                          "-f", "rawvideo", "pipe:1"), dtype=np.uint8).reshape(-1, 180, 320, 3)
+            # t=0 keeps the left part and leaves the old centre on the background.
+            self.assertGreater(int(frames[0, 90, 40, 0]), int(frames[0, 90, 40, 2]) + 40)
+            self.assertGreater(int(frames[0, 90, 200, 2]), int(frames[0, 90, 200, 0]))
+            # t=0.2 has moved the same uncropped frame to x=80.
+            self.assertGreater(int(frames[4, 90, 40, 2]), int(frames[4, 90, 40, 0]))
+            self.assertGreater(int(frames[4, 90, 160, 0]), int(frames[4, 90, 160, 2]) + 40)

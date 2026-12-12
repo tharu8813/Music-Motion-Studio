@@ -13,7 +13,7 @@ from math import ceil, cos, floor, radians, sin
 from pathlib import Path
 import subprocess
 
-from app.animation.keyframes import evaluate as evaluate_keyframes
+from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframes
 from app.models.source import SourceType
 from app.preview.native_canvas_layer_packets import (
     MAX_NATIVE_VIDEO_ASSETS, NativeCanvasVideoLayer,
@@ -42,17 +42,52 @@ def _animated_keyframe_names(source):
     return {name for curves in groups for name, points in curves.items() if points}
 
 
+_NATIVE_VIDEO_KEYFRAMES = {"x", "y", "scale", "rotation", "opacity"}
+_TRANSFORM_KEYFRAMES = {"x", "y", "scale", "rotation"}
+
+
 def video_keyframes_fit_native(source):
-    """Opacity may change every frame. Other animated fields still fail closed."""
+    """Transform and opacity may change every frame. Other animated fields still fail closed."""
     if not source.keyframes.animated:
         return True
-    return _animated_keyframe_names(source) <= {"opacity"}
+    return _animated_keyframe_names(source) <= _NATIVE_VIDEO_KEYFRAMES
+
+
+def _wrap_rotation(degrees):
+    """Fold an evaluated angle into the packet range without changing its pose."""
+    wrapped = (float(degrees) + 180.0) % 360.0 - 180.0
+    return 180.0 if wrapped == -180.0 else wrapped
+
+
+@dataclass(frozen=True, slots=True)
+class VideoRenderPose:
+    """Effective video pose at one presentation instant.
+
+    Preview and export both read this from ``keyframes.evaluate``. Rust receives
+    the evaluated placement; it does not implement a second interpolation.
+    """
+
+    x: float
+    y: float
+    scale: float
+    rotation: float
+    opacity: float
+
+
+def resolved_video_pose(source, seconds, track_id="", local_seconds=None):
+    values = evaluate_keyframes(source, seconds, track_id, local_seconds)
+    opacity = values.get("opacity", source.opacity)
+    return VideoRenderPose(
+        x=float(values.get("x", source.x)),
+        y=float(values.get("y", source.y)),
+        scale=float(values.get("scale", source.scale)),
+        rotation=_wrap_rotation(values.get("rotation", source.rotation)),
+        opacity=max(0.0, min(1.0, float(opacity))),
+    )
 
 
 def resolved_video_opacity(source, seconds, track_id="", local_seconds=None):
-    values = evaluate_keyframes(source, seconds, track_id, local_seconds)
-    opacity = values.get("opacity", source.opacity)
-    return max(0.0, min(1.0, float(opacity)))
+    return resolved_video_pose(source, seconds, track_id, local_seconds).opacity
 
 
 def supports_native_video(source):
@@ -111,8 +146,14 @@ class NativeVideoSource:
     brightness: float
     contrast: float
     rotation: float
+    source: object
+    output_scale: float
+    canvas: tuple[int, int]
+    drawable: bool
+    transform_animated: bool
+    opacity_animated: bool
 
-    def layer_at(self, seconds):
+    def layer_at(self, seconds, track_id="", local_seconds=None):
         occurrence = next((
             item for item in self.occurrences
             if item.timeline_start - 1e-9 <= seconds
@@ -130,14 +171,40 @@ class NativeVideoSource:
             else:
                 media_limit = round(occurrence.duration_seconds * self.speed * 10_000_000)
             media_time = round((occurrence.media_start_seconds + elapsed) * 10_000_000)
-        x, y, w, h = self.rect
+        rect, clip, rotation, radius, opacity = (
+            self.rect, self.clip, self.rotation, self.border_radius, self.opacity,
+        )
+        drawable = self.drawable
+        if self.transform_animated or self.opacity_animated:
+            pose = resolved_video_pose(self.source, seconds, track_id, local_seconds)
+            opacity = pose.opacity
+            if self.transform_animated:
+                rect, clip = placement_for(
+                    pose.x, pose.y, self.source.width, self.source.height, pose.scale,
+                    pose.rotation, self.output_scale, self.canvas,
+                )
+                if not video_content_fits(rect):
+                    raise RenderError(video_scale_keyframe_reason(self.source, self.output_scale)
+                                      or video_preflight_reason(self.source))
+                rotation = pose.rotation
+                radius = max(0.0, min(
+                    self.source.border_radius * pose.scale * self.output_scale,
+                    min(rect[2], rect[3]) / 2,
+                ))
+                drawable = clip is not None
+                if clip is None:
+                    clip = self.clip
+        if not drawable:
+            media_time = None
+            media_limit = None
+        x, y, w, h = rect
         return NativeCanvasVideoLayer(
-            "pending", 1, 1, b"", self.opacity, clip=self.clip,
+            "pending", 1, 1, b"", opacity, clip=clip,
             asset=asset, media_time=media_time, media_limit=media_limit, crop=self.crop,
             flip_horizontal=self.flip_horizontal, flip_vertical=self.flip_vertical,
-            border_radius=self.border_radius,
+            border_radius=radius,
             saturation=self.saturation,
-            brightness=self.brightness, contrast=self.contrast, rotation=self.rotation,
+            brightness=self.brightness, contrast=self.contrast, rotation=rotation,
             origin_x=x, origin_y=y, content_width=w, content_height=h,
         )
 
@@ -155,28 +222,26 @@ def native_video_asset_paths(sources) -> tuple[Path, ...]:
     return tuple(path for _index, path in indexed)
 
 
+def content_rect(x, y, item_width, item_height, item_scale, output_scale):
+    """Unrotated content box. Scale is anchored at the item centre, as in preview."""
+    width, height = max(8, round(item_width * item_scale)), max(8, round(item_height * item_scale))
+    left = round(x + (item_width - width) / 2)
+    top = round(y + (item_height - height) / 2)
+    return (
+        round(left * output_scale), round(top * output_scale),
+        max(8, round(width * output_scale)), max(8, round(height * output_scale)),
+    )
+
+
 def native_video_rect(source, scale):
-    width, height = max(8, round(source.width * source.scale)), max(8, round(source.height * source.scale))
-    x = round(source.x + (source.width - width) / 2)
-    y = round(source.y + (source.height - height) / 2)
-    return round(x * scale), round(y * scale), max(8, round(width * scale)), max(8, round(height * scale))
+    return content_rect(source.x, source.y, source.width, source.height, source.scale, scale)
 
 
-def _snap_pixel(value):
-    nearest = round(value)
-    return nearest if abs(value - nearest) < 1e-4 else value
-
-
-def video_placement(source, scale, canvas):
-    """Return the unrotated content box and the even draw clip.
-
-    Rotation uses the same centre as the preview item. If the rotated box
-    leaves the canvas, the placement is refused instead of cropping it.
-    """
-    x, y, width, height = native_video_rect(source, scale)
-    if abs(source.rotation) < 1e-3:
-        return (x, y, width, height), (x, y, x + width, y + height)
-    angle = radians(source.rotation)
+def _rotated_bounds(rect, rotation):
+    x, y, width, height = rect
+    if abs(rotation) < 1e-3:
+        return (x, y, x + width, y + height)
+    angle = radians(rotation)
     cosine, sine = cos(angle), sin(angle)
     center_x, center_y = x + width / 2, y + height / 2
     corners = []
@@ -196,11 +261,91 @@ def video_placement(source, scale, canvas):
         right += 1
     if bottom % 2:
         bottom += 1
-    canvas_width, canvas_height = canvas
-    if (left < 0 or top < 0 or right > canvas_width or bottom > canvas_height
-            or right - left < 8 or bottom - top < 8):
+    return (left, top, right, bottom)
+
+
+def _clip_even(left, top, right, bottom, canvas_width, canvas_height):
+    """Intersect a draw box with the canvas and shrink onto even pixels inside it."""
+    left, top = max(0, left), max(0, top)
+    right, bottom = min(canvas_width, right), min(canvas_height, bottom)
+    if left % 2:
+        left += 1
+    if top % 2:
+        top += 1
+    if right % 2:
+        right -= 1
+    if bottom % 2:
+        bottom -= 1
+    if right - left < 2 or bottom - top < 2:
         return None
-    return (x, y, width, height), (left, top, right, bottom)
+    return (left, top, right, bottom)
+
+
+def _placeholder_clip(canvas):
+    width, height = canvas
+    span_w = width if width < 8 else 8
+    span_h = height if height < 8 else 8
+    span_w -= span_w % 2
+    span_h -= span_h % 2
+    if span_w < 2 or span_h < 2:
+        raise RenderError("Native video canvas is too small to place a clipped source")
+    return (0, 0, span_w, span_h)
+
+
+def _snap_pixel(value):
+    nearest = round(value)
+    return nearest if abs(value - nearest) < 1e-4 else value
+
+
+def placement_for(x, y, item_width, item_height, item_scale, rotation, output_scale, canvas):
+    """Content box plus the canvas clip. The content box is not cropped."""
+    rect = content_rect(x, y, item_width, item_height, item_scale, output_scale)
+    left, top, right, bottom = _rotated_bounds(rect, rotation)
+    canvas_width, canvas_height = canvas
+    if (left >= 0 and top >= 0 and right <= canvas_width and bottom <= canvas_height
+            and right - left >= 8 and bottom - top >= 8):
+        return rect, (left, top, right, bottom)
+    return rect, _clip_even(left, top, right, bottom, canvas_width, canvas_height)
+
+
+def video_placement(source, scale, canvas):
+    """Return the unrotated content box and the even draw clip.
+
+    Rotation uses the same centre as the preview item. Content size, aspect
+    and texture coordinates stay on that box. Only the draw clip is intersected
+    with the canvas; a source fully outside the canvas draws nothing.
+    """
+    return placement_for(
+        source.x, source.y, source.width, source.height, source.scale,
+        source.rotation, scale, canvas,
+    )
+
+
+def video_content_fits(rect):
+    _x, _y, width, height = rect
+    return 8 <= width <= 3840 and 8 <= height <= 2160 and width % 2 == height % 2 == 0
+
+
+def video_scale_keyframe_reason(source, output_scale):
+    """Reject a scale curve the decoder cannot place, instead of clamping it."""
+    if not source.keyframes.animated or "scale" not in _animated_keyframe_names(source):
+        return None
+    peaks = [source.scale]
+    groups = [source.keyframes.global_curves, *source.keyframes.single_track_curves.values(),
+              *source.keyframes.per_track_curves.values()]
+    for curves in groups:
+        points = curves.get("scale")
+        if points:
+            peaks.append(curve_maximum(points))
+            peaks.append(min(point.value for point in points))
+    for item_scale in peaks:
+        rect = content_rect(source.x, source.y, source.width, source.height, item_scale, output_scale)
+        if not video_content_fits(rect):
+            return (
+                f"{source.name or source.id} [video; {source.id}]: "
+                "scale keyframes do not fit the native even 8..3840×2160 placement"
+            )
+    return None
 
 
 def _visibility_window(source, start, end):
@@ -307,10 +452,14 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
                 ))
         first = assets[0] if assets else None
         canvas = (round(project.canvas.width * scale), round(project.canvas.height * scale))
-        placement = video_placement(source, scale, canvas)
-        if placement is None:
+        reason = video_scale_keyframe_reason(source, scale)
+        if reason:
+            raise RenderError(reason)
+        rect, clip = video_placement(source, scale, canvas)
+        if not video_content_fits(rect):
             raise RenderError(video_preflight_reason(source))
-        rect, clip = placement
+        drawable = clip is not None
+        names = _animated_keyframe_names(source) if source.keyframes.animated else set()
         prepared[source.id] = NativeVideoSource(
             first.index if first is not None else 0,
             first.path if first is not None else Path(),
@@ -318,11 +467,14 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
             next(iter(occurrences), None),
             tuple(occurrences),
             tuple(assets),
-            rect, clip, source.video_speed, source.opacity, source.image_fit_mode == "cover",
+            rect, clip if drawable else _placeholder_clip(canvas),
+            source.video_speed, source.opacity, source.image_fit_mode == "cover",
             source.flip_horizontal, source.flip_vertical,
             max(0.0, min(source.border_radius * source.scale * scale, min(rect[2:]) / 2)),
             0.0 if source.video_grayscale else source.video_saturation,
             source.brightness, source.contrast, source.rotation,
+            source, scale, canvas, drawable,
+            bool(names & _TRANSFORM_KEYFRAMES), "opacity" in names,
         )
     return prepared
 

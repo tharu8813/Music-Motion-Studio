@@ -1019,6 +1019,15 @@ mod windows_export {
                 if !seen_video.insert(request.asset) {
                     return Err("A native video asset was used more than once in one frame".into());
                 }
+                let clip = layer.geometry.clip;
+                let size_changed = videos.get(&request.asset).is_some_and(|existing| {
+                    existing.placement.content_width != request.content_width
+                        || existing.placement.content_height != request.content_height
+                        || existing.placement.crop != request.crop
+                });
+                if size_changed {
+                    videos.remove(&request.asset);
+                }
                 let entry = match videos.entry(request.asset) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1029,30 +1038,25 @@ mod windows_export {
                         )?;
                         let (texture, view) = affine.create_output()?;
                         affine.clear_output(&view);
-                        entry.insert(VideoLayer { decoder, texture, view, clip: layer.geometry.clip,
+                        entry.insert(VideoLayer { decoder, texture, view, clip,
                             placement: request, last_pts: None, last_used: 0 })
                     }
                 };
-                if entry.clip != layer.geometry.clip || entry.placement.crop != request.crop
-                    || entry.placement.flip_horizontal != request.flip_horizontal
-                    || entry.placement.flip_vertical != request.flip_vertical
-                    || entry.placement.border_radius != request.border_radius
-                    || entry.placement.saturation != request.saturation
-                    || entry.placement.brightness != request.brightness
-                    || entry.placement.contrast != request.contrast
-                    || entry.placement.rotation != request.rotation
-                    || entry.placement.origin_x != request.origin_x
-                    || entry.placement.origin_y != request.origin_y
-                    || entry.placement.content_width != request.content_width
-                    || entry.placement.content_height != request.content_height {
-                    return Err("Native video layer geometry changed mid-export".into());
+                // Static frames keep the same placement, so the copy path still
+                // runs only when the decoded picture changes. A keyframe updates
+                // the placed rectangle without reopening that decoder.
+                let moved = entry.clip != clip || entry.placement != request;
+                if moved {
+                    affine.clear_output(&entry.view);
                 }
                 let luma = entry.decoder.luma;
                 let Some((decoded, actual)) = entry.decoder.frame_with_limit(time, request.media_limit)?
                     else { continue; };
-                if entry.last_pts != Some(actual) {
-                    affine.place_video(&entry.texture, &entry.view, decoded, entry.clip, request, luma)?;
+                if moved || entry.last_pts != Some(actual) {
+                    affine.place_video(&entry.texture, &entry.view, decoded, clip, request, luma)?;
                     entry.last_pts = Some(actual);
+                    entry.clip = clip;
+                    entry.placement = request;
                 }
                 entry.last_used = clock.submitted;
                 active_video.insert(request.asset);

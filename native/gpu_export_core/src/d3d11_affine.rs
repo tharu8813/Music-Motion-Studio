@@ -66,13 +66,16 @@ float4 fetch(int2 p) {
 float4 pixel(float4 position : SV_Position) : SV_Target {
     float2 outp = position.xy;
     if (any(outp < clipBounds.xy) || any(outp >= clipBounds.zw)) return 0;
+    float2 p = float2(dot(row0.xyz, float3(outp,1)), dot(row1.xyz,float3(outp,1))) - 0.5;
     float radius = sourceSize.z;
     if (radius >= 0.5) {
-        float2 fromEdge = min(outp - clipBounds.xy, clipBounds.zw - outp) - 0.5;
+        // Round the content rectangle, not the canvas clip, so a source that
+        // crosses the canvas keeps its own corner radius and texture mapping.
+        float2 local = p + 0.5;
+        float2 fromEdge = min(local, sourceSize.xy - local) - 0.5;
         float2 corner = max(radius - fromEdge, 0.0);
         if (dot(corner, corner) > radius * radius) return 0;
     }
-    float2 p = float2(dot(row0.xyz, float3(outp,1)), dot(row1.xyz,float3(outp,1))) - 0.5;
     int2 lo = int2(floor(p)); float2 f = frac(p);
     float4 c = lerp(lerp(fetch(lo),fetch(lo+int2(1,0)),f.x),
                     lerp(fetch(lo+int2(0,1)),fetch(lo+int2(1,1)),f.x),f.y);
@@ -254,8 +257,8 @@ impl AffineLayerRenderer {
         &self, target: &ID3D11Texture2D, view: &ID3D11RenderTargetView, source: &ID3D11Texture2D,
         clip: [u32; 4], request: crate::qt_canvas_packet::VideoRequest, luma: [f32; 3],
     ) -> Result<(), String> {
-        if request.is_axis_aligned_copy() {
-            self.copy_input(target, source, request.origin_x, request.origin_y);
+        if request.is_exact_copy(clip) {
+            self.copy_input(target, source, request.origin_x as u32, request.origin_y as u32);
             return Ok(());
         }
         self.draw(source, view, &LayerGeometry {
@@ -456,6 +459,11 @@ mod compact_roi_tests {
         let (u, v) = sample(120.5, 40.5);
         assert!((u - 20.0).abs() < 1e-3 && (v - 39.0).abs() < 1e-3, "{u},{v}");
         request.rotation = 0.0;
+        request.origin_x = -20;
+        request.origin_y = 10;
+        assert_eq!(super::video_inverse_transform(request), [1.0, 0.0, 0.0, 1.0, 20.0, -10.0]);
+        request.origin_x = 40;
+        request.origin_y = 60;
         request.flip_horizontal = true;
         let flipped = super::video_inverse_transform(request);
         let (u, v) = (

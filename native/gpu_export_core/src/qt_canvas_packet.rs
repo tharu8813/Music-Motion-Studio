@@ -47,7 +47,7 @@ pub const CANVAS_PACKET_SCHEMAS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 /// Resident text atlases one export may hold (bands x Canvas workers).
 pub const MAX_TEXT_ATLASES: usize = 64;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoRequest {
     pub asset: usize,
     pub media_time: Option<i64>,
@@ -60,8 +60,8 @@ pub struct VideoRequest {
     pub brightness: f32,
     pub contrast: f32,
     pub rotation: f32,
-    pub origin_x: u32,
-    pub origin_y: u32,
+    pub origin_x: i32,
+    pub origin_y: i32,
     pub content_width: u32,
     pub content_height: u32,
 }
@@ -72,6 +72,18 @@ impl VideoRequest {
         !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
             && self.saturation == 1.0 && self.brightness == 0.0 && self.contrast == 0.0
             && self.rotation.abs() < 1e-3
+    }
+
+    /// Copy the decoded texture only when it lands entirely inside the clip.
+    /// A partial or negative origin stays on the sampled shader path.
+    pub fn is_exact_copy(self, clip: [u32; 4]) -> bool {
+        self.is_axis_aligned_copy()
+            && self.origin_x >= 0
+            && self.origin_y >= 0
+            && clip[0] == self.origin_x as u32
+            && clip[1] == self.origin_y as u32
+            && clip[2] == self.origin_x as u32 + self.content_width
+            && clip[3] == self.origin_y as u32 + self.content_height
     }
 }
 
@@ -709,7 +721,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 && geometry.width == 1 && geometry.height == 1
                 && entry.get("inverse_transform").is_none() && entry.get("clip").is_some() => {
                 let [l, t, r, b] = geometry.clip;
-                if r - l < 8 || b - t < 8 || [l, t, r, b].iter().any(|v| v % 2 != 0) {
+                if r <= l || b <= t || r - l < 2 || b - t < 2 || [l, t, r, b].iter().any(|v| v % 2 != 0) {
                     return Err("Native video requires even, nonempty placement".into());
                 }
                 let asset = entry["asset"].as_u64().filter(|i| *i < MAX_VIDEO_ASSETS as u64)
@@ -727,9 +739,6 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 };
                 let flip_horizontal = entry["flip_horizontal"].as_bool().ok_or("Missing video flip")?;
                 let flip_vertical = entry["flip_vertical"].as_bool().ok_or("Missing video flip")?;
-                let border_radius = entry["border_radius"].as_f64()
-                    .filter(|value| (0.0..=f64::from((r - l).min(b - t)) / 2.0).contains(value))
-                    .ok_or("Invalid native video corner radius")? as f32;
                 let saturation = entry["saturation"].as_f64().filter(|value| (0.0..=3.0).contains(value))
                     .ok_or("Invalid native video saturation")? as f32;
                 let brightness = entry["brightness"].as_f64().filter(|value| (-100.0..=100.0).contains(value))
@@ -738,21 +747,19 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     .ok_or("Invalid native video contrast")? as f32;
                 let rotation = entry["rotation"].as_f64().filter(|value| (-360.0..=360.0).contains(value))
                     .ok_or("Invalid native video rotation")? as f32;
-                let origin_x = entry["origin_x"].as_u64().filter(|value| *value <= 3840)
-                    .ok_or("Invalid native video origin")? as u32;
-                let origin_y = entry["origin_y"].as_u64().filter(|value| *value <= 2160)
-                    .ok_or("Invalid native video origin")? as u32;
+                let origin_x = entry["origin_x"].as_i64().filter(|value| (-100_000..=100_000).contains(value))
+                    .ok_or("Invalid native video origin")? as i32;
+                let origin_y = entry["origin_y"].as_i64().filter(|value| (-100_000..=100_000).contains(value))
+                    .ok_or("Invalid native video origin")? as i32;
                 let content_width = entry["content_width"].as_u64()
                     .filter(|value| (8..=3840).contains(value) && value % 2 == 0)
                     .ok_or("Invalid native video content size")? as u32;
                 let content_height = entry["content_height"].as_u64()
                     .filter(|value| (8..=2160).contains(value) && value % 2 == 0)
                     .ok_or("Invalid native video content size")? as u32;
-                if rotation.abs() < 1e-3 && (
-                    origin_x != l || origin_y != t || content_width != r - l || content_height != b - t
-                ) {
-                    return Err("Native video content does not match its placement".into());
-                }
+                let border_radius = entry["border_radius"].as_f64()
+                    .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))
+                    .ok_or("Invalid native video corner radius")? as f32;
                 (false, Vec::new(), Some(VideoRequest {
                     asset, media_time, media_limit, crop,
                     flip_horizontal, flip_vertical, border_radius, saturation,

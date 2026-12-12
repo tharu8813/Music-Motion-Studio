@@ -11,7 +11,10 @@ from app.timeline.crossfade import compile_crossfade
 from app.services.native_gpu_limits import supports_native_gpu_dimensions
 from app.renderer.native_dynamic_layers import DYNAMIC_TYPES
 from app.renderer.native_project_transitions import frame_window, transition_preflight_reason
-from app.renderer.native_project_video import supports_native_video, video_placement, video_preflight_reason
+from app.renderer.native_project_video import (
+    supports_native_video, video_content_fits, video_placement, video_preflight_reason,
+    video_scale_keyframe_reason,
+)
 
 class TimelineValidationError(ValueError):
     """Project cannot be represented faithfully by native GPU capture."""
@@ -190,14 +193,19 @@ def validate_project_for_gpu_capture(
     if gpu_video and source_policy == "dynamic-audio":
         for source in visible:
             if source.source_type is SourceType.VIDEO:
-                placement = video_placement(source, scale, (width, height))
-                # FFmpeg's YUV 4:2:0 overlay aligns positions to a two-pixel grid.
-                # A rotated box that leaves the canvas is refused, not cropped.
-                if placement is None:
+                reason = video_scale_keyframe_reason(source, scale)
+                if reason:
+                    raise TimelineValidationError(reason)
+                rect, clip = video_placement(source, scale, (width, height))
+                # The content box may leave the canvas. The draw clip is the
+                # even intersection, and a fully hidden source draws nothing.
+                if not video_content_fits(rect):
                     raise TimelineValidationError(video_preflight_reason(source))
-                (x, y, w, h), clip = placement
-                if not (0 <= x <= width - w and 0 <= y <= height - h
-                        and all(value % 2 == 0 for value in (x, y, w, h, *clip))):
+                if clip is not None and not (
+                    0 <= clip[0] <= clip[2] <= width and 0 <= clip[1] <= clip[3] <= height
+                    and clip[2] - clip[0] >= 2 and clip[3] - clip[1] >= 2
+                    and all(value % 2 == 0 for value in clip)
+                ):
                     raise TimelineValidationError(video_preflight_reason(source))
     if not any(track.enabled and track.duration_seconds > 0 for track in project.playlist):
         raise TimelineValidationError("Project has no enabled tracks with positive duration")
