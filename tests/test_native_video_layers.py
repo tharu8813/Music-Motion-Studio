@@ -2660,6 +2660,108 @@ class NativeVideoLayerTests(unittest.TestCase):
 
 
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_blur_cache_grade_and_hd_budget_match_single(self):
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        # Shared-size neutral and graded sources exercise lazy grade growth
+        # and ensure retained grade pixels cannot contaminate a neutral pass.
+        # Two HD layouts instead exceed the reserved-byte budget, despite
+        # meeting the entry-count limit. All clips have distinct asset IDs.
+        cases = (
+            ("shared-grade", (480,180), ((160,80,0,0,1.0),
+                (160,80,20,30,.65), (80,160,-15,10,1.3))),
+            ("hd-budget", (3520,1080), ((1920,1080,15,20,.75),
+                (1600,900,-15,30,1.2))),
+        )
+        for name, (cw,ch), specs in cases:
+            with self.subTest(case=name), TemporaryDirectory() as directory:
+                root = Path(directory)
+                def ffmpeg(*args):
+                    return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args],
+                        check=True, capture_output=True, timeout=180).stdout
+                audio = root / "audio.wav"
+                ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.4", str(audio))
+                sources = [Source(SourceType.BACKGROUND, "Canvas", width=cw, height=ch)]
+                x = 0
+                for i, (w,h,brightness,contrast,saturation) in enumerate(specs):
+                    video = root / f"asset-{i}.mp4"
+                    # Nonconstant frames force a new filter invocation each
+                    # time; different colors/grades expose stale scratch use.
+                    ffmpeg("-f","lavfi","-i",f"testsrc2=s={w}x{h}:r=10:d=0.4",
+                           "-c:v","libx264","-bf","0","-g","1","-pix_fmt","yuv420p",
+                           "-colorspace","bt709",str(video))
+                    source = Source(SourceType.VIDEO, f"Video {i}", x=x, y=0,
+                        width=w, height=h, z_index=i+1, blur=12,
+                        video_paths=[str(video)], image_fit_mode="stretch")
+                    source.brightness, source.contrast = brightness, contrast
+                    source.video_saturation = saturation
+                    sources.append(source)
+                    x += w
+                project = ProjectDocument(canvas=CanvasSettings(cw,ch),
+                    playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=.4)],
+                    sources=sources)
+                before_project = deepcopy(project.to_dict())
+                reports, outputs = {}, {}
+                for enabled in (False, True):
+                    output = root / f"cache-{int(enabled)}.mp4"
+                    result = export_project_document(project, output,
+                        native_exe=Path(WORKER), encoder_selection="nvenc", fps=10, scale=1,
+                        optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),
+                            experimental_video_blur_cache=enabled))
+                    reports[enabled] = result.native_report["d3d11_video_blur_scratch"]
+                    outputs[enabled] = output
+                    stats = reports[enabled]
+                    self.assertEqual(stats["cache_mode"], "bounded_lru" if enabled else "single")
+                    self.assertEqual(result.native_report["frames_encoded"], 4)
+                    self.assertEqual(result.native_report["d3d11_video_sources"]["composited_frames"],
+                                     4*len(specs))
+                    self.assertEqual(stats["filter_calls"], 4*len(specs))
+                    self.assertEqual(stats["texture_allocations"], stats["texture_releases"])
+                    self.assertEqual(stats["retained_bytes_at_finish_estimate"], 0)
+                    self.assertEqual(stats["retained_textures_at_finish"], 0)
+                    self.assertEqual(project.to_dict(), before_project)
+                single, cached = reports[False], reports[True]
+                self.assertEqual(cached["shader_passes"], single["shader_passes"])
+                self.assertLessEqual(cached["peak_reserved_bytes_estimate"], 32*1024*1024)
+                self.assertLessEqual(cached["peak_retained_bytes_estimate"],
+                                     cached["peak_reserved_bytes_estimate"])
+                if name == "shared-grade":
+                    self.assertEqual(cached["layout_allocations"], 2)
+                    self.assertEqual(cached["layout_reuses"], 10)
+                    self.assertEqual(cached["layout_replacements"], 0)
+                    self.assertEqual(cached["grade_allocations"], 2)
+                    self.assertEqual(cached["texture_allocations"], 6)
+                    self.assertEqual(cached["peak_cached_layouts"], 2)
+                    self.assertEqual(cached["peak_reserved_bytes_estimate"], 2*160*80*24)
+                else:
+                    # Both layouts reserve >32 MiB together; retaining only
+                    # one is deliberate even when max_layouts is two.
+                    expected_peak = 540*304*24 + 1920*1080*8
+                    self.assertEqual(cached["layout_allocations"], 8)
+                    self.assertEqual(cached["layout_replacements"], 7)
+                    self.assertEqual(cached["layout_reuses"], 0)
+                    self.assertEqual(cached["grade_allocations"], 8)
+                    self.assertEqual(cached["texture_allocations"], 40)
+                    self.assertEqual(cached["peak_cached_layouts"], 1)
+                    self.assertEqual(cached["peak_reserved_bytes_estimate"], expected_peak)
+                    self.assertEqual(cached["peak_retained_bytes_estimate"], expected_peak)
+
+                # Compare all output frames, in bounded frame-sized chunks.
+                # No exact-bit claim is made for NVENC reconstruction.
+                def pixels(path):
+                    return np.frombuffer(ffmpeg("-i",str(path),"-map","0:v:0",
+                        "-pix_fmt","rgb24","-f","rawvideo","pipe:1"),
+                        dtype=np.uint8).reshape(-1,ch,cw,3)
+                before, after = pixels(outputs[False]), pixels(outputs[True])
+                self.assertEqual(before.shape, (4,ch,cw,3))
+                self.assertEqual(after.shape, before.shape)
+                for i in range(4):
+                    difference = np.abs(after[i].astype(np.int16)-before[i])
+                    self.assertLessEqual(int(difference.max()), 3, f"{name} frame {i}")
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
     def test_real_gpu_blur_resized_sources_and_uhd_display_match_qt(self):
         from app.video.frame_filter import filter_video_frame, VideoFrameFilterSettings
         from PySide6.QtCore import Qt
