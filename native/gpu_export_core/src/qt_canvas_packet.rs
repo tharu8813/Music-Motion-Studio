@@ -57,6 +57,22 @@ pub struct VideoRequest {
     pub flip_vertical: bool,
     pub border_radius: f32,
     pub saturation: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub rotation: f32,
+    pub origin_x: u32,
+    pub origin_y: u32,
+    pub content_width: u32,
+    pub content_height: u32,
+}
+
+impl VideoRequest {
+    /// GPU copy is exact only when the shader would not change a pixel.
+    pub fn is_axis_aligned_copy(self) -> bool {
+        !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
+            && self.saturation == 1.0 && self.brightness == 0.0 && self.contrast == 0.0
+            && self.rotation.abs() < 1e-3
+    }
 }
 
 #[derive(Debug)]
@@ -716,8 +732,32 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     .ok_or("Invalid native video corner radius")? as f32;
                 let saturation = entry["saturation"].as_f64().filter(|value| (0.0..=3.0).contains(value))
                     .ok_or("Invalid native video saturation")? as f32;
-                (false, Vec::new(), Some(VideoRequest { asset, media_time, media_limit, crop,
-                    flip_horizontal, flip_vertical, border_radius, saturation }))
+                let brightness = entry["brightness"].as_f64().filter(|value| (-100.0..=100.0).contains(value))
+                    .ok_or("Invalid native video brightness")? as f32;
+                let contrast = entry["contrast"].as_f64().filter(|value| (-100.0..=100.0).contains(value))
+                    .ok_or("Invalid native video contrast")? as f32;
+                let rotation = entry["rotation"].as_f64().filter(|value| (-360.0..=360.0).contains(value))
+                    .ok_or("Invalid native video rotation")? as f32;
+                let origin_x = entry["origin_x"].as_u64().filter(|value| *value <= 3840)
+                    .ok_or("Invalid native video origin")? as u32;
+                let origin_y = entry["origin_y"].as_u64().filter(|value| *value <= 2160)
+                    .ok_or("Invalid native video origin")? as u32;
+                let content_width = entry["content_width"].as_u64()
+                    .filter(|value| (8..=3840).contains(value) && value % 2 == 0)
+                    .ok_or("Invalid native video content size")? as u32;
+                let content_height = entry["content_height"].as_u64()
+                    .filter(|value| (8..=2160).contains(value) && value % 2 == 0)
+                    .ok_or("Invalid native video content size")? as u32;
+                if rotation.abs() < 1e-3 && (
+                    origin_x != l || origin_y != t || content_width != r - l || content_height != b - t
+                ) {
+                    return Err("Native video content does not match its placement".into());
+                }
+                (false, Vec::new(), Some(VideoRequest {
+                    asset, media_time, media_limit, crop,
+                    flip_horizontal, flip_vertical, border_radius, saturation,
+                    brightness, contrast, rotation, origin_x, origin_y, content_width, content_height,
+                }))
             }
             _ => return Err("Unsupported Canvas layer kind".into()),
         };

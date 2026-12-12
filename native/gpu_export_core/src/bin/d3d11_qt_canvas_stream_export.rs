@@ -1019,12 +1019,14 @@ mod windows_export {
                 if !seen_video.insert(request.asset) {
                     return Err("A native video asset was used more than once in one frame".into());
                 }
-                let [x, y, r, b] = layer.geometry.clip;
                 let entry = match videos.entry(request.asset) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let runtime = runtime.as_ref().ok_or("Missing native video runtime")?;
-                        let decoder = GpuVideoSource::open(runtime, &pool, path, (r - x, b - y), request.crop)?;
+                        let decoder = GpuVideoSource::open(
+                            runtime, &pool, path,
+                            (request.content_width, request.content_height), request.crop,
+                        )?;
                         let (texture, view) = affine.create_output()?;
                         affine.clear_output(&view);
                         entry.insert(VideoLayer { decoder, texture, view, clip: layer.geometry.clip,
@@ -1035,7 +1037,14 @@ mod windows_export {
                     || entry.placement.flip_horizontal != request.flip_horizontal
                     || entry.placement.flip_vertical != request.flip_vertical
                     || entry.placement.border_radius != request.border_radius
-                    || entry.placement.saturation != request.saturation {
+                    || entry.placement.saturation != request.saturation
+                    || entry.placement.brightness != request.brightness
+                    || entry.placement.contrast != request.contrast
+                    || entry.placement.rotation != request.rotation
+                    || entry.placement.origin_x != request.origin_x
+                    || entry.placement.origin_y != request.origin_y
+                    || entry.placement.content_width != request.content_width
+                    || entry.placement.content_height != request.content_height {
                     return Err("Native video layer geometry changed mid-export".into());
                 }
                 let luma = entry.decoder.luma;

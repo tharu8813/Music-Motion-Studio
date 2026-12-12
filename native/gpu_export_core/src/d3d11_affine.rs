@@ -15,6 +15,32 @@ use crate::resident_layer_cache::ResidentLayerCache;
 /// For an integer-positioned ROI, a D3D11 GPU copy is pixel-exact (no
 /// bilinear sampling, conversion through float, or rescaling). Do not apply
 /// this optimization to rotating/scaling layers or to partially clipped ROIs.
+/// Inverse of the preview rotation: screen pixel centre -> texture coordinate
+/// before the shader's half-pixel bias. Flip happens in that local space.
+pub(crate) fn video_inverse_transform(request: crate::qt_canvas_packet::VideoRequest) -> [f32; 6] {
+    let (sin, cos) = request.rotation.to_radians().sin_cos();
+    let w = request.content_width as f32;
+    let h = request.content_height as f32;
+    let cx = request.origin_x as f32 + w * 0.5;
+    let cy = request.origin_y as f32 + h * 0.5;
+    let mut m = [
+        cos, -sin, sin, cos,
+        -cx * cos - cy * sin + w * 0.5,
+        cx * sin - cy * cos + h * 0.5,
+    ];
+    if request.flip_horizontal {
+        m[0] = -m[0];
+        m[2] = -m[2];
+        m[4] = w - m[4];
+    }
+    if request.flip_vertical {
+        m[1] = -m[1];
+        m[3] = -m[3];
+        m[5] = h - m[5];
+    }
+    m
+}
+
 fn compact_copy_origin(g: &LayerGeometry, width: u32, height: u32) -> Option<(u32, u32)> {
     let [x, y, right, bottom] = g.clip;
     if x.checked_add(g.width)? != right || y.checked_add(g.height)? != bottom
@@ -27,7 +53,7 @@ fn compact_copy_origin(g: &LayerGeometry, width: u32, height: u32) -> Option<(u3
 }
 
 const SHADER: &str = r#"
-cbuffer Geometry : register(b0) { float4 row0; float4 row1; float4 clipBounds; float4 sourceSize; float4 color; };
+cbuffer Geometry : register(b0) { float4 row0; float4 row1; float4 clipBounds; float4 sourceSize; float4 color; float4 grade; };
 Texture2D<float4> source : register(t0);
 float4 vertex(uint id : SV_VertexID) : SV_Position {
     return float4(id == 2 ? 3.0 : -1.0, id == 1 ? 3.0 : -1.0, 0.0, 1.0);
@@ -51,6 +77,11 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     float4 c = lerp(lerp(fetch(lo),fetch(lo+int2(1,0)),f.x),
                     lerp(fetch(lo+int2(0,1)),fetch(lo+int2(1,1)),f.x),f.y);
     float3 rgb = c.a > 0 ? c.rgb/c.a : float3(0,0,0);
+    // Same order as the preview video shader: contrast about 128, then brightness.
+    // Identity grades skip the extra math so existing layers keep their bytes.
+    if (grade.x != 0.0 || grade.y != 1.0) {
+        rgb = saturate((rgb - 0.5019608) * grade.y + (0.5019608 + grade.x));
+    }
     if (color.w != 1.0) {
         float gray = dot(rgb, color.xyz);
         rgb = lerp(float3(gray, gray, gray), rgb, color.w);
@@ -137,7 +168,7 @@ impl AffineLayerRenderer {
                 .map_err(|e| format!("Unpremultiply vertex shader: {e}"))?;
             device.CreatePixelShader(&compile(UNPREMULTIPLY_SHADER,s!("pixel"),s!("ps_5_0"))?, None, Some(&mut unpremultiply_pixel))
                 .map_err(|e| format!("Unpremultiply pixel shader: {e}"))?;
-            device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth:80, Usage:D3D11_USAGE_DEFAULT,
+            device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth:96, Usage:D3D11_USAGE_DEFAULT,
                 BindFlags:D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut constants))
                 .map_err(|e| format!("Affine constant buffer: {e}"))?;
             device.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode:D3D11_FILL_SOLID,
@@ -223,17 +254,17 @@ impl AffineLayerRenderer {
         &self, target: &ID3D11Texture2D, view: &ID3D11RenderTargetView, source: &ID3D11Texture2D,
         clip: [u32; 4], request: crate::qt_canvas_packet::VideoRequest, luma: [f32; 3],
     ) -> Result<(), String> {
-        let [x, y, r, b] = clip;
-        if !request.flip_horizontal && !request.flip_vertical && request.border_radius < 0.5
-            && request.saturation == 1.0 {
-            self.copy_input(target, source, x, y);
+        if request.is_axis_aligned_copy() {
+            self.copy_input(target, source, request.origin_x, request.origin_y);
             return Ok(());
         }
-        let (sx, dx) = if request.flip_horizontal { (-1., r as f32) } else { (1., -(x as f32)) };
-        let (sy, dy) = if request.flip_vertical { (-1., b as f32) } else { (1., -(y as f32)) };
         self.draw(source, view, &LayerGeometry {
-            width: r - x, height: b - y, inverse: [sx, 0., 0., sy, dx, dy], clip,
-        }, request.border_radius, [luma[0], luma[1], luma[2], request.saturation])
+            width: request.content_width,
+            height: request.content_height,
+            inverse: video_inverse_transform(request),
+            clip,
+        }, request.border_radius, [luma[0], luma[1], luma[2], request.saturation],
+        [request.brightness / 100.0, 1.0 + request.contrast / 100.0])
     }
     pub fn prepare(&mut self, frame:&CanvasPacketFrame, resident:&ResidentLayerCache<ID3D11Texture2D>) -> Result<(),String> {
         let keys:HashSet<_> = frame.layers.iter().filter(|l|l.video.is_none() && !l.uses_resident_texture(self.width,self.height))
@@ -278,7 +309,7 @@ impl AffineLayerRenderer {
                 self.copy_input(output, source, x, y);
                 self.exact_roi_copies += 1;
             } else {
-                self.draw(source,view,&layer.geometry, 0.0, [0.0, 0.0, 0.0, 1.0])?;
+                self.draw(source,view,&layer.geometry, 0.0, [0.0, 0.0, 0.0, 1.0], [0.0, 1.0])?;
                 self.draws+=1;
             }
         }
@@ -353,11 +384,11 @@ impl AffineLayerRenderer {
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
     }
-    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, color:[f32;4]) -> Result<(),String> {
+    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, color:[f32;4], grade:[f32;2]) -> Result<(),String> {
         let mut srv=None;
         unsafe { self.device.CreateShaderResourceView(source,None,Some(&mut srv)) }.map_err(|e|format!("Affine input view: {e}"))?;
         let m=g.inverse; let c=g.clip;
-        let data:[f32;20]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,0.,color[0],color[1],color[2],color[3]];
+        let data:[f32;24]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,0.,color[0],color[1],color[2],color[3],grade[0],grade[1],0.,0.];
         unsafe {
             self.context.UpdateSubresource(&self.constants,0,None,data.as_ptr().cast(),0,0);
             self.context.IASetInputLayout(None); self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -403,6 +434,35 @@ mod compact_roi_tests {
         altered.clip = [12, 24, 49, 39];
         altered.inverse[5] = -23.;
         assert_eq!(compact_copy_origin(&altered, 128, 80), None);
+    }
+
+    #[test]
+    fn video_inverse_matches_preview_rotation_and_horizontal_flip() {
+        use crate::qt_canvas_packet::VideoRequest;
+        let mut request = VideoRequest {
+            asset: 0, media_time: Some(0), media_limit: None, crop: false,
+            flip_horizontal: false, flip_vertical: false, border_radius: 0.0, saturation: 1.0,
+            brightness: 0.0, contrast: 0.0, rotation: 0.0,
+            origin_x: 40, origin_y: 60, content_width: 160, content_height: 80,
+        };
+        assert_eq!(super::video_inverse_transform(request), [1.0, 0.0, 0.0, 1.0, -40.0, -60.0]);
+        request.rotation = 90.0;
+        let inverse = super::video_inverse_transform(request);
+        let sample = |x: f32, y: f32| (
+            inverse[0] * x + inverse[2] * y + inverse[4] - 0.5,
+            inverse[1] * x + inverse[3] * y + inverse[5] - 0.5,
+        );
+        // Pixel centre above the unrotated box lands in the left half after 90°.
+        let (u, v) = sample(120.5, 40.5);
+        assert!((u - 20.0).abs() < 1e-3 && (v - 39.0).abs() < 1e-3, "{u},{v}");
+        request.rotation = 0.0;
+        request.flip_horizontal = true;
+        let flipped = super::video_inverse_transform(request);
+        let (u, v) = (
+            flipped[0] * 40.5 + flipped[2] * 60.5 + flipped[4] - 0.5,
+            flipped[1] * 40.5 + flipped[3] * 60.5 + flipped[5] - 0.5,
+        );
+        assert!((u - 159.0).abs() < 1e-3 && (v - 0.0).abs() < 1e-3, "{u},{v}");
     }
 }
 
