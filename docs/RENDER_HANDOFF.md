@@ -29,3 +29,43 @@
 | 11 최종 통합 검증 | [#481](https://github.com/tharu8813/Music-Motion-Studio/issues/481) | 전체 E2E·PTS·싱크·기능·성능·설치 검증 및 잔여 제한 인수인계. 별도 승인 전 버전 변경 금지 |
 
 각 단계의 PR에 재현 조건, 변경 파일과 동작 영향, 통과·실패·건너뜀, 미측정 항목과 다음 작업을 남긴다. 하위 Issue는 검증이 끝난 뒤에만 닫는다. STEP 1~5 중 하나라도 미해결이면 STEP 6을 시작하지 않는다. 기존 프로젝트 왕복 fixture와 회귀 검사는 제거 전부터 확보한다. 릴리스와 버전 확정은 별도 승인 대상이다.
+
+## 2026-12-12 검증 현황
+
+완료한 단계는 STEP 0과 1이다. STEP 2·3·5·8·9에서 일부 구현과 측정을 진행했다. 이후 단계의 부분 결과를 완료로 집계하지 않는다. STEP 6은 보류한다. 저장 형식과 실장치 검증이 남아 있다.
+
+| PR | 작업 커밋 | 확인 사항 |
+|---|---|---|
+| [#482](https://github.com/tharu8813/Music-Motion-Studio/pull/482) | 209d6d64 | 백업 SHA, Rust 사전 점검, 하위 Issue 12개 |
+| [#483](https://github.com/tharu8813/Music-Motion-Studio/pull/483) | 44277713 | 호출자 조사와 AGENTS.md 보존 규칙 |
+| [#484](https://github.com/tharu8813/Music-Motion-Studio/pull/484) | 2544c925 | 17종 모델, 최상위 필드 239개, 단일 비디오 반복 경계 |
+| [#485](https://github.com/tharu8813/Music-Motion-Studio/pull/485) | 6c872cb9 | 고정 크로스페이드 직렬·병렬 132프레임 및 오디오 비교 |
+| [#486](https://github.com/tharu8813/Music-Motion-Studio/pull/486) | bdd9e9c5 | AutoMix 확정 계획과 실제 내보내기 길이, 표지와 PCM 비교 |
+| [#487](https://github.com/tharu8813/Music-Motion-Studio/pull/487) | e563cd40 | 24대역 저음과 오버레이 분리, 12개 조합 |
+| [#488](https://github.com/tharu8813/Music-Motion-Studio/pull/488) | 86a39f12 | 실제 30 FPS 자막 영역 14개와 전역 시각 검증 |
+| [#489](https://github.com/tharu8813/Music-Motion-Studio/pull/489) | 469a5ced | 단일 패킷용 첫 텍스처와 Qt 픽셀 소유자 보존, 실제 D3D11 검사 |
+
+- [아키텍처와 제거 후보](architecture/render-unification.md) · [기능·장치·프로젝트 호환성](architecture/render-coverage.md) · [음악 반응](architecture/render-audio-parity.md) · [성능과 원시 측정값](architecture/benchmarks/2026-12-12-render-abba.md) · [사용자 안내 초안](release-notes/render-preview-draft.md)
+- #488까지 반영한 main 8897d3aa의 트리는 A-B-B-A 비교에 사용한 B와 같다. #489는 테스트만 수정한다. 새 버전 번호, 태그, 설치 파일과 GitHub Release는 변경하지 않았다.
+- Windows RTX 5060에서 960×540 가사 샘플을 24·30·60·120 FPS로 실제 출력했다. 진행 콜백으로 각 1초 분량을 받은 뒤 취소했다. 대상 파일이 생기지 않았고 동일 경로 재시도에서 영상은 각각 120·150·300·600프레임, 영상·AAC 시작 0초, 길이 5초였다.
+- 최초 49개 모듈 검사에서 7개가 D3D11 진단 실행 파일을 요구했다. 별도 실행 시 3개가 실패했다. 자동 프로필의 증분 텍스처를 이전 프레임 없이 읽던 경우와 Qt 버퍼의 소유자를 버린 경우였다. #489에서 같은 시점의 초기 패킷을 만들고 버퍼 소유자를 유지해 18개 재검사에 통과했다. 임계값은 변경하지 않았다.
+
+### 재검사 결과
+
+469a5ced에서 아래 49개 모듈의 540개 테스트가 136초에 통과했다. 실패와 건너뜀은 각각 0개다. 저장소 전체 테스트 수와 구분한다. 현재 체크아웃으로 release 빌드한 MusicMotionRenderEngine.exe와 d3d11_affine_validate.exe가 필요하다.
+
+```powershell
+$env:QT_QPA_PLATFORM = "windows"
+$env:PLAYLIST_CANVAS_RUN_PREVIEW_SOAK = "1"
+$env:PLAYLIST_NATIVE_VIDEO_WORKER = (Resolve-Path native/gpu_export_core/target/release/MusicMotionRenderEngine.exe).Path
+$env:PLAYLIST_CANVAS_TEST_NATIVE_GPU_EXE = $env:PLAYLIST_NATIVE_VIDEO_WORKER
+$env:PLAYLIST_CANVAS_AFFINE_PROBE = (Resolve-Path native/gpu_export_core/target/release/d3d11_affine_validate.exe).Path
+$env:PLAYLIST_CANVAS_TEST_FFMPEG = (Get-Command ffmpeg.exe).Source
+python scripts/run_tests.py native_ test_project_ test_export_project_preferences test_media_export_formats test_preview_worker_modules test_text_music_reaction test_tempo_sync test_lyrics_customization test_preview_gpu_compositor test_rust_export_analysis test_pipeline_performance_regressions test_speed_optimizations test_export_timeline test_render_inventory test_automix_ffmpeg_integration test_video_timeline test_cfr_sample_pruning test_gpu_export_ui
+```
+
+### 다음 작업
+
+1. #472에서 MOV·MKV, HEVC, 인코더 직접 선택과 기존 프리셋을 조사한다. Rust 최종 저장도 FFmpegRenderer.render의 direct_mux를 사용한다. 출력 확장자, 컨테이너별 검증과 단계별 문구를 함께 처리한다.
+2. 여러 비디오 파일과 트랙별 영상, 빈 시간 구간을 구현한다. #473의 실제 변속 TTML·번역 가사와 동적 레이어, 미리보기 품질·탐색·저장 후 캐시를 비교한다. #255와 #256도 별도로 확인한다.
+3. #475의 장치별 실출력과 실패 복구, #479의 장기 자원 사용을 검증한다. RTX 5060 외 장치를 보유하지 않아 타사 GPU나 저사양 장치의 지원 여부는 미확정이다. 기존 엔진 선택과 배포 경로를 유지한다.
