@@ -332,3 +332,19 @@ python scripts/benchmark_video_blur_layouts.py --worker $worker --output-dir "$e
 LRU 순서 갱신, entry count/byte budget 양쪽 제한, 새 할당 전에 오래된 항목 drop, oversized 요청의 기존 항목 보존, allocation 실패 후 예약 일관성 및 clear를 검증한다. 160×80/80×160의 교차 7200 요청 시 single-entry 정책의 예상 할당 7200/재사용 0과 two-entry 후보의 예상 할당 2/재사용 7198을 순수 Rust 테스트로 비교한다. 두 HD layout의 예약 총합이 예산을 넘으면 entry limit보다 먼저 퇴거한다. 이 수치는 synthetic cache test의 기대값이며 실제 D3D11 allocation/성능 결과가 아니다.
 
 현재 D3D11 AffineLayerRenderer는 기존 단일 scratch 경로 그대로다. 이 모듈을 실제 텍스처 소유 구조와 연결하기 전에 baseline 및 동일 workload A/B 실험 경로, 성공/실패 lifetime accounting, output texture 외부 참조 수명 및 픽셀 검증을 확보해야 한다. 이 환경에는 로컬 Rust toolchain/RTX가 없어 새 CI와 실장치 검증 대기. main/legacy/release/STEP 6 변경 없음.
+
+### STEP 9 실험용 D3D11 다중 scratch 연결 (검증 대기)
+
+#548/#549 head e979290 등록 workflow 14/14 성공. 기본 single layout 경로를 유지하고 NativeGpuOptimizations.experimental_video_blur_cache=False (모든 기존 profile 기본값)로 opt-in을 추가했다. True일 때만 stream에 --experimental-video-blur-cache 1을 전달하며 worker export 시작 시 최대 2 layouts / 32 MiB 예약 LRU를 생성한다. D3D11 scratch 생성 및 기존 shader/grade/resize pass 순서, placement 및 decoder 정책은 동일하다. 각 place_video는 필터 결과 texture clone을 즉시 draw에 사용하고 반환 시 drop하며 다음 filter call까지 보관하지 않는다. GPU driver/queued commands가 보유하는 참조 및 실제 VRAM은 논리적 cache budget 밖이다.
+
+신규 native report cache_mode, peak_cached_layouts, peak_reserved_bytes_estimate (실험 모드만 예약, single은 0)를 추가한다. 성공한 export의 전체 resident scratch payload/allocations/releases 및 LRU eviction을 집계하며 clear 시 양쪽 cache의 보유 자원을 해제한다. GPU 실패 export의 부분 할당 통계를 measured로 보고하지 않는다. Rust lifetime counter 테스트와 기존 실제 GPU alternating layout 테스트의 single vs bounded_lru 비교를 추가한다. 같은 10-frame fixture의 2-layout allocation/reuse/peak payload/zero retained 및 디코딩 RGB 배열을 atol=3으로 비교한다. 실제 장치에서 실행하지 않았고 인코더 재구성 오차 범위도 추가 검증 필요.
+
+동일 HEAD에서 matching worker를 빌드한 후 아래 두 모드를 각각 새 디렉터리에 측정한다. 기존 --cache 미지정은 single. 요청 모드와 report 불일치 시 실패한다.
+
+~~~powershell
+$worker = (Resolve-Path native/gpu_export_core/target/release/MusicMotionRenderEngine.exe).Path
+python scripts/benchmark_video_blur_layouts.py --worker $worker --output-dir "$env:TEMP/mms-blur-single-$(Get-Date -Format yyyyMMdd-HHmmss)" --cache single --seconds 10 --repeats 3
+python scripts/benchmark_video_blur_layouts.py --worker $worker --output-dir "$env:TEMP/mms-blur-lru-$(Get-Date -Format yyyyMMdd-HHmmss)" --cache bounded_lru --seconds 10 --repeats 3
+~~~
+
+두 실행의 thermal/driver 상태 차이와 실제 VRAM은 별도 확인한다. 최종 RTX D 및 실제 A/B 실행, CI, 기본값 전환 승인 전 최적화 성과로 간주하지 않는다. main/legacy/release/STEP 6 보류.
