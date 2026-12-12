@@ -53,7 +53,7 @@ fn compact_copy_origin(g: &LayerGeometry, width: u32, height: u32) -> Option<(u3
 }
 
 const SHADER: &str = r#"
-cbuffer Geometry : register(b0) { float4 row0; float4 row1; float4 clipBounds; float4 sourceSize; float4 color; float4 grade; float4 frameGeometry; float4 frameColor; float4 frameFillColor; };
+cbuffer Geometry : register(b0) { float4 row0; float4 row1; float4 clipBounds; float4 sourceSize; float4 color; float4 grade; float4 frameGeometry; float4 frameColor; float4 frameFillColor; float4 shadowGeometry; float4 shadowColor; };
 Texture2D<float4> source : register(t0);
 float4 vertex(uint id : SV_VertexID) : SV_Position {
     return float4(id == 2 ? 3.0 : -1.0, id == 1 ? 3.0 : -1.0, 0.0, 1.0);
@@ -137,12 +137,28 @@ bool inside_video_mask(float2 local, float2 extent, float shape) {
     if (shape == 8.0) return inside_heart(uv);
     return false;
 }
+float4 video_shadow(float2 local) {
+    if (shadowColor.a == 0.0) return 0.0;
+    float spread = shadowGeometry.z;
+    float2 extent = sourceSize.xy + 2.0*spread;
+    float2 q = local - shadowGeometry.xy + spread;
+    if (any(q < 0.0) || any(q >= extent)) return 0.0;
+    if (sourceSize.w != 0.0)
+        return inside_video_mask(q, extent, sourceSize.w) ? shadowColor : float4(0,0,0,0);
+    float radius = min(sourceSize.z + spread, min(extent.x,extent.y)*0.5);
+    float2 corner = max(radius - min(q,extent-q), 0.0);
+    return dot(corner,corner) <= radius*radius ? shadowColor : float4(0,0,0,0);
+}
 float4 pixel(float4 position : SV_Position) : SV_Target {
     float2 outp = position.xy;
     if (any(outp < clipBounds.xy) || any(outp >= clipBounds.zw)) return 0;
     float2 p = float2(dot(row0.xyz, float3(outp,1)), dot(row1.xyz,float3(outp,1))) - 0.5;
-    if (sourceSize.w != 0.0 && !inside_video_mask(p + 0.5, sourceSize.xy, sourceSize.w)) return 0;
     float2 local = p + 0.5;
+    float4 shadow = video_shadow(local);
+    // The shadow is drawn before the source mask, so it must remain visible
+    // outside the content silhouette.
+    if (sourceSize.w != 0.0 && !inside_video_mask(local, sourceSize.xy, sourceSize.w)) return shadow;
+    if (shadowColor.a > 0.0 && (any(local < 0.0) || any(local >= sourceSize.xy))) return shadow;
     float edge = min(min(local.x, local.y), min(sourceSize.x-local.x, sourceSize.y-local.y));
     // The Qt inside frame is a square-corner stroke drawn AFTER the rounded
     // content clip is restored, but still INSIDE the source mask.
@@ -157,7 +173,7 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         float2 corner = max(radius - fromEdge, 0.0);
         if (dot(corner, corner) > radius * radius) contentPixel = false;
     }
-    if (!contentPixel && !framePixel) return 0;
+    if (!contentPixel && !framePixel) return shadow;
     // For animated scale the decoded texture has a fixed even extent.
     // Evaluate corners in display space, then map the visible pixel into it.
     if (frameGeometry.w != 0.0) {
@@ -187,7 +203,7 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         rgb = lerp(float3(gray, gray, gray), rgb, color.w);
     }
     float drawOpacity = frameGeometry.z;
-    if (!framePixel && frameFillColor.a == 0.0 && drawOpacity == 1.0)
+    if (!framePixel && frameFillColor.a == 0.0 && drawOpacity == 1.0 && shadow.a == 0.0)
         return float4(rgb, c.a);
     // Match QPainter's separate source-over operations: solid fill, video,
     // and inside stroke, each with item opacity. Accumulate premultiplied
@@ -199,6 +215,8 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     float3 premultiplied = rgb * videoAlpha + frameFillColor.rgb * fillAlpha * (1.0 - videoAlpha);
     a = frameAlpha + a * (1.0 - frameAlpha);
     premultiplied = frameColor.rgb * frameAlpha + premultiplied * (1.0 - frameAlpha);
+    premultiplied += shadow.rgb * shadow.a * (1.0 - a);
+    a += shadow.a * (1.0 - a);
     return a > 0.0 ? float4(premultiplied / a, a) : float4(0,0,0,0);
 }
 "#;
@@ -376,7 +394,7 @@ impl AffineLayerRenderer {
                 .map_err(|e| format!("Unpremultiply vertex shader: {e}"))?;
             device.CreatePixelShader(&compile(UNPREMULTIPLY_SHADER,s!("pixel"),s!("ps_5_0"))?, None, Some(&mut unpremultiply_pixel))
                 .map_err(|e| format!("Unpremultiply pixel shader: {e}"))?;
-            device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth:144, Usage:D3D11_USAGE_DEFAULT,
+            device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth:176, Usage:D3D11_USAGE_DEFAULT,
                 BindFlags:D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut constants))
                 .map_err(|e| format!("Affine constant buffer: {e}"))?;
             device.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode:D3D11_FILL_SOLID,
@@ -529,8 +547,8 @@ impl AffineLayerRenderer {
             let mut srv = None;
             unsafe { self.device.CreateShaderResourceView(input,None,Some(&mut srv)) }
                 .map_err(|e| format!("Video blur input view: {e}"))?;
-            // The shared buffer is 144 bytes; initialize its entire allocation.
-            let mut data = [0.0f32;36];
+            // Initialize the entire shared constant buffer.
+            let mut data = [0.0f32;44];
             data[..8].copy_from_slice(&[sw as f32,sh as f32,work_radius as f32,mode,
                 dw as f32,dh as f32,0.0,0.0]);
             data[8..12].copy_from_slice(&[grade[0],grade[1],grade[2],0.0]);
@@ -587,7 +605,7 @@ impl AffineLayerRenderer {
          request.decode_width as f32, request.decode_height as f32],
         [request.frame_width, request.frame_inset, request.frame_draw_opacity,
          if request.filtered_cover() { 1.0 } else { 0.0 }],
-        request.frame_rgba, request.frame_fill_rgba)
+        request.frame_rgba, request.frame_fill_rgba, request.shadow_geometry, request.shadow_rgba)
     }
     pub fn prepare(&mut self, frame:&CanvasPacketFrame, resident:&ResidentLayerCache<ID3D11Texture2D>) -> Result<(),String> {
         let keys:HashSet<_> = frame.layers.iter().filter(|l|l.video.is_none() && !l.uses_resident_texture(self.width,self.height))
@@ -634,7 +652,7 @@ impl AffineLayerRenderer {
             } else {
                 self.draw(source,view,&layer.geometry, 0.0, 0.0, [0.0, 0.0, 0.0, 1.0],
                     [0.0, 1.0, layer.geometry.width as f32, layer.geometry.height as f32],
-                    [0.0, 0.0, 1.0, 0.0], [0.0;4], [0.0;4])?;
+                    [0.0, 0.0, 1.0, 0.0], [0.0;4], [0.0;4], [0.0;3], [0.0;4])?;
                 self.draws+=1;
             }
         }
@@ -709,13 +727,15 @@ impl AffineLayerRenderer {
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
     }
-    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, mask_shape:f32, color:[f32;4], grade:[f32;4], frame:[f32;4], frame_color:[f32;4], frame_fill:[f32;4]) -> Result<(),String> {
+    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, mask_shape:f32, color:[f32;4], grade:[f32;4], frame:[f32;4], frame_color:[f32;4], frame_fill:[f32;4], shadow_geometry:[f32;3], shadow_color:[f32;4]) -> Result<(),String> {
         let mut srv=None;
         unsafe { self.device.CreateShaderResourceView(source,None,Some(&mut srv)) }.map_err(|e|format!("Affine input view: {e}"))?;
         let m=g.inverse; let c=g.clip;
-        let data:[f32;36]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3],frame[0],frame[1],frame[2],frame[3],
+        let data:[f32;44]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3],frame[0],frame[1],frame[2],frame[3],
             frame_color[0],frame_color[1],frame_color[2],frame_color[3],
-            frame_fill[0],frame_fill[1],frame_fill[2],frame_fill[3]];
+            frame_fill[0],frame_fill[1],frame_fill[2],frame_fill[3],
+            shadow_geometry[0],shadow_geometry[1],shadow_geometry[2],0.0,
+            shadow_color[0],shadow_color[1],shadow_color[2],shadow_color[3]];
         unsafe {
             self.context.UpdateSubresource(&self.constants,0,None,data.as_ptr().cast(),0,0);
             self.context.IASetInputLayout(None); self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -789,9 +809,14 @@ mod compact_roi_tests {
             decode_width: 160, decode_height: 80, mask_shape: 0,
             frame_width: 0.0, frame_inset: 0.0, frame_rgba: [0.0;4],
             frame_draw_opacity: 1.0, frame_fill_rgba: [0.0;4], blur_radius: 0,
+            shadow_geometry: [0.0;3], shadow_rgba: [0.0;4],
         };
         assert_eq!(super::video_inverse_transform(request), [1.0, 0.0, 0.0, 1.0, -40.0, -60.0]);
         assert!(request.is_exact_copy([40, 60, 200, 140]));
+        let mut shadowed = request;
+        shadowed.shadow_rgba = [0.0,0.0,0.0,0.5];
+        assert!(!shadowed.is_exact_copy([40,60,200,140]));
+        assert!(!shadowed.same_placement(request));
         let mut masked = request;
         masked.mask_shape = 1;
         assert!(!masked.is_exact_copy([40, 60, 200, 140]));

@@ -121,3 +121,7 @@ Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12
 ### 비디오 블러와 크기 키프레임 (검증 대기)
 
 #505 CI에서 tests.test_gpu_export_ui가 예전 Cover+blur 거부 동작을 기대하여 실패했다. #505에 GPU 진입 허용 및 여전히 미지원인 shadow fallback 검사를 추가하여 수정했다. Qt CanvasKeyframeBinding/CanvasSnapshot의 resolved_source는 scale을 모델에 덮어쓰지 않고 그래픽 아이템 변환으로 적용한다. SourceItem._video_filter_key는 기본 source.scale만 읽으므로 blur_filter_box는 base scale을 유지하고, layer_at의 공유 키프레임 평가로 표시 크기만 변경한다. 이 의미에 맞춰 blur+scale 제한을 해제하며 stretch/cover 모두 기존 asset별 filter extent 및 미디어 시계를 유지한다. 전역/단일 트랙/트랙별, 홀수 표시 크기, seek 및 24/30/60/120fps packet 검사와 Qt SourceItem 필터 크기 검사, 실제 인코딩 vs Qt 기본 필터+변환 비교 테스트를 추가했다. 실장치 출력과 성능 및 선행 PR 통합 검증은 미완료. STEP 6 보류.
+
+### 비디오 도형형 그림자 (검증 대기)
+
+#506의 문법 오류 수정 후 후속 구현. Qt paint_background는 영상 픽셀 기반 Gaussian blur가 아니라 offset된 마스크/둥근 사각형의 경계를 blur_radius×0.18만큼 확대하고 shadow color alpha×opacity를 적용한다. GPU에서 동일한 그림자 도형을 영상 아래에 합성하고, 회전/반전/크기 배율을 포함한 그림자 외곽의 canvas clip을 확장한다. 영상 본체 밖에 그림자만 보이는 경우도 활성화한다. 기존 blur 및 mask 경로와 결합 가능하도록 구현하되 소스 투명도 1 미만/opacity keyframe, 개인 색상·그라데이션·외곽선 조합은 계속 거부한다. 그림자가 없는 GPU 복사 경로 유지. 패킷/클립 검사와 Qt painter 대 실제 인코딩 프레임 비교 테스트 추가. 경계 AA와 실제 GPU/성능은 검증 대기. STEP 6 보류.

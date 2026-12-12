@@ -128,6 +128,33 @@ def _blur_supported(source):
     return 0 < source.blur <= 40 and source.image_fit_mode in {"stretch", "cover"}
 
 
+def _shadow_supported(source):
+    if not source.shadow.enabled:
+        return True
+    shadow = source.shadow
+    # This first shadow path uses the existing Qt solid shape shadow.
+    # Keep independent item opacity, artwork-driven colors and outlines
+    # fail-closed until their complete composition is implemented.
+    return (
+        source.opacity == 1.0
+        and not (source.keyframes.animated and "opacity" in _animated_keyframe_names(source))
+        and not source.gradient.enabled and not source.outline_width
+        and not source.uses_personal_color
+        and QColor(shadow.color).isValid()
+        and 0 <= shadow.opacity <= 1 and 0 <= shadow.blur_radius <= 50
+        and -100 <= shadow.offset_x <= 100 and -100 <= shadow.offset_y <= 100
+    )
+
+
+def _shadow_parameters(source, scale):
+    if source is None or not source.shadow.enabled:
+        return (0.0, 0.0, 0.0), (0.0,) * 4
+    shadow = source.shadow
+    r, g, b, a = QColor(shadow.color).getRgbF()
+    return (shadow.offset_x * scale, shadow.offset_y * scale,
+            max(0.0, shadow.blur_radius * 0.18 * scale)), (r, g, b, a * shadow.opacity)
+
+
 def supports_native_video(source):
     """Return whether this source can take the GPU decoder path.
 
@@ -149,8 +176,8 @@ def supports_native_video(source):
         and video_keyframes_fit_native(source)
         and _frame_supported(source)
         and _blur_supported(source)
-        and not (source.shadow.enabled or source.music_reactive_enabled
-                 or source.uses_bass_reaction)
+        and _shadow_supported(source)
+        and not (source.music_reactive_enabled or source.uses_bass_reaction)
         and -100.0 <= source.brightness <= 100.0 and -100.0 <= source.contrast <= 100.0
         and -360.0 <= source.rotation <= 360.0
         and 0.0 <= source.video_saturation <= 3.0
@@ -227,7 +254,7 @@ class NativeVideoSource:
             if self.transform_animated:
                 rect, clip = placement_for(
                     pose.x, pose.y, self.source.width, self.source.height, pose.scale,
-                    pose.rotation, self.output_scale, self.canvas,
+                    pose.rotation, self.output_scale, self.canvas, source=self.source,
                 )
                 if not video_content_fits(rect):
                     raise RenderError(video_scale_keyframe_reason(self.source, self.output_scale)
@@ -255,6 +282,7 @@ class NativeVideoSource:
         framed = bool(self.source.frame_width)
         draw_opacity = opacity if framed else 1.0
         fill_rgba = tuple(QColor(self.source.fill_color).getRgbF()) if framed else (0.0,) * 4
+        shadow_geometry, shadow_rgba = _shadow_parameters(self.source, frame_scale)
         return NativeCanvasVideoLayer(
             "pending", 1, 1, b"", 1.0 if framed else opacity, clip=clip,
             asset=asset, media_time=media_time, media_limit=media_limit, crop=self.crop,
@@ -268,6 +296,7 @@ class NativeVideoSource:
             frame_width=stroke, frame_inset=inset, frame_rgba=rgba,
             frame_draw_opacity=draw_opacity, frame_fill_rgba=fill_rgba,
             blur_radius=box_blur_radius(self.source.blur),
+            shadow_geometry=shadow_geometry, shadow_rgba=shadow_rgba,
         )
 
 
@@ -353,10 +382,25 @@ def _snap_pixel(value):
     return nearest if abs(value - nearest) < 1e-4 else value
 
 
-def placement_for(x, y, item_width, item_height, item_scale, rotation, output_scale, canvas):
-    """Content box plus the canvas clip. The content box is not cropped."""
+def placement_for(x, y, item_width, item_height, item_scale, rotation, output_scale, canvas, *, source=None):
+    """Content box plus the canvas clip, including the transformed shadow."""
     rect = content_rect(x, y, item_width, item_height, item_scale, output_scale)
     left, top, right, bottom = _rotated_bounds(rect, rotation)
+    (dx, dy, spread), rgba = _shadow_parameters(source, item_scale * output_scale)
+    if rgba[3] > 0:
+        # Mirror the shadow offset in source space, then rotate around the
+        # CONTENT centre (not the shadow's displaced centre).
+        if source.flip_horizontal:
+            dx = -dx
+        if source.flip_vertical:
+            dy = -dy
+        angle = radians(rotation)
+        sx, sy = dx*cos(angle)-dy*sin(angle), dx*sin(angle)+dy*cos(angle)
+        rx, ry, rw, rh = rect
+        bounds = _rotated_bounds((rx+sx-spread, ry+sy-spread,
+                                  rw+2*spread, rh+2*spread), rotation)
+        left, top = min(left, floor(bounds[0])), min(top, floor(bounds[1]))
+        right, bottom = max(right, ceil(bounds[2])), max(bottom, ceil(bounds[3]))
     canvas_width, canvas_height = canvas
     return rect, _clip_even(left, top, right, bottom, canvas_width, canvas_height)
 
@@ -370,7 +414,7 @@ def video_placement(source, scale, canvas):
     """
     return placement_for(
         source.x, source.y, source.width, source.height, source.scale,
-        source.rotation, scale, canvas,
+        source.rotation, scale, canvas, source=source,
     )
 
 

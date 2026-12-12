@@ -75,6 +75,8 @@ pub struct VideoRequest {
     pub frame_draw_opacity: f32,
     pub frame_fill_rgba: [f32; 4],
     pub blur_radius: u32,
+    pub shadow_geometry: [f32; 3],
+    pub shadow_rgba: [f32; 4],
 }
 
 impl VideoRequest {
@@ -91,6 +93,7 @@ impl VideoRequest {
     /// GPU copy is exact only when the shader would not change a pixel.
     pub fn is_axis_aligned_copy(self) -> bool {
         self.mask_shape == 0 && self.frame_width == 0.0 && self.blur_radius == 0
+            && self.shadow_rgba[3] == 0.0
             && self.frame_draw_opacity == 1.0 && self.frame_fill_rgba[3] == 0.0 && !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
             && self.saturation == 1.0 && self.brightness == 0.0 && self.contrast == 0.0
             && self.rotation.abs() < 1e-3
@@ -861,6 +864,27 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 if blur_radius > 0 && (decode_width > 1920 || decode_height > 1080) {
                     return Err("Unsupported native video blur dimensions".into());
                 }
+                let mut shadow_geometry = [0.0f32;3];
+                if let Some(value) = entry.get("shadow_geometry") {
+                    let values = value.as_array().filter(|a| a.len() == 3)
+                        .ok_or("Invalid native video shadow geometry")?;
+                    for (i, (out, value)) in shadow_geometry.iter_mut().zip(values).enumerate() {
+                        *out = value.as_f64().filter(|v| ((if i == 2 {0.0} else {-8192.0})..=8192.0).contains(v))
+                            .ok_or("Invalid native video shadow geometry value")? as f32;
+                    }
+                }
+                let mut shadow_rgba = [0.0f32;4];
+                if let Some(value) = entry.get("shadow_rgba") {
+                    let values = value.as_array().filter(|a| a.len() == 4)
+                        .ok_or("Invalid native video shadow color")?;
+                    for (out, value) in shadow_rgba.iter_mut().zip(values) {
+                        *out = value.as_f64().filter(|v| (0.0..=1.0).contains(v))
+                            .ok_or("Invalid native video shadow color channel")? as f32;
+                    }
+                }
+                if shadow_rgba[3] > 0.0 && (opacity != 1.0 || frame_draw_opacity != 1.0) {
+                    return Err("Native video shadow requires opaque item draws".into());
+                }
                 let border_radius = entry["border_radius"].as_f64()
                     .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))
                     .ok_or("Invalid native video corner radius")? as f32;
@@ -870,7 +894,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     brightness, contrast, rotation, origin_x, origin_y, content_width, content_height,
                     decode_width, decode_height, mask_shape,
                     frame_width: frame_width as f32, frame_inset: frame_inset as f32, frame_rgba,
-                    frame_draw_opacity, frame_fill_rgba, blur_radius,
+                    frame_draw_opacity, frame_fill_rgba, blur_radius, shadow_geometry, shadow_rgba,
                 }))
             }
             _ => return Err("Unsupported Canvas layer kind".into()),

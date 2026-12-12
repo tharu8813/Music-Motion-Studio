@@ -302,6 +302,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual(resolved_video_opacity(source, 0.3), 0.0)
             source.shadow.enabled = True
             source.keyframes = KeyframeAnimation()
+            source.opacity = .5
             with self.assertRaises(TimelineValidationError):
                 validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
 
@@ -587,6 +588,52 @@ class NativeVideoLayerTests(unittest.TestCase):
                 0,reuse_state=FrameReuseState(),v3_wire=True))[1])["layers"][1]
             self.assertTrue(command["crop"])
             self.assertEqual(command["blur_radius"],4)
+
+    def test_shadow_geometry_expands_clip_and_preserves_video_decoder_extent(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, "unused.wav")
+            source = project.sources[1]
+            source.x,source.y,source.width,source.height = 80,40,80,40
+            source.shadow.enabled = True
+            source.shadow.offset_x,source.shadow.offset_y = 20,10
+            source.shadow.blur_radius = 0
+            source.shadow.color = "#8000FF00"
+            source.shadow.opacity = .5
+            source.mask_shape = "circle"
+            plan = compile_playlist(project.playlist)
+            def prepared():
+                with (
+                    patch("app.renderer.native_project_video._find_ffprobe",return_value=Path("ffprobe")),
+                    patch("app.renderer.native_project_video._probe_video",return_value=1.0),
+                ):
+                    validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
+                    return next(iter(prepare_native_video_sources(project,plan,1.0,None,Event()).values()))
+            layer = replace(prepared().layer_at(.5),stream_key="layer:0")
+            self.assertEqual(layer.clip,(80,40,180,90))
+            self.assertEqual((layer.decode_width,layer.decode_height),(80,40))
+            self.assertEqual(layer.shadow_geometry,(20,10,0))
+            self.assertAlmostEqual(layer.shadow_rgba[3],128/255*.5,places=4)
+            base = NativeCanvasBgraLayer("base",320,180,bytes(320*180*4))
+            command = json.loads(list(frame_chunks(NativeCanvasFrame(320,180,(base,layer),5),
+                0,reuse_state=FrameReuseState(),v3_wire=True))[1])["layers"][1]
+            self.assertEqual(command["shadow_geometry"],[20,10,0])
+            self.assertEqual(command["shadow_rgba"],list(layer.shadow_rgba))
+            source.flip_horizontal = True
+            self.assertEqual(prepared().layer_at(.5).clip,(60,40,160,90))
+            source.rotation = 90
+            self.assertEqual(prepared().layer_at(.5).clip,(90,0,140,100))
+            source.rotation = 0
+            source.flip_horizontal = False
+            source.x = -90
+            # Content is outside the canvas, but the shifted shadow is visible.
+            visible = prepared().layer_at(.5)
+            self.assertIsNotNone(visible.media_time)
+            self.assertEqual(visible.clip,(0,40,10,90))
+            for changes in ({"shadow_geometry": (0,0,-1)}, {"shadow_rgba": (0,0,0,2)}, {"opacity": .5}):
+                with self.assertRaises(ValueError):
+                    replace(layer,**changes)
 
     def test_blurred_scale_keyframes_keep_base_filter_extent_and_media_clock(self):
         from app.animation.keyframes import evaluate, resolved_source
@@ -1589,3 +1636,63 @@ class NativeVideoLayerTests(unittest.TestCase):
                     np.testing.assert_allclose([pixels[frame,y,x,:].astype(float) for x,y in coords],expected,atol=22)
                 # The blurred transition expands with the displayed item.
                 self.assertGreater(int(pixels[4,90,150,0]),int(pixels[0,90,150,0])+10)
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_video_shape_shadow_matches_qt_painter(self):
+        from app.canvas.renderers.video_renderer import render as paint_video
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video,audio = root/"red.mp4",root/"audio.wav"
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg","-v","error","-nostdin",*args],check=True,
+                    capture_output=True,timeout=120).stdout
+            ffmpeg("-f","lavfi","-i","color=red:s=120x80:r=20:d=0.3","-c:v","libx264",
+                   "-bf","0","-g","1","-pix_fmt","yuv420p","-colorspace","bt709",str(video))
+            ffmpeg("-f","lavfi","-i","sine=f=440:r=48000:d=0.3",str(audio))
+            raw = ffmpeg("-i",str(video),"-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1")
+            decoded = QImage(raw,120,80,120*3,QImage.Format.Format_RGB888).copy()
+            project = ProjectDocument(canvas=CanvasSettings(320,180),
+                playlist=[PlaylistTrack(str(audio),"Tone",duration_seconds=.3)],
+                sources=[Source(SourceType.BACKGROUND,"Canvas",width=320,height=180,fill_color="#14233f",z_index=0),
+                         Source(SourceType.VIDEO,"Shadow",x=100,y=40,width=120,height=80,z_index=1,
+                                video_paths=[str(video)],image_fit_mode="stretch")])
+            source = project.sources[1]
+            source.shadow.enabled = True
+            source.shadow.color = "#8000FF00"
+            source.shadow.opacity = .75
+            source.shadow.offset_x,source.shadow.offset_y,source.shadow.blur_radius = 20,12,20
+            for shape,flip,rotation in (("none",False,0),("circle",False,0),("diamond",True,90)):
+                source.mask_shape,source.flip_horizontal,source.rotation = shape,flip,rotation
+                reference = QImage(320,180,QImage.Format.Format_RGB32)
+                reference.fill(QColor("#14233f"))
+                item = SimpleNamespace(source=source,content_rect=lambda: QRectF(0,0,120,80),
+                    _pixmap=QPixmap(),_video_presented_frame=decoded,_video_timeline_preview_active=True,
+                    isSelected=lambda:False)
+                painter = QPainter(reference)
+                try:
+                    painter.translate(160,80)
+                    painter.rotate(rotation)
+                    painter.translate(-60,-40)
+                    paint_video(item,painter,None)
+                finally:
+                    painter.end()
+                output = root/f"shadow-{shape}.mp4"
+                export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                    optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
+                pixels = np.frombuffer(ffmpeg("-i",str(output),"-frames:v","1","-pix_fmt","rgb24",
+                    "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(180,320,3)
+                samples = 0
+                for y in range(10,170,4):
+                    for x in range(40,280,4):
+                        expected = reference.pixelColor(x,y).getRgb()[:3]
+                        if any(reference.pixelColor(x+dx,y+dy).getRgb()[:3] != expected
+                               for dx in (-2,0,2) for dy in (-2,0,2)):
+                            continue
+                        np.testing.assert_allclose(pixels[y,x,:].astype(float),expected,atol=22)
+                        if expected[1]>80 and expected[0]<80:
+                            samples += 1
+                self.assertGreater(samples,5)
