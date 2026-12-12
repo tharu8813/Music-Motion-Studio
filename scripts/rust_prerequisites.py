@@ -23,7 +23,7 @@ NATIVE_DISTRIBUTION = "music-motion-native"
 NATIVE_MANIFEST = PROJECT_ROOT / "native" / "export_analysis" / "Cargo.toml"
 GPU_EXPORT_MANIFEST = PROJECT_ROOT / "native" / "gpu_export_core" / "Cargo.toml"
 GPU_EXPORT_TARGET = GPU_EXPORT_MANIFEST.parent / "target"
-GPU_EXPORT_BIN = "d3d11_qt_canvas_stream_export"
+GPU_EXPORT_BIN = "MusicMotionRenderEngine"
 GPU_EXPORT_EXECUTABLE = GPU_EXPORT_TARGET / "release" / f"{GPU_EXPORT_BIN}.exe"
 REQUIRED_NATIVE_FUNCTIONS = ("reduce_spectra", "pcm_rms", "pcm_waveform", "pack_bgr24")
 if sys.platform == "win32":
@@ -112,19 +112,24 @@ def require_native_extension() -> None:
 def gpu_export_source_digest() -> str:
     """SHA-256 of every input that defines the GPU worker binary.
 
-    Covers the manifest, lockfile and all files under src/ (Rust, WGSL and
+    Covers the manifest, lockfile, build script, branding resources and all files under src/ (Rust, WGSL and
     anything include_str!'d). Line endings are normalized so a Git autocrlf
     checkout does not look like a source change.
     """
     root = GPU_EXPORT_MANIFEST.parent
     inputs = [GPU_EXPORT_MANIFEST, root / "Cargo.lock", root / "build.rs"]
     inputs += sorted(path for path in (root / "src").rglob("*") if path.is_file())
+    inputs += sorted(path for path in (root / "resources").rglob("*") if path.is_file())
     digest = hashlib.sha256()
     for path in inputs:
         if not path.is_file():
             continue
         digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
-        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+        data = path.read_bytes()
+        # ICO is binary; never normalize byte sequences inside an icon.
+        if path.suffix.lower() != ".ico":
+            data = data.replace(b"\r\n", b"\n")
+        digest.update(data + b"\0")
     return digest.hexdigest()
 
 

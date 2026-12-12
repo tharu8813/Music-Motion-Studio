@@ -38,7 +38,7 @@ from app.services.video_encoder_service import DEFAULT_NATIVE_NVENC_PRESET
 from app.timeline.compiler import compile_playlist
 
 
-NATIVE_EXECUTABLE = "d3d11_qt_canvas_stream_export.exe"
+NATIVE_EXECUTABLE = "MusicMotionRenderEngine.exe"
 LOGGER = logging.getLogger(__name__)
 
 

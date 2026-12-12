@@ -5,6 +5,11 @@ edition = "2021"
 publish = false
 description = "Experimental GPU-resident frame compositor for Music Motion Studio"
 
+# Keep the streaming implementation path stable; expose the branded production binary.
+[[bin]]
+name = "MusicMotionRenderEngine"
+path = "src/bin/d3d11_qt_canvas_stream_export.rs"
+
 [dependencies]
 wgpu = { version = "27.0.1", default-features = false, features = ["dx12", "vulkan", "wgsl"] }
 pollster = "0.4"

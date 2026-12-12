@@ -147,6 +147,19 @@ class RustPrerequisiteTests(unittest.TestCase):
                     self.assertEqual(run.call_count, calls + 1)
                     self.assertTrue(req.gpu_export_worker_is_current())
 
+    def test_changed_binary_icon_invalidates_gpu_worker_stamp(self):
+        with TemporaryDirectory() as directory:
+            root, _, run = self._worker(directory)
+            resources = root / "resources"
+            resources.mkdir()
+            icon = resources / "render_engine.ico"
+            icon.write_bytes(b"icon\r\n")
+            req.ensure_gpu_export_worker()
+            icon.write_bytes(b"icon\n")
+            self.assertFalse(req.gpu_export_worker_is_current())
+            req.ensure_gpu_export_worker()
+            self.assertEqual(run.call_count, 2)
+
     def test_replaced_executable_is_not_trusted_by_old_stamp(self):
         with TemporaryDirectory() as directory:
             _, executable, run = self._worker(directory)

@@ -1329,8 +1329,8 @@ No diagnostic output may be marked `production_complete_playlist`.
 
 ## Milestone 20: persistent full-length Rust NVENC stream and product MP4 CLI
 
-The new `d3d11_qt_canvas_stream_export` binary (under
-`native/gpu_export_core/src/bin/`) replaces the **120-frame diagnostic**
+The production `MusicMotionRenderEngine` binary (implemented in
+`native/gpu_export_core/src/bin/d3d11_qt_canvas_stream_export.rs`) replaces the **120-frame diagnostic**
 constraint with a full playlist CFR protocol. The app sends each immutable
 `NativeCanvasFrame` as one BGRA packet manifest path on stdin. The binary
 uses one same-device D3D11 converter, a bounded 2..8-slot NV12 ring and one
@@ -1364,8 +1364,8 @@ copy into the final MP4. No 6-frame diagnostic shortcuts are involved.
 cd C:\Users\wlqor\Desktop\playlist_project
 git switch main
 git pull --ff-only
-cargo build --release --manifest-path native/gpu_export_core/Cargo.toml --bin d3d11_qt_canvas_stream_export
-python -m tools.native_gpu_full_export --project "C:\Users\wlqor\Desktop\giggles.pvsproj" --output "C:\Users\wlqor\Desktop\giggles-native-full.mp4" --native-exe ".\native\gpu_export_core\target\release\d3d11_qt_canvas_stream_export.exe" --fps 60 --scale 0.5
+cargo build --release --manifest-path native/gpu_export_core/Cargo.toml --bin MusicMotionRenderEngine
+python -m tools.native_gpu_full_export --project "C:\Users\wlqor\Desktop\giggles.pvsproj" --output "C:\Users\wlqor\Desktop\giggles-native-full.mp4" --native-exe ".\native\gpu_export_core\target\release\MusicMotionRenderEngine.exe" --fps 60 --scale 0.5
 ```
 
 Use a **new output filename** each time, never an existing MP4.
@@ -1403,7 +1403,7 @@ AAC audio into a real MP4. The output is clearly labeled as a
 After building the streaming Rust binary, run (example for three seconds):
 
 ```powershell
-python -m tools.native_gpu_full_export --project "C:\Users\wlqor\Desktop\giggles.pvsproj" --output "C:\Users\wlqor\Desktop\giggles-gpu-smoke-03.mp4" --native-exe ".\native\gpu_export_core\target\release\d3d11_qt_canvas_stream_export.exe" --fps 60 --scale 0.5 --smoke-seconds 3
+python -m tools.native_gpu_full_export --project "C:\Users\wlqor\Desktop\giggles.pvsproj" --output "C:\Users\wlqor\Desktop\giggles-gpu-smoke-03.mp4" --native-exe ".\native\gpu_export_core\target\release\MusicMotionRenderEngine.exe" --fps 60 --scale 0.5 --smoke-seconds 3
 ```
 
 This is the **next RTX integration gate** after the user successfully

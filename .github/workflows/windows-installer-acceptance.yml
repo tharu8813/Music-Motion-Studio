@@ -58,8 +58,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust wheel installation failed.' }
           python scripts/rust_prerequisites.py
           if ($LASTEXITCODE -ne 0) { throw 'Rust prerequisites failed.' }
-          cargo build --release --manifest-path native/gpu_export_core/Cargo.toml --bin d3d11_qt_canvas_stream_export
+          cargo build --release --manifest-path native/gpu_export_core/Cargo.toml --bin MusicMotionRenderEngine
           if ($LASTEXITCODE -ne 0) { throw 'Production GPU worker build failed.' }
+          ./scripts/verify_render_engine_branding.ps1 -Executable native/gpu_export_core/target/release/MusicMotionRenderEngine.exe
 
       - name: Check release and installer static contracts
         env:

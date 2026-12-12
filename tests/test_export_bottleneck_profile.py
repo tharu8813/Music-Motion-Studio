@@ -68,13 +68,18 @@ class ExportBottleneckProfileTests(unittest.TestCase):
 
     def test_rust_worker_is_counted_as_an_export(self) -> None:
         self.assertEqual(
-            classify_process("d3d11_qt_canvas_stream_export.exe", [], False),
+            classify_process("MusicMotionRenderEngine.exe", [], False),
             "rust_gpu",
         )
         self.assertEqual(
             assess_capture(None, [{"process_counts": {"rust_gpu": 1}}], {"stages": {}}),
             ("export_observed", None),
         )
+
+    def test_legacy_rust_worker_remains_classified(self) -> None:
+        for name in ("d3d11_qt_canvas_stream_export.exe", "d3d11_qt_canvas_stream_export", "MusicMotionRenderEngine"):
+            with self.subTest(name=name):
+                self.assertEqual(classify_process(name, [], False), "rust_gpu")
 
     def test_process_scoped_gpu_engines_are_separate_from_device_gpu(self) -> None:
         samples = [{
