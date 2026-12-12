@@ -79,6 +79,37 @@ def properties_for(source):
     return {name: spec for name, spec in PROPERTIES.items() if source and supports_property(source, name)}
 
 
+@dataclass(frozen=True, slots=True)
+class KeyframeTransform:
+    """Absolute model properties before motion and renderer-specific transforms."""
+    x: float
+    y: float
+    scale: float
+    rotation: float
+    opacity: float
+
+
+def resolve_keyframe_transform(source, values) -> KeyframeTransform:
+    """Use the saved source for each property without an evaluated key.
+
+    No angle wrapping, scene offset, or opacity multiplication belongs here.
+    The renderer owns those operations; absent curves do not modify the model.
+    """
+    return KeyframeTransform(
+        values.get("x", source.x), values.get("y", source.y),
+        values.get("scale", source.scale), values.get("rotation", source.rotation),
+        values.get("opacity", source.opacity),
+    )
+
+
+def active_track_keyframe_seconds(global_seconds, track_start_seconds,
+                                  elapsed_seconds, track_duration, *, active=True):
+    """Exclude retained track metadata in gaps and half-open track endpoints."""
+    if active and global_seconds >= track_start_seconds and 0 <= elapsed_seconds < track_duration:
+        return elapsed_seconds
+    return None
+
+
 def resolved_source(source, values):
     """A transient rendering copy; the saved Source and its Shadow stay intact."""
     changes = {name: value for name, value in values.items()
