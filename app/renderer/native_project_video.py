@@ -16,7 +16,7 @@ import subprocess
 from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframes
 from app.models.source import SourceType
 from app.preview.native_canvas_layer_packets import (
-    MAX_NATIVE_VIDEO_ASSETS, NativeCanvasVideoLayer,
+    MAX_NATIVE_VIDEO_ASSETS, NATIVE_VIDEO_MASK_SHAPES, NativeCanvasVideoLayer,
 )
 from app.renderer.ffmpeg_renderer import RenderCancelledError, RenderError
 from app.services.export_validation_service import _find_ffprobe
@@ -106,7 +106,8 @@ def supports_native_video(source):
         source.video_repeat_mode in {"once", "loop_one", "sequence", "random"}
         and source.video_muted and 0.05 <= source.video_speed <= 5.0
         and source.image_fit_mode in {"stretch", "cover"}
-        and source.animation_in == source.animation_out == source.loop_motion == source.mask_shape == "none"
+        and source.animation_in == source.animation_out == source.loop_motion == "none"
+        and source.mask_shape in NATIVE_VIDEO_MASK_SHAPES
         and video_keyframes_fit_native(source)
         and not (source.frame_width or source.blur
                  or source.shadow.enabled or source.music_reactive_enabled
@@ -211,6 +212,7 @@ class NativeVideoSource:
             brightness=self.brightness, contrast=self.contrast, rotation=rotation,
             origin_x=x, origin_y=y, content_width=w, content_height=h,
             decode_width=self.decode_size[0], decode_height=self.decode_size[1],
+            mask_shape=self.source.mask_shape,
         )
 
 

@@ -66,12 +66,14 @@ pub struct VideoRequest {
     pub content_height: u32,
     pub decode_width: u32,
     pub decode_height: u32,
+    // 0: none; 1: ellipse; 2: pill; 3: diamond; 4: triangle; 5: arch.
+    pub mask_shape: u32,
 }
 
 impl VideoRequest {
     /// GPU copy is exact only when the shader would not change a pixel.
     pub fn is_axis_aligned_copy(self) -> bool {
-        !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
+        self.mask_shape == 0 && !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
             && self.saturation == 1.0 && self.brightness == 0.0 && self.contrast == 0.0
             && self.rotation.abs() < 1e-3
     }
@@ -778,6 +780,15 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 };
                 let decode_width = decode_extent("decode_width", content_width, 3840)?;
                 let decode_height = decode_extent("decode_height", content_height, 2160)?;
+                let mask_shape = match entry.get("mask_shape").map(Value::as_str) {
+                    None | Some(Some("none")) => 0,
+                    Some(Some("circle")) => 1,
+                    Some(Some("pill")) => 2,
+                    Some(Some("diamond")) => 3,
+                    Some(Some("triangle")) => 4,
+                    Some(Some("arch")) => 5,
+                    _ => return Err("Unsupported native video mask shape".into()),
+                };
                 let border_radius = entry["border_radius"].as_f64()
                     .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))
                     .ok_or("Invalid native video corner radius")? as f32;
@@ -785,7 +796,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     asset, media_time, media_limit, crop,
                     flip_horizontal, flip_vertical, border_radius, saturation,
                     brightness, contrast, rotation, origin_x, origin_y, content_width, content_height,
-                    decode_width, decode_height,
+                    decode_width, decode_height, mask_shape,
                 }))
             }
             _ => return Err("Unsupported Canvas layer kind".into()),

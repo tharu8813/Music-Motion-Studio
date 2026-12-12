@@ -63,10 +63,32 @@ float4 fetch(int2 p) {
     float4 c = source.Load(int3(p, 0));
     return float4(c.rgb * c.a, c.a);
 }
+// Match app/utils/mask_shapes.py in unrotated, mirrored content coordinates.
+bool inside_video_mask(float2 local, float2 extent, float shape) {
+    if (any(local < 0.0) || any(local >= extent)) return false;
+    float2 uv = local / extent;
+    float2 centered = uv * 2.0 - 1.0;
+    if (shape == 1.0) return dot(centered, centered) <= 1.0;
+    if (shape == 2.0) {
+        float radius = min(extent.x, extent.y) * 0.5;
+        float2 delta = max(abs(local - extent * 0.5) - (extent * 0.5 - radius), 0.0);
+        return dot(delta, delta) <= radius * radius;
+    }
+    if (shape == 3.0) return abs(centered.x) + abs(centered.y) <= 1.0;
+    if (shape == 4.0) return abs(centered.x) <= uv.y;
+    if (shape == 5.0) {
+        float radius = min(extent.x * 0.5, extent.y);
+        if (local.y >= radius) return true;
+        float2 arch = float2(centered.x, local.y / radius - 1.0);
+        return dot(arch, arch) <= 1.0;
+    }
+    return false;
+}
 float4 pixel(float4 position : SV_Position) : SV_Target {
     float2 outp = position.xy;
     if (any(outp < clipBounds.xy) || any(outp >= clipBounds.zw)) return 0;
     float2 p = float2(dot(row0.xyz, float3(outp,1)), dot(row1.xyz,float3(outp,1))) - 0.5;
+    if (sourceSize.w != 0.0 && !inside_video_mask(p + 0.5, sourceSize.xy, sourceSize.w)) return 0;
     float radius = sourceSize.z;
     if (radius >= 0.5) {
         // Round the content rectangle, not the canvas clip, so a source that
@@ -273,7 +295,8 @@ impl AffineLayerRenderer {
             height: request.content_height,
             inverse: video_inverse_transform(request),
             clip,
-        }, request.border_radius, [luma[0], luma[1], luma[2], request.saturation],
+        }, request.border_radius, request.mask_shape as f32,
+        [luma[0], luma[1], luma[2], request.saturation],
         [request.brightness / 100.0, 1.0 + request.contrast / 100.0,
          request.decode_width as f32, request.decode_height as f32])
     }
@@ -320,7 +343,7 @@ impl AffineLayerRenderer {
                 self.copy_input(output, source, x, y);
                 self.exact_roi_copies += 1;
             } else {
-                self.draw(source,view,&layer.geometry, 0.0, [0.0, 0.0, 0.0, 1.0],
+                self.draw(source,view,&layer.geometry, 0.0, 0.0, [0.0, 0.0, 0.0, 1.0],
                     [0.0, 1.0, layer.geometry.width as f32, layer.geometry.height as f32])?;
                 self.draws+=1;
             }
@@ -396,11 +419,11 @@ impl AffineLayerRenderer {
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
     }
-    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, color:[f32;4], grade:[f32;4]) -> Result<(),String> {
+    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, mask_shape:f32, color:[f32;4], grade:[f32;4]) -> Result<(),String> {
         let mut srv=None;
         unsafe { self.device.CreateShaderResourceView(source,None,Some(&mut srv)) }.map_err(|e|format!("Affine input view: {e}"))?;
         let m=g.inverse; let c=g.clip;
-        let data:[f32;24]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,0.,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3]];
+        let data:[f32;24]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3]];
         unsafe {
             self.context.UpdateSubresource(&self.constants,0,None,data.as_ptr().cast(),0,0);
             self.context.IASetInputLayout(None); self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -456,10 +479,14 @@ mod compact_roi_tests {
             flip_horizontal: false, flip_vertical: false, border_radius: 0.0, saturation: 1.0,
             brightness: 0.0, contrast: 0.0, rotation: 0.0,
             origin_x: 40, origin_y: 60, content_width: 160, content_height: 80,
-            decode_width: 160, decode_height: 80,
+            decode_width: 160, decode_height: 80, mask_shape: 0,
         };
         assert_eq!(super::video_inverse_transform(request), [1.0, 0.0, 0.0, 1.0, -40.0, -60.0]);
         assert!(request.is_exact_copy([40, 60, 200, 140]));
+        let mut masked = request;
+        masked.mask_shape = 1;
+        assert!(!masked.is_exact_copy([40, 60, 200, 140]));
+        assert!(!masked.same_placement(request));
         let mut later = request;
         later.media_time = Some(100);
         assert!(request.same_placement(later));

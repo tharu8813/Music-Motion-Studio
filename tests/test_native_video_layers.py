@@ -7,11 +7,13 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import numpy as np
-from PySide6.QtGui import QFontDatabase
+from PySide6.QtCore import QRectF
+from PySide6.QtGui import QColor, QFontDatabase, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from app.animation.keyframes import Keyframe, KeyframeAnimation, evaluate_curve
@@ -280,7 +282,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual((layer.brightness, layer.contrast, layer.rotation), (40, -25, 90))
             blocked = (
                 ("blur", 4), ("frame_width", 2), ("animation_in", "fade"),
-                ("animation_out", "fade"), ("loop_motion", "pulse"), ("mask_shape", "ellipse"),
+                ("animation_out", "fade"), ("loop_motion", "pulse"), ("mask_shape", "star"),
                 ("music_reactive_enabled", True),
             )
             for name, value in blocked:
@@ -403,6 +405,34 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertIsNotNone(overflowing[1])
             self.assertEqual(overflowing[0][2:], (80, 40))
             self.assertTrue(all(0 <= overflowing[1][i] <= (320 if i % 2 == 0 else 180) for i in range(4)))
+
+    def test_basic_video_masks_are_forwarded_without_pixel_payload(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, "unused.wav")
+            source = project.sources[1]
+            plan = compile_playlist(project.playlist)
+            for shape in ("none", "circle", "pill", "diamond", "triangle", "arch"):
+                with self.subTest(shape=shape):
+                    source.mask_shape = shape
+                    with (
+                        patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                        patch("app.renderer.native_project_video._probe_video", return_value=1.0),
+                    ):
+                        validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+                        video, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+                    layer = replace(video.layer_at(0.5), stream_key="layer:0")
+                    self.assertEqual(layer.mask_shape, shape)
+                    self.assertEqual(layer.payload_bytes, 0)
+                    base = NativeCanvasBgraLayer("base", 320, 180, bytes(320 * 180 * 4))
+                    frame = NativeCanvasFrame(320, 180, (base, layer), 5)
+                    manifest = json.loads(list(frame_chunks(frame, 0, reuse_state=FrameReuseState(), v3_wire=True))[1])
+                    self.assertEqual(manifest["layers"][1]["mask_shape"], shape)
+            for shape in ("hexagon", "star", "heart", "unknown"):
+                source.mask_shape = shape
+                with self.assertRaises(TimelineValidationError):
+                    validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
 
     def test_video_packets_keep_commands_and_send_no_video_pixels(self):
         base = NativeCanvasBgraLayer("base", 64, 64, bytes([0, 0, 0, 255]) * 64 * 64)
@@ -776,3 +806,87 @@ class NativeVideoLayerTests(unittest.TestCase):
             # Zoom is centred: the left interior is visible initially, then background.
             self.assertGreater(int(hidden[0, 90, 95, 0]), int(hidden[0, 90, 95, 2]) + 40)
             self.assertLess(abs(int(hidden[4, 90, 95, 0]) - int(hidden[4, 20, 20, 0])), 25)
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_basic_video_masks_match_qt_renderer_away_from_edges(self):
+        """Compare actual video output to the real Qt video painter on the same decoded first frame.
+
+        This is a raster parity test, not a live preview decoder or timing test.
+        Boundaries are excluded here because GPU and Qt coverage can differ.
+        """
+        from app.canvas.renderers.video_renderer import render as paint_video
+
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio = root / "red.mp4", root / "audio.wav"
+
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args], check=True,
+                                      capture_output=True, timeout=60).stdout
+
+            ffmpeg("-f", "lavfi", "-i", "color=c=red:s=160x80:r=20:d=0.3",
+                   "-c:v", "libx264", "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
+                   "-colorspace", "bt709", str(video))
+            ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.3", str(audio))
+            raw = ffmpeg("-i", str(video), "-frames:v", "1", "-pix_fmt", "rgb24",
+                         "-f", "rawvideo", "pipe:1")
+            decoded = QImage(raw, 160, 80, 160 * 3, QImage.Format.Format_RGB888).copy()
+            self.assertFalse(decoded.isNull())
+            source = Source(SourceType.VIDEO, "Masked video", x=80, y=50, width=160, height=80,
+                            z_index=1, video_paths=[str(video)], image_fit_mode="stretch")
+            project = ProjectDocument(
+                canvas=CanvasSettings(320, 180),
+                playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=0.3)],
+                sources=[
+                    Source(SourceType.BACKGROUND, "Canvas", width=320, height=180,
+                           fill_color="#14233f", z_index=0),
+                    source,
+                ],
+            )
+            source = project.sources[1]
+            for shape in ("circle", "pill", "diamond", "triangle", "arch"):
+                with self.subTest(shape=shape):
+                    source.mask_shape = shape
+                    source.flip_vertical = shape == "triangle"
+                    reference = QImage(320, 180, QImage.Format.Format_RGB32)
+                    reference.fill(QColor("#14233f"))
+                    item = SimpleNamespace(
+                        source=source, content_rect=lambda: QRectF(0, 0, 160, 80),
+                        _pixmap=QPixmap(), _video_presented_frame=decoded,
+                        _video_timeline_preview_active=True, isSelected=lambda: False,
+                    )
+                    painter = QPainter(reference)
+                    try:
+                        painter.translate(80, 50)
+                        paint_video(item, painter, None)
+                    finally:
+                        painter.end()
+
+                    output = root / (shape + ".mp4")
+                    export_project_document(
+                        project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                        optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
+                    )
+                    pixels = np.frombuffer(ffmpeg("-i", str(output), "-frames:v", "1", "-pix_fmt", "rgb24",
+                                                   "-f", "rawvideo", "pipe:1"), dtype=np.uint8).reshape(180, 320, 3)
+                    def qt_visible(x, y):
+                        color = reference.pixelColor(x, y)
+                        return color.red() - color.blue() > 100
+                    inside = outside = 0
+                    for y in range(55, 130, 5):
+                        for x in range(85, 240, 5):
+                            expected = qt_visible(x, y)
+                            # Only compare samples whose 5x5 Qt neighborhood is uniform.
+                            if not all(qt_visible(x + dx, y + dy) == expected
+                                       for dx in (-2, 0, 2) for dy in (-2, 0, 2)):
+                                continue
+                            red, _green, blue = map(int, pixels[y, x])
+                            self.assertEqual(red - blue > 100, expected, (shape, x, y))
+                            inside += expected
+                            outside += not expected
+                    self.assertGreater(inside, 50)
+                    self.assertGreater(outside, 5)

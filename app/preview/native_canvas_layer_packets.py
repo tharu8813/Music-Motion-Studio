@@ -38,6 +38,8 @@ MAX_NATIVE_CANVAS_LAYERS = 8
 # many files, and the same file can be opened twice when two sources play it
 # on different clocks. Decoders are still opened one frame ahead, not stored.
 MAX_NATIVE_VIDEO_ASSETS = 64
+# Keep this subset synchronized with the Rust packet mask decoder.
+NATIVE_VIDEO_MASK_SHAPES = frozenset({"none", "circle", "pill", "diamond", "triangle", "arch"})
 MAX_NATIVE_TEXT_QUADS = 64  # Keep all eight layers inside the 64 KiB wire header.
 _MAX_DIMENSION = (3840, 2160)
 _SAFE_STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
@@ -172,6 +174,7 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
     content_height: int = 0
     decode_width: int = 0
     decode_height: int = 0
+    mask_shape: str = "none"
 
     @property
     def payload_bytes(self) -> int:
@@ -196,6 +199,7 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
                 or not 8 <= self.content_width <= 3840 or not 8 <= self.content_height <= 2160
                 or not 8 <= self.decode_width <= 3840 or not 8 <= self.decode_height <= 2160
                 or self.decode_width % 2 or self.decode_height % 2
+                or self.mask_shape not in NATIVE_VIDEO_MASK_SHAPES
                 or (self.media_limit is not None and not 0 < self.media_limit <= 86400 * 10_000_000)
                 or (self.media_time is not None and not 0 <= self.media_time <= 86400 * 10_000_000)):
             raise ValueError("Invalid native video decoder request")
@@ -498,7 +502,8 @@ def save_native_canvas_frame(
                                 brightness=layer.brightness, contrast=layer.contrast, rotation=layer.rotation,
                                 origin_x=layer.origin_x, origin_y=layer.origin_y,
                                 content_width=layer.content_width, content_height=layer.content_height,
-                                decode_width=layer.decode_width, decode_height=layer.decode_height)
+                                decode_width=layer.decode_width, decode_height=layer.decode_height,
+                                mask_shape=layer.mask_shape)
                 if layer.inverse_transform is not None:
                     info["inverse_transform"] = layer.inverse_transform
                 if layer.clip is not None:
