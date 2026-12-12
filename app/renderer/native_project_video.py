@@ -121,13 +121,11 @@ def _frame_parameters(source, width, height, scale):
 def _blur_supported(source):
     if not source.blur:
         return True
-    # Filter the whole aspect-preserving decoded image. For Cover the
-    # native compositor crops only after the blur, just like QPainter.
-    # Animated filter extent remains unsupported.
-    return (
-        0 < source.blur <= 40 and source.image_fit_mode in {"stretch", "cover"}
-        and not (source.keyframes.animated and "scale" in _animated_keyframe_names(source))
-    )
+    # Qt's keyframe_source/resolved_source deliberately leave source.scale
+    # unchanged: the animated scale is applied to the graphics item, not
+    # to its video filter request. Keep the per-asset decode/filter extent
+    # at base scale and animate only the destination geometry.
+    return 0 < source.blur <= 40 and source.image_fit_mode in {"stretch", "cover"}
 
 
 def supports_native_video(source):
@@ -413,7 +411,12 @@ def video_scale_keyframe_reason(source, output_scale):
 
 
 def blur_filter_box(source, output_scale):
-    """Same size request as SourceItem._video_filter_key at export scale."""
+    """Base-scale filter request, as SourceItem._video_filter_key uses.
+
+    Transform keyframes are evaluated separately in layer_at; the saved
+    source scale remains unchanged in Qt's resolved_source. Do not reserve
+    the animation's peak scale here or resize the decoder on every frame.
+    """
     return video_filter_target(
         round(source.width * source.scale * output_scale),
         round(source.height * source.scale * output_scale),

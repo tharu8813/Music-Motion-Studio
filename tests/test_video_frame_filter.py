@@ -640,6 +640,23 @@ class VideoFrameFilterTests(unittest.TestCase):
         self.assertEqual(item._video_filter_generation, generation + 1)
         item.release_video_decoder()
 
+    def test_video_scale_keyframe_changes_item_pose_not_filter_resolution(self) -> None:
+        from app.animation.keyframes import resolved_source
+        source = Source(SourceType.VIDEO,"Blur zoom",width=320,height=180,scale=1.0,blur=12)
+        item = SourceItem(source)
+        try:
+            original = item._video_filter_settings(item._video_filter_key())
+            for scale in (.5,1.25,2.0):
+                item.source = resolved_source(source,{"scale":scale})
+                item.setScale(scale)
+                settings = item._video_filter_settings(item._video_filter_key())
+                self.assertEqual(item.scale(),scale)
+                self.assertEqual((settings.width,settings.height,settings.blur),
+                                 (original.width,original.height,original.blur))
+                self.assertEqual(source.scale,1.0)
+        finally:
+            item.release_video_decoder()
+
     def test_gpu_color_filter_keeps_scaling_and_blur_on_cpu_only(self) -> None:
         source = Source(
             SourceType.VIDEO, "GPU color",

@@ -588,6 +588,64 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertTrue(command["crop"])
             self.assertEqual(command["blur_radius"],4)
 
+    def test_blurred_scale_keyframes_keep_base_filter_extent_and_media_clock(self):
+        from app.animation.keyframes import evaluate, resolved_source
+        from app.renderer.native_project_video import blur_filter_box
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, "unused.wav")
+            source = project.sources[1]
+            source.blur, source.brightness = 12, 20
+            source.video_speed = 1.0
+            source.scale = 1.0
+            track_id = project.playlist[0].id
+            curves = {"scale": [Keyframe(.25,.75,"linear"),Keyframe(1.25,1.25,"linear")]}
+            plan = compile_playlist(project.playlist)
+            for fit in ("stretch","cover"):
+                source.image_fit_mode = fit
+                for animation in (
+                    KeyframeAnimation(global_curves=curves),
+                    KeyframeAnimation(mode="single_track", target_track_id=track_id,
+                                      single_track_curves={track_id:curves}),
+                    KeyframeAnimation(mode="per_track", per_track_curves={track_id:curves}),
+                ):
+                    source.keyframes = animation
+                    with self.subTest(fit=fit,mode=animation.mode), (
+                        patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                        patch("app.renderer.native_project_video._probe_video", return_value=(2.0,(240,120))) as probe,
+                    ):
+                        validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
+                        video, = prepare_native_video_sources(project,plan,1.0,None,Event()).values()
+                    probe.assert_called_once_with(Path("ffprobe"),path.resolve(),unittest.mock.ANY,filter_box=(240,120))
+                    for seconds,width in ((.25,180),(.75,240),(1.25,300),(.75,240)):
+                        values = evaluate(source,seconds,track_id,seconds)
+                        preview_source = resolved_source(source,values)
+                        self.assertEqual(preview_source.scale,1.0)
+                        self.assertEqual(blur_filter_box(preview_source,1.0),(240,120))
+                        layer = video.layer_at(seconds,track_id,seconds)
+                        self.assertEqual((layer.decode_width,layer.decode_height),(240,120))
+                        self.assertEqual(layer.content_width,width)
+                        self.assertEqual(layer.content_height,width//2)
+                        self.assertEqual(layer.crop,fit=="cover")
+                        self.assertEqual(layer.blur_radius,12)
+                        self.assertEqual(layer.media_time,round((seconds-.25)*10_000_000))
+                    if animation.mode != "global":
+                        inactive = video.layer_at(.75,"different-track",None)
+                        self.assertEqual((inactive.content_width,inactive.content_height),(240,120))
+                    # Non-integral animation poses may produce odd display
+                    # widths; the fixed decoder dimensions stay even.
+                    odd = video.layer_at(.825,track_id,.825)
+                    self.assertEqual(odd.content_width,249)
+                    self.assertEqual((odd.decode_width,odd.decode_height),(240,120))
+                    for fps in (24,30,60,120):
+                        time = 1.0 + 1/fps
+                        forward = video.layer_at(time,track_id,time)
+                        video.layer_at(.25,track_id,.25)
+                        self.assertEqual(forward,video.layer_at(time,track_id,time))
+                    self.assertEqual(source.scale,1.0)
+
     def test_blur_filter_extent_is_per_asset_even_when_display_is_shared(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1466,3 +1524,67 @@ class NativeVideoLayerTests(unittest.TestCase):
                             # A crop-before-blur would discard the white strip.
                             self.assertGreater(int(pixels[y,x,0]),65)
                             self.assertLess(int(pixels[90,160,0]),25)
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_blurred_scale_keyframes_match_qt_base_filter(self):
+        from app.video.frame_filter import filter_video_frame, VideoFrameFilterSettings
+        from app.canvas.renderers.video_renderer import render as paint_video
+
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video,audio = root/"edge.mp4",root/"audio.wav"
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg","-v","error","-nostdin",*args],check=True,
+                    capture_output=True,timeout=120).stdout
+            ffmpeg("-f","lavfi","-i","color=black:s=320x160:r=20:d=0.3",
+                   "-vf","drawbox=x=160:y=0:w=160:h=160:color=white:t=fill",
+                   "-c:v","libx264","-bf","0","-g","1","-pix_fmt","yuv420p","-colorspace","bt709",str(video))
+            ffmpeg("-f","lavfi","-i","sine=f=440:r=48000:d=0.3",str(audio))
+            raw = ffmpeg("-i",str(video),"-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1")
+            decoded = QImage(raw,320,160,320*3,QImage.Format.Format_RGB888).copy()
+            for fit in ("stretch","cover"):
+                project = ProjectDocument(canvas=CanvasSettings(320,180),
+                    playlist=[PlaylistTrack(str(audio),"Tone",duration_seconds=.3)],
+                    sources=[Source(SourceType.BACKGROUND,"Canvas",width=320,height=180,
+                                    fill_color="#14233f",z_index=0),
+                             Source(SourceType.VIDEO,"Zoom",x=80,y=30,width=160,height=120,z_index=1,
+                                    video_paths=[str(video)],image_fit_mode=fit,blur=12,
+                                    keyframes=KeyframeAnimation(global_curves={"scale":[
+                                        Keyframe(0.0,.75,"linear"),Keyframe(.2,1.25,"linear")]}))])
+                source = project.sources[1]
+                # Qt's filter dimensions remain at base scale even while
+                # QGraphicsItem's transform is animated.
+                filtered = filter_video_frame(decoded,VideoFrameFilterSettings(width=160,height=120,blur=12))
+                self.assertEqual((filtered.width(),filtered.height()),(160,80))
+                output = root/f"zoom-{fit}.mp4"
+                export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                    optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
+                pixels = np.frombuffer(ffmpeg("-i",str(output),"-map","0:v:0","-pix_fmt","rgb24",
+                    "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(-1,180,320,3)
+                self.assertEqual(len(pixels),6)
+                for frame,scale in ((0,.75),(2,1.0),(4,1.25)):
+                    reference = QImage(320,180,QImage.Format.Format_RGB32)
+                    reference.fill(QColor("#14233f"))
+                    item = SimpleNamespace(source=source,content_rect=lambda: QRectF(0,0,160,120),
+                        _pixmap=QPixmap(),_video_presented_frame=filtered,_video_timeline_preview_active=True,
+                        isSelected=lambda:False)
+                    painter = QPainter(reference)
+                    try:
+                        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,True)
+                        painter.translate(160,90)
+                        painter.scale(scale,scale)
+                        painter.translate(-80,-60)
+                        paint_video(item,painter,None)
+                    finally:
+                        painter.end()
+                    coords = [(x,90) for x in range(130,191,2)] + [(20,20),(240,90)]
+                    # At the selected frames the compared points are away
+                    # from the transformed source's outer antialiased edge.
+                    expected = [reference.pixelColor(x,y).getRgb()[:3] for x,y in coords]
+                    np.testing.assert_allclose([pixels[frame,y,x,:].astype(float) for x,y in coords],expected,atol=22)
+                # The blurred transition expands with the displayed item.
+                self.assertGreater(int(pixels[4,90,150,0]),int(pixels[0,90,150,0])+10)

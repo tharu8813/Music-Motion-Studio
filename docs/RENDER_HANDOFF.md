@@ -117,3 +117,7 @@ Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12
 ### 비디오 블러와 Cover 처리 순서 (검증 대기)
 
 #504 기반. Qt paint_image_content는 전체 aspect-preserving 필터 이미지를 먼저 만든 뒤 중앙 Cover 배치/클리핑을 적용한다. VideoRequest의 decoder_crop과 filtered_cover를 분리하여 blur>0일 때 디코더 크롭을 금지하고 affine shader에서 중앙 균일 배율로 최종 텍스처 좌표를 계산한다. 기존 blur=0 Cover 디코더 경로는 유지한다. 마스크·테두리 계산은 표시 좌표에서 수행한다. 패킷/decoder crop 분리 검사 및 원본 가로·세로 종횡비, 색보정, 반전, 크롭 외부 픽셀의 블러 기여를 비교하는 실제 인코딩 회귀 테스트 추가. Qt/DXVA 스케일 보간 차이와 실장치 성능 미검증. 크기 키프레임 조합은 여전히 거부. STEP 6 보류.
+
+### 비디오 블러와 크기 키프레임 (검증 대기)
+
+#505 CI에서 tests.test_gpu_export_ui가 예전 Cover+blur 거부 동작을 기대하여 실패했다. #505에 GPU 진입 허용 및 여전히 미지원인 shadow fallback 검사를 추가하여 수정했다. Qt CanvasKeyframeBinding/CanvasSnapshot의 resolved_source는 scale을 모델에 덮어쓰지 않고 그래픽 아이템 변환으로 적용한다. SourceItem._video_filter_key는 기본 source.scale만 읽으므로 blur_filter_box는 base scale을 유지하고, layer_at의 공유 키프레임 평가로 표시 크기만 변경한다. 이 의미에 맞춰 blur+scale 제한을 해제하며 stretch/cover 모두 기존 asset별 filter extent 및 미디어 시계를 유지한다. 전역/단일 트랙/트랙별, 홀수 표시 크기, seek 및 24/30/60/120fps packet 검사와 Qt SourceItem 필터 크기 검사, 실제 인코딩 vs Qt 기본 필터+변환 비교 테스트를 추가했다. 실장치 출력과 성능 및 선행 PR 통합 검증은 미완료. STEP 6 보류.
