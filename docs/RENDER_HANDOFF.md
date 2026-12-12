@@ -262,3 +262,7 @@ if ($LASTEXITCODE -ne 0) { throw "Native video hardware gate failed or incomplet
 ### STEP 4 Custom 및 preset 모션 합성 공통화 (검증 대기)
 
 #533/#534 head 6740247 등록 workflow 13/13 성공. CanvasSnapshot과 native video edge pose의 Custom hold 및 preset 합성 정책을 app/animation/custom_motion.py의 compose_source_edge_pose로 공유한다. compiled binding이 Custom phase/hold를 소유하고, isolated capture는 직접 Custom phase를 평가하며 preset exit 아래에는 entrance hold를 적용한다. 편집기 override는 identity pose라도 전체 edge보다 우선한다. 기존 Canvas의 idle/reactive base에 Custom→preset 순서로 합성하는 방식, native의 edge 계산 뒤 idle 합성 순서, native binding 누락 오류, 키프레임 및 decoder/cache 정책을 유지한다. 서로 다른 부동소수점 결합 순서를 강제로 바꾸지 않는다. 3×3 entrance/exit 조합, 3개 구간, compiled/isolated/override 및 모델 비변경 검사를 추가했다. 실장치 픽셀, 전체 STEP 4 및 성능 검증은 별도이며 main/legacy/release 보류.
+
+### STEP 4 키프레임 기본 변환 및 트랙 활성 시계 공통화 (검증 대기)
+
+#535/#536 head 88ff6ed 등록 workflow 13/13 성공. keyframes.evaluate의 기존 보간 정책은 그대로 유지한다. resolve_keyframe_transform은 위치, 크기, 회전, 투명도에서 활성 키가 없는 값을 저장된 Source로부터 가져오며 편집 Canvas, CanvasSnapshot, native video가 공유한다. Qt의 기존 상대 위치/크기/회전 연산 순서, 키프레임 opacity의 소스 임시 변경 및 복원, native packet 회전 wrapping과 opacity clamp, Custom 활성 시 legacy curves 비활성 정책을 유지한다. active_track_keyframe_seconds는 Canvas painting, ExportCanvasCapturer coalescing, native translated texture cache의 기존 반열린 활성 구간 조건을 통일한다. NativeVideoSource의 호출자 제공 media/track clock은 변경하지 않는다. global curves는 gap에도 평가하며 per-track은 비활성 구간에서 base fallback. 부분 키, 다른 트랙, local None, 회전 범위, Custom 정책, 시작/끝/음수/gap 경계 회귀 테스트를 추가했다. 실제 GPU 픽셀과 성능, 전체 STEP 4 완료는 별도. main/legacy/release 보류.
