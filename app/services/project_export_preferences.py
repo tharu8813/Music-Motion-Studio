@@ -20,9 +20,11 @@ _RENDER_FIELDS = (
 _EXPORT_FIELDS = ("engine", "kind", "format")
 
 
-def _storage_key(project: ProjectSettings) -> str:
-    """Use stable project creation identity, never the mutable title or filename."""
+def _storage_key(project: ProjectSettings) -> str | None:
+    """Use known creation identity; legacy unknown identities cannot be shared."""
     identity = project.created_at
+    if not isinstance(identity, str) or not identity.strip():
+        return None
     return "project_exports/" + sha256(identity.encode("utf-8")).hexdigest()
 
 
@@ -30,7 +32,12 @@ def load_export_preferences(project: ProjectSettings) -> dict[str, Any]:
     """Prefer this machine's latest export over the last packaged snapshot."""
     if not isinstance(project, ProjectSettings):
         return {}
-    stored = QSettings().value(_storage_key(project), "")
+    key = _storage_key(project)
+    if key is None:
+        # Legacy files intentionally retain unknown creation metadata. Their
+        # packaged preferences are the only safe per-project persistence.
+        return dict(project.export_preferences)
+    stored = QSettings().value(key, "")
     if isinstance(stored, str) and stored:
         try:
             decoded = json.loads(stored)
@@ -69,4 +76,6 @@ def remember_export_preferences(
     }
     data.update(engine=engine, kind=kind, format=file_format)
     project.export_preferences = data
-    QSettings().setValue(_storage_key(project), json.dumps(data, ensure_ascii=False))
+    key = _storage_key(project)
+    if key is not None:
+        QSettings().setValue(key, json.dumps(data, ensure_ascii=False))
