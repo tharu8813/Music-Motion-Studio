@@ -213,7 +213,7 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
                 or type(self.blur_radius) is not int or not 0 <= self.blur_radius <= 40
                 or (self.blur_radius and (self.crop or self.saturation != 1.0
                     or self.brightness != 0.0 or self.contrast != 0.0
-                    or max(self.decode_width, self.decode_height) > 540
+                    or self.decode_width > 1920 or self.decode_height > 1080
                     or (self.decode_width, self.decode_height) != (self.content_width, self.content_height)))
                 or not 0 <= self.frame_draw_opacity <= 1
                 or len(self.frame_fill_rgba) != 4 or not all(0 <= v <= 1 for v in self.frame_fill_rgba)

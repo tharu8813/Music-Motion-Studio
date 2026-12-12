@@ -241,25 +241,29 @@ def _rgb_pixels(image: QImage) -> np.ndarray:
     return raw.reshape(height, stride)[:, : width * 4].reshape(height, width, 4)
 
 
+def box_blur_work_layout(width: int, height: int, radius: int) -> tuple[int, int, int]:
+    """Qt working extent and radius; mirrored by native blur_work_layout."""
+    factor = max(width, height) / _BLUR_WORKING_EDGE
+    if factor <= 1:
+        return width, height, radius
+    return (max(1, round(width / factor)), max(1, round(height / factor)),
+            max(1, round(radius / factor)))
+
+
 def _blurred_image(image: QImage, radius: int) -> QImage:
     """Box-blur ``image`` on a downscaled copy, then restore its resolution."""
     width, height = image.width(), image.height()
-    longest = max(width, height)
-    if longest > _BLUR_WORKING_EDGE:
-        factor = longest / _BLUR_WORKING_EDGE
-        work = image.scaled(
-            max(1, round(width / factor)), max(1, round(height / factor)),
-            Qt.AspectRatioMode.IgnoreAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        work_radius = max(1, round(radius / factor))
-    else:
-        work, factor, work_radius = image, 1.0, radius
+    work_w, work_h, work_radius = box_blur_work_layout(width, height, radius)
+    resized = (work_w, work_h) != (width, height)
+    work = image.scaled(
+        work_w, work_h, Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    ) if resized else image
     pixels = _rgb_pixels(work)
     rgb = pixels[:, :, :3].astype(np.float32)
     rgb = _box_blur(_box_blur(rgb, work_radius, axis=1), work_radius, axis=0)
     pixels[:, :, :3] = np.clip(rgb, 0.0, 255.0).astype(np.uint8)
-    if factor > 1.0:
+    if resized:
         return work.scaled(
             width, height, Qt.AspectRatioMode.IgnoreAspectRatio,
             Qt.TransformationMode.SmoothTransformation,

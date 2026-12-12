@@ -121,9 +121,9 @@ def _frame_parameters(source, width, height, scale):
 def _blur_supported(source):
     if not source.blur:
         return True
-    # First implementation only: identical decoded/filter dimensions and
-    # neutral grading. Preview's aspect-preserving resize and 540px working
-    # image need a separate parity implementation for larger inputs.
+    # Keep identical original/filter dimensions and neutral grading.
+    # The GPU implements the same bounded work layout as the Qt filter;
+    # aspect-preserving initial resize and color combinations remain separate.
     return (
         0 < source.blur <= 40 and source.image_fit_mode == "stretch"
         and source.brightness == source.contrast == 0.0
@@ -407,8 +407,8 @@ def video_scale_keyframe_reason(source, output_scale):
             source.x, source.y, source.width, source.height, source.scale, output_scale,
         )
         if (output_scale != 1.0 or (width, height) != (display_w, display_h)
-                or max(width, height) > 540):
-            return f"{source.name or source.id}: native blur currently requires even 1:1 filter dimensions up to 540px"
+                or width > 1920 or height > 1080):
+            return f"{source.name or source.id}: native blur requires even 1:1 filter dimensions up to 1920x1080"
     if not (8 <= width <= 3840 and 8 <= height <= 2160):
         return (
             f"{source.name or source.id} [video; {source.id}]: "
