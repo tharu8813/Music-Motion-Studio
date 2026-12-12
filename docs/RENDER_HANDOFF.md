@@ -270,3 +270,32 @@ if ($LASTEXITCODE -ne 0) { throw "Native video hardware gate failed or incomplet
 ### STEP 4 일반 키프레임 + idle + preset edge의 실제 Canvas 상태 비교 (검증 대기)
 
 #537/#538 head 12e78e3 등록 workflow 13/13 성공. 신규 test_keyframes_and_idle_motion_match_actual_canvas_capture_state는 기존 공유 evaluator만 재호출하는 대신 실제 CanvasSnapshot.capture_track의 render_prepared_band callback에서 SourceItem의 준비된 위치/크기/회전/opacity 및 squeeze를 읽고 NativeVideoSource.layer_at와 비교한다. global/single_track/per_track × wobble/blink/spin × 30/60/120 FPS × 8개 요청(visual handover 전후 및 역방향 재요청 포함), 총 216 frame-state 비교. Qt subpixel과 native 정수 content box는 1px 허용, 회전은 modulo 360 및 opacity/squeeze는 8자리 정합성, media asset/time 및 outer opacity는 정확 비교한다. source/graphics transform 복원을 확인한다. track 영상, crossfade, fit-mix, flip intro/fade outro, frame/shadow가 함께 있는 fixture이며 Qt media decoder 초기화 및 ffprobe는 모의 처리한다. 실제 픽셀, DXVA/NVENC, clip 전체 정합성 또는 GPU 성능을 증명하지 않는다. 새 테스트 CI 대기. 프로덕션 코드 변경 없음, main/legacy/release 및 STEP 6 보류.
+
+### 2026-12-13 · RTX 5060 로컬 인수 및 영상 검증
+
+- main c0cb709f, 구현 #496→#497→#499–#511→홀수 #513–#539. #512와 이후 짝수 #514–#540은 main 대상 누적 검증용이다. #539/#540 HEAD 3c9234507a306f05e2b5ee73918f874db6338990, 인수 시 Actions 13/13 성공, 각각 PR 검사 30/30 성공. main에만 있는 커밋 3개와 HEAD의 가상 병합은 충돌 없음. 실제 병합하지 않았다. 기존 별도 worktree와 미푸시 브랜치는 그대로 두었다.
+- [#541](https://github.com/tharu8813/Music-Motion-Studio/pull/541) codex/render-05-rtx5060-local → #539 브랜치. 구현 HEAD 00f2c1ea. 96e579bf에서 마지막 ACK 뒤 stdout을 고정 크기로 비운다. 변경 전 6프레임과 4,234바이트 보고서를 기록한 뒤 두 칸짜리 ACK 큐가 막혀 실행을 중단했다. 파일 보고서와 ACK 순서 검사는 유지한다. 256 KiB 진단 출력을 모의 재현했다.
+- 957d8eef로 24/30/60/120 FPS × 9조합 × 14회 = 504회 상태 비교 통과. 역방향 및 비순차 탐색 포함. Qt 준비 상태는 실제이며 미디어와 probe는 모의다.
+- 최초 완주 검사에서 실패 4건. cover 2건 및 복합 모션 1건은 Qt paint_background가 이미 적용한 반전 또는 불투명도를 fixture가 중복 적용했다. 두 번 반전만 수정하면 복합 효과의 최대 오차가 47에서 32로 남았고, 장면에는 모션 불투명도만 넘겨 해결했다. 허용 오차 유지.
+- 나머지 1건은 DXVA가 마지막 PTS를 표시 종료로 처리해 10→30 FPS 변환 시 매초 두 프레임씩 영상이 사라졌다. 00f2c1ea에서 클립의 배타적 종료까지 마지막 표면을 유지한다. 6개 영상 60초 실출력에서 1680→1800회 합성, 600회 변환, 배치 재사용 1080→1200회. 매 프레임 중앙 색상 순서도 검사한다. 디코더 60회 열기, 56회 퇴출, 종료 집계 시 4개 보유, 순간 최대 5개, seek 0, CPU readback 0. 수시간 메모리 누수 검사는 별도다.
+- Windows RTX 5060 8151 MiB, 드라이버 621.01, Python 3.14.10, PySide6 6.11.1, Rust/Cargo 1.99.1, FFmpeg 9.0.2. 빌드 SHA256은 최초 DF099C8365AA84D87FC8407215DB2EF17A91FCBC5D08A8DBAED3A58DBEC3F545, DXVA 수정 후 C443A3B2DDFEC1709BA277309CB966E2C23BDDC1B1256AD2A67E3FE4C3208BB6.
+
+~~~powershell
+. .\.venv\Scripts\Activate.ps1
+python scripts/rust_prerequisites.py
+cargo build --locked --release --manifest-path native/gpu_export_core/Cargo.toml --bin MusicMotionRenderEngine
+cargo test --locked --manifest-path native/gpu_export_core/Cargo.toml --lib
+$env:QT_QPA_PLATFORM = "windows"
+$env:PLAYLIST_NATIVE_VIDEO_WORKER = (Resolve-Path native/gpu_export_core/target/release/MusicMotionRenderEngine.exe).Path
+$env:PLAYLIST_NATIVE_VIDEO_STRESS = "1"
+Get-FileHash $env:PLAYLIST_NATIVE_VIDEO_WORKER
+python scripts/run_tests.py native_video_layers native_gpu_stream --require-no-skips --verbose --timeout 1800 --report "$env:TEMP/mms-539-rtx-D.json"
+~~~
+
+#### 중단 시점 및 다음 검증
+
+- 00f2c1ea 기준 #541 CI는 1개 성공, 8개 진행 중이었다. 문서 푸시 후 최신 검사 상태를 다시 확인한다. Rust lib 73개 통과, 별도 실행 CPU 벤치마크 2개 ignored.
+- 마지막 전체 실행 C는 불투명도 fixture 수정 전에 시작했다. 96개 중 실패 1개, skip 0. 남은 복합 효과 검사는 수정 후 아래 단독 실행으로 통과했다. 최종 코드 전체 재실행 D는 미완료다. 위 명령의 D 보고서 경로는 다음 실행용이다.
+- python -m unittest tests.test_native_video_layers.NativeVideoLayerTests.test_real_gpu_combined_video_motion_mask_blur_and_shadow_match_qt
+- 예비 측정 1회만 완료했다. 1280×720, 30 FPS, 10초, 640×360 testsrc2 영상 두 개, blur 4, automatic, NVENC. 전체 3.369초, FFprobe 300프레임, 필터 600회, 레이아웃 할당 1회·재사용 599회, 추정 보유량 최대 4,861,440바이트. 실제 VRAM과 구분한다. 초기 측정 도구의 Windows 자식 프로세스 중복 실행 결과는 제외했다. 중단 요청으로 혼합 크기 및 전후 비교는 완료하지 않았다. 캐시 정책 변경 없음.
+- 다음 작업은 전체 검사 재실행, 혼합 크기 병목과 장기 메모리 측정, 실시간 Qt 디코더 및 AutoMix·임의 순서 재생 실출력 확인이다. STEP 4·5·9는 검증 중이며 STEP 6, main 병합과 릴리스는 승인 전 보류한다.
