@@ -185,9 +185,13 @@ class AffineContractTests(unittest.TestCase):
                                z_index=1, content_path=str(path), mask_shape="circle",
                                loop_motion=motion, loop_motion_period=1),
                     ]
-                    common = dict(fps=8, scale=1, prepared_audio=path, ffmpeg="unused")
-                    cpu = list(produce_complete_project_frames(project, **common, optimizations=reference))[sample]
-                    gpu = list(produce_complete_project_frames(project, **common, optimizations=automatic))[sample]
+                    # The diagnostic process starts with an empty resident atlas.
+                    # Start each producer at the requested PTS so it emits the full
+                    # initial texture, not a patch against an earlier generation.
+                    common = dict(fps=8, scale=1, prepared_audio=path, ffmpeg="unused",
+                                  frame_start=sample, frame_step=8)
+                    cpu, = produce_complete_project_frames(project, **common, optimizations=reference)
+                    gpu, = produce_complete_project_frames(project, **common, optimizations=automatic)
                     self.assertIsNotNone(gpu.layers[1].inverse_transform)
                     self.assertLess(gpu.layers[1].width, gpu.width)
                     measurements = []
@@ -275,7 +279,8 @@ class AffineContractTests(unittest.TestCase):
                 for t in (0,.3,.7,1.1,1.7,1.9):
                     reference=dynamic_layer_frame(image,overlay,256,192,seconds=t,output_scale=scale)
                     local=dynamic_gpu_layer(image,overlay,256,192,seconds=t,output_scale=scale)
-                    local=NativeCanvasBgraLayer("layer:0",local.width,local.height,local.pixels,local.opacity,local.inverse_transform,local.clip)
+                    # Preserve the QImage owner of the zero-copy pixel view.
+                    local = replace(local, stream_key="layer:0")
                     frame=NativeCanvasFrame(256,192,(self.base(),local),2)
                     case=f"s{scale}-t{t}"
                     manifest=save_native_canvas_frame(frame,root,stem=case.replace('.','_'))
