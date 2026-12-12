@@ -989,6 +989,96 @@ class NativeVideoLayerTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception,"compiled frame state"):
                 video.layer_at(.25)
 
+    def test_mixed_video_edges_follow_visual_handover_and_keep_media_clock(self):
+        from app.animation.curves import AnimationPose
+        from app.animation.custom_motion import source_motion
+        from app.renderer.native_project_support import resolve_project_frame, validate_mix_plan
+        from app.renderer.native_project_video import video_edge_pose
+        from app.timeline.models import TransitionType
+        from app.timeline.render_plan import (
+            AudioRenderClip, AudioRenderPlan, AudioRenderTransition, CompiledRenderPlan,
+            TempoRamp, build_presentation_and_metadata, visual_segments,
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tracks = []
+            for name in ("a", "b"):
+                audio, video = root / f"{name}.wav", root / f"{name}.mp4"
+                audio.touch()
+                video.touch()
+                tracks.append(PlaylistTrack(str(audio), name, duration_seconds=4,
+                                            video_paths=[str(video)]))
+            project = project_for_video(root / "a.mp4", root / "a.wav")
+            project.playlist = tracks
+            source = project.sources[1]
+            source.timeline_start = source.timeline_duration = 0
+            source.video_timing_mode = "track"
+            source.video_speed = 1
+            source.video_repeat_mode = "once"
+            source.animation_in, source.animation_out = "flip", "fade"
+            source.animation_in_duration = source.animation_out_duration = .25
+            source.opacity = .8
+            project.settings.crossfade_seconds = 2
+            crossfade = compile_crossfade(tracks, 2)
+            first, second = tracks
+            outgoing = AudioRenderClip(f"automix:{first.id}", first.id, 0, .25, 4)
+            incoming = AudioRenderClip(f"automix:{second.id}", second.id,
+                                       outgoing.timeline_end - 2, .5, 4,
+                                       tempo_ramp=TempoRamp(1, 2, 1.2, steps=2))
+            clips = (outgoing, incoming)
+            transition = AudioRenderTransition(outgoing.clip_id, incoming.clip_id,
+                                               incoming.timeline_start, 2,
+                                               TransitionType.EQUAL_POWER)
+            presentation, metadata, duration = build_presentation_and_metadata(clips)
+            automix = CompiledRenderPlan(AudioRenderPlan(clips, (transition,)),
+                                         presentation, metadata, duration)
+            for mode, plan in (("crossfade", crossfade), ("automix", automix)):
+                project.settings.transition_mode = mode
+                validate_mix_plan(project, plan)
+                segments = visual_segments(plan)
+                handover = segments[1].start
+                self.assertEqual(segments[0].end, handover)
+                for fit in (False, True):
+                    source.animation_fit_mix = fit
+                    saved = source.to_dict()
+                    with (
+                        self.subTest(mode=mode, fit=fit),
+                        patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                        patch("app.renderer.native_project_video._probe_video", return_value=10.0),
+                    ):
+                        validate_project_for_gpu_capture(
+                            project, scale=1, source_policy="dynamic-audio", gpu_video=True,
+                        )
+                        native, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+                        span = 1.0 if fit else .25
+                        samples = (
+                            (handover - span - .125, None, 1),
+                            (handover - span / 2, "out", .5),
+                            (handover, "in", 0),
+                            (handover + span / 2, "in", .5),
+                            (handover + span + .125, None, 1),
+                            (handover - span / 2, "out", .5),
+                        )
+                        for seconds, phase, progress in samples:
+                            state = resolve_project_frame(project, seconds, plan=plan)
+                            expected = (source_motion(source, progress, phase == "in")
+                                        if phase else AnimationPose())
+                            pose = video_edge_pose(source, seconds, state)
+                            self.assertAlmostEqual(pose.opacity, expected.opacity)
+                            self.assertAlmostEqual(pose.scale_x, expected.scale_x)
+                            owner = int(seconds >= handover)
+                            self.assertEqual(state["track"].id, tracks[owner].id)
+                            self.assertAlmostEqual(state["track_elapsed_seconds"],
+                                                   plan.presentation.windows[owner].source_at(seconds))
+                            layer = native.layer_at(seconds, state["track"].id,
+                                                    state["track_elapsed_seconds"], frame_state=state)
+                            self.assertAlmostEqual(layer.frame_draw_opacity, .8 * expected.opacity)
+                            self.assertAlmostEqual(layer.scale_x, expected.scale_x)
+                            self.assertEqual(layer.asset, native.assets[owner].index)
+                            self.assertEqual(layer.media_time, round((seconds - segments[owner].start) * 10_000_000))
+                            self.assertEqual((layer.decode_width, layer.decode_height), (240, 120))
+                        self.assertEqual(source.to_dict(), saved)
+
     def test_shadow_opacity_is_separate_from_outer_composition_with_or_without_frame(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "clip.mp4"
