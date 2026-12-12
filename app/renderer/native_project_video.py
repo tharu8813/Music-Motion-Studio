@@ -31,7 +31,7 @@ from app.utils.cancellable_subprocess import run_probe
 from app.utils.source_decoration import frame_geometry
 from app.video.frame_filter import box_blur_radius, video_filter_extent, video_filter_target
 from app.video.timeline import (
-    VideoClipOccurrence, build_video_occurrences, video_cycle_position,
+    VideoClipOccurrence, build_video_occurrences, video_cycle_position, video_source_window,
 )
 from app.timeline.render_plan import visual_segments
 
@@ -595,10 +595,7 @@ def blur_filter_box(source, output_scale):
 
 
 def _visibility_window(source, start, end):
-    visible_start = max(start, max(0.0, source.timeline_start))
-    visible_end = end
-    if source.timeline_duration > 0:
-        visible_end = min(visible_end, source.timeline_start + source.timeline_duration)
+    visible_start, visible_end = video_source_window(source, start, end)
     available = visible_end - visible_start
     if available <= 1e-6:
         return None
