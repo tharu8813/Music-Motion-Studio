@@ -61,7 +61,6 @@ def stage_plan(output, short_seconds, repeats, soak_seconds, interval):
         return script("compare_video_blur_benchmarks.py") + [
             "--single", str(output / first), "--lru", str(output / second),
             "--output", str(output / (name + ".json"))]
-    cargo = ["cargo", "--locked"]  # subcommand comes before flags below
     cargo_args = ["--locked", "--manifest-path", str(GPU / "Cargo.toml"),
                   "--target-dir", str(TARGET)]
     yield "prerequisites", script("rust_prerequisites.py")
@@ -179,6 +178,9 @@ def main():
     except BaseException as exc:
         manifest["status"] = "failed"
         manifest["error"] = f"{type(exc).__name__}: {exc}"
+        if manifest["stages"] and manifest["stages"][-1]["status"] == "pass":
+            manifest["stages"][-1]["status"] = "verification_failed"
+            manifest["stages"][-1]["error"] = manifest["error"]
         raise
     finally:
         save_manifest(output, manifest)
