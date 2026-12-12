@@ -180,3 +180,11 @@ python scripts/run_tests.py native_video_layers
 ```
 
 새 CI와 실제 GPU 성능/VRAM 측정은 대기 중이며 렌더링 결과·캐시 정책·main·legacy·release는 변경하지 않는다.
+
+### GPU 블러 scratch 수명 진단 (검증 대기)
+
+기존 블러는 하나의 scratch layout을 유지하며 다른 원본/작업 크기가 들어오면 교체한다. 동일 layout의 radius/grade 변경은 기존 scratch를 재사용하며 grade BGRA8만 필요할 때 한 번 할당한다. 여러 해상도의 비디오가 매 프레임 교차하면 반복적인 GPU allocation이 발생할 수 있으나 실제 비용은 아직 측정하지 않았다. 기존 캐시 정책/필터 픽셀 결과는 변경하지 않고 종료 시 scratch를 명시적으로 해제한다.
+
+native report의 d3d11_video_blur_scratch에 filter_calls, shader_passes, layout_allocations/reuses/replacements, grade_allocations, texture_allocations/releases, retained_textures_at_finish, retained_bytes_at_finish_estimate, peak_retained_bytes_estimate를 추가한다. 논리적 크기는 horizontal RGBA32F 16B/pixel + vertical BGRA8 4B/pixel, 필요 시 reduced/restored/grade BGRA8을 합산한다. peak은 교체가 끝난 뒤 유지하는 텍스처의 payload만 의미하며 교체 중 잠시 공존하는 이전/새 texture, pitch/alignment, GPU driver/DXVA 및 실제 VRAM은 포함하지 않는다. 성공한 export의 종료 시 allocations와 releases가 동일하며 retained는 0이어야 한다.
+
+Rust 순수 테스트의 7,200회 서로 다른 layout 교체, 지연 grade allocation 및 재사용, HD 논리 크기 계산을 추가했다. opt-in Windows GPU의 동일 해상도/HD/서로 다른 두 비디오 해상도 테스트에서 실제 통계와 기존 픽셀 회귀 검사를 확인한다. CI 및 실장치 검증 전에는 캐시 메모리 누수 여부나 성능 향상을 확정하지 않는다. 별도 다중-layout 캐시 도입은 실제 재할당 비용과 메모리 예산 측정 후 결정한다. main/legacy/release 변경 없음.
