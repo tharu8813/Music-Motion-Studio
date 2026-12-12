@@ -2568,6 +2568,111 @@ class NativeVideoLayerTests(unittest.TestCase):
 
 
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_combined_video_motion_mask_blur_and_shadow_match_qt(self):
+        from app.animation.curves import source_loop_pose
+        from app.animation.custom_motion import CustomMotion, MotionPoint, source_motion
+        from app.animation.custom_motion_render import CustomMotionRenderBinding
+        from app.preview.frame_state import resolve_timeline_window_phase
+        from app.canvas.renderers.video_renderer import render as paint_video
+        from app.video.frame_filter import filter_video_frame, VideoFrameFilterSettings
+        from PySide6.QtGui import QTransform
+        from PySide6.QtWidgets import QGraphicsRectItem
+
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio = root / "pattern.mp4", root / "audio.wav"
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args],
+                    check=True, capture_output=True, timeout=120).stdout
+            ffmpeg("-f", "lavfi", "-i", "color=red:s=160x80:r=30:d=2",
+                   "-vf", "drawbox=x=80:y=0:w=80:h=80:color=blue:t=fill",
+                   "-c:v", "libx264", "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
+                   "-colorspace", "bt709", str(video))
+            ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=2", str(audio))
+            raw = ffmpeg("-i", str(video), "-frames:v", "1", "-pix_fmt", "rgb24",
+                         "-f", "rawvideo", "pipe:1")
+            decoded = QImage(raw, 160, 80, 480, QImage.Format.Format_RGB888).copy()
+            project = ProjectDocument(canvas=CanvasSettings(320, 180),
+                playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=2)],
+                sources=[Source(SourceType.BACKGROUND, "Canvas", width=320, height=180,
+                                fill_color="#14233f", z_index=0),
+                         Source(SourceType.VIDEO, "Combined", x=100, y=40, width=120, height=80,
+                                z_index=1, video_paths=[str(video)], image_fit_mode="cover",
+                                fill_color="#204080", timeline_duration=2,
+                                animation_in="custom", animation_out="flip",
+                                animation_in_duration=.5, animation_out_duration=.5)])
+            source = project.sources[1]
+            source.custom_intro_keyframes = CustomMotion((
+                MotionPoint(0, dx=-12, scale=.8, opacity=0, interpolation="linear"),
+                MotionPoint(1, dx=12, scale=1.1, rotation=10, opacity=.8),
+            ))
+            source.mask_shape, source.blur = "circle", 6
+            source.brightness, source.contrast, source.video_saturation = 15, -20, .65
+            source.opacity = .75
+            source.frame_width, source.frame_color = 5, "#80FFFFFF"
+            source.shadow.enabled = True
+            source.shadow.color, source.shadow.opacity = "#8000FF00", .6
+            source.shadow.offset_x, source.shadow.offset_y, source.shadow.blur_radius = 16, 10, 10
+            source.loop_motion, source.loop_motion_period, source.loop_motion_amount = "wobble", 1.3, 1.5
+            source.flip_horizontal = True
+            filtered = filter_video_frame(decoded, VideoFrameFilterSettings(
+                width=120, height=80, brightness=15, contrast=-20, saturation=.65, blur=6,
+            ))
+            plan = compile_playlist(project.playlist)
+            binding = CustomMotionRenderBinding.build(source, plan, sources=project.sources)
+            output = root / "combined.mp4"
+            export_project_document(project, output, native_exe=Path(WORKER), fps=30, scale=1,
+                optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True))
+            pixels = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0",
+                "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"),
+                dtype=np.uint8).reshape(-1, 180, 320, 3)
+            self.assertEqual(len(pixels), 60)
+            for frame in (0, 7, 15, 23, 30, 44, 51, 57):
+                seconds = frame / 30
+                pose = binding.pose(seconds).combined(source_loop_pose(source, seconds, 0.0, None))
+                phase, progress = resolve_timeline_window_phase(source, seconds)
+                if phase == "out":
+                    pose = source_motion(source, progress, False).combined(pose)
+                reference = QImage(320, 180, QImage.Format.Format_RGB32)
+                reference.fill(QColor("#14233f"))
+                transform_item = QGraphicsRectItem(QRectF(0, 0, 120, 80))
+                transform_item.setPos(100 + pose.dx, 40 + pose.dy)
+                transform_item.setTransformOriginPoint(60, 40)
+                transform_item.setScale(pose.scale)
+                transform_item.setRotation(pose.rotation)
+                transform_item.setTransform(QTransform().translate(60, 0)
+                                            .scale(pose.scale_x, 1).translate(-60, 0))
+                item = SimpleNamespace(source=source, content_rect=lambda: QRectF(0, 0, 120, 80),
+                    _pixmap=QPixmap(), _video_presented_frame=filtered,
+                    _video_timeline_preview_active=True, isSelected=lambda: False)
+                painter = QPainter(reference)
+                try:
+                    painter.setWorldTransform(transform_item.sceneTransform())
+                    painter.setOpacity(source.opacity * pose.opacity)
+                    painter.translate(120, 0)
+                    painter.scale(-1, 1)
+                    paint_video(item, painter, None)
+                finally:
+                    painter.end()
+                samples = []
+                for y in range(16, 164, 4):
+                    for x in range(32, 288, 4):
+                        expected = np.array(reference.pixelColor(x, y).getRgb()[:3], dtype=float)
+                        # Interior samples only; AA, resampling and H.264
+                        # edge behavior are not claimed to be bit-exact.
+                        if any(np.max(np.abs(np.array(reference.pixelColor(x+dx, y+dy)
+                                   .getRgb()[:3], dtype=float) - expected)) > 3
+                               for dx in (-3, 0, 3) for dy in (-3, 0, 3)):
+                            continue
+                        samples.append((pixels[frame, y, x, :].astype(float), expected))
+                self.assertGreater(len(samples), 100)
+                np.testing.assert_allclose([actual for actual, _ in samples],
+                                           [expected for _, expected in samples], atol=30)
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
     def test_real_gpu_custom_video_hold_and_exit_match_qt(self):
         from app.animation.custom_motion import CustomMotion, MotionPoint, source_motion
         from app.animation.custom_motion_render import CustomMotionRenderBinding
