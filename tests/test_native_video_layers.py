@@ -282,7 +282,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual((layer.brightness, layer.contrast, layer.rotation), (40, -25, 90))
             blocked = (
                 ("blur", 41), ("animation_in", "unsupported"),
-                ("animation_out", "unsupported"), ("loop_motion", "pulse"), ("mask_shape", "unknown"),
+                ("animation_out", "unsupported"), ("loop_motion", "unknown"), ("mask_shape", "unknown"),
                 ("music_reactive_enabled", True),
             )
             for name, value in blocked:
@@ -685,6 +685,78 @@ class NativeVideoLayerTests(unittest.TestCase):
             source.width = 3840
             self.assertIsNotNone(video_scale_keyframe_reason(source,1))
             self.assertEqual(original["scale"],source.scale)
+
+    def test_video_idle_loops_share_qt_pose_and_keep_decoder_clock(self):
+        from app.animation.curves import source_loop_pose
+        from app.animation.custom_motion import source_motion
+        from app.models.source import LOOP_MOTIONS
+        from app.preview.frame_state import resolve_timeline_window_phase
+        from app.renderer.native_project_video import (
+            placement_for, video_motion_pose, video_scale_keyframe_reason,
+        )
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, "unused.wav")
+            source = project.sources[1]
+            source.video_speed = 1
+            source.opacity = .8
+            source.loop_motion_period = 1.0
+            source.loop_motion_amount = 1.5
+            source.frame_width = 4
+            source.shadow.enabled = True
+            source.animation_in = "flip"
+            source.animation_in_duration = .5
+            source.animation_out = "fade"
+            source.animation_out_duration = .5
+            plan = compile_playlist(project.playlist)
+            for style in LOOP_MOTIONS[1:]:
+                source.loop_motion = style
+                saved = source.to_dict()
+                with (
+                    self.subTest(style=style),
+                    patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                    patch("app.renderer.native_project_video._probe_video", return_value=4.0),
+                ):
+                    validate_project_for_gpu_capture(
+                        project, scale=1, source_policy="dynamic-audio", gpu_video=True,
+                    )
+                    video, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+                    for seconds in (.25, .375, .5, .75, 1.0, 1.5, 2.125, .375):
+                        phase, progress = resolve_timeline_window_phase(source, seconds)
+                        expected = source_loop_pose(source, seconds, 0.0, None)
+                        if phase:
+                            expected = source_motion(source, progress, phase == "in").combined(expected)
+                        self.assertEqual(video_motion_pose(source, seconds), expected)
+                        layer = video.layer_at(seconds)
+                        rotation = (source.rotation + expected.rotation + 180) % 360 - 180
+                        if rotation == -180:
+                            rotation = 180
+                        rect, clip = placement_for(
+                            source.x + expected.dx, source.y + expected.dy, source.width,
+                            source.height, source.scale * expected.scale, rotation,
+                            1, (320, 180), source=source, scale_x=expected.scale_x,
+                        )
+                        self.assertEqual((layer.content_width, layer.content_height), rect[2:])
+                        self.assertAlmostEqual(layer.rotation, rotation)
+                        self.assertAlmostEqual(layer.scale_x, expected.scale_x)
+                        if clip is not None:
+                            self.assertEqual(layer.clip, clip)
+                            self.assertEqual(layer.media_time, round((seconds - .25) * 10_000_000))
+                        self.assertEqual(layer.opacity, 1)
+                        self.assertAlmostEqual(layer.frame_draw_opacity, .8 * expected.opacity)
+                        self.assertEqual((layer.decode_width, layer.decode_height), (240, 120))
+                    self.assertIsNone(video.layer_at(.24).media_time)
+                    self.assertIsNone(video.layer_at(2.25).media_time)
+                    self.assertEqual(source.to_dict(), saved)
+
+            source.animation_in = source.animation_out = "none"
+            source.loop_motion = "pulse"
+            source.width = 3840
+            self.assertIsNotNone(video_scale_keyframe_reason(source, 1))
+            source.loop_motion_amount = 0
+            self.assertIsNone(video_scale_keyframe_reason(source, 1))
 
     def test_custom_video_motion_holds_intro_and_composes_preset_exit(self):
         from app.animation.custom_motion import CustomMotion, MotionPoint, source_motion
