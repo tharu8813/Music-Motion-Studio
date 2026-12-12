@@ -17,11 +17,11 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor
 
 from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframes
-from app.animation.curves import AnimationPose
+from app.animation.curves import AnimationPose, source_loop_pose
 from app.animation.custom_motion import CustomMotion, has_custom_motion, motion_curves, source_motion
 from app.animation.custom_motion_render import CustomMotionRenderBinding
 from app.preview.frame_state import resolve_edge_animation, resolve_timeline_window_phase
-from app.models.source import SourceType
+from app.models.source import LOOP_MOTIONS, SourceType
 from app.preview.native_canvas_layer_packets import (
     MAX_NATIVE_VIDEO_ASSETS, NATIVE_VIDEO_MASK_SHAPES, NativeCanvasVideoLayer,
 )
@@ -219,6 +219,44 @@ def video_edge_pose(source, seconds, frame_state=None, *, custom_binding=None):
     return pose
 
 
+def has_video_loop_motion(source):
+    return source.loop_motion != "none" and source.loop_motion_amount > 0.0
+
+
+def _loop_supported(source):
+    if source.loop_motion not in LOOP_MOTIONS:
+        return False
+    if source.loop_motion == "none":
+        return True
+    if not (0.2 <= source.loop_motion_period <= 60.0
+            and 0.0 <= source.loop_motion_amount <= 5.0):
+        return False
+    if not has_video_loop_motion(source):
+        return True
+    # Like edge motion, use separate Qt-style draws rather than applying
+    # the animated opacity to a flattened fill/texture.
+    return (
+        not source.uses_tempo_sync and not source.gradient.enabled
+        and not source.outline_width and not source.uses_personal_color
+        and QColor(source.fill_color).isValid()
+    )
+
+
+def video_motion_pose(source, seconds, frame_state=None, *, custom_binding=None):
+    """Compose the same absolute-time idle pose and edge pose as Qt."""
+    loop = source_loop_pose(source, seconds, 0.0, None)
+    return video_edge_pose(source, seconds, frame_state,
+                           custom_binding=custom_binding).combined(loop)
+
+
+def _loop_scale_peak(source):
+    if not has_video_loop_motion(source):
+        return 1.0
+    return 1.0 + {
+        "breathe": 0.035, "pulse": 0.06, "wobble": 0.02,
+    }.get(source.loop_motion, 0.0) * source.loop_motion_amount
+
+
 def supports_native_video(source):
     """Return whether this source can take the GPU decoder path.
 
@@ -235,7 +273,7 @@ def supports_native_video(source):
         source.video_repeat_mode in {"once", "loop_one", "sequence", "random"}
         and source.video_muted and 0.05 <= source.video_speed <= 5.0
         and source.image_fit_mode in {"stretch", "cover"}
-        and source.loop_motion == "none" and _edge_supported(source)
+        and _loop_supported(source) and _edge_supported(source)
         and source.mask_shape in NATIVE_VIDEO_MASK_SHAPES
         and video_keyframes_fit_native(source)
         and _frame_supported(source)
@@ -313,7 +351,7 @@ class NativeVideoSource:
         )
         drawable = self.drawable
         frame_scale = self.source.scale * self.output_scale
-        motion = video_edge_pose(self.source, seconds, frame_state, custom_binding=self.custom_binding)
+        motion = video_motion_pose(self.source, seconds, frame_state, custom_binding=self.custom_binding)
         if self.transform_animated or self.opacity_animated or not motion.is_identity:
             pose = resolved_video_pose(self.source, seconds, track_id, local_seconds)
             opacity = pose.opacity * motion.opacity
@@ -347,7 +385,7 @@ class NativeVideoSource:
         # opacity separately. Precompose these draws, then use outer opacity
         # 1 so the compositor does not attenuate them a second time.
         separate_draws = bool(self.source.frame_width or self.source.shadow.enabled
-                              or has_video_edge_motion(self.source))
+                              or has_video_edge_motion(self.source) or has_video_loop_motion(self.source))
         draw_opacity = opacity if separate_draws else 1.0
         fill_rgba = tuple(QColor(self.source.fill_color).getRgbF()) if separate_draws else (0.0,) * 4
         shadow_geometry, shadow_rgba = _shadow_parameters(self.source, frame_scale)
@@ -531,7 +569,7 @@ def video_scale_keyframe_reason(source, output_scale):
             motion = data or CustomMotion.default(entering)
             custom_peak = max(custom_peak, min(10.0, curve_maximum(motion_curves(motion)["scale"])))
     preset_peak = 1.2 if {source.animation_in, source.animation_out} & {"zoom_out", "bounce"} else 1.0
-    peak = custom_peak * preset_peak
+    peak = custom_peak * preset_peak * _loop_scale_peak(source)
     if peak > 1.0:
         width, height = ceil(width * peak) + 2, ceil(height * peak) + 2
     if not (8 <= width <= 3840 and 8 <= height <= 2160):
