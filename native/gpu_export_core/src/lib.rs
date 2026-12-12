@@ -35,6 +35,9 @@ mod d3d11_sprites;
 #[cfg(windows)]
 pub mod d3d11_video_source;
 
+#[cfg(any(windows, test))]
+mod video_sample_clock;
+
 #[cfg(windows)]
 pub mod d3d11_nvenc_registration;
 
