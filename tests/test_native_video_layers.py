@@ -1487,7 +1487,7 @@ class NativeVideoLayerTests(unittest.TestCase):
 
             options = replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True)
             with self.assertRaises(RenderCancelledError):
-                export_project_document(project, output, native_exe=Path(WORKER), fps=30, scale=1,
+                export_project_document(project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=30, scale=1,
                     cancel_event=cancel, progress_callback=progress,
                     storage_path_callback=storage, optimizations=options)
             self.assertGreaterEqual(max(accepted, default=0), 5)
@@ -1500,7 +1500,7 @@ class NativeVideoLayerTests(unittest.TestCase):
 
             # A new job must not inherit cancelled state or stale decoder/cache
             # resources from the preceding worker.
-            result = export_project_document(project, output, native_exe=Path(WORKER),
+            result = export_project_document(project, output, native_exe=Path(WORKER), encoder_selection="nvenc",
                 fps=30, scale=1, cancel_event=Event(), optimizations=options)
             self.assertEqual(result.native_report["d3d11_video_sources"]["composited_frames"], 60)
             scratch = result.native_report["d3d11_video_blur_scratch"]
@@ -1546,7 +1546,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             project.sources[1].border_radius = 15
             project.sources[1].video_saturation = .85
             result = export_project_document(
-                project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
             )
             report = result.native_report["d3d11_video_sources"]
@@ -1606,7 +1606,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 ],
             )
             result = export_project_document(
-                project, output, native_exe=Path(WORKER), fps=30, scale=1,
+                project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=30, scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
             )
             report = result.native_report["d3d11_video_sources"]
@@ -1674,7 +1674,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 ],
             )
             result = export_project_document(
-                project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
             )
             report = result.native_report["d3d11_video_sources"]
@@ -1715,7 +1715,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 ],
             )
             export_project_document(
-                track_project, switched, native_exe=Path(WORKER), fps=20, scale=1,
+                track_project, switched, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
             )
             frames = np.frombuffer(ffmpeg("-i", str(switched), "-map", "0:v:0", "-pix_fmt", "rgb24",
@@ -1763,7 +1763,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                     ],
                 )
                 export_project_document(
-                    project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                    project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                     optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
                 )
                 frames = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0", "-pix_fmt", "rgb24",
@@ -1821,7 +1821,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 ],
             )
             export_project_document(
-                project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
             )
             frames = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0", "-pix_fmt", "rgb24",
@@ -1862,7 +1862,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 ],
             )
             export_project_document(
-                project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
             )
             frames = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0", "-pix_fmt", "rgb24",
@@ -1908,7 +1908,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             def export(name):
                 output = root / (name + ".mp4")
                 export_project_document(
-                    project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                    project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                     optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
                 )
                 return np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0", "-pix_fmt", "rgb24",
@@ -2000,7 +2000,7 @@ class NativeVideoLayerTests(unittest.TestCase):
 
                     output = root / (f"{shape}-{stroke}.mp4")
                     export_project_document(
-                        project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                        project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                         optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
                     )
                     pixels = np.frombuffer(ffmpeg("-i", str(output), "-frames:v", "1", "-pix_fmt", "rgb24",
@@ -2077,7 +2077,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             )
             source = project.sources[1]
             export_project_document(
-                project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
             )
             pixels = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0", "-pix_fmt", "rgb24",
@@ -2147,7 +2147,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             for radius in (0, 4, 12):
                 project.sources[1].blur = radius
                 output = root / f"blur-{radius}.mp4"
-                result = export_project_document(project, output, native_exe=Path(WORKER), fps=20, scale=1,
+                result = export_project_document(project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                     optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True))
                 stats = result.native_report["d3d11_video_blur_scratch"]
                 if radius:
@@ -2211,7 +2211,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             for radius in (0,12,40):
                 project.sources[1].blur = radius
                 output = root / f"hd-blur-{radius}.mp4"
-                result = export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                result = export_project_document(project,output,native_exe=Path(WORKER), encoder_selection="nvenc",fps=20,scale=1,
                     optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
                 stats = result.native_report["d3d11_video_blur_scratch"]
                 if radius:
@@ -2260,7 +2260,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             project = ProjectDocument(canvas=CanvasSettings(320, 180),
                 playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=.5)], sources=sources)
             output = root / "mixed-layouts.mp4"
-            result = export_project_document(project, output, native_exe=Path(WORKER), fps=20, scale=1,
+            result = export_project_document(project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=20, scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True))
             stats = result.native_report["d3d11_video_blur_scratch"]
             video_stats = result.native_report["d3d11_video_sources"]
@@ -2304,7 +2304,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                                  Source(SourceType.VIDEO,"Edge",x=0,y=0,width=w,height=h,z_index=1,
                                     video_paths=[str(video)],image_fit_mode="stretch",blur=40)])
                     output = root / f"resized-{mw}.mp4"
-                    export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                    export_project_document(project,output,native_exe=Path(WORKER), encoder_selection="nvenc",fps=20,scale=1,
                         optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
                     actual = np.frombuffer(ffmpeg("-i",str(output),"-frames:v","1","-pix_fmt","rgb24",
                         "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(h,w,3)
@@ -2353,7 +2353,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                         source.brightness,source.contrast = brightness,contrast
                         source.video_saturation,source.video_grayscale = saturation,grayscale
                         output = root / f"grade-{w}-{index}.mp4"
-                        export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                        export_project_document(project,output,native_exe=Path(WORKER), encoder_selection="nvenc",fps=20,scale=1,
                             optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
                         pixels = np.frombuffer(ffmpeg("-i",str(output),"-frames:v","1","-pix_fmt","rgb24",
                             "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(ch,cw,3)
@@ -2431,7 +2431,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                         finally:
                             painter.end()
                         output = root / f"cover-{mw}-{index}.mp4"
-                        export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                        export_project_document(project,output,native_exe=Path(WORKER), encoder_selection="nvenc",fps=20,scale=1,
                             optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
                         pixels = np.frombuffer(ffmpeg("-i",str(output),"-frames:v","1","-pix_fmt","rgb24",
                             "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(180,320,3)
@@ -2481,7 +2481,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 filtered = filter_video_frame(decoded,VideoFrameFilterSettings(width=160,height=120,blur=12))
                 self.assertEqual((filtered.width(),filtered.height()),(160,80))
                 output = root/f"zoom-{fit}.mp4"
-                export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                export_project_document(project,output,native_exe=Path(WORKER), encoder_selection="nvenc",fps=20,scale=1,
                     optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
                 pixels = np.frombuffer(ffmpeg("-i",str(output),"-map","0:v:0","-pix_fmt","rgb24",
                     "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(-1,180,320,3)
@@ -2553,7 +2553,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 finally:
                     painter.end()
                 output = root/f"shadow-{shape}.mp4"
-                export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                export_project_document(project,output,native_exe=Path(WORKER), encoder_selection="nvenc",fps=20,scale=1,
                     optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
                 pixels = np.frombuffer(ffmpeg("-i",str(output),"-frames:v","1","-pix_fmt","rgb24",
                     "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(180,320,3)
@@ -2606,7 +2606,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 source.mask_shape,source.frame_width,source.blur = shape,stroke,blur
                 filtered = filter_video_frame(decoded,VideoFrameFilterSettings(width=120,height=80,blur=blur))
                 output = root/f"shadow-{shape}-{stroke}.mp4"
-                export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                export_project_document(project,output,native_exe=Path(WORKER), encoder_selection="nvenc",fps=20,scale=1,
                     optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
                 pixels = np.frombuffer(ffmpeg("-i",str(output),"-map","0:v:0","-pix_fmt","rgb24",
                     "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(-1,180,320,3)
@@ -2662,7 +2662,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                             animation_in_duration=.4,animation_out_duration=.4)])
             source = project.sources[1]
             output = root/"edge.mp4"
-            export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+            export_project_document(project,output,native_exe=Path(WORKER), encoder_selection="nvenc",fps=20,scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
             pixels = np.frombuffer(ffmpeg("-i",str(output),"-map","0:v:0","-pix_fmt","rgb24",
                 "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(-1,180,320,3)
@@ -2729,7 +2729,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             for rotation,shape in ((0,"none"),(35,"circle")):
                 source.rotation,source.mask_shape = rotation,shape
                 output = root/f"flip-{rotation}.mp4"
-                export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                export_project_document(project,output,native_exe=Path(WORKER), encoder_selection="nvenc",fps=20,scale=1,
                     optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
                 pixels = np.frombuffer(ffmpeg("-i",str(output),"-map","0:v:0","-pix_fmt","rgb24",
                     "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(-1,180,320,3)
@@ -2820,7 +2820,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             plan = compile_playlist(project.playlist)
             binding = CustomMotionRenderBinding.build(source, plan, sources=project.sources)
             output = root / "combined.mp4"
-            export_project_document(project, output, native_exe=Path(WORKER), fps=30, scale=1,
+            export_project_document(project, output, native_exe=Path(WORKER), encoder_selection="nvenc", fps=30, scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True))
             pixels = np.frombuffer(ffmpeg("-i", str(output), "-map", "0:v:0",
                 "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"),
@@ -2907,7 +2907,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             plan = compile_playlist(project.playlist)
             binding = CustomMotionRenderBinding.build(source,plan,sources=project.sources)
             output = root/"custom.mp4"
-            export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+            export_project_document(project,output,native_exe=Path(WORKER), encoder_selection="nvenc",fps=20,scale=1,
                 optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
             pixels = np.frombuffer(ffmpeg("-i",str(output),"-map","0:v:0","-pix_fmt","rgb24",
                 "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(-1,180,320,3)
