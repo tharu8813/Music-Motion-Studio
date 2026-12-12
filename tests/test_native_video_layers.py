@@ -281,8 +281,8 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual((layer.origin_x, layer.origin_y, layer.content_width, layer.content_height), (40, 20, 80, 40))
             self.assertEqual((layer.brightness, layer.contrast, layer.rotation), (40, -25, 90))
             blocked = (
-                ("blur", 41), ("animation_in", "custom"),
-                ("animation_out", "custom"), ("loop_motion", "pulse"), ("mask_shape", "unknown"),
+                ("blur", 41), ("animation_in", "unsupported"),
+                ("animation_out", "unsupported"), ("loop_motion", "pulse"), ("mask_shape", "unknown"),
                 ("music_reactive_enabled", True),
             )
             for name, value in blocked:
@@ -685,6 +685,112 @@ class NativeVideoLayerTests(unittest.TestCase):
             source.width = 3840
             self.assertIsNotNone(video_scale_keyframe_reason(source,1))
             self.assertEqual(original["scale"],source.scale)
+
+    def test_custom_video_motion_holds_intro_and_composes_preset_exit(self):
+        from app.animation.custom_motion import CustomMotion, MotionPoint, source_motion
+        from app.renderer.native_project_video import video_edge_pose, placement_for, video_scale_keyframe_reason
+        from app.animation.custom_motion_render import CustomMotionRenderBinding
+        from app.animation.curves import AnimationPose
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, "unused.wav")
+            source = project.sources[1]
+            source.video_speed = 1
+            source.animation_in = "custom"
+            source.animation_out = "slide_right"
+            source.animation_in_duration = source.animation_out_duration = .5
+            source.custom_intro_keyframes = CustomMotion((
+                MotionPoint(0, dx=-20, scale=.5, opacity=0, interpolation="linear"),
+                MotionPoint(1, dx=20, dy=8, scale=1.1, rotation=30, opacity=.8),
+            )).set_field_enabled("dy", False)
+            source.keyframes = KeyframeAnimation(global_curves={"opacity":[
+                Keyframe(.25,.5,"linear"),Keyframe(2.25,.5,"linear")]})
+            plan = compile_playlist(project.playlist)
+
+            def prepare():
+                with (
+                    patch("app.renderer.native_project_video._find_ffprobe",return_value=Path("ffprobe")),
+                    patch("app.renderer.native_project_video._probe_video",return_value=4.0),
+                ):
+                    validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
+                    return next(iter(prepare_native_video_sources(project,plan,1.0,None,Event()).values()))
+
+            saved = source.to_dict()
+            native = prepare()
+            self.assertIsNotNone(native.custom_binding)
+            mid = video_edge_pose(source,.5,custom_binding=native.custom_binding)
+            self.assertAlmostEqual(mid.dx,0)
+            self.assertAlmostEqual(mid.scale,.8)
+            self.assertAlmostEqual(mid.opacity,.4)
+            held = video_edge_pose(source,1,custom_binding=native.custom_binding)
+            self.assertEqual(held,AnimationPose(dx=20,dy=0,scale=1.1,rotation=30,opacity=.8))
+            for t in (.25,.5,.75,1,1.875,2.125,.5):
+                expected = native.custom_binding.pose(t)
+                if t >= 1.75:
+                    expected = source_motion(source,(t-1.75)/.5,False).combined(expected)
+                layer = native.layer_at(t)
+                self.assertEqual((layer.decode_width,layer.decode_height),(240,120))
+                self.assertAlmostEqual(layer.frame_draw_opacity,.5*expected.opacity)
+                rect,clip = placement_for(source.x+expected.dx,source.y+expected.dy,
+                    source.width,source.height,source.scale*expected.scale,
+                    expected.rotation,1,(320,180),source=source)
+                self.assertEqual((layer.origin_x,layer.origin_y,layer.content_width,layer.content_height),rect)
+                self.assertEqual(layer.clip,clip)
+                self.assertEqual(layer.media_time,round((t-.25)*10_000_000))
+            self.assertEqual(source.to_dict(),saved)
+            source.animation_out = "custom"
+            source.custom_outro_keyframes = CustomMotion((
+                MotionPoint(0,dx=20,scale=1.1,rotation=30,opacity=.8,interpolation="linear"),
+                MotionPoint(1,dx=40,scale=.6,rotation=60,opacity=0),
+            ))
+            native = prepare()
+            outro = video_edge_pose(source,2,custom_binding=native.custom_binding)
+            self.assertAlmostEqual(outro.dx,30)
+            self.assertAlmostEqual(outro.scale,.85)
+            self.assertAlmostEqual(outro.opacity,.4)
+            self.assertAlmostEqual(native.layer_at(2).frame_draw_opacity,.2)
+            with self.assertRaisesRegex(Exception,"compiled binding"):
+                video_edge_pose(source,1)
+            source.custom_intro_keyframes = CustomMotion((
+                MotionPoint(0,scale=1), MotionPoint(1,scale=10),
+            ))
+            source.width = 640
+            self.assertIsNotNone(video_scale_keyframe_reason(source,1))
+            with self.assertRaises(TimelineValidationError):
+                validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
+
+    def test_custom_track_video_restarts_binding_at_each_track(self):
+        from app.animation.custom_motion import CustomMotion, MotionPoint
+        from app.renderer.native_project_support import resolve_project_frame
+        from app.renderer.native_project_video import video_edge_pose
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path,"unused.wav")
+            project.playlist.append(PlaylistTrack("second.wav","Second",duration_seconds=2.5))
+            source = project.sources[1]
+            source.timeline_start = source.timeline_duration = 0
+            source.animation_in = "custom"
+            source.animation_in_duration = .5
+            source.custom_intro_keyframes = CustomMotion((
+                MotionPoint(0,dx=-20,opacity=0,interpolation="linear"),
+                MotionPoint(1,dx=10,opacity=1),
+            ))
+            plan = compile_playlist(project.playlist)
+            with (
+                patch("app.renderer.native_project_video._find_ffprobe",return_value=Path("ffprobe")),
+                patch("app.renderer.native_project_video._probe_video",return_value=6.0),
+            ):
+                native, = prepare_native_video_sources(project,plan,1.0,None,Event()).values()
+            for t,dx,alpha in ((0,-20,0),(.25,-5,.5),(1,10,1),(2.5,-20,0),(2.75,-5,.5),(3.5,10,1)):
+                state = resolve_project_frame(project,t,plan=plan)
+                pose = video_edge_pose(source,t,state,custom_binding=native.custom_binding)
+                self.assertAlmostEqual(pose.dx,dx)
+                self.assertAlmostEqual(pose.opacity,alpha)
+                layer = native.layer_at(t,state["track"].id,state["track_elapsed_seconds"],frame_state=state)
+                self.assertAlmostEqual(layer.frame_draw_opacity,alpha)
 
     def test_video_flip_preserves_local_geometry_and_matches_qt_transform(self):
         from app.animation.custom_motion import source_motion
@@ -2088,3 +2194,77 @@ class NativeVideoLayerTests(unittest.TestCase):
                                    for dx in (-3,0,3) for dy in (-3,0,3)):
                                 continue
                             np.testing.assert_allclose(pixels[frame,y,x,:].astype(float),expected,atol=22)
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_custom_video_hold_and_exit_match_qt(self):
+        from app.animation.custom_motion import CustomMotion, MotionPoint, source_motion
+        from app.animation.custom_motion_render import CustomMotionRenderBinding
+        from app.preview.frame_state import resolve_timeline_window_phase
+        from app.canvas.renderers.video_renderer import render as paint_video
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            video,audio = root/"red.mp4",root/"audio.wav"
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg","-v","error","-nostdin",*args],check=True,
+                    capture_output=True,timeout=120).stdout
+            ffmpeg("-f","lavfi","-i","color=red:s=120x80:r=20:d=2",
+                   "-c:v","libx264","-bf","0","-g","1","-pix_fmt","yuv420p","-colorspace","bt709",str(video))
+            ffmpeg("-f","lavfi","-i","sine=f=440:r=48000:d=2",str(audio))
+            raw = ffmpeg("-i",str(video),"-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1")
+            decoded = QImage(raw,120,80,360,QImage.Format.Format_RGB888).copy()
+            project = ProjectDocument(canvas=CanvasSettings(320,180),
+                playlist=[PlaylistTrack(str(audio),"Tone",duration_seconds=2)],
+                sources=[Source(SourceType.BACKGROUND,"Canvas",width=320,height=180,fill_color="#14233f",z_index=0),
+                         Source(SourceType.VIDEO,"Custom",x=100,y=40,width=120,height=80,z_index=1,
+                            video_paths=[str(video)],image_fit_mode="stretch",fill_color="#0000FF",
+                            timeline_duration=2,animation_in="custom",animation_out="fade",
+                            animation_in_duration=.5,animation_out_duration=.5)])
+            source = project.sources[1]
+            source.custom_intro_keyframes = CustomMotion((
+                MotionPoint(0,dx=-40,scale=.5,opacity=0,interpolation="linear"),
+                MotionPoint(1,dx=20,dy=10,scale=1.1,rotation=20,opacity=.8)))
+            source.frame_width,source.frame_color = 6,"#FFFFFF"
+            source.shadow.enabled = True
+            source.shadow.color = "#00FF00"
+            source.shadow.opacity = .6
+            source.shadow.offset_x,source.shadow.offset_y,source.shadow.blur_radius = 16,10,0
+            plan = compile_playlist(project.playlist)
+            binding = CustomMotionRenderBinding.build(source,plan,sources=project.sources)
+            output = root/"custom.mp4"
+            export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
+            pixels = np.frombuffer(ffmpeg("-i",str(output),"-map","0:v:0","-pix_fmt","rgb24",
+                "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(-1,180,320,3)
+            self.assertEqual(len(pixels),40)
+            for frame in (0,5,10,20,29,35,39):
+                seconds = frame/20
+                pose = binding.pose(seconds)
+                phase,progress = resolve_timeline_window_phase(source,seconds)
+                if phase == "out":
+                    pose = source_motion(source,progress,False).combined(pose)
+                reference = QImage(320,180,QImage.Format.Format_RGB32)
+                reference.fill(QColor("#14233f"))
+                item = SimpleNamespace(source=source,content_rect=lambda: QRectF(0,0,120,80),
+                    _pixmap=QPixmap(),_video_presented_frame=decoded,_video_timeline_preview_active=True,
+                    isSelected=lambda:False)
+                painter = QPainter(reference)
+                try:
+                    painter.translate(160+pose.dx,80+pose.dy)
+                    painter.rotate(pose.rotation)
+                    painter.scale(pose.scale,pose.scale)
+                    painter.translate(-60,-40)
+                    painter.setOpacity(pose.opacity)
+                    paint_video(item,painter,None)
+                finally:
+                    painter.end()
+                for y in range(16,164,8):
+                    for x in range(32,288,8):
+                        expected = reference.pixelColor(x,y).getRgb()[:3]
+                        if any(reference.pixelColor(x+dx,y+dy).getRgb()[:3]!=expected
+                               for dx in (-4,0,4) for dy in (-4,0,4)):
+                            continue
+                        np.testing.assert_allclose(pixels[frame,y,x,:].astype(float),expected,atol=22)

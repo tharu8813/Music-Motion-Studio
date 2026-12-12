@@ -137,3 +137,7 @@ Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12
 ### 비디오 Flip 등장·퇴장 (검증 대기)
 
 #509 CI 9/9 통과 후 후속 구현. source_motion의 scale_x(0.01..1)를 Python/Rust packet에 추가하며 누락 시 1로 해석한다. QGraphicsItem의 centred base transform과 회전의 합성 순서에 따라 회전된 좌표의 화면 가로축 squeeze를 역행렬에 적용한다. 표시 clip은 회전된 영상/그림자 경계 전체를 중심 기준으로 압축해 짝수 영역을 보수적으로 유지한다. 영상 본래 크기, 디코더/필터 크기, cover UV, 마스크, 테두리, 그림자는 local 좌표에서 유지한다. squeeze가 적용되면 정확 복사 경로를 사용하지 않고 cache placement equality에 포함한다. Python packet 및 Qt QGraphicsRectItem mapToScene 비교, Rust inverse 수치 테스트, 실제 인코딩 결과 vs Qt painter 테스트 추가. CI와 실장치 검증 전 동등성/병합 완료로 보지 않는다. Custom, 반복, 음악 반응, 믹스 트랙 경계 및 기타 미지원 조합은 기존대로 거부. STEP 6 보류.
+
+### 비디오 Custom 등장·퇴장 (검증 대기)
+
+#510 실행 CI 10/10 통과 후 후속 구현. 기존 CustomMotionRenderBinding.build를 소스별 한 번 실행하고 motion_windows 및 절대 시간 pose를 재사용한다. Custom intro의 끝 pose 유지, custom outro의 독립 pose, preset outro와의 합성, 전역/트랙 키프레임 조합 및 disabled curve 의미를 유지한다. 기존 GPU affine packet만 사용하며 디코더와 필터 해상도는 고정한다. curve_maximum 및 최대 10배 clamp를 사용해 custom/preset 복합 scale envelope를 사전 검증한다. 자체 timeline window 및 비혼합 트랙 경계만 허용하며 mixed track edge/반복/음악 반응은 기존대로 거부한다. hold/seek/track reset/curve 비활성/scale 거부 및 실제 Qt painter 비교 테스트 추가. Windows GPU 실장치와 main 대상 통합 CI 전 병합 및 STEP 6 보류.

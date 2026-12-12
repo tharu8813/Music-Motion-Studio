@@ -18,7 +18,8 @@ from PySide6.QtGui import QColor
 
 from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframes
 from app.animation.curves import AnimationPose
-from app.animation.custom_motion import source_motion
+from app.animation.custom_motion import CustomMotion, has_custom_motion, motion_curves, source_motion
+from app.animation.custom_motion_render import CustomMotionRenderBinding
 from app.preview.frame_state import resolve_edge_animation, resolve_timeline_window_phase
 from app.models.source import SourceType
 from app.preview.native_canvas_layer_packets import (
@@ -157,11 +158,10 @@ def _shadow_parameters(source, scale):
             max(0.0, shadow.blur_radius * 0.18 * scale)), (r, g, b, a * shadow.opacity)
 
 
-# Built-in edge poses, including Flip's independent horizontal scale.
-# Custom motion has a separate hold/binding contract.
+# Built-in edge poses plus Custom's compiled hold/binding contract.
 _NATIVE_VIDEO_EDGE_STYLES = frozenset({
     "none", "fade", "slide_left", "slide_right", "slide_up", "slide_down",
-    "zoom", "zoom_out", "pop", "rotate", "rise", "bounce", "drop", "spin", "swing", "flip",
+    "zoom", "zoom_out", "pop", "rotate", "rise", "bounce", "drop", "spin", "swing", "flip", "custom",
 })
 
 
@@ -187,25 +187,34 @@ def _edge_supported(source):
     )
 
 
-def video_edge_pose(source, seconds, frame_state=None):
-    """Use exactly the Qt window/track edge resolver and built-in motion."""
+def video_edge_pose(source, seconds, frame_state=None, *, custom_binding=None):
+    """Same compiled custom hold and preset composition as CanvasSnapshot."""
     if not has_video_edge_motion(source):
         return AnimationPose()
     if video_has_window(source):
         phase, progress = resolve_timeline_window_phase(source, seconds)
-        if phase is None:
-            return AnimationPose()
-        return source_motion(source, progress, phase == "in")
-    if frame_state is None:
-        raise RenderError("Native video track edge requires the compiled frame state")
-    edge = resolve_edge_animation(
-        source, frame_state["animation_phase"],
-        elapsed_seconds=frame_state["track_elapsed_seconds"],
-        track_duration=frame_state["track"].duration_seconds,
-        phase_progress=frame_state["animation_progress"],
-        phase_duration=frame_state["animation_phase_duration"],
-    )
-    return source_motion(source, edge[2], edge[0] == "in") if edge else AnimationPose()
+        edge = (phase, source.animation_in if phase == "in" else source.animation_out,
+                max(0.0, min(1.0, progress))) if phase is not None else None
+    else:
+        if frame_state is None:
+            raise RenderError("Native video track edge requires the compiled frame state")
+        edge = resolve_edge_animation(
+            source, frame_state["animation_phase"],
+            elapsed_seconds=frame_state["track_elapsed_seconds"],
+            track_duration=frame_state["track"].duration_seconds,
+            phase_progress=frame_state["animation_progress"],
+            phase_duration=frame_state["animation_phase_duration"],
+        )
+    pose = AnimationPose()
+    if has_custom_motion(source):
+        if custom_binding is None:
+            raise RenderError("Native video custom motion requires the compiled binding")
+        pose = custom_binding.pose(seconds)
+    # The binding owns all custom phases and the held intro. A preset
+    # exit is relative to that hold, not a reset to the source's base pose.
+    if edge and edge[1] not in {"none", "custom"}:
+        pose = source_motion(source, edge[2], edge[0] == "in").combined(pose)
+    return pose
 
 
 def supports_native_video(source):
@@ -274,6 +283,7 @@ class NativeVideoSource:
     transform_animated: bool
     opacity_animated: bool
     decode_size: tuple[int, int]
+    custom_binding: CustomMotionRenderBinding | None = None
 
     def layer_at(self, seconds, track_id="", local_seconds=None, *, frame_state=None):
         occurrence = next((
@@ -301,7 +311,7 @@ class NativeVideoSource:
         )
         drawable = self.drawable
         frame_scale = self.source.scale * self.output_scale
-        motion = video_edge_pose(self.source, seconds, frame_state)
+        motion = video_edge_pose(self.source, seconds, frame_state, custom_binding=self.custom_binding)
         if self.transform_animated or self.opacity_animated or not motion.is_identity:
             pose = resolved_video_pose(self.source, seconds, track_id, local_seconds)
             opacity = pose.opacity * motion.opacity
@@ -509,10 +519,19 @@ def video_decode_size(source, output_scale):
 def video_scale_keyframe_reason(source, output_scale):
     """Reject a scale envelope larger than the supported placement."""
     width, height = video_decode_size(source, output_scale)
-    # zoom_out peaks at 1.18, bounce at less than 1.1. A conservative
-    # 1.2 bound (plus rounding margin) avoids a late oversized placement.
-    if {source.animation_in, source.animation_out} & {"zoom_out", "bounce"}:
-        width, height = ceil(width * 1.2) + 2, ceil(height * 1.2) + 2
+    # Custom interpolation may overshoot its keys; use the same curve
+    # extrema and clamp as CustomMotion.at. A held intro can combine with
+    # a preset exit, so multiply the conservative peak factors.
+    custom_peak = 1.0
+    for entering, style in ((True, source.animation_in), (False, source.animation_out)):
+        if style == "custom":
+            data = source.custom_intro_keyframes if entering else source.custom_outro_keyframes
+            motion = data or CustomMotion.default(entering)
+            custom_peak = max(custom_peak, min(10.0, curve_maximum(motion_curves(motion)["scale"])))
+    preset_peak = 1.2 if {source.animation_in, source.animation_out} & {"zoom_out", "bounce"} else 1.0
+    peak = custom_peak * preset_peak
+    if peak > 1.0:
+        width, height = ceil(width * peak) + 2, ceil(height * peak) + 2
     if not (8 <= width <= 3840 and 8 <= height <= 2160):
         return (
             f"{source.name or source.id} [video; {source.id}]: "
@@ -673,6 +692,8 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
             bool(names & _TRANSFORM_KEYFRAMES), "opacity" in names,
             (first.filter_size if first is not None else (8, 8))
             if source.blur else video_decode_size(source, scale),
+            CustomMotionRenderBinding.build(source, plan, sources=project.sources)
+            if has_custom_motion(source) else None,
         )
     return prepared
 
