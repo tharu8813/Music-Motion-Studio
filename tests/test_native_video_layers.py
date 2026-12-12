@@ -1079,6 +1079,37 @@ class NativeVideoLayerTests(unittest.TestCase):
                             self.assertEqual((layer.decode_width, layer.decode_height), (240, 120))
                         self.assertEqual(source.to_dict(), saved)
 
+                # The shared Custom binding also uses visual-owner windows.
+                # A held intro must compose with the outgoing preset, and
+                # reset at the incoming track's exact handover.
+                from app.animation.custom_motion import CustomMotion, MotionPoint
+                source.animation_in = "custom"
+                source.animation_fit_mix = True
+                source.custom_intro_keyframes = CustomMotion((
+                    MotionPoint(0, dx=-12, opacity=0, interpolation="linear"),
+                    MotionPoint(1, dx=12, opacity=.8),
+                ))
+                with (
+                    patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                    patch("app.renderer.native_project_video._probe_video", return_value=10.0),
+                ):
+                    native, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+                for seconds, dx, opacity in (
+                    (handover - .5, 12, .8 * source_motion(source, .5, False).opacity),
+                    (handover, -12, 0),
+                    (handover + .5, 0, .4),
+                    (handover + 1.125, 12, .8),
+                ):
+                    state = resolve_project_frame(project, seconds, plan=plan)
+                    pose = video_edge_pose(source, seconds, state, custom_binding=native.custom_binding)
+                    self.assertAlmostEqual(pose.dx, dx)
+                    self.assertAlmostEqual(pose.opacity, opacity)
+                    layer = native.layer_at(seconds, state["track"].id,
+                                            state["track_elapsed_seconds"], frame_state=state)
+                    self.assertAlmostEqual(layer.frame_draw_opacity, source.opacity * opacity)
+                source.animation_in = "flip"
+                source.custom_intro_keyframes = None
+
     def test_shadow_opacity_is_separate_from_outer_composition_with_or_without_frame(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "clip.mp4"
