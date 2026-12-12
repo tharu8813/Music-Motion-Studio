@@ -383,3 +383,16 @@ python scripts/compare_video_blur_benchmarks.py --single "$env:TEMP/mms-single" 
 ~~~
 
 출력 JSON은 새 파일만 허용한다. 현재 RTX 실제 결과 없음; 최종 D, pixel parity, 짧은 반복 A/B 및 장기 memory trace 실행 필요. production/default cache/main/legacy/release/STEP 6 변경 없음.
+
+### STEP 5/9 로컬 GPU 검증 일괄 실행 (CI 대기)
+
+#556/#557 HEAD 5f58fb5 등록 workflow 13/13 성공. 신규 scripts/run_local_gpu_validation.py는 clean checkout에서 Windows Qt/실제 native worker 경로 및 stress flag를 지정하고 기존 encoder/compositor/reuse/pipeline 실험 환경 변수를 제거한다. prerequisite → locked release worker build (명시적 target-dir) → Rust lib → native_video_layers/native_gpu_stream strict no-skip → short single/LRU 각 3회 이상 및 비교 → 장시간 single/LRU memory trace 및 비교를 순서대로 실행한다. Python strict report는 두 모듈 coverage, 양의 테스트 수, skip=0 및 clean summary까지 확인한다. Rust lib는 기존 ignored benchmark를 강제로 실행하지 않는다. 각 stage 명령/로그/반환 코드 및 소요 시간, Git HEAD와 worker SHA256을 validation.json에 기록하며 매 단계 전후 checkout/worker 불변성을 검증한다. 실패 시 다음 단계 진행 중단, 생성된 증거 보존. 자동 설치/삭제/merge/release/기본 cache 승격 없음. --skip-soak는 partial로만 기록한다. 명시적 worker build는 Cargo의 정상 incremental build를 허용한다. 강제 프로세스 종료나 전원 손실 시 running 상태의 증거는 미완료로 취급한다. 모든 단계 완료도 manual review 대상이며 전체 STEP 1~5 또는 타 GPU 호환성 보장을 의미하지 않는다.
+
+~~~powershell
+# 기존 작업과 uncommitted 변경 보존 후 별도 clean worktree에서 실행
+. .\.venv\Scripts\Activate.ps1
+python -m pip install psutil
+python scripts/run_local_gpu_validation.py --output-dir "$env:TEMP/mms-gpu-validation-$(Get-Date -Format yyyyMMdd-HHmmss)" --short-seconds 10 --repeats 3 --soak-seconds 600 --memory-interval 2
+~~~
+
+출력 디렉터리는 신규 경로이고 checkout 밖이어야 한다. 기존 native Python wheel/Rust/FFmpeg/FFprobe/NVIDIA driver 및 충분한 disk space가 필요하다. 단계별 로그에 실제 stderr/stdout을 보존하므로 오류 시 validation.json 및 해당 .log를 함께 확인한다. 이 실행기는 실제 GPU가 없는 환경에서 stage plan/strict coverage/failure 기록을 모의 테스트로 검증하도록 추가했다. 아직 새 CI 및 RTX 장치 실행은 미완료. main/legacy/release/STEP 6 보류.
