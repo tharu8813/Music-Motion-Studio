@@ -471,7 +471,7 @@ class NativeVideoLayerTests(unittest.TestCase):
                 validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
 
     def test_native_blur_radius_and_bounded_filter_contract(self):
-        from app.video.frame_filter import box_blur_radius, box_blur_work_layout
+        from app.video.frame_filter import box_blur_radius, box_blur_work_layout, video_filter_extent
         from app.renderer.native_project_video import _probe_video
         self.assertEqual([box_blur_radius(v) for v in (0, .1, 4.1, 40)], [0, 1, 5, 40])
         for args, expected in (((160,80,12),(160,80,12)), ((1920,1080,40),(540,304,11)),
@@ -487,11 +487,11 @@ class NativeVideoLayerTests(unittest.TestCase):
             plan = compile_playlist(project.playlist)
             with (
                 patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
-                patch("app.renderer.native_project_video._probe_video", return_value=1.0) as probe,
+                patch("app.renderer.native_project_video._probe_video", return_value=(1.0, (240, 120))) as probe,
             ):
                 validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
                 video, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
-            probe.assert_called_once_with(Path("ffprobe"), path.resolve(), unittest.mock.ANY, expected_size=(240, 120))
+            probe.assert_called_once_with(Path("ffprobe"), path.resolve(), unittest.mock.ANY, filter_box=(240, 120))
             layer = replace(video.layer_at(0.5), stream_key="layer:0")
             self.assertEqual(layer.blur_radius, 5)
             self.assertEqual(layer.payload_bytes, 0)
@@ -500,11 +500,10 @@ class NativeVideoLayerTests(unittest.TestCase):
                                                      0, reuse_state=FrameReuseState(), v3_wire=True))[1])
             self.assertEqual(manifest["layers"][1]["blur_radius"], 5)
             for changes in ({"blur_radius": 41}, {"blur_radius": 1.5}, {"brightness": 1},
-                            {"crop": True}, {"decode_width": 242}):
+                            {"crop": True}, {"decode_width": 1922}, {"decode_width": 241}):
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     replace(layer, **changes)
-            with self.assertRaises(TimelineValidationError):
-                validate_project_for_gpu_capture(project, scale=2, source_policy="dynamic-audio", gpu_video=True)
+            validate_project_for_gpu_capture(project, scale=2, source_policy="dynamic-audio", gpu_video=True)
             source.width = 600
             validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
             project.canvas = CanvasSettings(1920, 1080)
@@ -513,21 +512,62 @@ class NativeVideoLayerTests(unittest.TestCase):
             validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
             with (
                 patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
-                patch("app.renderer.native_project_video._probe_video", return_value=1.0),
+                patch("app.renderer.native_project_video._probe_video", return_value=(1.0, (1920,1080))),
             ):
                 hd, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+                validate_project_for_gpu_capture(project, scale=2, source_policy="dynamic-audio", gpu_video=True)
+                uhd, = prepare_native_video_sources(project, plan, 2.0, None, Event()).values()
             self.assertEqual((hd.layer_at(.5).decode_width, hd.layer_at(.5).decode_height), (1920,1080))
-            source.width = 1922
+            layer4k = uhd.layer_at(.5)
+            self.assertEqual((layer4k.content_width, layer4k.content_height), (3840,2160))
+            self.assertEqual((layer4k.decode_width, layer4k.decode_height), (1920,1080))
+            source.width = 3842
             with self.assertRaises(TimelineValidationError):
                 validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
             metadata = {"streams":[{"codec_name":"h264", "pix_fmt":"yuv420p", "width":240,
                                     "height":120, "duration":"1"}]}
             with patch("app.renderer.native_project_video.run_probe",
                        return_value=SimpleNamespace(returncode=0, stdout=json.dumps(metadata))):
-                self.assertEqual(_probe_video(Path("ffprobe"), path, Event(), expected_size=(240, 120)), 1.0)
+                self.assertEqual(_probe_video(Path("ffprobe"), path, Event()), 1.0)
+                self.assertEqual(_probe_video(Path("ffprobe"), path, Event(), filter_box=(240, 120)), (1.0,(240,120)))
+                self.assertEqual(_probe_video(Path("ffprobe"), path, Event(), filter_box=(320, 180)), (1.0,(320,160)))
                 from app.renderer.ffmpeg_renderer import RenderError
-                with self.assertRaisesRegex(RenderError, "original and filter dimensions"):
-                    _probe_video(Path("ffprobe"), path, Event(), expected_size=(320, 180))
+                with self.assertRaisesRegex(RenderError, "even aspect-preserving filter dimensions"):
+                    _probe_video(Path("ffprobe"), path, Event(), filter_box=(242, 180))
+            for mw,mh,w,h in ((3840,2160,3840,2160), (1920,1080,640,360),
+                              (240,120,320,180), (1080,1920,640,360)):
+                image = QImage(mw,mh,QImage.Format.Format_RGB32)
+                from app.video.frame_filter import filter_video_frame, VideoFrameFilterSettings
+                filtered = filter_video_frame(image, VideoFrameFilterSettings(width=w,height=h,blur=1))
+                self.assertEqual((filtered.width(),filtered.height()), video_filter_extent(mw,mh,w,h))
+
+    def test_blur_filter_extent_is_per_asset_even_when_display_is_shared(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = root / "wide.mp4", root / "portrait.mp4"
+            first.touch()
+            second.touch()
+            project = project_for_video(first, "unused.wav")
+            source = project.sources[1]
+            source.video_paths = [str(first), str(second)]
+            source.video_repeat_mode = "sequence"
+            source.video_speed = 1.0
+            source.blur = 12
+            plan = compile_playlist(project.playlist)
+            def probe(_ffprobe, path, _cancel, *, filter_box):
+                self.assertEqual(filter_box, (240,120))
+                return 1.0, ((240,120) if path == first.resolve() else (60,120))
+            with (
+                patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                patch("app.renderer.native_project_video._probe_video", side_effect=probe),
+            ):
+                video, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+            a, b = video.layer_at(.5), video.layer_at(1.5)
+            self.assertNotEqual(a.asset, b.asset)
+            self.assertEqual((a.decode_width,a.decode_height), (240,120))
+            self.assertEqual((b.decode_width,b.decode_height), (60,120))
+            self.assertEqual((a.content_width,a.content_height), (b.content_width,b.content_height))
+            self.assertEqual((b.content_width,b.content_height), (240,120))
 
     def test_all_video_masks_are_forwarded_without_pixel_payload(self):
         with TemporaryDirectory() as directory:
@@ -1207,3 +1247,46 @@ class NativeVideoLayerTests(unittest.TestCase):
                 outputs[radius] = actual[270,900:1020,0].copy()
             self.assertGreater(int(outputs[40][40]),int(outputs[12][40])+25)
             self.assertLess(int(outputs[40][80]),int(outputs[12][80])-25)
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_blur_resized_sources_and_uhd_display_match_qt(self):
+        from app.video.frame_filter import filter_video_frame, VideoFrameFilterSettings
+        from PySide6.QtCore import Qt
+
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "audio.wav"
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg","-v","error","-nostdin",*args],check=True,
+                    capture_output=True,timeout=120).stdout
+            ffmpeg("-f","lavfi","-i","sine=f=440:r=48000:d=0.3",str(audio))
+            for mw,mh,w,h in ((640,320,320,180),(160,80,320,180),(3840,2160,3840,2160)):
+                with self.subTest(media=(mw,mh),display=(w,h)):
+                    video = root / f"edge-{mw}.mp4"
+                    ffmpeg("-f","lavfi","-i",f"color=black:s={mw}x{mh}:r=20:d=0.3",
+                           "-vf",f"drawbox=x={mw//2}:y=0:w={mw//2}:h={mh}:color=white:t=fill",
+                           "-c:v","libx264","-bf","0","-g","1","-pix_fmt","yuv420p",
+                           "-colorspace","bt709",str(video))
+                    raw = ffmpeg("-i",str(video),"-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1")
+                    decoded = QImage(raw,mw,mh,mw*3,QImage.Format.Format_RGB888).copy()
+                    project = ProjectDocument(canvas=CanvasSettings(w,h),
+                        playlist=[PlaylistTrack(str(audio),"Tone",duration_seconds=.3)],
+                        sources=[Source(SourceType.BACKGROUND,"Canvas",width=w,height=h,z_index=0),
+                                 Source(SourceType.VIDEO,"Edge",x=0,y=0,width=w,height=h,z_index=1,
+                                    video_paths=[str(video)],image_fit_mode="stretch",blur=40)])
+                    output = root / f"resized-{mw}.mp4"
+                    export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                        optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
+                    actual = np.frombuffer(ffmpeg("-i",str(output),"-frames:v","1","-pix_fmt","rgb24",
+                        "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(h,w,3)
+                    qt = filter_video_frame(decoded,VideoFrameFilterSettings(width=w,height=h,blur=40))
+                    qt = qt.scaled(w,h,Qt.AspectRatioMode.IgnoreAspectRatio,Qt.TransformationMode.SmoothTransformation)
+                    coords = range(w//2-48,w//2+48,2)
+                    expected = [qt.pixelColor(x,h//2).red() for x in coords]
+                    np.testing.assert_allclose([int(actual[h//2,x,0]) for x in coords],expected,atol=22)
+                    self.assertGreater(int(actual[h//2,w//2-4,0]),35)
+                    self.assertLess(int(actual[h//2,w//2+4,0]),220)

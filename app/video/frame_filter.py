@@ -10,7 +10,7 @@ import logging
 from math import ceil
 
 import numpy as np
-from PySide6.QtCore import QObject, QRunnable, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, Signal, Slot
 from PySide6.QtGui import QImage
 from PySide6.QtMultimedia import QVideoFrame
 
@@ -95,14 +95,28 @@ def _log_filter_failure(
 
 
 @timed("video.cpu_filter_seconds")
+def video_filter_target(width: int, height: int) -> tuple[int, int]:
+    """The preview filter's bounded display request (not the image aspect)."""
+    return max(8, min(1920, int(width))), max(8, min(1080, int(height)))
+
+
+def video_filter_extent(media_width: int, media_height: int,
+                        width: int, height: int) -> tuple[int, int]:
+    """Keep the media aspect, just as QImage.scaled(KeepAspectRatio) does."""
+    target_w, target_h = video_filter_target(width, height)
+    extent = QSize(media_width, media_height).scaled(
+        target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio,
+    )
+    return extent.width(), extent.height()
+
+
 def filter_video_frame(
     image: QImage, settings: VideoFrameFilterSettings,
 ) -> QImage:
     """Return a preview RGBA frame within the useful display resolution."""
     if image.isNull():
         return QImage()
-    target_width = max(8, min(1920, int(settings.width)))
-    target_height = max(8, min(1080, int(settings.height)))
+    target_width, target_height = video_filter_target(settings.width, settings.height)
     neutral = (
         settings.brightness == 0.0 and settings.contrast == 0.0
         and settings.saturation == 1.0 and not settings.grayscale
