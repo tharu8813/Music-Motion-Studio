@@ -237,13 +237,31 @@ fn blur_work_layout(w: u32, h: u32, radius: u32) -> (u32, u32, u32) {
 // perform the separable blur in float, then restore with bilinear sampling.
 // Quantize the reduced image and the completed blur to BGRA8 as Qt does.
 const VIDEO_BOX_BLUR: &str = r#"
-cbuffer Params : register(b0) { float4 params; float4 destination; };
+cbuffer Params : register(b0) { float4 params; float4 destination; float4 pregrade; };
 Texture2D<float4> source : register(t0);
 float4 pixel(float4 position : SV_Position) : SV_Target {
     int2 p = int2(position.xy);
     int2 extent = int2(params.xy);
     int radius = int(params.z);
     int mode = int(params.w);
+    if (mode == 4) {
+        // Qt's CPU filter uses RGB byte units and BT.709 luminance,
+        // independent of the decoded video's YUV conversion matrix.
+        // Do not clip the affine grade before saturation: that changes
+        // saturated highlights. Quantize before resizing or blurring.
+        precise float3 rgb = round(source.Load(int3(p,0)).rgb * 255.0);
+        rgb -= 128.0;
+        rgb *= pregrade.y;
+        rgb += 128.0;
+        rgb += pregrade.x;
+        if (pregrade.z != 1.0) {
+            precise float gray = rgb.r * 0.2126 + rgb.g * 0.7152 + rgb.b * 0.0722;
+            rgb -= gray;
+            rgb *= pregrade.z;
+            rgb += gray;
+        }
+        return float4(floor(clamp(rgb,0.0,255.0))/255.0,1.0);
+    }
     if (mode == 2) {
         // Area coverage of the source footprint. For <=1920x1080 inputs
         // the work extent is at most 540, so this loop is tightly bounded.
@@ -290,6 +308,7 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
 struct VideoBlurScratch {
     size: (u32, u32),
     work_size: (u32, u32),
+    graded: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     reduced: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     restored: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     horizontal: ID3D11Texture2D,
@@ -433,8 +452,8 @@ impl AffineLayerRenderer {
     pub fn copy_input(&self, target: &ID3D11Texture2D, source: &ID3D11Texture2D, x: u32, y: u32) {
         unsafe { self.context.CopySubresourceRegion(target, 0, x, y, 0, source, 0, None) };
     }
-    fn blur_video(&self, source: &ID3D11Texture2D, size: (u32,u32), radius: u32)
-        -> Result<ID3D11Texture2D, String> {
+    fn blur_video(&self, source: &ID3D11Texture2D, size: (u32,u32), radius: u32,
+        grade: [f32;3]) -> Result<ID3D11Texture2D, String> {
         let (w,h) = size;
         if !(1..=40).contains(&radius) || w == 0 || h == 0 || w > 1920 || h > 1080 {
             return Err("Native video blur bounds exceeded".into());
@@ -453,9 +472,9 @@ impl AffineLayerRenderer {
         let shader = shader.as_ref().ok_or("Missing video blur pixel shader")?;
         let (work_w,work_h,work_radius) = blur_work_layout(w,h,radius);
         let work_size = (work_w,work_h);
+        let needs_grade = grade != [0.0,1.0,1.0];
         let mut scratch = self.blur_scratch.borrow_mut();
-        if scratch.as_ref().map(|v| (v.size,v.work_size)) != Some((size,work_size)) {
-            let make = |format, (tw,th): (u32,u32)| -> Result<(ID3D11Texture2D,ID3D11RenderTargetView),String> {
+        let make = |format, (tw,th): (u32,u32)| -> Result<(ID3D11Texture2D,ID3D11RenderTargetView),String> {
                 let desc = D3D11_TEXTURE2D_DESC { Width:tw, Height:th, MipLevels:1, ArraySize:1,
                     Format:format, SampleDesc:DXGI_SAMPLE_DESC { Count:1,Quality:0 },
                     Usage:D3D11_USAGE_DEFAULT,
@@ -469,22 +488,31 @@ impl AffineLayerRenderer {
                 unsafe { self.device.CreateRenderTargetView(&texture,None,Some(&mut view)) }
                     .map_err(|e| format!("Video blur target view: {e}"))?;
                 Ok((texture,view.ok_or("Missing video blur target view")?))
-            };
+        };
+        if scratch.as_ref().map(|v| (v.size,v.work_size)) != Some((size,work_size)) {
             let (horizontal,horizontal_view) = make(DXGI_FORMAT_R32G32B32A32_FLOAT,work_size)?;
             let (vertical,vertical_view) = make(DXGI_FORMAT_B8G8R8A8_UNORM,work_size)?;
             let (reduced,restored) = if work_size != size {
                 (Some(make(DXGI_FORMAT_B8G8R8A8_UNORM,work_size)?),
                  Some(make(DXGI_FORMAT_B8G8R8A8_UNORM,size)?))
             } else { (None,None) };
-            *scratch = Some(VideoBlurScratch { size, work_size, reduced, restored,
+            *scratch = Some(VideoBlurScratch { size, work_size, graded: None, reduced, restored,
                 horizontal, horizontal_view, vertical, vertical_view });
         }
-        let scratch = scratch.as_ref().ok_or("Missing video blur scratch")?;
-        let mut passes = Vec::with_capacity(4);
-        let blur_input = if let Some((tex,view)) = &scratch.reduced {
-            passes.push((source,view,size,work_size,2.0f32));
+        let scratch = scratch.as_mut().ok_or("Missing video blur scratch")?;
+        if needs_grade && scratch.graded.is_none() {
+            scratch.graded = Some(make(DXGI_FORMAT_B8G8R8A8_UNORM,size)?);
+        }
+        let mut passes = Vec::with_capacity(5);
+        let input = if needs_grade {
+            let (tex,view) = scratch.graded.as_ref().ok_or("Missing video grade scratch")?;
+            passes.push((source,view,size,size,4.0f32));
             tex
         } else { source };
+        let blur_input = if let Some((tex,view)) = &scratch.reduced {
+            passes.push((input,view,size,work_size,2.0f32));
+            tex
+        } else { input };
         passes.push((blur_input,&scratch.horizontal_view,work_size,work_size,0.0));
         passes.push((&scratch.horizontal,&scratch.vertical_view,work_size,work_size,1.0));
         if let Some((_,view)) = &scratch.restored {
@@ -498,6 +526,7 @@ impl AffineLayerRenderer {
             let mut data = [0.0f32;36];
             data[..8].copy_from_slice(&[sw as f32,sh as f32,work_radius as f32,mode,
                 dw as f32,dh as f32,0.0,0.0]);
+            data[8..12].copy_from_slice(&[grade[0],grade[1],grade[2],0.0]);
             unsafe {
                 self.context.UpdateSubresource(&self.constants,0,None,data.as_ptr().cast(),0,0);
                 self.context.IASetInputLayout(None);
@@ -528,17 +557,26 @@ impl AffineLayerRenderer {
             return Ok(());
         }
         let blurred = if request.blur_radius > 0 {
-            Some(self.blur_video(source, (request.decode_width,request.decode_height), request.blur_radius)?)
+            // Qt CPU path applies all grading before the box blur, even
+            // when the source video uses a different YUV color matrix.
+            Some(self.blur_video(source, (request.decode_width,request.decode_height), request.blur_radius,
+                [request.brightness * 2.55, 1.0 + request.contrast / 100.0, request.saturation])?)
         } else { None };
         let source = blurred.as_ref().unwrap_or(source);
+        // Do not grade the already filtered texture a second time.
+        let (brightness, contrast, saturation) = if blurred.is_some() {
+            (0.0, 1.0, 1.0)
+        } else {
+            (request.brightness / 100.0, 1.0 + request.contrast / 100.0, request.saturation)
+        };
         self.draw(source, view, &LayerGeometry {
             width: request.content_width,
             height: request.content_height,
             inverse: video_inverse_transform(request),
             clip,
         }, request.border_radius, request.mask_shape as f32,
-        [luma[0], luma[1], luma[2], request.saturation],
-        [request.brightness / 100.0, 1.0 + request.contrast / 100.0,
+        [luma[0], luma[1], luma[2], saturation],
+        [brightness, contrast,
          request.decode_width as f32, request.decode_height as f32],
         [request.frame_width, request.frame_inset, request.frame_draw_opacity],
         request.frame_rgba, request.frame_fill_rgba)
@@ -761,6 +799,11 @@ mod compact_roi_tests {
         blurred.blur_radius = 4;
         assert!(!blurred.is_exact_copy([40, 60, 200, 140]));
         assert!(!blurred.same_placement(request));
+        let mut graded_blur = blurred;
+        graded_blur.brightness = 40.0;
+        graded_blur.saturation = 0.5;
+        assert!(!graded_blur.same_placement(blurred));
+        assert!(!graded_blur.is_exact_copy([40,60,200,140]));
         assert!(!faded.is_exact_copy([40, 60, 200, 140]));
         let mut later = request;
         later.media_time = Some(100);

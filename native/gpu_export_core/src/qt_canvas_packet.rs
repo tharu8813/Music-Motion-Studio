@@ -848,9 +848,8 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     Some(value) => value.as_u64().filter(|v| *v <= 40)
                         .ok_or("Invalid native video blur radius")? as u32,
                 };
-                if blur_radius > 0 && (crop || saturation != 1.0 || brightness != 0.0 || contrast != 0.0
-                    || decode_width > 1920 || decode_height > 1080) {
-                    return Err("Unsupported native video blur dimensions or grading".into());
+                if blur_radius > 0 && (crop || decode_width > 1920 || decode_height > 1080) {
+                    return Err("Unsupported native video blur dimensions or fit mode".into());
                 }
                 let border_radius = entry["border_radius"].as_f64()
                     .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))

@@ -123,11 +123,9 @@ def _blur_supported(source):
         return True
     # The filtered decoder extent is chosen independently for each asset.
     # Cover crops before filtering in the current decoder, unlike Qt; keep
-    # that combination, grading and animated scale fail-closed for now.
+    # that combination and animated scale fail-closed for now.
     return (
         0 < source.blur <= 40 and source.image_fit_mode == "stretch"
-        and source.brightness == source.contrast == 0.0
-        and source.video_saturation == 1.0 and not source.video_grayscale
         and not (source.keyframes.animated and "scale" in _animated_keyframe_names(source))
     )
 

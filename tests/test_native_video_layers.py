@@ -281,7 +281,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual((layer.origin_x, layer.origin_y, layer.content_width, layer.content_height), (40, 20, 80, 40))
             self.assertEqual((layer.brightness, layer.contrast, layer.rotation), (40, -25, 90))
             blocked = (
-                ("blur", 4), ("animation_in", "fade"),
+                ("blur", 41), ("animation_in", "fade"),
                 ("animation_out", "fade"), ("loop_motion", "pulse"), ("mask_shape", "unknown"),
                 ("music_reactive_enabled", True),
             )
@@ -499,7 +499,7 @@ class NativeVideoLayerTests(unittest.TestCase):
             manifest = json.loads(list(frame_chunks(NativeCanvasFrame(320, 180, (base, layer), 5),
                                                      0, reuse_state=FrameReuseState(), v3_wire=True))[1])
             self.assertEqual(manifest["layers"][1]["blur_radius"], 5)
-            for changes in ({"blur_radius": 41}, {"blur_radius": 1.5}, {"brightness": 1},
+            for changes in ({"blur_radius": 41}, {"blur_radius": 1.5}, {"brightness": 101},
                             {"crop": True}, {"decode_width": 1922}, {"decode_width": 241}):
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     replace(layer, **changes)
@@ -540,6 +540,41 @@ class NativeVideoLayerTests(unittest.TestCase):
                 from app.video.frame_filter import filter_video_frame, VideoFrameFilterSettings
                 filtered = filter_video_frame(image, VideoFrameFilterSettings(width=w,height=h,blur=1))
                 self.assertEqual((filtered.width(),filtered.height()), video_filter_extent(mw,mh,w,h))
+
+    def test_blur_color_commands_preserve_qt_grade_order_and_grayscale(self):
+        from app.video.frame_filter import apply_color_filters
+        image = QImage(16, 16, QImage.Format.Format_RGBA8888)
+        image.fill(QColor(255, 0, 0))
+        result = apply_color_filters(image, brightness=40, contrast=100, saturation=.5, blur=4)
+        # Independent byte-space calculation: red=484, green=blue=-26;
+        # Rec.709 luma=82.426, then saturation .5, THEN clamp and truncate.
+        self.assertEqual(result.pixelColor(8,8).getRgb()[:3], (255,28,28))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            path.touch()
+            project = project_for_video(path, "unused.wav")
+            source = project.sources[1]
+            source.blur, source.brightness, source.contrast, source.video_saturation = 4,40,100,.5
+            plan = compile_playlist(project.playlist)
+            for grayscale in (False,True):
+                source.video_grayscale = grayscale
+                with (
+                    patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                    patch("app.renderer.native_project_video._probe_video", return_value=(1.0,(240,120))),
+                ):
+                    validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+                    video, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+                layer = replace(video.layer_at(.5), stream_key="layer:0")
+                self.assertEqual((layer.brightness,layer.contrast,layer.saturation,layer.blur_radius),
+                                 (40,100,0.0 if grayscale else .5,4))
+                base = NativeCanvasBgraLayer("base", 320, 180, bytes(320*180*4))
+                command = json.loads(list(frame_chunks(NativeCanvasFrame(320,180,(base,layer),5),
+                    0,reuse_state=FrameReuseState(),v3_wire=True))[1])["layers"][1]
+                self.assertEqual((command["brightness"],command["contrast"],command["saturation"],command["blur_radius"]),
+                                 (40,100,0.0 if grayscale else .5,4))
+            source.image_fit_mode = "cover"
+            with self.assertRaises(TimelineValidationError):
+                validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
 
     def test_blur_filter_extent_is_per_asset_even_when_display_is_shared(self):
         with TemporaryDirectory() as directory:
@@ -1290,3 +1325,56 @@ class NativeVideoLayerTests(unittest.TestCase):
                     np.testing.assert_allclose([int(actual[h//2,x,0]) for x in coords],expected,atol=22)
                     self.assertGreater(int(actual[h//2,w//2-4,0]),35)
                     self.assertLess(int(actual[h//2,w//2+4,0]),220)
+
+
+
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_grade_before_blur_matches_qt_color_order(self):
+        from app.video.frame_filter import filter_video_frame, VideoFrameFilterSettings
+
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "audio.wav"
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg","-v","error","-nostdin",*args],check=True,
+                    capture_output=True,timeout=120).stdout
+            ffmpeg("-f","lavfi","-i","sine=f=440:r=48000:d=0.3",str(audio))
+            for w,h in ((160,80),(640,320)):
+                video = root / f"color-{w}.mp4"
+                ffmpeg("-f","lavfi","-i",f"color=red:s={w}x{h}:r=20:d=0.3",
+                       "-vf",f"drawbox=x={w//2}:y=0:w={w//2}:h={h}:color=blue:t=fill",
+                       "-c:v","libx264","-bf","0","-g","1","-pix_fmt","yuv420p",
+                       "-colorspace","bt709",str(video))
+                raw = ffmpeg("-i",str(video),"-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1")
+                decoded = QImage(raw,w,h,w*3,QImage.Format.Format_RGB888).copy()
+                cw,ch = max(320,w),max(180,h)
+                project = ProjectDocument(canvas=CanvasSettings(cw,ch),
+                    playlist=[PlaylistTrack(str(audio),"Tone",duration_seconds=.3)],
+                    sources=[Source(SourceType.BACKGROUND,"Canvas",width=cw,height=ch,z_index=0),
+                             Source(SourceType.VIDEO,"Color edge",x=0,y=0,width=w,height=h,z_index=1,
+                                    video_paths=[str(video)],image_fit_mode="stretch",blur=12)])
+                source = project.sources[1]
+                for index,(brightness,contrast,saturation,grayscale) in enumerate(
+                        ((0,0,1,False),(40,100,.5,False),(-35,60,2.5,False),(30,80,1.7,True))):
+                    with self.subTest(size=(w,h),grade=(brightness,contrast,saturation,grayscale)):
+                        source.brightness,source.contrast = brightness,contrast
+                        source.video_saturation,source.video_grayscale = saturation,grayscale
+                        output = root / f"grade-{w}-{index}.mp4"
+                        export_project_document(project,output,native_exe=Path(WORKER),fps=20,scale=1,
+                            optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),gpu_video=True))
+                        pixels = np.frombuffer(ffmpeg("-i",str(output),"-frames:v","1","-pix_fmt","rgb24",
+                            "-f","rawvideo","pipe:1"),dtype=np.uint8).reshape(ch,cw,3)
+                        reference = filter_video_frame(decoded,VideoFrameFilterSettings(width=w,height=h,
+                            brightness=brightness,contrast=contrast,saturation=saturation,grayscale=grayscale,blur=12))
+                        coords = [w//4,*range(w//2-16,w//2+16,2),w*3//4]
+                        expected = [reference.pixelColor(x,h//2).getRgb()[:3] for x in coords]
+                        np.testing.assert_allclose(pixels[h//2,coords,:].astype(float),expected,atol=22)
+                        if grayscale:
+                            self.assertLessEqual(int(np.ptp(pixels[h//2,w//4,:])),12)
+                        if index == 1:
+                            # Saturation must see the unclipped affine grade.
+                            # Premature clipping makes the red interior much darker.
+                            self.assertGreater(int(pixels[h//2,w//4,0]),220)
