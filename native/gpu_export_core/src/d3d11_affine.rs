@@ -6,7 +6,7 @@ use windows::core::{s, PCSTR};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_ENABLE_STRICTNESS};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC};
 use crate::d3d11_frame_pool::NativeNv12FramePool;
 use crate::d3d11_sprites::SpriteRenderer;
 use crate::qt_canvas_packet::{AtlasPatch, CanvasPacketFrame, LayerGeometry, MAX_TEXT_ATLASES};
@@ -224,6 +224,37 @@ pub(crate) fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<Vec<
     Ok(unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }.to_vec())
 }
 
+// One bounded scratch pair, reused across video sources. The horizontal
+// pass stays in float; only the vertical pass quantizes, matching NumPy's
+// edge-padded box blur on an unchanged-size RGBA image.
+const VIDEO_BOX_BLUR: &str = r#"
+cbuffer Params : register(b0) { float4 params; };
+Texture2D<float4> source : register(t0);
+float4 pixel(float4 position : SV_Position) : SV_Target {
+    int2 p = int2(position.xy);
+    int2 extent = int2(params.xy);
+    int radius = int(params.z);
+    bool vertical = params.w != 0.0;
+    int2 axis = vertical ? int2(0,1) : int2(1,0);
+    float3 sum = float3(0,0,0);
+    [loop] for (int i = -radius; i <= radius; ++i) {
+        int2 q = clamp(p + i * axis, int2(0,0), extent - 1);
+        sum += source.Load(int3(q,0)).rgb * 255.0;
+    }
+    float3 rgb = sum / float(2*radius+1);
+    if (vertical) rgb = floor(clamp(rgb, 0.0, 255.0) + 0.0001);
+    return float4(rgb / 255.0, 1.0);
+}
+"#;
+
+struct VideoBlurScratch {
+    size: (u32, u32),
+    horizontal: ID3D11Texture2D,
+    horizontal_view: ID3D11RenderTargetView,
+    vertical: ID3D11Texture2D,
+    vertical_view: ID3D11RenderTargetView,
+}
+
 pub struct AffineLayerRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -235,6 +266,8 @@ pub struct AffineLayerRenderer {
     premultiplied_scratch: RefCell<HashMap<(u32, u32), (ID3D11Texture2D, ID3D11ShaderResourceView)>>,
     pub unpremultiplied_uploads: Cell<u64>,
     constants: ID3D11Buffer,
+    blur_pixel: RefCell<Option<ID3D11PixelShader>>,
+    blur_scratch: RefCell<Option<VideoBlurScratch>>,
     rasterizer: ID3D11RasterizerState,
     sprites: SpriteRenderer,
     outputs: HashMap<String, (ID3D11Texture2D, ID3D11RenderTargetView)>,
@@ -286,6 +319,7 @@ impl AffineLayerRenderer {
             unpremultiply_vertex:unpremultiply_vertex.ok_or("Missing unpremultiply vertex shader")?,
             unpremultiply_pixel:unpremultiply_pixel.ok_or("Missing unpremultiply pixel shader")?,
             premultiplied_scratch:RefCell::new(HashMap::new()), unpremultiplied_uploads:Cell::new(0),
+            blur_pixel:RefCell::new(None), blur_scratch:RefCell::new(None),
             constants:constants.ok_or("Missing constants")?,rasterizer:rasterizer.ok_or("Missing rasterizer")?,
             sprites: SpriteRenderer::new(pool)?, particle_layers_drawn:0, particle_sprites_drawn:0, radial_layers_drawn:0, bar_layers_drawn:0,
             text_layers_drawn:0, text_quads_drawn:0,
@@ -356,6 +390,75 @@ impl AffineLayerRenderer {
     pub fn copy_input(&self, target: &ID3D11Texture2D, source: &ID3D11Texture2D, x: u32, y: u32) {
         unsafe { self.context.CopySubresourceRegion(target, 0, x, y, 0, source, 0, None) };
     }
+    fn blur_video(&self, source: &ID3D11Texture2D, size: (u32,u32), radius: u32)
+        -> Result<ID3D11Texture2D, String> {
+        let (w,h) = size;
+        if !(1..=40).contains(&radius) || w == 0 || h == 0 || w.max(h) > 540 {
+            return Err("Native video blur bounds exceeded".into());
+        }
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut desc) };
+        if (desc.Width, desc.Height) != size {
+            return Err("Native video blur input dimensions changed".into());
+        }
+        let mut shader = self.blur_pixel.borrow_mut();
+        if shader.is_none() {
+            let code = compile(VIDEO_BOX_BLUR, s!("pixel"), s!("ps_5_0"))?;
+            unsafe { self.device.CreatePixelShader(&code, None, Some(&mut *shader)) }
+                .map_err(|e| format!("Video blur pixel shader: {e}"))?;
+        }
+        let shader = shader.as_ref().ok_or("Missing video blur pixel shader")?;
+        let mut scratch = self.blur_scratch.borrow_mut();
+        if scratch.as_ref().map(|v| v.size) != Some(size) {
+            let make = |format| -> Result<(ID3D11Texture2D,ID3D11RenderTargetView),String> {
+                let desc = D3D11_TEXTURE2D_DESC { Width:w, Height:h, MipLevels:1, ArraySize:1,
+                    Format:format, SampleDesc:DXGI_SAMPLE_DESC { Count:1,Quality:0 },
+                    Usage:D3D11_USAGE_DEFAULT,
+                    BindFlags:(D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                    ..Default::default() };
+                let mut texture = None;
+                unsafe { self.device.CreateTexture2D(&desc,None,Some(&mut texture)) }
+                    .map_err(|e| format!("Video blur texture: {e}"))?;
+                let texture = texture.ok_or("Missing video blur texture")?;
+                let mut view = None;
+                unsafe { self.device.CreateRenderTargetView(&texture,None,Some(&mut view)) }
+                    .map_err(|e| format!("Video blur target view: {e}"))?;
+                Ok((texture,view.ok_or("Missing video blur target view")?))
+            };
+            let (horizontal,horizontal_view) = make(DXGI_FORMAT_R32G32B32A32_FLOAT)?;
+            let (vertical,vertical_view) = make(DXGI_FORMAT_B8G8R8A8_UNORM)?;
+            *scratch = Some(VideoBlurScratch { size, horizontal, horizontal_view, vertical, vertical_view });
+        }
+        let scratch = scratch.as_ref().ok_or("Missing video blur scratch")?;
+        for (input,view,axis) in [(source,&scratch.horizontal_view,0.0f32),
+                                  (&scratch.horizontal,&scratch.vertical_view,1.0f32)] {
+            let mut srv = None;
+            unsafe { self.device.CreateShaderResourceView(input,None,Some(&mut srv)) }
+                .map_err(|e| format!("Video blur input view: {e}"))?;
+            // The shared buffer is 144 bytes; initialize its entire allocation.
+            let mut data = [0.0f32;36];
+            data[..4].copy_from_slice(&[w as f32,h as f32,radius as f32,axis]);
+            unsafe {
+                self.context.UpdateSubresource(&self.constants,0,None,data.as_ptr().cast(),0,0);
+                self.context.IASetInputLayout(None);
+                self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.context.VSSetShader(&self.vertex,None);
+                self.context.PSSetShader(shader,None);
+                self.context.PSSetConstantBuffers(0,Some(&[Some(self.constants.clone())]));
+                self.context.PSSetShaderResources(0,Some(&[srv]));
+                self.context.RSSetState(&self.rasterizer);
+                self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {TopLeftX:0.,TopLeftY:0.,
+                    Width:w as f32,Height:h as f32,MinDepth:0.,MaxDepth:1.}]));
+                self.context.OMSetRenderTargets(Some(&[Some(view.clone())]),None);
+                self.context.OMSetBlendState(None,None,u32::MAX);
+                self.context.Draw(3,0);
+                self.context.PSSetShaderResources(0,Some(&[None]));
+                self.context.OMSetRenderTargets(None,None);
+            }
+        }
+        Ok(scratch.vertical.clone())
+    }
+
     pub fn place_video(
         &self, target: &ID3D11Texture2D, view: &ID3D11RenderTargetView, source: &ID3D11Texture2D,
         clip: [u32; 4], request: crate::qt_canvas_packet::VideoRequest, luma: [f32; 3],
@@ -364,6 +467,10 @@ impl AffineLayerRenderer {
             self.copy_input(target, source, request.origin_x as u32, request.origin_y as u32);
             return Ok(());
         }
+        let blurred = if request.blur_radius > 0 {
+            Some(self.blur_video(source, (request.decode_width,request.decode_height), request.blur_radius)?)
+        } else { None };
+        let source = blurred.as_ref().unwrap_or(source);
         self.draw(source, view, &LayerGeometry {
             width: request.content_width,
             height: request.content_height,
@@ -560,7 +667,7 @@ mod compact_roi_tests {
             origin_x: 40, origin_y: 60, content_width: 160, content_height: 80,
             decode_width: 160, decode_height: 80, mask_shape: 0,
             frame_width: 0.0, frame_inset: 0.0, frame_rgba: [0.0;4],
-            frame_draw_opacity: 1.0, frame_fill_rgba: [0.0;4],
+            frame_draw_opacity: 1.0, frame_fill_rgba: [0.0;4], blur_radius: 0,
         };
         assert_eq!(super::video_inverse_transform(request), [1.0, 0.0, 0.0, 1.0, -40.0, -60.0]);
         assert!(request.is_exact_copy([40, 60, 200, 140]));
@@ -575,6 +682,10 @@ mod compact_roi_tests {
         let mut faded = framed;
         faded.frame_draw_opacity = 0.5;
         assert!(!faded.same_placement(framed));
+        let mut blurred = request;
+        blurred.blur_radius = 4;
+        assert!(!blurred.is_exact_copy([40, 60, 200, 140]));
+        assert!(!blurred.same_placement(request));
         assert!(!faded.is_exact_copy([40, 60, 200, 140]));
         let mut later = request;
         later.media_time = Some(100);

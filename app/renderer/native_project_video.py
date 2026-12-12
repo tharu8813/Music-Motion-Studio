@@ -25,6 +25,7 @@ from app.renderer.ffmpeg_renderer import RenderCancelledError, RenderError
 from app.services.export_validation_service import _find_ffprobe
 from app.utils.cancellable_subprocess import run_probe
 from app.utils.source_decoration import frame_geometry
+from app.video.frame_filter import box_blur_radius
 from app.video.timeline import (
     VideoClipOccurrence, build_video_occurrences, video_cycle_position,
 )
@@ -117,6 +118,20 @@ def _frame_parameters(source, width, height, scale):
     return float(stroke), float(inset), tuple(QColor(source.frame_color).getRgbF())
 
 
+def _blur_supported(source):
+    if not source.blur:
+        return True
+    # First implementation only: identical decoded/filter dimensions and
+    # neutral grading. Preview's aspect-preserving resize and 540px working
+    # image need a separate parity implementation for larger inputs.
+    return (
+        0 < source.blur <= 40 and source.image_fit_mode == "stretch"
+        and source.brightness == source.contrast == 0.0
+        and source.video_saturation == 1.0 and not source.video_grayscale
+        and not (source.keyframes.animated and "scale" in _animated_keyframe_names(source))
+    )
+
+
 def supports_native_video(source):
     """Return whether this source can take the GPU decoder path.
 
@@ -137,8 +152,8 @@ def supports_native_video(source):
         and source.mask_shape in NATIVE_VIDEO_MASK_SHAPES
         and video_keyframes_fit_native(source)
         and _frame_supported(source)
-        and not (source.blur
-                 or source.shadow.enabled or source.music_reactive_enabled
+        and _blur_supported(source)
+        and not (source.shadow.enabled or source.music_reactive_enabled
                  or source.uses_bass_reaction)
         and -100.0 <= source.brightness <= 100.0 and -100.0 <= source.contrast <= 100.0
         and -360.0 <= source.rotation <= 360.0
@@ -252,6 +267,7 @@ class NativeVideoSource:
             mask_shape=self.source.mask_shape,
             frame_width=stroke, frame_inset=inset, frame_rgba=rgba,
             frame_draw_opacity=draw_opacity, frame_fill_rgba=fill_rgba,
+            blur_radius=box_blur_radius(self.source.blur),
         )
 
 
@@ -386,6 +402,13 @@ def video_decode_size(source, output_scale):
 def video_scale_keyframe_reason(source, output_scale):
     """Reject a scale envelope larger than the supported decoder target."""
     width, height = video_decode_size(source, output_scale)
+    if source.blur:
+        _, _, display_w, display_h = content_rect(
+            source.x, source.y, source.width, source.height, source.scale, output_scale,
+        )
+        if (output_scale != 1.0 or (width, height) != (display_w, display_h)
+                or max(width, height) > 540):
+            return f"{source.name or source.id}: native blur currently requires even 1:1 filter dimensions up to 540px"
     if not (8 <= width <= 3840 and 8 <= height <= 2160):
         return (
             f"{source.name or source.id} [video; {source.id}]: "
@@ -457,31 +480,37 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
     prepared, durations = {}, {}
     registry = {}
 
-    def register(source_id, raw_path):
+    def register(source, raw_path):
         path = Path(raw_path).resolve()
-        key = (source_id, str(path))
+        key = (source.id, str(path))
         if key in registry:
             return registry[key]
         if path.suffix.lower() != ".mp4" or not path.is_file():
             raise RenderError(f"Native video requires a local H.264 MP4 file: {path.name}")
-        if path not in durations:
-            durations[path] = _probe_video(probe, path, cancel)
+        expected_size = video_decode_size(source, scale) if source.blur else None
+        duration_key = (path, expected_size)
+        if duration_key not in durations:
+            durations[duration_key] = (_probe_video(probe, path, cancel, expected_size=expected_size)
+                                       if expected_size is not None else _probe_video(probe, path, cancel))
         if len(registry) >= MAX_NATIVE_VIDEO_ASSETS:
             raise RenderError(
                 f"Native video supports at most {MAX_NATIVE_VIDEO_ASSETS} decoder inputs"
             )
-        asset = NativeVideoAsset(len(registry), path, durations[path])
+        asset = NativeVideoAsset(len(registry), path, durations[duration_key])
         registry[key] = asset
         return asset
 
     for source in sources:
         if not supports_native_video(source):
             raise RenderError(video_preflight_reason(source))
+        reason = video_scale_keyframe_reason(source, scale)
+        if reason:
+            raise RenderError(reason)
         occurrences = []
         assets = []
         seen_assets = set()
         for raw_paths, start, available in _source_windows(source, project, plan):
-            resolved = [register(source.id, raw) for raw in raw_paths]
+            resolved = [register(source, raw) for raw in raw_paths]
             for asset in resolved:
                 if asset.index not in seen_assets:
                     seen_assets.add(asset.index)
@@ -526,7 +555,7 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
     return prepared
 
 
-def _probe_video(probe, path, cancel):
+def _probe_video(probe, path, cancel, *, expected_size=None):
     try:
         result = run_probe([
             str(probe), "-v", "error", "-select_streams", "v",
@@ -552,6 +581,8 @@ def _probe_video(probe, path, cancel):
             and 0 < duration <= 86400
         ):
             raise ValueError("Unsupported video format or timing")
+        if expected_size is not None and (width, height) != expected_size:
+            raise ValueError("Native blur requires original and filter dimensions to match")
         return duration
     except CancelledError as error:
         raise RenderCancelledError("Native GPU export was cancelled.") from error

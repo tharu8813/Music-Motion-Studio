@@ -216,10 +216,15 @@ def apply_color_filters(
     elif brightness != 0.0 or contrast != 0.0 or saturation != 1.0 or grayscale:
         _adjust_rgb_tiles(_rgb_pixels(result), brightness, contrast, saturation, grayscale)
 
-    radius = max(0, min(40, int(ceil(blur))))
+    radius = box_blur_radius(blur)
     if radius:
         result = _blurred_image(result, radius)
     return result
+
+
+def box_blur_radius(blur: float) -> int:
+    """Shared UI blur amount to integer kernel radius."""
+    return max(0, min(40, int(ceil(blur))))
 
 
 # A box blur only reproduces low frequencies, so it is computed on a bounded

@@ -74,12 +74,13 @@ pub struct VideoRequest {
     pub frame_rgba: [f32; 4],
     pub frame_draw_opacity: f32,
     pub frame_fill_rgba: [f32; 4],
+    pub blur_radius: u32,
 }
 
 impl VideoRequest {
     /// GPU copy is exact only when the shader would not change a pixel.
     pub fn is_axis_aligned_copy(self) -> bool {
-        self.mask_shape == 0 && self.frame_width == 0.0
+        self.mask_shape == 0 && self.frame_width == 0.0 && self.blur_radius == 0
             && self.frame_draw_opacity == 1.0 && self.frame_fill_rgba[3] == 0.0 && !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
             && self.saturation == 1.0 && self.brightness == 0.0 && self.contrast == 0.0
             && self.rotation.abs() < 1e-3
@@ -842,6 +843,16 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 } else if frame_width > 0.0 {
                     return Err("Missing native video frame color".into());
                 }
+                let blur_radius = match entry.get("blur_radius") {
+                    None => 0,
+                    Some(value) => value.as_u64().filter(|v| *v <= 40)
+                        .ok_or("Invalid native video blur radius")? as u32,
+                };
+                if blur_radius > 0 && (crop || saturation != 1.0 || brightness != 0.0 || contrast != 0.0
+                    || decode_width.max(decode_height) > 540
+                    || decode_width != content_width || decode_height != content_height) {
+                    return Err("Unsupported native video blur dimensions or grading".into());
+                }
                 let border_radius = entry["border_radius"].as_f64()
                     .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))
                     .ok_or("Invalid native video corner radius")? as f32;
@@ -851,7 +862,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     brightness, contrast, rotation, origin_x, origin_y, content_width, content_height,
                     decode_width, decode_height, mask_shape,
                     frame_width: frame_width as f32, frame_inset: frame_inset as f32, frame_rgba,
-                    frame_draw_opacity, frame_fill_rgba,
+                    frame_draw_opacity, frame_fill_rgba, blur_radius,
                 }))
             }
             _ => return Err("Unsupported Canvas layer kind".into()),

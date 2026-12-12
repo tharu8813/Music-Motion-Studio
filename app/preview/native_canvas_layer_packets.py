@@ -181,6 +181,7 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
     frame_rgba: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     frame_draw_opacity: float = 1.0
     frame_fill_rgba: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    blur_radius: int = 0
 
     @property
     def payload_bytes(self) -> int:
@@ -209,6 +210,11 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
                 or not 0 <= self.frame_width <= min(self.content_width, self.content_height) / 2
                 or not 0 <= self.frame_inset <= min(self.content_width, self.content_height) / 2 - self.frame_width + 1e-6
                 or len(self.frame_rgba) != 4 or not all(0 <= v <= 1 for v in self.frame_rgba)
+                or type(self.blur_radius) is not int or not 0 <= self.blur_radius <= 40
+                or (self.blur_radius and (self.crop or self.saturation != 1.0
+                    or self.brightness != 0.0 or self.contrast != 0.0
+                    or max(self.decode_width, self.decode_height) > 540
+                    or (self.decode_width, self.decode_height) != (self.content_width, self.content_height)))
                 or not 0 <= self.frame_draw_opacity <= 1
                 or len(self.frame_fill_rgba) != 4 or not all(0 <= v <= 1 for v in self.frame_fill_rgba)
                 or ((self.frame_width > 0 or self.frame_draw_opacity != 1.0 or self.frame_fill_rgba[3] > 0)
@@ -519,7 +525,8 @@ def save_native_canvas_frame(
                                 mask_shape=layer.mask_shape,
                                 frame_width=layer.frame_width, frame_inset=layer.frame_inset,
                                 frame_rgba=layer.frame_rgba,
-                                frame_draw_opacity=layer.frame_draw_opacity, frame_fill_rgba=layer.frame_fill_rgba)
+                                frame_draw_opacity=layer.frame_draw_opacity, frame_fill_rgba=layer.frame_fill_rgba,
+                                blur_radius=layer.blur_radius)
                 if layer.inverse_transform is not None:
                     info["inverse_transform"] = layer.inverse_transform
                 if layer.clip is not None:
