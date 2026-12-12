@@ -129,3 +129,7 @@ Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12
 ### 비디오 그림자와 소스 투명도 (검증 대기)
 
 #506 CI 9/9 통과, #507 배포/해시 검증 통과 후 후속 구현. Qt의 shadow→solid fill→video→inside stroke 개별 source-over를 기존 frame_draw_opacity 계약으로 확장한다. 그림자 자체 alpha(색상 alpha×shadow.opacity)는 packet에 보존하고 shader에서 item opacity를 한 번 적용한다. shadow-only early return도 같은 alpha를 사용하며 외부 layer opacity는 1로 유지한다. 테두리가 없어도 shadow가 활성화되면 단색 fill을 전달한다. 투명도 키프레임/반투명 그림자/마스크/테두리/블러 조합 회귀 테스트와 UI 허용 및 실제 미지원 gradient 거부 검사 추가. 개인 색상/그라데이션/외곽선 조합은 계속 거부. GPU 실출력·경계 AA·성능 검증 전 병합 및 STEP 6 보류.
+
+### 비디오 등장·퇴장 built-in 모션 (검증 대기)
+
+#508 CI 10/10 통과 후 후속 구현. Qt의 resolve_timeline_window_phase / resolve_edge_animation 및 source_motion을 직접 호출하며 키프레임 pose에 dx/dy/rotation을 더하고 scale/opacity를 곱한다. fade, slide 4방향, zoom, zoom_out, pop, rotate, rise, bounce, drop, spin, swing의 균일 변환을 지원한다. 파일별 디코더/필터 크기는 유지하고 표시 클립 및 그림자/테두리 배율만 갱신한다. 등장·퇴장 투명도는 solid fill까지 개별 합성하여 outer opacity 중복을 피한다. 명시적인 timeline window 및 비혼합 트랙 경계를 구현하고 Crossfade/AutoMix의 트랙 경계, flip, custom, loop, 음악 반응, 그라데이션/외곽선/개인 색상 조합은 fail closed. zoom_out/bounce 최대 크기는 보수적인 1.2배 및 반올림 여유로 사전 검사. 단위 pose/clock/seek 및 실제 Qt 페인터 비교용 테스트 추가. 실장치 및 통합 검증 전 STEP 6 보류.

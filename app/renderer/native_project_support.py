@@ -13,7 +13,7 @@ from app.renderer.native_dynamic_layers import DYNAMIC_TYPES
 from app.renderer.native_project_transitions import frame_window, transition_preflight_reason
 from app.renderer.native_project_video import (
     supports_native_video, video_content_fits, video_placement, video_preflight_reason,
-    video_scale_keyframe_reason,
+    video_scale_keyframe_reason, has_video_edge_motion, video_has_window,
 )
 
 class TimelineValidationError(ValueError):
@@ -193,6 +193,14 @@ def validate_project_for_gpu_capture(
     if gpu_video and source_policy == "dynamic-audio":
         for source in visible:
             if source.source_type is SourceType.VIDEO:
+                # Own-window edges are independent of a mix handover.
+                # Track edges need visual-owner/junction parity before we
+                # allow Crossfade or AutoMix through this native path.
+                if (has_video_edge_motion(source) and not video_has_window(source)
+                        and project.settings.transition_mode != "none"):
+                    raise TimelineValidationError(
+                        f"{source.name}: native video track-edge motion requires an unmixed timeline"
+                    )
                 reason = video_scale_keyframe_reason(source, scale)
                 if reason:
                     raise TimelineValidationError(reason)

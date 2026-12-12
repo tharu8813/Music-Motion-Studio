@@ -17,6 +17,9 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor
 
 from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframes
+from app.animation.curves import AnimationPose
+from app.animation.custom_motion import source_motion
+from app.preview.frame_state import resolve_edge_animation, resolve_timeline_window_phase
 from app.models.source import SourceType
 from app.preview.native_canvas_layer_packets import (
     MAX_NATIVE_VIDEO_ASSETS, NATIVE_VIDEO_MASK_SHAPES, NativeCanvasVideoLayer,
@@ -154,6 +157,57 @@ def _shadow_parameters(source, scale):
             max(0.0, shadow.blur_radius * 0.18 * scale)), (r, g, b, a * shadow.opacity)
 
 
+# Uniform-scale built-in edge poses. Flip uses an independent horizontal
+# scale; custom motion has a separate hold/binding contract.
+_NATIVE_VIDEO_EDGE_STYLES = frozenset({
+    "none", "fade", "slide_left", "slide_right", "slide_up", "slide_down",
+    "zoom", "zoom_out", "pop", "rotate", "rise", "bounce", "drop", "spin", "swing",
+})
+
+
+def has_video_edge_motion(source):
+    return source.animation_in != "none" or source.animation_out != "none"
+
+
+def video_has_window(source):
+    return source.timeline_start > 0.0 or source.timeline_duration > 0.0
+
+
+def _edge_supported(source):
+    if source.animation_in not in _NATIVE_VIDEO_EDGE_STYLES or source.animation_out not in _NATIVE_VIDEO_EDGE_STYLES:
+        return False
+    if not has_video_edge_motion(source):
+        return True
+    # A fading video needs the same per-draw fill/texture alpha as Qt.
+    return (
+        not source.gradient.enabled and not source.outline_width
+        and not source.uses_personal_color and QColor(source.fill_color).isValid()
+        and 0 <= source.animation_in_duration <= 86400
+        and 0 <= source.animation_out_duration <= 86400
+    )
+
+
+def video_edge_pose(source, seconds, frame_state=None):
+    """Use exactly the Qt window/track edge resolver and built-in motion."""
+    if not has_video_edge_motion(source):
+        return AnimationPose()
+    if video_has_window(source):
+        phase, progress = resolve_timeline_window_phase(source, seconds)
+        if phase is None:
+            return AnimationPose()
+        return source_motion(source, progress, phase == "in")
+    if frame_state is None:
+        raise RenderError("Native video track edge requires the compiled frame state")
+    edge = resolve_edge_animation(
+        source, frame_state["animation_phase"],
+        elapsed_seconds=frame_state["track_elapsed_seconds"],
+        track_duration=frame_state["track"].duration_seconds,
+        phase_progress=frame_state["animation_progress"],
+        phase_duration=frame_state["animation_phase_duration"],
+    )
+    return source_motion(source, edge[2], edge[0] == "in") if edge else AnimationPose()
+
+
 def supports_native_video(source):
     """Return whether this source can take the GPU decoder path.
 
@@ -170,7 +224,7 @@ def supports_native_video(source):
         source.video_repeat_mode in {"once", "loop_one", "sequence", "random"}
         and source.video_muted and 0.05 <= source.video_speed <= 5.0
         and source.image_fit_mode in {"stretch", "cover"}
-        and source.animation_in == source.animation_out == source.loop_motion == "none"
+        and source.loop_motion == "none" and _edge_supported(source)
         and source.mask_shape in NATIVE_VIDEO_MASK_SHAPES
         and video_keyframes_fit_native(source)
         and _frame_supported(source)
@@ -221,7 +275,7 @@ class NativeVideoSource:
     opacity_animated: bool
     decode_size: tuple[int, int]
 
-    def layer_at(self, seconds, track_id="", local_seconds=None):
+    def layer_at(self, seconds, track_id="", local_seconds=None, *, frame_state=None):
         occurrence = next((
             item for item in self.occurrences
             if item.timeline_start - 1e-9 <= seconds
@@ -247,21 +301,23 @@ class NativeVideoSource:
         )
         drawable = self.drawable
         frame_scale = self.source.scale * self.output_scale
-        if self.transform_animated or self.opacity_animated:
+        motion = video_edge_pose(self.source, seconds, frame_state)
+        if self.transform_animated or self.opacity_animated or not motion.is_identity:
             pose = resolved_video_pose(self.source, seconds, track_id, local_seconds)
-            opacity = pose.opacity
-            if self.transform_animated:
+            opacity = pose.opacity * motion.opacity
+            if self.transform_animated or not motion.is_identity:
+                scale = pose.scale * motion.scale
+                rotation = _wrap_rotation(pose.rotation + motion.rotation)
                 rect, clip = placement_for(
-                    pose.x, pose.y, self.source.width, self.source.height, pose.scale,
-                    pose.rotation, self.output_scale, self.canvas, source=self.source,
+                    pose.x + motion.dx, pose.y + motion.dy, self.source.width, self.source.height, scale,
+                    rotation, self.output_scale, self.canvas, source=self.source,
                 )
                 if not video_content_fits(rect):
                     raise RenderError(video_scale_keyframe_reason(self.source, self.output_scale)
                                       or video_preflight_reason(self.source))
-                rotation = pose.rotation
-                frame_scale = pose.scale * self.output_scale
+                frame_scale = scale * self.output_scale
                 radius = max(0.0, min(
-                    self.source.border_radius * pose.scale * self.output_scale,
+                    self.source.border_radius * frame_scale,
                     min(rect[2], rect[3]) / 2,
                 ))
                 drawable = clip is not None
@@ -278,7 +334,8 @@ class NativeVideoSource:
         # Qt paints shadow, fill, video and stroke with the evaluated item
         # opacity separately. Precompose these draws, then use outer opacity
         # 1 so the compositor does not attenuate them a second time.
-        separate_draws = bool(self.source.frame_width or self.source.shadow.enabled)
+        separate_draws = bool(self.source.frame_width or self.source.shadow.enabled
+                              or has_video_edge_motion(self.source))
         draw_opacity = opacity if separate_draws else 1.0
         fill_rgba = tuple(QColor(self.source.fill_color).getRgbF()) if separate_draws else (0.0,) * 4
         shadow_geometry, shadow_rgba = _shadow_parameters(self.source, frame_scale)
@@ -443,8 +500,12 @@ def video_decode_size(source, output_scale):
 
 
 def video_scale_keyframe_reason(source, output_scale):
-    """Reject a scale envelope larger than the supported decoder target."""
+    """Reject a scale envelope larger than the supported placement."""
     width, height = video_decode_size(source, output_scale)
+    # zoom_out peaks at 1.18, bounce at less than 1.1. A conservative
+    # 1.2 bound (plus rounding margin) avoids a late oversized placement.
+    if {source.animation_in, source.animation_out} & {"zoom_out", "bounce"}:
+        width, height = ceil(width * 1.2) + 2, ceil(height * 1.2) + 2
     if not (8 <= width <= 3840 and 8 <= height <= 2160):
         return (
             f"{source.name or source.id} [video; {source.id}]: "

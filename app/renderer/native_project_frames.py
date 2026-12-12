@@ -345,7 +345,7 @@ def produce_complete_project_frames(
                         if source_id in video_sources:
                             layer = video_sources[source_id].layer_at(
                                 state["timeline_seconds"], state["track"].id,
-                                state["track_elapsed_seconds"],
+                                state["track_elapsed_seconds"], frame_state=state,
                             )
                             layers.append((None, layer))
                         else:
