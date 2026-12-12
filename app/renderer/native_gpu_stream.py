@@ -409,11 +409,18 @@ def stream_native_canvas_h264(
         def collect_stdout() -> None:
             try:
                 assert worker.stdout is not None
-                while not reader_stop.is_set():
+                for _ in range(expected_frames):
+                    if reader_stop.is_set():
+                        return
                     line = worker.stdout.readline(256)
                     if not line:
-                        break
+                        return
                     enqueue(line.decode("utf-8", "replace"))
+                # The worker also prints its JSON report. No ACK consumer
+                # remains after the last frame, so drain the pipe directly
+                # until EOF. The report file is validated after process exit.
+                while not reader_stop.is_set() and worker.stdout.read(65536):
+                    pass
             finally:
                 enqueue(None)
 

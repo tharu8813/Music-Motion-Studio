@@ -401,6 +401,11 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
                 )
                 return result
 
+    def test_large_stdout_report_does_not_block_worker_exit_after_last_ack(self):
+        worker = MOCK_NATIVE_SOURCE + '\nprint(json.dumps(dict(payload, diagnostics="x"*262144), indent=2))\n'
+        result = self._run_mock(count=3, worker_source=worker)
+        self.assertEqual(result["frames_encoded"], 3)
+
     def test_named_mapping_keeps_frame_order_reuse_and_worker_acknowledgements(self):
         result = self._run_mock(count=8, optimizations=NativeGpuOptimizations(
             pipelined=True, reuse_layers=True, shared_packet_transport=True,
