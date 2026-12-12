@@ -1,5 +1,5 @@
 //! Candidate bounded scratch ownership for the native video blur path.
-//! Not enabled in the D3D11 renderer until the hardware A/B gate is met.
+//! Opt-in D3D11 experiment; the default renderer keeps its single layout.
 //! The budget reserves lazy grade texture payload, not physical VRAM.
 
 pub const EXPERIMENTAL_MAX_LAYOUTS: usize = 2;
@@ -59,6 +59,7 @@ impl<T> BlurScratchCache<T> {
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
     pub fn reserved_bytes(&self) -> u64 { self.reserved }
+    pub fn values(&self) -> impl Iterator<Item = &T> { self.entries.iter().map(|entry| &entry.value) }
 
     pub fn clear(&mut self) {
         self.entries.clear();
