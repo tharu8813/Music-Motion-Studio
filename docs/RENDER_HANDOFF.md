@@ -254,3 +254,7 @@ if ($LASTEXITCODE -ne 0) { throw "Native video hardware gate failed or incomplet
 ### STEP 4 비디오 시계 및 가시 구간 공통화 (검증 대기)
 
 #529/#530 head b5b27ac 최초 확인 시 9/10 workflow 성공, Windows installer 진행 중. ExportPreviewDialog, MotionPreviewMedia, NativeVideoSource 준비 경로의 중복된 소스 가시 구간 계산을 app/video/timeline.py의 video_source_window로 통일한다. 미리보기 두 경로는 video_source_elapsed로 track/timeline 시계를 계산하며, track 시작값은 호출자가 공급하는 visual handover 기준을 유지한다. 종료 경계는 반열린 구간 [start,end), duration 0은 제한 없음, 소스 시작 전의 음수 미디어 시각은 기존 resolver에 전달한다. native occurrence의 1e-6초 빈 구간 정책, track inactive/gap, 미리보기 프록시 및 비동기 probe, decoder/cache, animation 및 legacy FFmpeg 렌더링 정책은 변경하지 않는다. 유효한 비음수 타임라인 값을 대상으로 구간 교집합, 시작/종료 경계, 시각적 인계 시점의 track clock reset 및 timeline clock 연속성, 재생 속도와 looping occurrence 정합성 테스트를 추가했다. 실제 장치 픽셀 및 전체 STEP 4 완료는 별도 검증이며 STEP 6/main/legacy/release는 보류한다.
+
+### STEP 4 소스 등장·퇴장 상태 선택 공통화 (검증 대기)
+
+#531/#532 head 572569e 최초 확인 11/12 workflow 성공, installer 진행 중. CanvasSnapshot 실제 그리기, ExportCanvasCapturer 프레임 coalescing key, NativeVideoSource edge pose에서 중복 선택하던 source window vs track/mix edge를 resolve_source_edge_animation으로 통일한다. 기존 resolve_timeline_window_phase/resolve_edge_animation을 그대로 사용하며 명시적 window는 그 내부에서 motion이 없는 경우에도 track/mix edge보다 우선한다. 미디어 시계, Custom binding/hold, preset 합성 순서, loop 및 음악 반응, native의 compiled frame state 누락 거부는 유지한다. fade/flip window 경계와 duration 0, handover, fit-mix, none, native pose 비교를 추가했다. legacy 제거, 픽셀 실측 및 전체 STEP 4 완료는 별도 검증이다.
