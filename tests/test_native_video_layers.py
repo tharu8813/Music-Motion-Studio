@@ -821,6 +821,21 @@ class NativeVideoLayerTests(unittest.TestCase):
                 self.assertEqual(layer.clip,clip)
                 self.assertEqual(layer.media_time,round((t-.25)*10_000_000))
             self.assertEqual(source.to_dict(),saved)
+            # A held Custom intro and a loop are independent; legacy opacity
+            # remains inactive and the decoder is not resized.
+            from app.animation.curves import source_loop_pose
+            source.loop_motion = "blink"
+            source.loop_motion_period = 2.0
+            source.loop_motion_amount = 1.0
+            native = prepare()
+            for t in (.5, 1.0, 1.875, .5):
+                edge_pose = video_edge_pose(source, t, custom_binding=native.custom_binding)
+                idle_pose = source_loop_pose(source, t, 0.0, None)
+                layer = native.layer_at(t)
+                self.assertAlmostEqual(layer.frame_draw_opacity,
+                                       source.opacity * edge_pose.opacity * idle_pose.opacity)
+                self.assertEqual((layer.decode_width, layer.decode_height), (240, 120))
+            source.loop_motion = "none"
             source.animation_out = "custom"
             source.custom_outro_keyframes = CustomMotion((
                 MotionPoint(0,dx=20,scale=1.1,rotation=30,opacity=.8,interpolation="linear"),
