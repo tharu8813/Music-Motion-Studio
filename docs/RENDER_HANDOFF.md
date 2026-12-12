@@ -166,3 +166,17 @@ python scripts/run_tests.py native_video_layers
 ```
 
 GPU 없는 hosted CI에서 opt-in 실장치 테스트가 skip되면 통과로 계산하지 않는다. 새 CI와 실출력 비교/성능 측정은 아직 대기 중. 구현 로직과 main, legacy, release는 변경하지 않는다. STEP 6 보류.
+
+### 비디오 디코더 캐시 수명 통계 및 장시간 검증 (검증 대기)
+
+기존 GPU 보고서는 종료 시 남은 디코더만 합산해 중간에 퇴거되거나 설정이 바뀌어 닫힌 디코더의 decoded/converted/seeks를 누락했다. 퇴거·재설정 시 인스턴스 통계를 누적하고 마지막 live 인스턴스와 합쳐 전체 수명을 보고한다. decoder_opens, decoder_configuration_resets, retained_decoders_at_finish, peak_retained_decoders, placement_draws/reuse_hits를 추가한다. 기존 peak_open_decoders는 퇴거 직전 최대값을 의미하고, peak_retained_decoders는 퇴거 후 최대값이다. 활성 디코더가 4개를 초과하면 활성 디코더를 우선 보존하므로 4는 절대 상한이 아닌 idle 캐시 목표다. peak_video_output_bgra_bytes_estimate는 canvas 크기×4×퇴거 전 최대 디코더 수로 산정한 논리적 출력 텍스처 크기 추정이며 DXVA 표면, scratch, 드라이버 할당 및 실제 VRAM 사용량은 포함하지 않는다.
+
+Rust에서 7,200 프레임의 반복 asset residency 시뮬레이션과 퇴거/재개방 인스턴스 합산 테스트 추가. Windows 실장치 opt-in 60초/30 FPS, 6개 10 FPS H.264 반복 영상의 실제 출력 테스트로 1,800 프레임, decoder eviction 및 reuse, 카운터 정합성을 확인한다. 기존 실제 GPU 검증 명령에 추가 환경 변수를 설정한다.
+
+```powershell
+$env:PLAYLIST_NATIVE_VIDEO_WORKER = (Resolve-Path 'native/gpu_export_core/target/release/MusicMotionRenderEngine.exe').Path
+$env:PLAYLIST_NATIVE_VIDEO_STRESS = '1'
+python scripts/run_tests.py native_video_layers
+```
+
+새 CI와 실제 GPU 성능/VRAM 측정은 대기 중이며 렌더링 결과·캐시 정책·main·legacy·release는 변경하지 않는다.
