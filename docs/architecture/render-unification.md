@@ -21,6 +21,10 @@
 | 공통 오디오 | FFmpegRenderer.prepare_playlist_audio가 효과를 적용한다. Gapless에서는 plan_callback으로 얻은 실제 길이와 계획을 프레임 공급자에 전달한다. native_dynamic_layers.prepare_project_frame_audio와 미리보기 AudioAnalysisWorker의 믹스 분석을 대조한다. analyze_reactive_canvas_tracks는 원곡별 24밴드와 프로필을 사용한다. Canvas 저음과 믹스 FFT를 같은 캐시 항목으로 합치지 않는다. PythonVisualizerRenderer도 양쪽에서 사용한다. |
 | 개발 전용 | tools/native_canvas_project_probe.py, native_canvas_real_lyrics_probe.py, native_gpu_full_export.py, native_gpu_p1_benchmark.py와 tests/test_gpu_export_ui.py, test_native_gpu_full_export.py를 유지한다. canvas-only의 생략 목록은 진단용이며 정식 지원 판정에 쓰지 않는다. |
 
+## 최종 저장에서 공유되는 코드
+
+native_gpu_stream.render_native_gpu_playlist → native_gpu_export.finalize_native_gpu_mp4 → FFmpegRenderer.render(PreparedVideoInput, prepared_audio_path, compiled_plan) → direct_mux에서 영상과 오디오 모두 copy → FFprobe 검사 → 대상 파일 게시. render 메서드 자체를 삭제하면 Rust 저장도 깨진다. 중복 영상 필터 그래프와 파이프 입력을 분리할 때 이 경로 및 기존 파일 보호·취소 계약을 별도 테스트한다.
+
 ## 제거를 막는 차이
 
 - native_project_transitions.transition_preflight_reason은 none만 허용한다. native_project_export도 오디오에 none을 전달한다. Crossfade·AutoMix를 허용하려면 기존 믹스 계획과 junction 시각 구간을 GUI·병렬·직렬 공급자 모두에 전달하고 경계 전후의 가사, 비디오, 분석과 PTS를 검증해야 한다. 검사만 해제하면 다른 결과가 나온다.
