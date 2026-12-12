@@ -677,6 +677,29 @@ def resolve_timeline_window_phase(
     return None, 1.0
 
 
+def resolve_source_edge_animation(
+    source: Source, global_seconds: float, phase: str | None, *,
+    elapsed_seconds: float, track_duration: float,
+    phase_progress: float = 1.0, phase_duration: float | None = None,
+    junction: MixJunction | None = None,
+) -> tuple[str, str, float] | None:
+    """One edge selector for Canvas painting, cache keys and native video.
+
+    An explicit source window takes precedence over track/mix edges, even
+    when the current time is outside its animation phases.
+    """
+    if source.timeline_start > 0.0 or source.timeline_duration > 0.0:
+        window_phase, progress = resolve_timeline_window_phase(source, global_seconds)
+        if window_phase is None:
+            return None
+        style = source.animation_in if window_phase == "in" else source.animation_out
+        return window_phase, style, max(0.0, min(1.0, progress))
+    return resolve_edge_animation(
+        source, phase, elapsed_seconds=elapsed_seconds, track_duration=track_duration,
+        phase_progress=phase_progress, phase_duration=phase_duration, junction=junction,
+    )
+
+
 def album_disc_angle(source: Source, elapsed_seconds: float) -> float:
     """Clockwise angle in degrees of a "cd" album cover's disc.
 
