@@ -45,7 +45,7 @@ def radial_layers(overlay: VisualizerOverlay, levels: np.ndarray, start: int, fp
     if cancel.is_set():
         raise RenderCancelledError("Native GPU export was cancelled.")
     count = max(4, min(96, int(overlay.bar_count)))
-    processed = PythonVisualizerRenderer.process_level_sequence(levels, overlay, count)
+    processed = PythonVisualizerRenderer.process_level_sequence(levels, overlay, count, fps=fps)
     left, top = overlay.x, overlay.y
     width, height = overlay.width, overlay.height
     clip = (max(0, left), max(0, top),

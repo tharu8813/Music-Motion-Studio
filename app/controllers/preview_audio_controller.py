@@ -164,7 +164,7 @@ class PreviewAudioController(QObject):
     def start(
         self, tracks: list[PlaylistTrack], output_directory: Path,
         transition_mode: str, crossfade_seconds: float, automix_settings=None,
-        audio_effects: AudioEffectSettings | None = None,
+        audio_effects: AudioEffectSettings | None = None, force_mix: bool = False,
     ) -> None:
         """Render blended preview audio in the background, replacing any run underway."""
         if self._shutting_down:
@@ -172,11 +172,11 @@ class PreviewAudioController(QObject):
         self.cancel()
         if not tracks or (transition_mode == "none" and not (
             uses_gapless_playlist(tracks) or has_audio_effects(audio_effects)
-            or any(track.audio_filter for track in tracks)
+            or any(track.audio_filter for track in tracks) or force_mix
         )):
             return
         if self._worker is not None:
-            self._pending = (tracks, output_directory, transition_mode, crossfade_seconds, automix_settings, audio_effects)
+            self._pending = (tracks, output_directory, transition_mode, crossfade_seconds, automix_settings, audio_effects, force_mix)
             return
         # Preview plays the export's audio before its AAC encode: same mix, same
         # loudness, lossless, and without the encode (27 s per 40 min of audio).

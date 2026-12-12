@@ -85,6 +85,35 @@ class PreviewWorkerModuleTests(TestCase):
         decode.assert_called_once_with(source, worker.cancel_event)
         self.assertEqual(result["levels"].shape, (3, 32))
 
+    def test_prepared_master_uses_export_analysis_and_overlay_controls(self):
+        renderer = PythonVisualizerRenderer(Path("ffmpeg"))
+        overlay = VisualizerOverlay(kind="visualizer", width=100, height=100,
+                                    x=0, y=0, style="bars", color="#ffffff",
+                                    sensitivity=2.3, attack=0.4, release=0.2,
+                                    bar_count=8)
+        raw = np.full((12, 8), 0.08, dtype=np.float32)
+        worker = AudioAnalysisWorker(renderer, PlaylistTrack("master.flac", "Mix"),
+                                     8, 60, overlays=(overlay,), prepared_mix=True)
+        with patch.object(renderer, "_audio_levels", return_value=(raw, None, None)) as analyze:
+            result = worker._analyze_audio()
+        analyze.assert_called_once_with(Path("master.flac"), (overlay,), 60,
+                                        worker.cancel_event, None)
+        np.testing.assert_allclose(
+            result["processed"][0],
+            renderer.process_level_sequence(raw, overlay, 8, fps=60),
+        )
+
+    def test_attack_release_have_same_wall_clock_response_at_multiple_fps(self):
+        from types import SimpleNamespace
+        overlay = SimpleNamespace(kind="visualizer", sensitivity=1.8, attack=0.21,
+                                  release=0.12, reactivity=0.31, smoothing=0.4)
+        def response(fps):
+            raw = np.concatenate((np.full((fps, 8), 0.1), np.zeros((fps, 8))))
+            return PythonVisualizerRenderer.process_level_sequence(raw, overlay, 8, fps=fps)
+        reference = response(60)
+        np.testing.assert_allclose(response(30), reference[1::2], atol=2e-6, rtol=2e-6)
+        np.testing.assert_allclose(response(120)[1::2], reference, atol=2e-6, rtol=2e-6)
+
     def test_video_probe_runs_container_probe_before_ffprobe(self):
         worker = VideoDurationProbeWorker("video.mp4")
         received = []

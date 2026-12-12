@@ -263,7 +263,7 @@ class ExportPreviewDialog(QDialog):
                 QTimer.singleShot(0, self, lambda: self._report_playhead(force=True))
         elif ((self._transition_mode != "none" or has_audio_effects(audio_effects)
                or uses_gapless_playlist(self.tracks)
-               or any(track.audio_filter for track in self.tracks))
+               or any(track.audio_filter for track in self.tracks) or bool(self.overlays))
               and self._preview_proxy_ffmpeg is not None and self.tracks):
             self._blended_audio_temp_dir = TemporaryDirectory(prefix="playlist-preview-audio-", ignore_cleanup_errors=True)
             self._blended_audio_controller = PreviewAudioController(
@@ -275,7 +275,7 @@ class ExportPreviewDialog(QDialog):
             self._blended_audio_controller.start(
                 self.tracks, Path(self._blended_audio_temp_dir.name),
                 self._transition_mode, self._crossfade_seconds, automix_settings=automix_settings,
-                audio_effects=audio_effects,
+                audio_effects=audio_effects, force_mix=bool(self.overlays),
             )
         self._image = QImage()
         self._base_image = QImage()
@@ -343,6 +343,8 @@ class ExportPreviewDialog(QDialog):
         self._track_levels: dict[str, object] = {}
         self._analysis_worker: AudioAnalysisWorker | None = None
         self._analysis_track_id = ""
+        self._mixed_overlay_analysis = None
+        self._mixed_overlay_failed_path = None
         self._overlay_worker: OverlayFrameWorker | None = None
         self._overlay_cache = OverlayFrameCache()
         self._overlay_prefetch_count = 6
@@ -1843,6 +1845,8 @@ class ExportPreviewDialog(QDialog):
             )
         analysis = self._analysis_worker
         track = next((track for track in self.tracks if track.id == self._analysis_track_id), None)
+        if analysis is not None and getattr(analysis, "prepared_mix", False):
+            track = analysis.track
         if self._closing or analysis is None or track is None:
             bar.finish(AUDIO_ANALYSIS_ACTIVITY)
         else:
@@ -2690,10 +2694,7 @@ class ExportPreviewDialog(QDialog):
         overlay_signature = tuple(index for index, _overlay in active_entries)
         active_overlays = [overlay for _index, overlay in active_entries]
         bands = max(max(4, overlay.bar_count) for overlay in self.overlays)
-        self._ensure_track_analysis(track, bands)
-        analyzed = self._track_levels.get(track.id)
-        analysis = analyzed if analyzed is not None else self._idle_overlay_analysis(bands)
-        frame_index = max(0, round(elapsed * self.preview_fps))
+        analysis, frame_index = self._overlay_audio_at(track, elapsed, timeline_seconds, bands)
         track_index = next(
             (index for index, candidate in enumerate(self.tracks)
              if candidate.id == track.id),
@@ -2952,10 +2953,7 @@ class ExportPreviewDialog(QDialog):
             overlay_signature = tuple(index for index, _overlay in active_entries)
             active_overlays = [overlay for _index, overlay in active_entries]
             bands = max(max(4, overlay.bar_count) for overlay in self.overlays)
-            self._ensure_track_analysis(track, bands)
-            analyzed = self._track_levels.get(track.id)
-            analysis = analyzed if analyzed is not None else self._idle_overlay_analysis(bands)
-            frame_index = max(0, round(elapsed * self.preview_fps))
+            analysis, frame_index = self._overlay_audio_at(track, elapsed, timeline_seconds, bands)
             track_index = next(
                 (index for index, candidate in enumerate(self.tracks)
                  if candidate.id == track.id),
@@ -3271,8 +3269,12 @@ class ExportPreviewDialog(QDialog):
         # The drawn track, not the audible one: across a mix overlap they differ,
         # and trimming around the other track's time discarded every frame just
         # stored, freezing visualizers/meters until the handover.
-        selected, _junction = self._visual_track_at(self.timeline.value() / TIMELINE_SCALE)
-        current_frame = round(selected[2] * self.preview_fps) if selected else 0
+        timeline_seconds = self.timeline.value() / TIMELINE_SCALE
+        if ExportPreviewDialog._final_overlay_mix_path(self) is not None:
+            current_frame = round(timeline_seconds * self.preview_fps)
+        else:
+            selected, _junction = self._visual_track_at(timeline_seconds)
+            current_frame = round(selected[2] * self.preview_fps) if selected else 0
         self._overlay_cache.trim(active_track_id, current_frame, self._overlay_prefetch_count)
 
     def _clear_overlay_frames(self, track_id: str | None = None) -> None:
@@ -3284,6 +3286,75 @@ class ExportPreviewDialog(QDialog):
         if (self._overlay_worker is not None and self._overlay_worker.isRunning()
                 and (track_id is None or self._overlay_worker.track_id == track_id)):
             self._overlay_worker.cancel()
+
+    def _final_overlay_mix_path(self) -> Path | None:
+        # Partial AutoMix masters may be replaced while being played. Only
+        # analyze a complete soundtrack; do not repeatedly FFT partial mixes.
+        path = getattr(self, "_blended_audio_path", None)
+        if (path is not None
+                and math.isinf(getattr(self, "_blended_audio_until", 0.0))
+                and path != getattr(self, "_mixed_overlay_failed_path", None)):
+            return path
+        return None
+
+    def _overlay_audio_at(self, track, elapsed, timeline_seconds, bands):
+        """Select the export-equivalent master and absolute time for overlays.
+
+        Track-local bass/lyric reaction and tempo keep their separate caches.
+        While a final mix is preparing, playback retains its provisional
+        per-track overlays. Once it lands, never use stale track-local frames
+        on the absolute timeline.
+        """
+        path = self._final_overlay_mix_path()
+        if path is not None:
+            cached = self._mixed_overlay_analysis
+            if cached is None or cached[0] != path:
+                self._ensure_mixed_overlay_analysis(path, bands)
+                analysis = self._idle_overlay_analysis(bands)
+            else:
+                analysis = cached[1]
+            return analysis, max(0, round(timeline_seconds * self.preview_fps))
+        self._ensure_track_analysis(track, bands)
+        analyzed = self._track_levels.get(track.id)
+        analysis = analyzed if analyzed is not None else self._idle_overlay_analysis(bands)
+        return analysis, max(0, round(elapsed * self.preview_fps))
+
+    def _ensure_mixed_overlay_analysis(self, path: Path, bands: int) -> None:
+        if self._closing or self._analysis_worker is not None or self.visualizer_renderer is None:
+            return
+        track = PlaylistTrack(str(path), "Preview audio master")
+        worker = AudioAnalysisWorker(
+            self.visualizer_renderer, track, bands, self.preview_fps,
+            needs_waveform=any(overlay.kind == "waveform" for overlay in self.overlays),
+            overlays=tuple(self.overlays), parent=self, prepared_mix=True,
+        )
+        self._analysis_worker = worker
+        self._analysis_track_id = track.id
+        worker.ready.connect(
+            lambda _id, fps, payload: self._store_mixed_overlay_analysis(path, fps, payload)
+        )
+        worker.failed.connect(lambda message: self._mixed_overlay_analysis_failed(path, message))
+        worker.finished.connect(self._analysis_finished)
+        worker.start()
+        self._sync_background_activity()
+
+    def _store_mixed_overlay_analysis(self, path, fps, payload) -> None:
+        if (self._closing or fps != self.preview_fps
+                or path != self._final_overlay_mix_path()):
+            return
+        self._mixed_overlay_analysis = (path, payload)
+        self._clear_overlay_frames()
+        self._last_composition_key = None
+        self._schedule_refresh()
+
+    def _mixed_overlay_analysis_failed(self, path, message) -> None:
+        if self._closing or path != self._final_overlay_mix_path():
+            return
+        self._mixed_overlay_failed_path = path
+        self._clear_overlay_frames()
+        self._last_composition_key = None
+        self._preview_worker_failed(message)
+        self._schedule_refresh()
 
     def _ensure_track_analysis(self, track: PlaylistTrack, bands: int) -> None:
         """Resolve the visualizer, reaction and tempo data the scene uses."""
@@ -4288,7 +4359,15 @@ class ExportPreviewDialog(QDialog):
     def _apply_blended_audio(self, path: Path, plan, covered_until: float = math.inf,
                              *, playhead: float | None = None) -> None:
         """``playhead``: where the same music sits in ``plan`` (progressive.swap_playhead); None keeps it."""
+        mix_changed = (path != self._blended_audio_path
+                       or covered_until != self._blended_audio_until)
         self._blended_audio_until = covered_until
+        if mix_changed and self.overlays:
+            self._mixed_overlay_analysis = None
+            self._mixed_overlay_failed_path = None
+            if getattr(self._analysis_worker, "prepared_mix", False):
+                self._analysis_worker.cancel()
+            self._clear_overlay_frames()
         if playhead is not None:
             self._playhead_seconds = playhead
         if self._active_track_index == _BLENDED_AUDIO_TRACK_INDEX and path != self._blended_audio_path:
