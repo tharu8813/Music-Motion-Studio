@@ -244,3 +244,9 @@ if ($LASTEXITCODE -ne 0) { throw "Native video hardware gate failed or incomplet
 ### #527/#528 저장 회귀 실패 수정 (재검증 대기)
 
 5684cec의 등록 CI 7/10 성공, Native packet 49019540711과 Windows deployment 49019540956/49019532327 실패. 신규 test_video_project_package_roundtrip_preserves_cfr_commands의 reference/embed 양쪽 소스 속성 비교 실패였다. 테스트 fixture가 keyframe registry PROPERTIES에 없는 brightness curve를 직접 생성했다. KeyframeAnimation.from_dict의 normalize_curves는 미등록 속성을 의도적으로 제외한다. 정적 brightness는 유지하고 유효한 rotation curve로 fixture를 수정했다. 저장 전 Source.from_dict(...).keyframes의 정확 비교를 추가하고 로드 이후 각 소스 필드 및 keyframes를 비교한다. 기존 21개 CFR command, media bytes, track IDs, 반복 저장/로드 검증은 그대로 둔다. 프로덕션 loader의 정규화 정책은 변경하지 않는다. 재검증 전 실제 프로젝트 데이터 유실 또는 수정 성공으로 단정하지 않는다.
+
+### STEP 7 구버전 패키지 및 비디오 자동 저장 복구 (검증 대기)
+
+#527/#528 수정 head ac45db6의 최초 확인에서 9/10 workflow 성공, 이전 실패 3개 모두 성공, Windows installer 1개 진행 중. 실제 사용자 구버전 파일 대신 기존 reference 패키지 manifest를 v1 및 공유 animation_duration 형태로 바꾼 합성 fixture를 실제 ProjectService.load로 읽는다. 현재 version으로의 마이그레이션, 폐기된 mix_animation 필드 제거, 21개 CFR 명령 및 소스 속성 보존, 원본 패키지 비변경, 재저장/재개방을 검사한다.
+
+내장형 프로젝트의 blur/wobble 및 트랙 제목을 저장하지 않고 편집한 상태를 AutosaveService에 저장한다. 존재하지 않는 전용 테스트 경로로 추출 미디어 손실을 모의하여 새로운 AutosaveService 인스턴스에서 복구하고, 실제 ProjectService.restore_recovery_media로 영상·오디오를 재연결한다. 기존 캐시를 삭제하지 않는다. 편집된 소스 필드·21개 CFR 명령·미디어 bytes·base revision·dirty 상태·원본 패키지 보존 및 다음 autosave fsync 실패 시 이전 snapshot 보존을 검사한다. 미디어 probe는 모의 처리하며 실제 GUI 크래시, GPU 출력, 모든 과거 버전 및 실제 사용자 파일의 호환성을 증명하지 않는다. 프로덕션 코드, 포맷 버전, main/legacy/release 변경 없음. 실장치 및 STEP 6 보류.
