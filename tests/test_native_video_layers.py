@@ -1501,6 +1501,69 @@ class NativeVideoLayerTests(unittest.TestCase):
             pcm_args = ("-map", "0:a:0", "-t", "2.5", "-f", "s16le", "pipe:1")
             self.assertEqual(ffmpeg("-i", str(output), *pcm_args), ffmpeg("-i", str(prepared), *pcm_args))
 
+    @unittest.skipUnless(
+        WORKER and shutil.which("ffmpeg") and shutil.which("ffprobe")
+        and os.getenv("PLAYLIST_NATIVE_VIDEO_STRESS") == "1",
+        "Opt in to the 60-second DXVA/NVENC decoder residency stress test",
+    )
+    def test_real_gpu_long_video_sequence_reports_evictions_and_placement_reuse(self):
+        app = QApplication.instance() or QApplication([])
+        if not QFontDatabase.families():
+            self.skipTest("Run the GPU export test with the Windows Qt platform")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = []
+            def ffmpeg(*args):
+                return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args],
+                                      check=True, capture_output=True, timeout=120).stdout
+            for index, color in enumerate(("red", "green", "blue", "white", "yellow", "cyan")):
+                path = root / f"video-{index}.mp4"
+                ffmpeg("-f", "lavfi", "-i", f"color={color}:s=160x80:r=10:d=1",
+                       "-c:v", "libx264", "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
+                       "-colorspace", "bt709", str(path))
+                paths.append(str(path))
+            audio, output = root / "audio.wav", root / "stress.mp4"
+            ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=60", str(audio))
+            project = ProjectDocument(
+                canvas=CanvasSettings(320, 180),
+                playlist=[PlaylistTrack(str(audio), "Stress", duration_seconds=60)],
+                sources=[
+                    Source(SourceType.BACKGROUND, "Canvas", width=320, height=180, z_index=0),
+                    Source(SourceType.VIDEO, "Sequence", x=80, y=50, width=160, height=80, z_index=1,
+                           video_paths=paths, image_fit_mode="stretch", video_repeat_mode="sequence",
+                           video_cycle_unlimited=True, blur=4, mask_shape="circle"),
+                ],
+            )
+            result = export_project_document(
+                project, output, native_exe=Path(WORKER), fps=30, scale=1,
+                optimizations=replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True),
+            )
+            report = result.native_report["d3d11_video_sources"]
+            self.assertEqual(report["composited_frames"], 1800)
+            self.assertEqual((report["cpu_pixel_bytes"], report["cpu_readbacks"]), (0, 0))
+            self.assertGreater(report["decoder_opens"], len(paths))
+            self.assertGreater(report["decoder_releases"], 0)
+            self.assertEqual(report["decoder_configuration_resets"], 0)
+            self.assertEqual(report["decoder_opens"],
+                             report["decoder_releases"] + report["retained_decoders_at_finish"])
+            self.assertLessEqual(report["peak_retained_decoders"], 4)
+            self.assertLessEqual(report["peak_open_decoders"], 5)
+            self.assertEqual(report["peak_video_output_bgra_bytes_estimate"],
+                             report["peak_open_decoders"] * 320 * 180 * 4)
+            self.assertGreater(report["retired_decoded_samples"], 0)
+            self.assertGreaterEqual(report["decoded_samples"], report["retired_decoded_samples"])
+            self.assertGreaterEqual(report["converted_samples"], report["retired_converted_samples"])
+            self.assertGreater(report["placement_reuse_hits"], 0)
+            self.assertGreater(report["placement_draws"], 0)
+            self.assertEqual(report["placement_draws"] + report["placement_reuse_hits"],
+                             report["composited_frames"])
+            probe = json.loads(subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+                 "-show_entries", "stream=nb_read_frames", "-of", "json", str(output)],
+                check=True, capture_output=True, timeout=120,
+            ).stdout)
+            self.assertEqual(int(probe["streams"][0]["nb_read_frames"]), 1800)
+
     @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
     def test_real_gpu_export_keeps_three_video_clocks_and_track_changes(self):
         app = QApplication.instance() or QApplication([])
