@@ -305,3 +305,9 @@ python scripts/run_tests.py native_video_layers native_gpu_stream --require-no-s
 #541 HEAD 04875067 (코드 00f2c1ea) 인수. 최신 문서 커밋의 pull_request workflow 조회 시 Windows installer/deployment 2개 진행 중이었다. #539/#540 13/13 성공은 로컬 인수 기록 기준이다. RTX 5060에서 보고한 1800/1800 합성 및 단독 복합 효과 테스트 성공은 보존하되 최종 전체 D 재실행은 아직 수행하지 않았다.
 
 96e579bf의 마지막 ACK 뒤 stdout 고정 크기 drain을 실제 Python mock subprocess로 추가 검증한다. serial, pipeline, shared early ACK 3경로 × 1/6프레임 요청, 256 KiB pretty JSON 출력, ACK 순서/flush 호출/결과 프레임 수/공유 매핑 확인. flush부터 30초 watchdog을 적용하여 회귀 교착 시 테스트가 180초 finalization timeout까지 기다리지 않도록 한다. 정상처럼 보이는 stdout이 손상된 JSON/프레임 수 불일치/누락 report 파일/비정상 exit를 성공으로 바꾸지 못하는지 4가지 검사를 추가하고 enriched publication 미호출을 확인한다. 기존 thread leak 검사 유지. 프로덕션 로직, GPU 캐시 정책, 저장 형식 변경 없음. 새 Windows CI와 실제 GPU 최종 D 검증은 별도. main/legacy/release 및 STEP 6 보류.
+
+### STEP 5 DXVA 표시 시각 경계의 장치 독립 회귀 검증 (검증 대기)
+
+#541 HEAD 04875067 등록 pull_request workflow 2/2 성공. #542/#543 HEAD 9717152 최초 확인 12/13 성공, Windows installer acceptance 49032660161 진행 중. 실제 RTX 최종 D 재실행은 미완료.
+
+00f2c1ea에서 수정한 exclusive media_limit 및 기존 microsecond PTS 비교 조건을 video_sample_clock.rs의 순수 함수로 분리하고 실제 d3d11_video_source.frame_with_limit에서 사용한다. 기존 음수 요청 거부, seek/convert, timestamp rounding, decode budget 및 EOF 유지 동작은 변경하지 않는다. 10 FPS 원본 × 24/30/60/120 FPS × 음수/0/양수 first PTS, 마지막 표시 표면의 시간 구간, 종료 100ns 전/정각/이후, 같은 microsecond에 반올림되는 trim 외부 sample 거부, 순서 독립적인 시각 선택 및 unlimited request를 Rust lib 테스트로 검증하도록 추가했다. 비 Windows에서도 순수 테스트를 컴파일할 수 있다. 실제 decoder seek/EOF/표면 수명이나 GPU 출력 픽셀의 증명은 아니며 실장치 검증을 대체하지 않는다. 캐시 최적화 및 main/legacy/release/STEP 6 보류.
