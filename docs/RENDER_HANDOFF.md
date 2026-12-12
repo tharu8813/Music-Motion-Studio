@@ -64,6 +64,12 @@ $env:PLAYLIST_CANVAS_TEST_FFMPEG = (Get-Command ffmpeg.exe).Source
 python scripts/run_tests.py native_ test_project_ test_export_project_preferences test_media_export_formats test_preview_worker_modules test_text_music_reaction test_tempo_sync test_lyrics_customization test_preview_gpu_compositor test_rust_export_analysis test_pipeline_performance_regressions test_speed_optimizations test_export_timeline test_render_inventory test_automix_ffmpeg_integration test_video_timeline test_cfr_sample_pruning test_gpu_export_ui
 ```
 
+### 일반 텍스트 래스터
+
+8897d3aa 비교에서 일반 텍스트 관심 영역 MAE는 14.571, 전체 MAE는 0.335였다. 인코딩 전 NV12 Y 관심 영역 MAE는 5.7125였다. 불투명 캔버스의 DirectWrite ClearType과 투명 GPU 타일의 회색 커버리지가 달랐다. 같은 프로세스와 새 프로세스 모두에서 `QFont.NoSubpixelAntialias`는 채널 불균형을 바꾸지 않았다. 일반 텍스트도 가사와 같은 벡터 외곽선을 사용한다. GPU 텍스트 합성은 끄지 않았다.
+
+Windows RTX 5060, 320×180, `d3d11_affine_validate`로 읽은 첫 프레임 NV12 Y는 전체 평균 0.0031, 최대 1, 글자 상자(y 18–158, x 20–300) 평균 0.0045, 최대 1이었다. CPU에서는 한글·영문·일본어·기호·여러 줄·기울임·분수 좌표·2배 출력의 채널 차이가 0이었다. 글자색을 바꾸면 글자 마스크 평균 차이가 20을 넘고, 두 경로의 차이는 0이었다. 시간, 트랙 목록, 지금 재생 중은 GPU 타일로 분리하지 않아 `drawText`를 유지한다.
+
 ### 다음 작업
 
 1. #472에서 MOV·MKV, HEVC, 인코더 직접 선택과 기존 프리셋을 조사한다. Rust 최종 저장도 FFmpegRenderer.render의 direct_mux를 사용한다. 출력 확장자, 컨테이너별 검증과 단계별 문구를 함께 처리한다.
