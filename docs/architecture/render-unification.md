@@ -45,3 +45,9 @@ Windows의 QT_QPA_PLATFORM=windows와 PLAYLIST_NATIVE_VIDEO_WORKER, PLAYLIST_CAN
 ```powershell
 python -m unittest tests.test_native_project_runtime tests.test_native_dynamic_motion tests.test_native_canvas_project_probe tests.test_gpu_export_ui tests.test_native_crossfade
 ```
+
+## STEP 2 후속 검증 · AutoMix
+
+위 고정 전환 작업 이후 AutoMix도 실제 오디오 분석과 렌더링에서 돌려준 계획을 사용한다. 수동 전환 설정은 automix_settings_for로 읽는다. 원곡 길이는 보존하고, 잘라낸 시작 구간과 변속은 presentation window의 source_at으로 계산한다. 실제 길이가 확정되면 비디오 예약을 다시 만든다. AutoMix 전체 준비가 실패하면 Rust 출력은 다른 전환으로 바꾸지 않고 중단한다. 개별 곡 쌍의 전환 선택은 기존 AutoMix 알고리즘을 따른다.
+
+위 명령에 tests.test_automix_ffmpeg_integration을 추가해 83개가 통과했다. 10초짜리 440 Hz 및 880 Hz 원곡으로 만든 실제 MP4의 프레임 수와 표지 교체 경계, 디코딩한 PCM을 기준 믹스와 비교했다. 잘라낸 시작 구간과 변속은 별도의 합성 계획에서 시각을 검사했다. 테스트 중 임시 구조 분석 캐시 쓰기에 Windows 접근 거부 경고가 한 번 있었다. 장시간 캐시 안정성과 실제 음악의 변속 구간 전체 픽셀 일치는 미검증이다. 명시적으로 비워 둔 재생 구간은 여전히 지원하지 않는다.

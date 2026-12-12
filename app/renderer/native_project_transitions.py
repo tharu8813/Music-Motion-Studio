@@ -13,8 +13,8 @@ def frame_window(plan, seconds):
     return window
 
 
-def transition_preflight_reason(mode, *, resolve_crossfade=False):
-    if mode == "crossfade" and resolve_crossfade:
+def transition_preflight_reason(mode, *, resolve_mix=False):
+    if mode in {"crossfade", "automix"} and resolve_mix:
         return None
     if mode == "none":
         return None
