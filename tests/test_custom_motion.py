@@ -54,6 +54,44 @@ class MotionModelTests(TestCase):
         self.assertEqual(linked.keys("dy"), outro.keys("dy"))
         self.assertFalse(outro.field_enabled("dx"))
 
+    def test_shared_edge_composition_preserves_compiled_isolated_and_override_order(self):
+        from app.animation.curves import AnimationPose
+        from app.animation.custom_motion import compose_source_edge_pose
+        from app.animation.custom_motion_render import CustomMotionRenderBinding
+
+        intro = CustomMotion.default().with_key("dx", 1, value=50).with_key("scale", 1, value=1.2)
+        outro = CustomMotion.default(False).with_key("dx", 0, value=-40)
+        base = AnimationPose(dx=.13, dy=-2.3, scale=1.07, scale_x=.92, rotation=7, opacity=.61)
+        for entrance in ("custom", "fade", "none"):
+            for exit_style in ("custom", "flip", "none"):
+                source = Source(SourceType.VIDEO, "Composition", animation_in=entrance,
+                                animation_out=exit_style, animation_in_duration=1,
+                                animation_out_duration=1, custom_intro_keyframes=intro,
+                                custom_outro_keyframes=outro)
+                saved = deepcopy(source.to_dict())
+                binding = CustomMotionRenderBinding(source, ((0, 4, 1, 1),))
+                for seconds, phase, progress in ((.25, "in", .25), (2, None, 0),
+                                                  (3.75, "out", .75)):
+                    style = entrance if phase == "in" else exit_style
+                    edge = (phase, style, progress) if phase and style != "none" else None
+                    with self.subTest(entrance=entrance, exit=exit_style, seconds=seconds):
+                        custom = binding.pose(seconds) if "custom" in (entrance, exit_style) else None
+                        compiled = custom.combined(base) if custom is not None else base
+                        if edge and style != "custom":
+                            compiled = source_motion(source, progress, phase == "in").combined(compiled)
+                        isolated = base
+                        if entrance == "custom" and (edge is None or (phase == "out" and style != "custom")):
+                            isolated = intro.at(1).combined(isolated)
+                        if edge:
+                            isolated = source_motion(source, progress, phase == "in").combined(isolated)
+                        self.assertEqual(compose_source_edge_pose(source, edge, base, compiled=True,
+                                                                 compiled_pose=custom), compiled)
+                        self.assertEqual(compose_source_edge_pose(source, edge, base), isolated)
+                        for override in (AnimationPose(), AnimationPose(dx=9, opacity=.3)):
+                            self.assertEqual(compose_source_edge_pose(source, edge, base, compiled=True,
+                                compiled_pose=custom, override=override), override.combined(base))
+                self.assertEqual(source.to_dict(), saved)
+
     def test_resting_policy_for_custom_preset_and_missing_edges(self):
         from app.animation.custom_motion import exit_pose_differences, resting_pose
         from app.animation.curves import AnimationPose
