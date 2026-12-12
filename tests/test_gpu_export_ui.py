@@ -252,6 +252,13 @@ class GpuUiTests(unittest.TestCase):
             notice.assert_not_called()
             self.assertTrue(worker.native_optimizations.gpu_video)
             source.blur = 5.0
+            # Cover now filters the whole image before cropping. It must
+            # remain eligible for GPU export, not trigger the fallback.
+            blurred_worker = self.start()
+            self.assertTrue(blurred_worker.native_optimizations.gpu_video)
+            notice.assert_not_called()
+            # An actually unsupported effect must still route to FFmpeg.
+            source.shadow.enabled = True
             self.assertFalse(self.controller.start_gpu_export(MagicMock(), [], self.output, self.options))
             notice.assert_called_once()
 
