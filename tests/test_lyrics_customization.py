@@ -191,6 +191,33 @@ class LyricsCustomizationTests(unittest.TestCase):
         dialog.preview_count.setValue(0)
         self.assertEqual(dialog._preview_source.height, 540)
 
+    def test_cascade_sample_with_fixed_context_preserves_video_geometry(self):
+        for direction in ("up", "down", "left", "right"):
+            with self.subTest(direction=direction):
+                source = self.source(subtitle_animation="cascade",
+                    subtitle_context_lines=1, subtitle_next_lines=2,
+                    subtitle_flow_direction=direction, subtitle_auto_wrap=True,
+                    subtitle_wrap_to_source=True, subtitle_stagger=.6)
+                source.width, source.height = 420, 250
+                dialog = LyricsAnimationDialog(source, Translator())
+                try:
+                    self.assertEqual(dialog.preview_count.value(), 0)
+                    self.assertEqual((dialog._preview_source.width, dialog._preview_source.height),
+                                     (420, 250))
+                    self.assertEqual(dialog._preview_source.subtitle_next_lines, 2)
+                    dialog.preview_count.setValue(7)
+                    self.assertNotEqual(dialog._preview_source.width, 420)
+                    self.assertEqual(dialog._preview_source.subtitle_next_lines, 3)
+                    dialog.preview_count.setValue(0)
+                    self.assertEqual((dialog._preview_source.width, dialog._preview_source.height),
+                                     (420, 250))
+                    self.assertEqual(dialog._preview_source.subtitle_next_lines, 2)
+                    self.assertEqual(source.width, 420)
+                    self.assertEqual(source.height, 250)
+                finally:
+                    dialog.close()
+                    dialog.deleteLater()
+
     def test_context_cues_fade_and_blur_by_distance_in_every_direction(self):
         source = self.source(subtitle_animation="none", subtitle_context_lines=3, subtitle_next_lines=3)
         for role in ("previous", "next"):

@@ -118,6 +118,41 @@ class LyricsTailScrollTests(unittest.TestCase):
                         for actual, expected in zip(values, positions[0]):
                             self.assertAlmostEqual(actual, expected, delta=.001)
 
+    def test_nonzero_cascade_matches_export_at_short_cue_boundaries_and_reverse_seek(self):
+        for direction in ("up", "down", "left", "right"):
+            for order in ("near_first", "far_first"):
+                with self.subTest(direction=direction, order=order):
+                    scene, item, track = self.scene(next_lines=2, direction=direction)
+                    item.source.subtitle_stagger = .6
+                    item.source.subtitle_stagger_order = order
+                    item.source.subtitle_auto_wrap = True
+                    track.lyrics = [
+                        {"start": start, "end": end, "text": text}
+                        for start, end, text in (
+                            (0, 2, "Opening"), (2, 2.25, "Short"),
+                            (2.25, 4, "Next A\nNext B"), (4, 6, "Following"),
+                            (6, 8, "Last"), (8, 10, "Tail"),
+                        )
+                    ]
+                    original = deepcopy(item.source.to_dict())
+                    capturer = ExportCanvasCapturer(scene, [track], 18, set(), [(None, None)],
+                        lambda *_: None, lambda: None, lambda *_: None)
+                    capturer.stage_frame = lambda image, duration, key: RenderFrame(image, duration)
+                    frames = {}
+                    for time in (2, 2.05, 2.125, 2.249, 2.25, 2.35, 2.6, 4.1, 2.125):
+                        preview = CanvasSnapshot.capture_track(scene, track, 1, 1, 0,
+                            elapsed_seconds=time, playlist_duration_seconds=18,
+                            playlist_tracks=[track], timeline_seconds=time)
+                        exported = capturer.capture(
+                            ExportFrameSample(track, 1, 0, .1, time, time)).image
+                        self.assertFalse(preview.isNull())
+                        self.assertEqual(preview, exported)
+                        if time in frames:
+                            self.assertEqual(preview, frames[time])
+                        frames[time] = preview
+                    self.assertNotEqual(frames[2], frames[2.125])
+                    self.assertEqual(item.source.to_dict(), original)
+
     def test_multiline_tail_moves_as_one_block(self):
         scene, item, track = self.scene(multiline=True)
         distances = []

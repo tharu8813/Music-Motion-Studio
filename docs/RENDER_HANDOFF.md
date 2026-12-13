@@ -575,3 +575,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 live pipe 실패 정리 및 outcome gate 수명 (CI 대기)
 
 #618/#619 1702739 최초 조회 13/14 success. live final worker 소유권을 signal wiring 전에 등록, discard와 cooperative cancel 후 stream cleanup을 진행하며 stream cleanup 예외라도 final worker stop/join을 finally에서 시도한다. cleanup 예외는 fallback을 허용하지 않고 전파. 미사용/폐기 gate와 정상 finished gate는 deleteLater로 parent window 누적 방지. 최종 handoff에서 cancel token을 worker에 전달한 뒤 해제. 실제 MainWindow 기반 mock join/stream fault, wiring fault, no-pipe gate tests 및 기존 live export test gate release assertion 추가. OS stream cleanup 실패 자체 해결 또는 join timeout 보장 아님. 신규 CI/실제 GPU 미검증. 기존 후보/main/legacy/default/version/release 보존.
+
+
+### STEP 11 자막 cascade 설정 미리보기 viewport 및 timeline parity (CI 대기)
+
+#620/#621 b570415 14/14 success. 기존 일반 cascade는 공유 CanvasSnapshot/renderer 및 cue clock을 사용하며 tail 지연 계산은 이미 보정되어 있다. 설정 dialog의 preview_count Auto에서 explicit context인 경우 synthetic viewport를 쓰던 부분을 실제 source width/height로 통일한다. wrap extent/가로 이동 거리/anchor에 영향을 주는 차이를 줄이고 manual sample count demo는 유지. 4방향 fixed context geometry 회귀, 4방향×2 stagger order 짧은 cue/멀티라인/역방향 seek의 Canvas preview vs export capture pixel equality 회귀 추가. 샘플 가사는 합성이므로 사용자 원본 재생 시간/폰트/설정 및 실제 encoded/Rust GPU 픽셀 불일치 해결을 단정하지 않음. 신규 CI 대기. 기존 후보/main/legacy/default/version/release 보존.
