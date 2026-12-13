@@ -789,3 +789,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### 출시 우선 묶음 2: 영상 지원 범위와 사용자 안내 동기화 (CI pending)
 
 #704 13/13 workflow runs successful, including Windows installer acceptance. Update bilingual in-app guide for actual MP4/MOV/MKV output, H.264/H.265 encoder selection, video input containers and motion support; preserve pending physical GPU evidence and existing version. Native preflight reports rejected setting names without changing supported combinations; localized fallback prompt lists affected visible video sources. Reuse existing rejection regression and help suite; no new benchmark, default changes, or release. Remaining actual gaps include non-H.264 input, unsupported effect combinations and hardware validation. Do not claim all original STEP 2–5 conditions satisfied. No local full application test.
+
+
+### 출시 우선 기능 통합 후보와 실장치 검증 준비
+
+#705 (2cd9b82) 13/13 workflow runs successful. Reuse existing project/recovery, media and GPU regressions; do not repeat speculative development. New scripts/run_release_gpu_matrix.py drives the existing full-project production CLI once per 1080p/4K × 30/60/120 combination, preserving native and ffprobe evidence and exact source/worker hashes; docs/RENDER_RELEASE_ACCEPTANCE.md adds the minimal actual PC review. Automated matrix is not yet run, does not approve release, and does not replace manual parity, cancellation, recovery, memory and installer evidence. Unsupported effects/codecs and unverified devices remain restrictions; existing STEP 1–5 gates and legacy path remain. No production runtime change or new CI tests in this bundle.
