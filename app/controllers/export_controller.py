@@ -36,7 +36,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEventLoop, Qt, QTimer
 from PySide6.QtGui import QFontDatabase, QImage, QImageReader, QImageWriter
 from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox, QProgressDialog, QStyle, QSystemTrayIcon
 
@@ -1424,6 +1424,9 @@ class ExportOrchestrator:
                     ),
                     report_progress=self.report_preparation_progress,
                     pump_ui=QApplication.processEvents,
+                    shutdown_wait_callback=lambda: QApplication.processEvents(
+                        QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+                    ),
                     bass_envelopes=bass_envelopes,
                     track_tempos=track_tempos,
                 )

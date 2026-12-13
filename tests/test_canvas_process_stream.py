@@ -170,6 +170,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
         stream.stream_key = "base"
         stream._closed = False
         stream._shutdown_started = False
+        stream._shutdown_in_progress = False
+        stream._shutdown_wait_callback = None
         stream._stop = threading.Event()
         stream._cancel = threading.Event()
         stream._process = Mock(pid=123)
@@ -207,6 +209,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
         stream.stream_key = "layer:0"
         stream._closed = False
         stream._shutdown_started = False
+        stream._shutdown_in_progress = False
+        stream._shutdown_wait_callback = None
         stream._stop = threading.Event()
         stream._process = Mock(pid=123)
         stream._process.is_alive.return_value = False
@@ -224,6 +228,42 @@ class CanvasProcessStreamTests(unittest.TestCase):
         self.assertEqual(feeder.join.call_count, 2)
         stream._process.terminate.assert_not_called()
         stream._process.kill.assert_not_called()
+
+    def test_shutdown_wait_pumps_only_dedicated_callback_and_retains_ownership(self):
+        with TemporaryDirectory() as root:
+            pulses = []
+            producer_wait = Mock(side_effect=AssertionError("producer watchdog during shutdown"))
+            stream = CanvasProcessStream(
+                Path(root), 'base', 24, capturer=self.capturer,
+                producer_cancel_event=self.cancel,
+                producer_wait_callback=producer_wait,
+                defer_start=True,
+                shutdown_wait_callback=lambda: pump(),
+            )
+            process = Mock(pid=123)
+            process.is_alive.return_value = True
+            stream._process = process
+
+            def pump():
+                pulses.append(True)
+                self.assertTrue(stream._shutdown_started)
+                self.assertFalse(stream._closed)
+                with self.assertRaisesRegex(CanvasPipeError, "already in progress"):
+                    stream.cancel()
+                process.is_alive.return_value = False
+
+            try:
+                stream.cancel()
+                self.assertEqual(pulses, [True])
+                self.assertTrue(stream._closed)
+                self.assertFalse(stream._shutdown_in_progress)
+                self.assertLessEqual(process.join.call_args.args[0], 0.05)
+                process.terminate.assert_not_called()
+                process.kill.assert_not_called()
+                producer_wait.assert_not_called()
+            finally:
+                process.is_alive.return_value = False
+                stream.cancel()
 
     def test_worker_status_and_stop_flag_have_no_process_shared_lock(self):
         with TemporaryDirectory() as root:

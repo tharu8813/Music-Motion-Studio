@@ -114,6 +114,7 @@ class ExportSession:
         pump_ui: Callable[[], None],
         bass_envelopes: dict[object, object] | None = None,
         track_tempos: dict[str, TrackTempo] | None = None,
+        shutdown_wait_callback: Callable[[], None] | None = None,
     ) -> None:
         self._scene = scene
         self._renderer = renderer
@@ -127,6 +128,8 @@ class ExportSession:
         self._layer_worker_count = layer_worker_count
         self._report_progress = report_progress
         self._pump_ui = pump_ui
+        self._shutdown_wait_callback = shutdown_wait_callback
+        self._stream_cleanup_in_progress = False
 
         self._active_encoders: dict[str, StaticVideoStreamEncoder] = {}
         self._sparse_stream_frames: dict[str, list[RenderFrame]] = {}
@@ -167,6 +170,15 @@ class ExportSession:
         A cleanup error is not a recoverable live-pipe failure: do not start
         another encoder or discard staging while shutdown is unconfirmed.
         """
+        if self._stream_cleanup_in_progress:
+            raise RenderError("Export stream cleanup is already in progress.")
+        self._stream_cleanup_in_progress = True
+        try:
+            self._cancel_owned_streams()
+        finally:
+            self._stream_cleanup_in_progress = False
+
+    def _cancel_owned_streams(self) -> None:
         failures = []
 
         def attempt(label, action):
@@ -605,6 +617,7 @@ class ExportSession:
                         pipe_root, stream_key, self._settings.fps, capturer=self._capturer,
                         producer_cancel_event=self._cancel, producer_wait_callback=self._pipe_wait,
                         pipe_frame_step=pipe_frame_steps.get(stream_key, 1), defer_start=True,
+                        shutdown_wait_callback=self._shutdown_wait_callback,
                     )
                     # Register before spawning: a startup error can still leave
                     # a live child or feeder whose shutdown must be retried.

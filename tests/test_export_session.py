@@ -279,6 +279,24 @@ class ExportSessionTests(unittest.TestCase):
         self.assertFalse(session._pipes)
         self.assertIsNone(window._active_export_session)
 
+    def test_stream_cleanup_reentrancy_keeps_outer_ownership(self):
+        from unittest.mock import Mock
+        session = self._session(_plan(streamed=True, direct=True),
+                                _StagingRecorder(), None, threading.Event())
+        pipe = Mock(connected=False)
+        session._pipes["base"] = pipe
+
+        def cancel():
+            with self.assertRaisesRegex(RenderError, "already in progress"):
+                session.cancel_streams()
+            self.assertIs(session._pipes["base"], pipe)
+
+        pipe.cancel.side_effect = cancel
+        session.cancel_streams()
+        self.assertEqual(session._pipes, {})
+        self.assertFalse(session._stream_cleanup_in_progress)
+        pipe.cancel.assert_called_once()
+
     def test_cancel_during_capture_stops_streams(self) -> None:
         cancel = threading.Event()
 

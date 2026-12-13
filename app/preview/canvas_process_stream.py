@@ -236,12 +236,28 @@ def _render_band(jobs, replies, stop, status) -> None:
             save_profile()
 
 
+def _join_with_shutdown_pump(target, timeout: float, pump) -> None:
+    """Wait in short slices, without invoking the producer's pipe watchdog."""
+    if pump is None:
+        target.join(timeout)
+        return
+    deadline = monotonic() + timeout
+    while target.is_alive():
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return
+        target.join(min(0.05, remaining))
+        if target.is_alive():
+            pump()
+
+
 class CanvasProcessStream:
     """Bounded sample queue to one renderer, with the existing pipe diagnostics."""
 
     def __init__(self, directory, stream_key, fps, *, capturer,
                  producer_cancel_event, producer_wait_callback,
-                 pipe_frame_step: int = 1, defer_start: bool = False) -> None:
+                 pipe_frame_step: int = 1, defer_start: bool = False,
+                 shutdown_wait_callback=None) -> None:
         from app.canvas.source_item import SourceItem
         from app.models.source import SourceType
         from app.services.lyrics_intro_service import instrumental_spans
@@ -259,6 +275,8 @@ class CanvasProcessStream:
         self.capture_metrics = {}
         self._cancel = producer_cancel_event
         self._wait_callback = producer_wait_callback
+        self._shutdown_wait_callback = shutdown_wait_callback
+        self._shutdown_in_progress = False
         self._closed = False
         self._shutdown_started = False
         self._finish_requested = False
@@ -467,6 +485,16 @@ class CanvasProcessStream:
     def cancel(self):
         if self._closed:
             return
+        if self._shutdown_in_progress:
+            raise CanvasPipeError(f'Canvas worker {self.stream_key} shutdown is already in progress.')
+        self._shutdown_in_progress = True
+        try:
+            self._cancel_owned_resources()
+        finally:
+            self._shutdown_in_progress = False
+
+    def _cancel_owned_resources(self):
+        pump = self._shutdown_wait_callback
         # Stop accepting jobs immediately, but do not mark shutdown complete
         # until the child and the parent feeder have actually exited.
         self._shutdown_started = True
@@ -476,7 +504,7 @@ class CanvasProcessStream:
         if process.pid is not None:
             last_error = None
             try:
-                process.join(2.0)
+                _join_with_shutdown_pump(process, 2.0, pump)
             except OSError as error:
                 last_error = error
             for stop_process in (process.terminate, process.kill):
@@ -484,7 +512,7 @@ class CanvasProcessStream:
                     break
                 try:
                     stop_process()
-                    process.join(2.0)
+                    _join_with_shutdown_pump(process, 2.0, pump)
                 except OSError as error:
                     last_error = error
             if process.is_alive():
@@ -507,7 +535,7 @@ class CanvasProcessStream:
                 errors.append(error)
         feeder = self._jobs._thread
         if feeder is not None:
-            feeder.join(2.0)
+            _join_with_shutdown_pump(feeder, 2.0, pump)
             if feeder.is_alive():
                 errors.append(RuntimeError('Canvas job feeder is still running.'))
         if errors:
