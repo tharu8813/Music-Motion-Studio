@@ -413,6 +413,7 @@ class ExportSession:
                         producer_wait_callback=(
                             lambda key=stream_key: self._stream_wait(key)
                         ),
+                        shutdown_wait_callback=self._shutdown_wait_callback,
                         direct_profile=(
                             self._renderer.direct_encoding_profile(settings)
                             if plan.direct_final_stream and stream_key == "base"

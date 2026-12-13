@@ -128,6 +128,94 @@ class StaticVideoStreamEncoderTests(unittest.TestCase):
         encoder.cancel()
         self.assertEqual(pipeline.finish.call_count, 2)
 
+    def test_cancel_retains_pipes_until_both_writer_and_stderr_join(self):
+        from app.renderer.bounded_pipeline import ExportPipelineTimeoutError, ExportPipelineCancelledError
+        encoder = StaticVideoStreamEncoder(Path("ffmpeg"), Path("unused.mkv"), 30)
+        process = _FakeProcess(["ffmpeg"])
+        encoder._process = process
+        pipeline = Mock()
+        encoder._pipeline = pipeline
+        pipeline.finish.side_effect = [
+            ExportPipelineTimeoutError("writer still running"),
+            ExportPipelineCancelledError("writer stopped"),
+            ExportPipelineCancelledError("writer stopped"),
+        ]
+        stderr = Mock()
+        stderr.is_alive.side_effect = [True, False]
+        encoder._stderr_thread = stderr
+        with self.assertRaisesRegex(StaticVideoStreamError, "writer shutdown"):
+            encoder.cancel()
+        self.assertFalse(process.stdin.closed)
+        self.assertFalse(process.stderr.closed)
+        stderr.join.assert_not_called()
+        with self.assertRaisesRegex(StaticVideoStreamError, "diagnostics thread shutdown"):
+            encoder.cancel()
+        self.assertFalse(process.stdin.closed)
+        self.assertFalse(process.stderr.closed)
+        encoder.cancel()
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(process.stderr.closed)
+        self.assertTrue(encoder._shutdown_complete)
+        encoder.cancel()
+        self.assertEqual(pipeline.finish.call_count, 3)
+
+    def test_cancel_pumps_shutdown_only_and_rejects_reentry(self):
+        from app.renderer.bounded_pipeline import ExportPipelineCancelledError
+        process = _FakeProcess(["ffmpeg"])
+        process.terminate = Mock()
+        process.wait = Mock(side_effect=subprocess.TimeoutExpired("ffmpeg", 0.05))
+        producer = Mock(side_effect=AssertionError("capture callback during shutdown"))
+        pulses = []
+
+        def pump():
+            pulses.append(True)
+            self.assertTrue(encoder._shutdown_in_progress)
+            self.assertFalse(process.stdin.closed)
+            with self.assertRaisesRegex(StaticVideoStreamError, "already in progress"):
+                encoder.cancel()
+            process.returncode = -15
+
+        encoder = StaticVideoStreamEncoder(
+            Path("ffmpeg"), Path("unused.mkv"), 30,
+            producer_wait_callback=producer, shutdown_wait_callback=pump,
+        )
+        encoder._process = process
+        pipeline = Mock()
+        encoder._pipeline = pipeline
+        pipeline.finish.side_effect = ExportPipelineCancelledError("stopped")
+        encoder.cancel()
+        self.assertEqual(pulses, [True])
+        self.assertLessEqual(process.wait.call_args.kwargs["timeout"], 0.05)
+        pipeline.finish.assert_called_once_with(timeout_seconds=5.0, wait_callback=pump)
+        producer.assert_not_called()
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(process.stderr.closed)
+
+    def test_cancel_during_normal_queue_drain_stops_process(self):
+        cancel = threading.Event()
+        encoder = StaticVideoStreamEncoder(
+            Path("ffmpeg"), Path("unused.mkv"), 30,
+            producer_cancel_event=cancel, producer_wait_callback=cancel.set,
+        )
+        process = _FakeProcess(["ffmpeg"])
+        encoder._process = process
+        pipeline = Mock()
+        encoder._pipeline = pipeline
+
+        def finish(*, wait_callback, timeout_seconds=None):
+            if timeout_seconds is None:
+                wait_callback()
+            else:
+                from app.renderer.bounded_pipeline import ExportPipelineCancelledError
+                raise ExportPipelineCancelledError("stopped")
+
+        pipeline.finish.side_effect = finish
+        with self.assertRaisesRegex(StaticVideoStreamError, "cancelled"):
+            encoder.finish()
+        self.assertTrue(process.terminated)
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(encoder._shutdown_complete)
+
     def test_subframe_state_skips_conversion_and_encoder_io(self) -> None:
         stream = StaticVideoStreamEncoder(Path("ffmpeg"), Path("unused.mkv"), 60)
         stream._duration_seconds = 0.001

@@ -9,6 +9,7 @@ from math import floor
 from pathlib import Path
 import subprocess
 import threading
+from time import monotonic
 
 from PySide6.QtGui import QImage
 
@@ -76,6 +77,7 @@ class StaticVideoStreamEncoder:
         producer_cancel_event: threading.Event | None = None,
         producer_wait_callback: Callable[[], None] | None = None,
         direct_profile: DirectVideoEncodingProfile | None = None,
+        shutdown_wait_callback: Callable[[], None] | None = None,
     ) -> None:
         if fps <= 0:
             raise ValueError("Static video stream FPS must be greater than zero.")
@@ -86,6 +88,9 @@ class StaticVideoStreamEncoder:
         self.preserve_alpha = preserve_alpha
         self.producer_cancel_event = producer_cancel_event
         self.producer_wait_callback = producer_wait_callback
+        self._shutdown_wait_callback = shutdown_wait_callback
+        self._shutdown_in_progress = False
+        self._shutdown_complete = False
         if preserve_alpha and direct_profile is not None:
             raise ValueError("A transparent stream cannot use direct final encoding.")
         if direct_profile is not None and (
@@ -138,6 +143,15 @@ class StaticVideoStreamEncoder:
         """Return the number of CFR frames already written to FFmpeg."""
         return self._frame_count
 
+    def _check_producer_cancelled(self) -> None:
+        if self.producer_cancel_event is not None and self.producer_cancel_event.is_set():
+            raise ExportPipelineCancelledError("Static Canvas streaming was cancelled.")
+
+    def _finish_wait(self) -> None:
+        if self.producer_wait_callback is not None:
+            self.producer_wait_callback()
+        self._check_producer_cancelled()
+
     def finish(self) -> StaticVideoStreamResult:
         """Drain the queue, close FFmpeg stdin, and validate the intermediate file."""
         if self._finished:
@@ -152,7 +166,9 @@ class StaticVideoStreamEncoder:
             # frames, so an unconditional join here made the Qt main thread look
             # frozen until the entire stream drained.  Reuse the producer wait
             # callback while draining and while FFmpeg flushes its encoder.
-            pipeline.finish(wait_callback=self.producer_wait_callback)
+            self._check_producer_cancelled()
+            pipeline.finish(wait_callback=self._finish_wait)
+            self._check_producer_cancelled()
             assert self._process.stdin is not None
             self._process.stdin.close()
             while True:
@@ -189,6 +205,7 @@ class StaticVideoStreamEncoder:
             raise StaticVideoStreamError(
                 "Could not finalize the lossless Canvas stream."
             ) from error
+        self._shutdown_complete = True
         return StaticVideoStreamResult(
             self.output_path,
             self._duration_seconds,
@@ -201,24 +218,34 @@ class StaticVideoStreamEncoder:
         )
 
     def cancel(self) -> None:
-        """Stop queue activity and terminate the intermediate FFmpeg process."""
-        self._finished = True
-        pipeline = self._pipeline
-        if pipeline is not None:
-            pipeline.cancel()
-        self._stop_process()
-        if pipeline is not None:
-            try:
-                pipeline.finish(timeout_seconds=5.0)
-            except ExportPipelineTimeoutError as error:
-                # Unlike ordinary cancellation/consumer errors, this means
-                # the consumer may still own queued images or process pipes.
-                raise StaticVideoStreamError(
-                    "Static Canvas writer shutdown could not be confirmed."
-                ) from error
-            except ExportPipelineError:
-                pass
-        self._join_stderr_thread()
+        """Keep process and pipe ownership until all users have stopped."""
+        if self._shutdown_complete:
+            return
+        if self._shutdown_in_progress:
+            raise StaticVideoStreamError("Static Canvas shutdown is already in progress.")
+        self._shutdown_in_progress = True
+        try:
+            self._finished = True
+            pipeline = self._pipeline
+            if pipeline is not None:
+                pipeline.cancel()
+            # Terminate before joining the writer, to unblock pipe writes.
+            # Do not close buffered streams until their threads have joined.
+            self._stop_process()
+            if pipeline is not None:
+                try:
+                    pipeline.finish(timeout_seconds=5.0, wait_callback=self._shutdown_wait_callback)
+                except ExportPipelineTimeoutError as error:
+                    raise StaticVideoStreamError(
+                        "Static Canvas writer shutdown could not be confirmed."
+                    ) from error
+                except ExportPipelineError:
+                    pass
+            self._join_stderr_thread()
+            self._close_process_pipes()
+            self._shutdown_complete = True
+        finally:
+            self._shutdown_in_progress = False
 
     def _start(self, width: int, height: int) -> None:
         self._width = width
@@ -291,7 +318,6 @@ class StaticVideoStreamEncoder:
             self._write_frame,
             capacity=self.queue_capacity,
             name="static-video-writer",
-            on_cancel=self._stop_process,
         )
         self._pipeline.start()
 
@@ -335,6 +361,22 @@ class StaticVideoStreamEncoder:
         for raw_line in iter(process.stderr.readline, b""):
             self._stderr_lines.append(raw_line.decode("utf-8", "replace"))
 
+    def _wait_for_process_exit(self, process, timeout: float) -> None:
+        pump = self._shutdown_wait_callback
+        if pump is None:
+            process.wait(timeout=timeout)
+            return
+        deadline = monotonic() + timeout
+        while process.poll() is None:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("intermediate FFmpeg", timeout)
+            try:
+                process.wait(timeout=min(0.05, remaining))
+                return
+            except subprocess.TimeoutExpired:
+                pump()
+
     def _stop_process(self) -> None:
         with self._process_stop_lock:
             process = self._process
@@ -344,13 +386,13 @@ class StaticVideoStreamEncoder:
             if process.poll() is None:
                 try:
                     process.terminate()
-                    process.wait(timeout=3.0)
+                    self._wait_for_process_exit(process, 3.0)
                 except (OSError, subprocess.TimeoutExpired) as error:
                     last_error = error
             if process.poll() is None:
                 try:
                     process.kill()
-                    process.wait(timeout=3.0)
+                    self._wait_for_process_exit(process, 3.0)
                 except (OSError, subprocess.TimeoutExpired) as error:
                     last_error = error
             if process.poll() is None:
@@ -360,13 +402,24 @@ class StaticVideoStreamEncoder:
                 raise StaticVideoStreamError(
                     "Intermediate FFmpeg shutdown could not be confirmed."
                 ) from last_error
-            self._close_process_pipes()
+            # Pipe closure belongs to cancel(), after both users have joined.
 
     def _join_stderr_thread(self) -> None:
         thread = self._stderr_thread
         if thread is None or thread is threading.current_thread():
             return
-        thread.join(timeout=1.0)
+        pump = self._shutdown_wait_callback
+        if pump is None:
+            thread.join(timeout=1.0)
+        else:
+            deadline = monotonic() + 1.0
+            while thread.is_alive():
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                thread.join(timeout=min(0.05, remaining))
+                if thread.is_alive():
+                    pump()
         if thread.is_alive():
             raise StaticVideoStreamError(
                 "Intermediate FFmpeg diagnostics thread shutdown could not be confirmed."
