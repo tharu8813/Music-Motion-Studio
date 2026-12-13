@@ -387,13 +387,59 @@ class CanvasProcessStreamTests(unittest.TestCase):
             stream.cancel()
         self.assertFalse(stream._closed)
         stream._jobs.close.assert_called_once()
+        stream._jobs._reader.close.assert_not_called()
+        stream._jobs._writer.close.assert_not_called()
         stream._reply_reader.close.assert_called_once()
         stream._reply_writer.close.assert_called_once()
         stream.cancel()
         self.assertTrue(stream._closed)
+        stream._jobs._reader.close.assert_called_once()
+        stream._jobs._writer.close.assert_called_once()
         self.assertEqual(feeder.join.call_count, 2)
         stream._process.terminate.assert_not_called()
         stream._process.kill.assert_not_called()
+
+    def test_cancel_deferred_worker_closes_unused_job_pipe_endpoints(self):
+        with TemporaryDirectory() as root:
+            stream = CanvasProcessStream(
+                Path(root), 'base', 24, capturer=self.capturer,
+                producer_cancel_event=self.cancel,
+                producer_wait_callback=self.application.processEvents,
+                defer_start=True,
+            )
+            reader, writer = stream._jobs._reader, stream._jobs._writer
+            try:
+                self.assertIsNone(stream._jobs._thread)
+                self.assertFalse(reader.closed)
+                self.assertFalse(writer.closed)
+                stream.cancel()
+                self.assertTrue(reader.closed)
+                self.assertTrue(writer.closed)
+                self.assertTrue(stream._closed)
+            finally:
+                stream.cancel()
+
+    def test_failed_job_endpoint_close_keeps_cleanup_retryable(self):
+        with TemporaryDirectory() as root:
+            stream = CanvasProcessStream(
+                Path(root), 'base', 24, capturer=self.capturer,
+                producer_cancel_event=self.cancel,
+                producer_wait_callback=self.application.processEvents,
+                defer_start=True,
+            )
+            reader, writer = stream._jobs._reader, stream._jobs._writer
+            try:
+                with patch.object(reader, 'close', side_effect=OSError('close denied')):
+                    with self.assertRaisesRegex(CanvasPipeError, 'queue shutdown could not be confirmed'):
+                        stream.cancel()
+                self.assertFalse(reader.closed)
+                self.assertTrue(writer.closed)
+                self.assertFalse(stream._closed)
+                stream.cancel()
+                self.assertTrue(reader.closed)
+                self.assertTrue(stream._closed)
+            finally:
+                stream.cancel()
 
     def test_shutdown_wait_pumps_only_dedicated_callback_and_retains_ownership(self):
         with TemporaryDirectory() as root:
