@@ -88,6 +88,98 @@ def save_manifest(output, manifest):
     temporary.replace(path)
 
 
+def expected_evidence_paths(output, manifest):
+    """Only completed stage plans can produce a reviewable evidence index."""
+    settings = manifest["settings"]
+    soak = manifest["soak_requested"]
+    if type(soak) is not bool or manifest["status"] != ("completed_for_review" if soak else "partial"):
+        raise RuntimeError("Validation is not complete for its requested scope")
+    repeats = settings["repeats"]
+    if type(repeats) is not int or not 3 <= repeats <= 10:
+        raise RuntimeError("Invalid evidence repeat count")
+    stages = manifest["stages"]
+    names = [name for name, _ in stage_plan(output, settings["short_seconds"], repeats,
+                 settings["soak_seconds"] if soak else 0, settings["memory_interval"])]
+    if [stage["name"] for stage in stages] != names or any(
+            stage["status"] != "pass" or stage["returncode"] != 0
+            or stage["log"] != stage["name"]+".log" for stage in stages):
+        raise RuntimeError("Incomplete successful stage coverage")
+    paths = {"validation.json", "gpu-tests.json", "short-comparison.json"}
+    paths.update(name+".log" for name in names)
+    modes = [("short-single", repeats, False), ("short-lru", repeats, False)]
+    if soak:
+        paths.add("soak-comparison.json")
+        modes.extend((("soak-single", 1, True), ("soak-lru", 1, True)))
+    for name, count, memory in modes:
+        paths.update(f"{name}/{file}" for file in ("metadata.json", "summary.json",
+                     "audio.wav", "same-0.mp4", "same-1.mp4", "mixed-0.mp4", "mixed-1.mp4"))
+        for index in range(1, count+1):
+            for case in ("same", "mixed"):
+                stem = f"{name}/{index}-{case}"
+                paths.update(stem+suffix for suffix in (".mp4", ".native.json", ".sample.json"))
+                if memory:
+                    paths.add(stem+".memory.json")
+    return paths
+
+
+def evidence_inventory(output, manifest):
+    """Hash final files, including media and the final validation manifest.
+
+    This detects accidental changes or missing files, not malicious replacement
+    of the entire index. No files are rewritten by verification.
+    """
+    expected = expected_evidence_paths(output, manifest)
+    actual = set()
+    for path in output.rglob("*"):
+        if path.is_symlink() or path.is_junction():
+            raise RuntimeError(f"Linked evidence path is not allowed: {path}")
+        if path.is_file():
+            relative = path.relative_to(output).as_posix()
+            if relative != "evidence.json":
+                actual.add(relative)
+        elif not path.is_dir():
+            raise RuntimeError(f"Unsupported evidence path: {path}")
+    if actual != expected:
+        raise RuntimeError(f"Evidence file coverage mismatch: missing={sorted(expected-actual)}, unexpected={sorted(actual-expected)}")
+    if check_strict_report(output/"gpu-tests.json") != manifest["strict_tests"]:
+        raise RuntimeError("Hardware test count changed")
+    files = {}
+    for relative in sorted(expected):
+        path = output/relative
+        size = path.stat().st_size
+        if size <= 0 and not relative.endswith(".log"):
+            raise RuntimeError(f"Empty evidence file: {relative}")
+        files[relative] = {"bytes": size, "sha256": sha256(path)}
+        if path.stat().st_size != size:
+            raise RuntimeError(f"Evidence file changed during hashing: {relative}")
+    return {"schema": 1, "scope": manifest["status"], "files": files,
+            "limitation": "Unsigned integrity index; not proof of hardware execution or release approval"}
+
+
+def write_evidence_index(output, manifest):
+    index = evidence_inventory(output, manifest)
+    temporary = output/"evidence.json.tmp"
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            json.dump(index, stream, indent=2, allow_nan=False)
+            stream.write("\n")
+        temporary.replace(output/"evidence.json")
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def verify_evidence_index(output):
+    path = output/"evidence.json"
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("Missing or linked evidence index")
+    recorded = json.loads(path.read_text(encoding="utf-8"))
+    manifest = json.loads((output/"validation.json").read_text(encoding="utf-8"))
+    computed = evidence_inventory(output, manifest)
+    if recorded != computed:
+        raise RuntimeError("Evidence index does not match current files")
+    return computed
+
+
 def stage_timeout(name, short_seconds, repeats, soak_seconds):
     """Wall-clock budgets, including fixture generation and encoder shutdown."""
     fixed = {"prerequisites": 300, "rust-build": 3600, "rust-lib": 1800,
@@ -186,9 +278,18 @@ def main():
     parser.add_argument("--repeats", type=int, default=3, choices=range(3,11))
     parser.add_argument("--soak-seconds", type=int, default=600, choices=range(60,1801))
     parser.add_argument("--memory-interval", type=float, default=2.0)
+    parser.add_argument("--verify-evidence", action="store_true",
+                        help="Verify a previously completed evidence directory without rerunning GPU tests.")
     parser.add_argument("--skip-soak", action="store_true",
                         help="Collect partial evidence only; not a complete validation.")
     args = parser.parse_args()
+    if args.verify_evidence:
+        try:
+            index = verify_evidence_index(args.output_dir.resolve(strict=True))
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+            parser.exit(1, f"Evidence verification rejected: {error}\n")
+        print(f"Integrity verified: {len(index['files'])} files ({index['scope']})")
+        return 0
     if sys.platform != "win32":
         parser.error("Requires actual Windows NVIDIA GPU and NVENC")
     if not 0.5 <= args.memory_interval <= 60:
@@ -238,6 +339,8 @@ def main():
             verify_identity(head, manifest["worker_sha256"])
             save_manifest(output, manifest)
         manifest["status"] = "partial" if args.skip_soak else "completed_for_review"
+        save_manifest(output, manifest)
+        write_evidence_index(output, manifest)
     except BaseException as exc:
         manifest["status"] = ("timeout" if isinstance(exc, subprocess.TimeoutExpired)
                               else "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed")
@@ -248,7 +351,7 @@ def main():
         raise
     finally:
         save_manifest(output, manifest)
-    print(f"Evidence: {output / 'validation.json'}", flush=True)
+    print(f"Evidence: {output / 'validation.json'}; index: {output / 'evidence.json'}", flush=True)
     return 0
 
 
