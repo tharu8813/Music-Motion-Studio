@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 from time import perf_counter
@@ -87,8 +88,68 @@ def save_manifest(output, manifest):
     temporary.replace(path)
 
 
-def run_stage(output, manifest, name, command, environment, runner=subprocess.run):
-    record = {"name": name, "command": command, "log": name+".log", "status": "running"}
+def stage_timeout(name, short_seconds, repeats, soak_seconds):
+    """Wall-clock budgets, including fixture generation and encoder shutdown."""
+    fixed = {"prerequisites": 300, "rust-build": 3600, "rust-lib": 1800,
+             "strict-gpu": 3900, "short-compare": 300, "soak-compare": 300}
+    if name in fixed:
+        return fixed[name]
+    if name in ("short-single", "short-lru"):
+        return max(600, 2 * short_seconds * repeats * 12 + 300)
+    if name in ("soak-single", "soak-lru"):
+        return max(900, 2 * soak_seconds * 12 + 300)
+    raise ValueError(f"Unknown validation stage: {name}")
+
+
+def stop_owned_process(process, log):
+    """Best-effort tree cleanup of a still-running stage, never by image name."""
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        # Keep this scoped to the PID returned by our own Popen. A child
+        # which already detached/exited may not be discoverable by taskkill.
+        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+        try:
+            result = subprocess.run([str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                                    stdout=log, stderr=subprocess.STDOUT,
+                                    timeout=15, check=False)
+            if result.returncode:
+                log.write(b"Process-tree cleanup returned nonzero; checking stage process.\n")
+        except (OSError, subprocess.TimeoutExpired) as error:
+            log.write(f"Process-tree cleanup failed: {error}\n".encode("utf-8", errors="replace"))
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=15)
+
+
+def run_owned_process(command, *, cwd, env, stdout, stderr, check, timeout):
+    """Wait within a deadline and clean up this stage on timeout or interrupt."""
+    launch = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+              if os.name == "nt" else {"start_new_session": True})
+    process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout,
+                               stderr=stderr, **launch)
+    try:
+        returncode = process.wait(timeout=timeout)
+    except BaseException as error:
+        try:
+            stop_owned_process(process, stdout)
+        except Exception as cleanup_error:
+            raise RuntimeError(f"Stage cleanup incomplete after {type(error).__name__}: {cleanup_error}") from error
+        raise
+    if check and returncode:
+        raise subprocess.CalledProcessError(returncode, command)
+    return subprocess.CompletedProcess(command, returncode)
+
+
+def run_stage(output, manifest, name, command, environment, runner=run_owned_process,
+              *, timeout=3600):
+    record = {"name": name, "command": command, "log": name+".log", "status": "running",
+              "timeout_seconds": timeout}
     manifest["stages"].append(record)
     save_manifest(output, manifest)
     start = perf_counter()
@@ -96,13 +157,14 @@ def run_stage(output, manifest, name, command, environment, runner=subprocess.ru
     try:
         with (output / record["log"]).open("xb") as log:
             result = runner(command, cwd=ROOT, env=environment, stdout=log,
-                            stderr=subprocess.STDOUT, check=False)
+                            stderr=subprocess.STDOUT, check=False, timeout=timeout)
         record["returncode"] = result.returncode
         if result.returncode:
             raise RuntimeError(f"{name} exited {result.returncode}")
         record["status"] = "pass"
     except BaseException as exc:
-        record["status"] = "failed"
+        record["status"] = ("timeout" if isinstance(exc, subprocess.TimeoutExpired)
+                            else "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed")
         record["error"] = f"{type(exc).__name__}: {exc}"
         raise
     finally:
@@ -165,7 +227,8 @@ def main():
                                         0 if args.skip_soak else args.soak_seconds,
                                         args.memory_interval):
             verify_identity(head, manifest["worker_sha256"])
-            run_stage(output, manifest, name, command, environment)
+            run_stage(output, manifest, name, command, environment,
+                      timeout=stage_timeout(name, args.short_seconds, args.repeats, args.soak_seconds))
             if name == "rust-build":
                 if not WORKER.is_file() or WORKER.is_symlink():
                     raise RuntimeError("Expected built native worker is missing or invalid")
@@ -176,7 +239,8 @@ def main():
             save_manifest(output, manifest)
         manifest["status"] = "partial" if args.skip_soak else "completed_for_review"
     except BaseException as exc:
-        manifest["status"] = "failed"
+        manifest["status"] = ("timeout" if isinstance(exc, subprocess.TimeoutExpired)
+                              else "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed")
         manifest["error"] = f"{type(exc).__name__}: {exc}"
         if manifest["stages"] and manifest["stages"][-1]["status"] == "pass":
             manifest["stages"][-1]["status"] = "verification_failed"
