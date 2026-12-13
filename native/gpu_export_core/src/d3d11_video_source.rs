@@ -154,9 +154,9 @@ impl<'runtime> GpuVideoSource<'runtime> {
             || !path
                 .extension()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
+                .is_some_and(|s| ["mp4", "mov", "m4v"].iter().any(|ext| s.eq_ignore_ascii_case(ext)))
         {
-            return Err("Native video requires an existing local MP4 file".into());
+            return Err("Native video requires an existing local MP4, MOV or M4V file".into());
         }
         if !(8..=3840).contains(&target_size.0)
             || !(8..=2160).contains(&target_size.1)
@@ -201,7 +201,7 @@ impl<'runtime> GpuVideoSource<'runtime> {
         }
         .map_err(|e| format!("Cannot select the first video stream: {e}"))?;
         if unsafe { media.GetGUID(&MF_MT_SUBTYPE) }.ok() != Some(MFVideoFormat_H264) {
-            return Err("Native video supports H.264 MP4 sources".into());
+            return Err("Native video supports H.264 MP4, MOV and M4V sources".into());
         }
         let mut wanted = None;
         unsafe { create_media_type(&mut wanted).ok() }
