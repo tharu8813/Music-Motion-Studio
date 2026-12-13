@@ -222,7 +222,7 @@ class CanvasProcessStream:
 
     def __init__(self, directory, stream_key, fps, *, capturer,
                  producer_cancel_event, producer_wait_callback,
-                 pipe_frame_step: int = 1) -> None:
+                 pipe_frame_step: int = 1, defer_start: bool = False) -> None:
         from app.canvas.source_item import SourceItem
         from app.models.source import SourceType
         from app.services.lyrics_intro_service import instrumental_spans
@@ -282,6 +282,16 @@ class CanvasProcessStream:
             target=_render_band, args=(self._jobs, self._replies, self._stop, self._status),
             name=f'canvas-render-{stream_key}', daemon=True,
         )
+        self._startup_config = config
+        if not defer_start:
+            self.start()
+
+    def start(self):
+        """Start once, after the owning session has registered this stream."""
+        if self._shutdown_started or self._closed or self._startup_config is None:
+            raise CanvasPipeError('Canvas worker cannot be started again.')
+        config = self._startup_config
+        self._startup_config = None
         try:
             self._process.start()
             # Only the child reads jobs; retaining a reader here strands the feeder after a crash.
@@ -429,6 +439,7 @@ class CanvasProcessStream:
         # Stop accepting jobs immediately, but do not mark shutdown complete
         # until the child and the parent feeder have actually exited.
         self._shutdown_started = True
+        self._startup_config = None
         self._stop.set()
         process = self._process
         if process.pid is not None:
