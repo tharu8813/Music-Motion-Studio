@@ -75,6 +75,34 @@ class CompareBlurBenchmarkTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different filter workload"):
                 compare(a,left,b,changed)
 
+    def test_actual_adapter_must_match_within_and_between_runs(self):
+        import json
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture(root/"a", "single")
+            fixture(root/"b", "bounded_lru")
+            a, left = load_run(root/"a", "single")
+            b, right = load_run(root/"b", "bounded_lru")
+            result = compare(a, left, b, right)
+            self.assertEqual(result["actual_adapter_luid"], 42)
+            self.assertEqual(result["cases"]["mixed"]["counters"]["peak_cached_layouts"]["lru_minus_single"], 1)
+            self.assertEqual(result["cases"]["mixed"]["counters"]["peak_reserved_bytes_estimate"]["lru_minus_single"], 1000)
+            self.assertIsNone(result["cases"]["mixed"]["counters"]["peak_reserved_bytes_estimate"]["change_percent"])
+
+            def change_adapter(case, adapter):
+                path = root/"b"/f"1-{case}.native.json"
+                native = json.loads(path.read_text(encoding="utf-8"))
+                native["adapter_luid"] = adapter
+                path.write_text(json.dumps(native), encoding="utf-8")
+
+            change_adapter("mixed", 43)
+            with self.assertRaisesRegex(ValueError, "adapter changed within"):
+                load_run(root/"b", "bounded_lru")
+            change_adapter("same", 43)
+            b, right = load_run(root/"b", "bounded_lru")
+            with self.assertRaisesRegex(ValueError, "Different actual GPU adapter"):
+                compare(a, left, b, right)
+
     def test_reject_wrong_mode_and_modified_fixture(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)/"run"
