@@ -255,6 +255,28 @@ class KeyframeAnimation:
         return any(self.curves().values())
 
 
+def missing_active_track_ids(source, track_ids) -> frozenset[str]:
+    """Identify unresolved active track banks, without deleting saved drafts.
+
+    Only exact track IDs are meaningful. Global, disabled and Custom-hidden
+    ordinary curves are not active track dependencies.
+    """
+    animation = source.keyframes
+    if (not animation.enabled or animation.mode == "global"
+            or getattr(source, "animation_in", "none") == "custom"
+            or getattr(source, "animation_out", "none") == "custom"):
+        return frozenset()
+    available = set(track_ids)
+    if animation.mode == "single_track":
+        identifier = animation.target_track_id
+        curves = animation.single_track_curves.get(identifier, {})
+        return frozenset({identifier}) if identifier and identifier not in available and any(curves.values()) else frozenset()
+    if animation.mode == "per_track":
+        return frozenset(identifier for identifier, curves in animation.per_track_curves.items()
+                         if identifier and identifier not in available and any(curves.values()))
+    return frozenset()
+
+
 def evaluate_curve(points: list[Keyframe], seconds: float, default: float) -> float:
     if not points or not _number(seconds):
         return default
