@@ -813,9 +813,12 @@ class ExportOrchestrator:
         """Stop the running export session's encoders and PNG pipeline, if any."""
         window = self.window
         session = window._active_export_session
-        window._active_export_session = None
         if session is not None:
+            # A failed shutdown may still own staging or a live process.
+            # Keep the session reachable until all cleanup has succeeded.
             session.cancel_streams()
+            if window._active_export_session is session:
+                window._active_export_session = None
         else:
             window._cancel_export_png_pipeline()
 
@@ -2100,9 +2103,13 @@ class ExportOrchestrator:
             # the final worker before letting preparation unwind or retry.
             gate.discard()
             try:
-                for worker in workers:
-                    worker.cancel()
-                session.cancel_streams()
+                try:
+                    for worker in workers:
+                        worker.cancel()
+                finally:
+                    # A worker cancellation callback must not prevent closing
+                    # the Canvas inputs that can be keeping FFmpeg blocked.
+                    session.cancel_streams()
             finally:
                 try:
                     for worker in workers:

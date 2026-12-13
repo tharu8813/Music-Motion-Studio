@@ -162,15 +162,36 @@ class ExportSession:
         )
 
     def cancel_streams(self) -> None:
-        """Stop every active encoder and the PNG pipeline (cleanup on failure)."""
-        for encoder in tuple(self._active_encoders.values()):
-            encoder.cancel()
-        self._active_encoders.clear()
-        for pipe in tuple(self._pipes.values()):
-            self._live_encoder_reached |= pipe.connected
-            pipe.cancel()
-        self._pipes.clear()
-        self._staging.cancel_pipeline()
+        """Attempt every shutdown; retain failed resources for a later retry.
+
+        A cleanup error is not a recoverable live-pipe failure: do not start
+        another encoder or discard staging while shutdown is unconfirmed.
+        """
+        failures = []
+
+        def attempt(label, action):
+            try:
+                action()
+                return True
+            except Exception as error:
+                LOGGER.exception("Export cleanup failed: %s", label)
+                failures.append((label, error))
+                return False
+
+        for key, encoder in tuple(self._active_encoders.items()):
+            if attempt(f"intermediate encoder {key}", encoder.cancel):
+                self._active_encoders.pop(key, None)
+        for key, pipe in tuple(self._pipes.items()):
+            def remember_connection():
+                self._live_encoder_reached |= pipe.connected
+
+            attempt(f"pipe connection {key}", remember_connection)
+            if attempt(f"Canvas pipe {key}", pipe.cancel):
+                self._pipes.pop(key, None)
+        attempt("PNG staging pipeline", self._staging.cancel_pipeline)
+        if failures:
+            labels = ", ".join(label for label, _ in failures)
+            raise RenderError(f"Export cleanup could not be confirmed: {labels}") from failures[0][1]
 
     # -- capture loop -----------------------------------------------------
 

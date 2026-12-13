@@ -29,6 +29,7 @@ from app.renderer.ffmpeg_renderer import (
     PipedVideoInput,
     PreparedVideoInput,
     RenderCancelledError,
+    RenderError,
     RenderFrame,
 )
 from app.renderer.static_video_stream import StaticVideoStreamResult
@@ -234,6 +235,49 @@ class ExportSessionTests(unittest.TestCase):
                     self.assertEqual(session.capture_count, len(samples))
                     self.assertEqual(session._capture_fraction(), 1.0)
                     self.assertIs(plan.stream_timeline_samples["base"], schedule)
+
+    def test_cleanup_attempts_all_streams_and_retries_only_failed_resources(self):
+        from dataclasses import replace
+        from unittest.mock import Mock
+        from app.controllers.export_controller import ExportController
+
+        recorder = _StagingRecorder()
+        session = self._session(_plan(streamed=True, direct=True), recorder, None, threading.Event())
+        calls = []
+
+        def fail_once(label):
+            def cancel():
+                calls.append(label)
+                if calls.count(label) == 1:
+                    raise OSError(f"{label} shutdown error")
+            return cancel
+
+        bad_encoder = Mock(cancel=fail_once("bad encoder"))
+        good_encoder = Mock(cancel=lambda: calls.append("good encoder"))
+        bad_pipe = Mock(connected=True, cancel=fail_once("bad pipe"))
+        good_pipe = Mock(connected=False, cancel=lambda: calls.append("good pipe"))
+        session._active_encoders = {"bad": bad_encoder, "good": good_encoder}
+        session._pipes = {"bad": bad_pipe, "good": good_pipe}
+        session._staging = replace(session._staging, cancel_pipeline=fail_once("PNG"))
+        window = SimpleNamespace(_active_export_session=session)
+        controller = SimpleNamespace(window=window)
+
+        with self.assertLogs(export_session_module.LOGGER, level="ERROR"):
+            with self.assertRaisesRegex(RenderError, "cleanup could not be confirmed"):
+                ExportController.cancel_active_session(controller)
+        self.assertEqual(calls, ["bad encoder", "good encoder", "bad pipe", "good pipe", "PNG"])
+        self.assertEqual(session._active_encoders, {"bad": bad_encoder})
+        self.assertEqual(session._pipes, {"bad": bad_pipe})
+        self.assertTrue(session.live_encoder_reached)
+        self.assertIs(window._active_export_session, session)
+
+        ExportController.cancel_active_session(controller)
+        self.assertEqual(calls[-3:], ["bad encoder", "bad pipe", "PNG"])
+        self.assertEqual(calls.count("good encoder"), 1)
+        self.assertEqual(calls.count("good pipe"), 1)
+        self.assertFalse(session._active_encoders)
+        self.assertFalse(session._pipes)
+        self.assertIsNone(window._active_export_session)
 
     def test_cancel_during_capture_stops_streams(self) -> None:
         cancel = threading.Event()
