@@ -525,3 +525,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 10 fallback 승인 스냅샷 및 파일 충돌 경계 (CI 대기)
 
 #596/#597 HEAD c79016f: workflow 13/14 success, installer acceptance 진행 중. 이전 Windows deployment 두 실패 해결 확인. GPU 시작 시 immutable AppSettings 및 확정 출력 경로로 별도 retry snapshot을 캡처하고, 비동기 FFmpeg fallback이 닫힌 Qt dialog에서 설정/경로를 다시 읽지 않도록 변경. 강제 fallback은 사용자/프로젝트 기본값을 저장하지 않음. queued retry 구간에 취소 guard로 export slot을 예약, close/cancel이 오면 재시도하지 않고 정상 cleanup/close 경로를 사용. 기존 exclusive publication과 retry 시 output exists 검사는 유지. 동의 중 외부 파일 생성, 승인 설정 변경, forced retry에서 설정 저장/GPU 재진입 금지 회귀 추가. native CQ/P와 legacy CRF/preset은 별도의 인코더 설정 계열로 유지하며 실제 값의 동등성은 보장하지 않는다. 신규 CI 대기, 실제 GPU 미검증. main/legacy/version/release 변경 없음.
+
+
+### STEP 11 / #256 로컬 M4A 국소 오차 엄격 검증 옵션 (CI 대기)
+
+#599 1ba8dcb 14/14 workflow success 유지. Windows PCM job 150937939392의 합성 AAC matrix에서 aggregate pass와 localized reference fail이 공존하며 24/32 kHz stereo 실험은 계속 보류. scripts/verify_m4a_timeline.py에 additive strict_localized_passed/strict_localized_failed_checks와 --strict-localized CLI를 추가한다. aggregate, localized timeline/reference, full-reference regions 모두 성공해야 strict 성공. 기존 default CLI/MAE 0.002/production decoder/recovery format/experimental qualification 기준은 동일하다. source-changed/누락 필드는 strict success로 해석하지 않으며 두 CLI flag를 함께 써도 experimental qualification을 우회하지 않는다. 기존 실제 verifier의 mock localized error fixture 및 CLI exit regression 추가. 개발자 로컬에서 `python -m scripts.verify_m4a_timeline "<copy-of-user-track.m4a>" --ffmpeg ffmpeg --strict-localized`로 실행하고 anonymized JSON만 공유한다. PNS 원인 확정, 청감/실제 사용자 음원/RTX/전체 STEP 11 검증은 미완료. #599 고정 후보, main/legacy/default/version/release 변경 없음.

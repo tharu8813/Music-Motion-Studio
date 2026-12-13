@@ -2,6 +2,8 @@
 
 python -m scripts.verify_m4a_timeline "C:/Music/song.m4a" --ffmpeg ffmpeg
 FFmpeg is a reference generator, never a fallback for the native decoder.
+Use --strict-localized for an additional local acceptance gate, without
+changing normal decoder policy or the historical aggregate exit status.
 """
 from __future__ import annotations
 
@@ -342,6 +344,17 @@ def _verify_stable(source, ffmpeg, size, check_source, *, experimental_stereo=Fa
         "source_unchanged": True,
         **_classify(full_mae, windows, True),
     }
+    # A separate opt-in gate for local review. Preserve the historical
+    # aggregate fields and default CLI behavior. In particular, a short
+    # region can fail even when its enclosing 1024-frame block passes.
+    strict_failures = []
+    for field in ("passed", "localized_timeline_passed", "localized_reference_passed"):
+        if not report[field]:
+            strict_failures.append(field)
+    if report["full_reference_failed_regions"]:
+        strict_failures.append("full_reference_failed_regions")
+    report["strict_localized_failed_checks"] = strict_failures
+    report["strict_localized_passed"] = not strict_failures
     if experimental_stereo:
         # Do not let a good aggregate result or a declined recovery masquerade
         # as successful experimental qualification.
@@ -362,11 +375,8 @@ def _verify_stable(source, ffmpeg, size, check_source, *, experimental_stereo=Fa
             experimental_recovery_applied=recovery_applied,
             experimental_baseline_comparison=baseline_comparison,
             experimental_baseline_tail_passed=baseline_tail_passed,
-            qualification_passed=(report["passed"] and recovery_applied
-                                  and baseline_tail_passed
-                                  and report["localized_timeline_passed"]
-                                  and report["localized_reference_passed"]
-                                  and not report["full_reference_failed_regions"]),
+            qualification_passed=(report["strict_localized_passed"] and recovery_applied
+                                  and baseline_tail_passed),
         )
     return report
 
@@ -377,6 +387,9 @@ def main(argv=None) -> int:
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--experimental-stereo", action="store_true",
                         help="Locally qualify held-back 24/32 kHz stereo; does not change application policy")
+    parser.add_argument("--strict-localized", action="store_true",
+                        help="Require aggregate, per-channel/block and full reference region checks; "
+                             "does not alter decoder policy")
     args = parser.parse_args(argv)
     try:
         kwargs = {"experimental_stereo": True} if args.experimental_stereo else {}
@@ -386,7 +399,14 @@ def main(argv=None) -> int:
         print(json.dumps({"schema": 1, "status": "error", "error_type": type(exc).__name__}))
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
-    passed = report.get("qualification_passed", False) if args.experimental_stereo else report["passed"]
+    if args.experimental_stereo:
+        # This already includes the strict localized gate plus experimental
+        # recovery and independent baseline checks. Never downgrade it.
+        passed = report.get("qualification_passed", False)
+    elif args.strict_localized:
+        passed = report.get("strict_localized_passed", False)
+    else:
+        passed = report["passed"]
     return 0 if passed else 1
 
 
