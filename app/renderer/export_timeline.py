@@ -110,8 +110,12 @@ class ExportTimelinePlanner:
         if compiled_plan is not None and compiled_plan != compile_playlist(tracks):
             yield from ExportTimelinePlanner._iter_compiled(tracks, sources, animation_fps, compiled_plan)
             return
-        animated_lyrics = any(s.source_type is SourceType.LYRICS and s.subtitle_animation != "none"
-                              for s in sources)
+        animated_lyrics = any(
+            s.source_type is SourceType.LYRICS and (
+                s.subtitle_animation != "none" or s.subtitle_karaoke_enabled
+                or s.subtitle_intro_enabled or s.subtitle_intro_midtrack
+            ) for s in sources
+        )
         previous_track: PlaylistTrack | None = None
         previous_start = 0.0
         previous_number = 1
@@ -606,16 +610,18 @@ class ExportTimelinePlanner:
                         a = max(intro, edge - source.subtitle_animation_duration)
                         b = min(intro + stable, edge)
                         if b > a:
-                            steps = max(1, ceil((b - a) * animation_fps))
-                            ranges.append(ExportTimelinePlanner._sample_range(a, b - a, steps))
+                            ranges.append(ExportTimelinePlanner._lyric_frame_range(
+                                a, b, start, animation_fps,
+                            ))
                 for a, b in intervals:
                     if source.subtitle_animation != "none":
                         b += source.subtitle_animation_duration
                     a, b = max(intro, a), min(intro + stable, b)
                     if b <= a:
                         continue
-                    steps = max(1, ceil((b - a) * animation_fps))
-                    ranges.append(ExportTimelinePlanner._sample_range(a, b - a, steps))
+                    ranges.append(ExportTimelinePlanner._lyric_frame_range(
+                        a, b, start, animation_fps,
+                    ))
             for cue in track.lyrics:
                 for point in (
                     float(cue.get("start", 0.0)),
@@ -674,6 +680,24 @@ class ExportTimelinePlanner:
             if point != previous:
                 yield point
             previous = point
+
+    @staticmethod
+    def _lyric_frame_range(a: float, b: float, track_start: float,
+                           fps: int) -> Iterator[float]:
+        """Keep event boundaries, but sample continuous lyrics on global PTS.
+
+        A per-interval subdivision drifts off the output frame clock whenever
+        a cue, timing offset or track start is fractional. Preserve sparse
+        interval endpoints and emit only the interior CFR grid in between.
+        """
+        yield a
+        first = ceil((track_start + a) * fps - 1e-9)
+        stop = ceil((track_start + b) * fps - 1e-9)
+        for frame in range(first, stop):
+            point = frame / fps - track_start
+            if a + 1e-12 < point < b - 1e-12:
+                yield point
+        yield b
 
     @staticmethod
     def _sample_range(start: float, duration: float, steps: int) -> Iterator[float]:

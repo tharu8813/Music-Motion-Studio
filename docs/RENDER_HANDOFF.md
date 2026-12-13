@@ -590,3 +590,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 짧은 간주 표시 종료 clock (CI 대기)
 
 #624/#625 29cff7b 최초 조회 13/14 success. 기존 opening marker cap 유지; midtrack instrumental marker exit도 다음 timed anchor 및 시작 직후 짧은 TTML end 이전에 완료하도록 _interlude_exit_duration 적용. measured quiet span이 lyric 시작 이전 끝날 때도 남은 gap으로 제한. 진입 animation duration, 실제 가사/word timing 및 measured spans 불변. 0.581/0.34초 incoming, offset ±1.25초, measured early exit, 4방향 reverse seek preview/capture parity 테스트 추가. 실기기/실제 음원 미검증. 신규 CI 대기. 기존 후보/main/legacy/default/version/release 보존.
+
+
+### STEP 11 연속 가사 구간 global CFR grid (CI 대기)
+
+#626/#627 846d8ce 14/14 success. 기존 cue start/end transition은 이미 global PTS grid; TTML word/intro/interlude/horizontal prefetch interval은 구간별 균등분할이라 fractional track start/offset에서 CFR grid와 어긋났다. _lyric_frame_range로 endpoint 유지 및 내부 global frame grid 적용, lyric animation/word/marker가 활성화된 grid sample은 기존 0.5ms nudge 생략. 30/60/120FPS×4 종류 fractional fixture의 내부 emitting sample PTS, positive durations, total duration, 원본 보존 회귀. event boundary의 half-frame rounding, compiled/tempo mapping, 실제 encoded PTS 및 물리 GPU 검증은 별도. 신규 CI 대기. 기존 후보/main/legacy/default/version/release 보존.
