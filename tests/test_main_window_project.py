@@ -839,12 +839,12 @@ class MainWindowProjectTests(MainWindowTestCase):
                 # Use the real Qt timer, controller, worker and recovery file.
                 # Only the renderer is mocked; it must not create media.
                 with patch.object(window.autosave, "write_document_data", side_effect=delayed_write), patch.object(
-                        window.export_controller, "export_subtitles"):
-                    window.export_controller.export_video(options)
+                        window.export_orchestrator, "export_subtitles"):
+                    window.export_orchestrator.export_video(options)
                     self.assertTrue(window.project_session.dirty)
                     until(started.is_set, "first debounce did not start writer")
                     options.app_settings = AppSettings(fps=120)
-                    window.export_controller.export_video(options)
+                    window.export_orchestrator.export_video(options)
                     until(lambda: not timer.isActive(), "second debounce did not expire")
                     self.assertIsNotNone(window.autosave_controller.worker)
                     self.assertEqual(captured, [60])
