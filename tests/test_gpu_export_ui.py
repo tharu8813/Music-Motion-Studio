@@ -493,6 +493,68 @@ class GpuUiTests(unittest.TestCase):
             self.assertIsNone(self.window._render_worker)
             self.assertIsNone(self.window._export_preparation_cancel)
 
+    def test_aborted_preparation_cleans_independent_resources_after_failure(self):
+        for failed_step in ("audio", "frames", "dialog", "activity"):
+            with self.subTest(failed_step=failed_step), TemporaryDirectory() as root:
+                audio = TemporaryDirectory(dir=root, prefix="audio-")
+                frames = TemporaryDirectory(dir=root, prefix="frames-")
+                audio_path, frame_path = Path(audio.name), Path(frames.name)
+                (audio_path / "prepared.wav").write_bytes(b"temporary audio")
+                (frame_path / "frame.png").write_bytes(b"temporary frame")
+                original = Path(root) / "original.wav"
+                original.write_bytes(b"original")
+                self.controller._audio_staging = audio
+                self.controller.frames.staging = frames
+                self.controller.frames.cache["base"] = (QImage(), frame_path / "frame.png")
+                self.controller.frames.index = 1
+                self.controller.frames.capture_count = 1
+                self.window._export_preparation_cancel = Event()
+                reservation = self.window._export_preparation_cancel
+                self.window._export_dialog = MagicMock()
+                dialog = self.window._export_dialog
+                self.window._clear_export_frame_staging.reset_mock(side_effect=True)
+                self.window._clear_export_frame_staging.side_effect = self.controller.clear_frame_staging
+                self.window._unlock_main_form_after_export.reset_mock(side_effect=True)
+                self.window.activity_progress.finish.reset_mock(side_effect=True)
+
+                def fail_after_cleanup(cleanup):
+                    cleanup()
+                    raise OSError("injected cleanup error")
+
+                real_audio_cleanup = audio.cleanup
+                real_frame_cleanup = frames.cleanup
+                if failed_step == "audio":
+                    audio.cleanup = lambda: fail_after_cleanup(real_audio_cleanup)
+                elif failed_step == "frames":
+                    self.window._clear_export_frame_staging.side_effect = (
+                        lambda: fail_after_cleanup(self.controller.clear_frame_staging))
+                elif failed_step == "dialog":
+                    dialog.complete.side_effect = OSError("dialog failure")
+                else:
+                    self.window.activity_progress.finish.side_effect = OSError("activity failure")
+
+                observed = []
+
+                def check_unlock():
+                    observed.append(self.window._export_preparation_cancel)
+
+                self.window._unlock_main_form_after_export.side_effect = check_unlock
+                with self.assertLogs("app.controllers.export_terminal_coordinator", level="ERROR"):
+                    self.controller.cleanup_aborted_preparation()
+                self.assertFalse(audio_path.exists())
+                self.assertFalse(frame_path.exists())
+                self.assertEqual(original.read_bytes(), b"original")
+                self.assertIsNone(self.controller._audio_staging)
+                self.assertIsNone(self.controller.frames.staging)
+                self.assertFalse(self.controller.frames.cache)
+                self.assertEqual(self.controller.frames.index, 0)
+                self.assertIsNone(self.window._export_dialog)
+                self.assertIsNone(self.window._export_preparation_cancel)
+                dialog.complete.assert_called_once_with(False)
+                self.window.activity_progress.finish.assert_called_once_with("export")
+                self.window._unlock_main_form_after_export.assert_called_once()
+                self.assertEqual(observed, [reservation])
+
     def test_file_created_during_confirmation_blocks_actual_retry(self):
         worker = self.start()
 

@@ -550,3 +550,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 GPU 실패 후 FFmpeg 재시도 소유권 및 종료 경쟁 수정 (CI 대기)
 
 #608/#609 3b49d29 최초 조회 10/14 success, 4 진행 중. GPU terminal callback이 finished() 전 cancel reservation을 해제하고 이후 재설정하던 구간을 제거. 승인된 retry에는 기존 cancel token을 terminal cleanup 동안에도 유지한다. 별개 Qt zero-delay release/retry 순서에 의존하지 않고 재시도 콜백에서 양 lifetime signal이 끝난 동일 worker만 해제, replacement worker는 건드리지 않으며 cancel 또는 replacement 존재 시 retry 하지 않는다. 실제 ExportTerminalCoordinator를 연결한 mock hardware 테스트에서 타이머를 역순 실행하고 cleanup 중 close 요청을 모사한다. 실제 창/물리 GPU 결과는 별도. 이전 후보 및 main/legacy/default/version/release 보존.
+
+
+### STEP 11 중단된 FFmpeg 준비 단계 독립 정리 (CI 대기)
+
+#608/#609 14/14 success, #610/#611 최초 조회 13/14 success. export_video의 준비 단계 실패/취소 4개 분기에 공통 cleanup_aborted_preparation을 적용한다. render worker 시작 전이며 기존 session 취소가 완료된 경우에만 사용. audio/frame staging, progress dialog, timing/activity, UI unlock의 개별 예외는 terminal logger로 남기고 후속 정리를 시도한다. preparation token은 정리 및 UI callback이 끝날 때 해제한다. 실제 임시 audio/frame 파일, 원본 sentinel 및 네 가지 fault injection 회귀 추가. 파일 삭제 자체의 OS 오류를 해결하거나 running encoder 종료를 보장하는 변경은 아님. 신규 CI 및 실기기 미검증. main/legacy/default/version/release 보존.

@@ -223,6 +223,27 @@ class ExportOrchestrator:
         if staging is not None:
             staging.cleanup()
 
+    def cleanup_aborted_preparation(self) -> None:
+        """Clean up a stopped preparation even when an individual step fails.
+
+        Call only before a render worker starts and after any active capture
+        session has stopped. Keep the preparation reservation until cleanup
+        and dialog callbacks finish; a close request must not destroy them.
+        """
+        window = self.window
+        step = self.terminal._finish_step
+        dialog, window._export_dialog = window._export_dialog, None
+        try:
+            step("clear aborted audio staging", self.clear_audio_staging)
+            step("clear aborted frame staging", window._clear_export_frame_staging)
+            if dialog is not None:
+                step("close aborted progress dialog", lambda: dialog.complete(False))
+            step("record aborted export timing", self.record_video_export_total_wall_time)
+            step("finish aborted activity indicator", lambda: window.activity_progress.finish("export"))
+            step("unlock aborted main form", window._unlock_main_form_after_export)
+        finally:
+            window._export_preparation_cancel = None
+
     def prepare_transition_audio(
         self, renderer: "FFmpegRenderer", active_tracks: list,
         render_settings: RenderSettings, cancel_event: threading.Event,
@@ -1198,15 +1219,7 @@ class ExportOrchestrator:
             )
             self.frames.index = 0
         except Exception as error:
-            window._export_preparation_cancel = None
-            self.clear_audio_staging()
-            window._clear_export_frame_staging()
-            if window._export_dialog:
-                window._export_dialog.complete(False)
-                window._export_dialog = None
-            window._unlock_main_form_after_export()
-            self.record_video_export_total_wall_time()
-            window.activity_progress.finish("export")
+            self.cleanup_aborted_preparation()
             report_unexpected_error("Starting export preparation", error)
             self.notify_problem(str(error))
             window._active_export_output_path = None
@@ -1360,15 +1373,7 @@ class ExportOrchestrator:
             static_layers = artifacts.static_layers
         except RenderCancelledError:
             self.cancel_active_session()
-            window._export_preparation_cancel = None
-            self.clear_audio_staging()
-            window._clear_export_frame_staging()
-            if window._export_dialog:
-                window._export_dialog.complete(False)
-                window._export_dialog = None
-            window._unlock_main_form_after_export()
-            self.record_video_export_total_wall_time()
-            window.activity_progress.finish("export")
+            self.cleanup_aborted_preparation()
             self.notify_problem(
                 "Export preparation was cancelled.", cancelled=True,
             )
@@ -1380,15 +1385,7 @@ class ExportOrchestrator:
             return
         except RenderError as error:
             self.cancel_active_session()
-            window._export_preparation_cancel = None
-            self.clear_audio_staging()
-            window._clear_export_frame_staging()
-            if window._export_dialog:
-                window._export_dialog.complete(False)
-                window._export_dialog = None
-            window._unlock_main_form_after_export()
-            self.record_video_export_total_wall_time()
-            window.activity_progress.finish("export")
+            self.cleanup_aborted_preparation()
             self.notify_problem(str(error))
             window._active_export_output_path = None
             QMessageBox.critical(
@@ -1398,15 +1395,7 @@ class ExportOrchestrator:
             return
         except Exception as error:
             self.cancel_active_session()
-            window._export_preparation_cancel = None
-            self.clear_audio_staging()
-            window._clear_export_frame_staging()
-            if window._export_dialog:
-                window._export_dialog.complete(False)
-                window._export_dialog = None
-            window._unlock_main_form_after_export()
-            self.record_video_export_total_wall_time()
-            window.activity_progress.finish("export")
+            self.cleanup_aborted_preparation()
             report_unexpected_error("Preparing export frames", error)
             self.notify_problem(str(error))
             window._active_export_output_path = None
