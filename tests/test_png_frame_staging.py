@@ -4,14 +4,69 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PySide6.QtGui import QColor, QImage
 
-from app.renderer.png_frame_staging import PngFrameStagingPipeline
+from app.renderer.png_frame_staging import (
+    PngFrameStagingPipeline, PngFrameStagingError, PngFrameStagingCancelled,
+)
+from app.renderer.bounded_pipeline import ExportPipelineCancelledError, ExportPipelineTimeoutError
 
 
 class PngFrameStagingPipelineTests(unittest.TestCase):
+    def test_cancel_timeout_retains_only_unconfirmed_writers(self):
+        with patch("app.renderer.png_frame_staging.BoundedExportPipeline") as factory:
+            first, second = Mock(), Mock()
+            factory.side_effect = [first, second]
+            first.finish.side_effect = [
+                ExportPipelineTimeoutError("still writing"),
+                ExportPipelineCancelledError("stopped"),
+            ]
+            second.finish.side_effect = ExportPipelineCancelledError("stopped")
+            shutdown_pump = Mock()
+            producer_pump = Mock()
+            pipeline = PngFrameStagingPipeline(
+                Mock(), cancel_event=threading.Event(), queue_capacity=2, worker_count=2,
+                wait_callback=producer_pump, shutdown_wait_callback=shutdown_pump,
+            )
+            with self.assertRaisesRegex(PngFrameStagingError, "shutdown could not be confirmed"):
+                pipeline.cancel()
+            self.assertEqual(pipeline._pending_shutdown, [first])
+            self.assertFalse(pipeline._shutdown_complete)
+            first.finish.assert_called_once_with(timeout_seconds=5.0, wait_callback=shutdown_pump)
+            second.finish.assert_called_once_with(timeout_seconds=5.0, wait_callback=shutdown_pump)
+            producer_pump.assert_not_called()
+            pipeline.cancel()
+            self.assertTrue(pipeline._shutdown_complete)
+            self.assertEqual(pipeline._pending_shutdown, [])
+            second.cancel.assert_called_once()
+            second.finish.assert_called_once()
+            pipeline.cancel()
+            self.assertEqual(first.finish.call_count, 2)
+
+    def test_cancel_during_normal_drain_keeps_pending_writers_for_cleanup(self):
+        cancel = threading.Event()
+        with patch("app.renderer.png_frame_staging.BoundedExportPipeline") as factory:
+            first, second = Mock(), Mock()
+            factory.side_effect = [first, second]
+            pipeline = PngFrameStagingPipeline(
+                Mock(), cancel_event=cancel, queue_capacity=2, worker_count=2,
+                wait_callback=cancel.set,
+            )
+            first.finish.side_effect = lambda *, wait_callback: wait_callback()
+            with self.assertRaises(PngFrameStagingCancelled):
+                pipeline.finish()
+            self.assertEqual(pipeline._pending_shutdown, [first, second])
+            self.assertFalse(pipeline._shutdown_complete)
+            first.cancel.assert_called_once()
+            second.cancel.assert_called_once()
+            first.finish.side_effect = ExportPipelineCancelledError("stopped")
+            second.finish.side_effect = ExportPipelineCancelledError("stopped")
+            pipeline.cancel()
+            self.assertTrue(pipeline._shutdown_complete)
+            self.assertEqual(pipeline._pending_shutdown, [])
+
     def test_capture_producer_can_continue_while_png_writer_is_busy(self) -> None:
         writer_started = threading.Event()
         release_writer = threading.Event()

@@ -1523,6 +1523,32 @@ class MainWindowExportTests(MainWindowTestCase):
             controller.unlock_main_form()
             dialog.complete(False)
 
+    def test_png_finish_failure_retains_pipeline_and_staging_for_cleanup(self):
+        from app.renderer.png_frame_staging import PngFrameStagingError
+        controller = self.window.export_orchestrator
+        pipeline = MagicMock()
+        pipeline.finish.side_effect = PngFrameStagingError("writer still active")
+        controller.frames.png_pipeline = pipeline
+        controller.frames.staging = TemporaryDirectory()
+        staging = Path(controller.frames.staging.name)
+        try:
+            with self.assertRaisesRegex(RenderError, "writer still active"):
+                controller.finish_png_pipeline()
+            self.assertIs(controller.frames.png_pipeline, pipeline)
+            self.assertTrue(staging.exists())
+            pipeline.cancel.side_effect = PngFrameStagingError("not stopped")
+            with self.assertRaisesRegex(PngFrameStagingError, "not stopped"):
+                controller.clear_frame_staging()
+            self.assertTrue(staging.exists())
+            self.assertIs(controller.frames.png_pipeline, pipeline)
+            pipeline.cancel.side_effect = None
+            controller.clear_frame_staging()
+            self.assertIsNone(controller.frames.png_pipeline)
+            self.assertFalse(staging.exists())
+        finally:
+            pipeline.cancel.side_effect = None
+            controller.clear_frame_staging()
+
     def test_png_cancel_failure_retains_pipeline_for_retry(self):
         controller = self.window.export_orchestrator
         pipeline = MagicMock()

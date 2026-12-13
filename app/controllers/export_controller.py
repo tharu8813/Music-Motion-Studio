@@ -358,6 +358,9 @@ class ExportOrchestrator:
             record_written,
             cancel_event=cancel_event,
             wait_callback=QApplication.processEvents,
+            shutdown_wait_callback=lambda: QApplication.processEvents(
+                QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+            ),
             queue_capacity=max(1, queue_capacity),
         )
 
@@ -366,13 +369,14 @@ class ExportOrchestrator:
         pipeline = self.frames.png_pipeline
         if pipeline is None:
             return
-        self.frames.png_pipeline = None
         try:
             pipeline.finish()
         except PngFrameStagingCancelled as error:
             raise RenderCancelledError(str(error)) from error
         except PngFrameStagingError as error:
             raise RenderError(str(error)) from error
+        if self.frames.png_pipeline is pipeline:
+            self.frames.png_pipeline = None
         LOGGER.info(
             "PNG frame staging pipeline drained: peak_buffered_frames=%d",
             pipeline.peak_buffered_frames,
