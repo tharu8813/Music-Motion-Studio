@@ -1583,9 +1583,11 @@ class MainWindowExportTests(MainWindowTestCase):
 
         session.run_piped.side_effect = run
         # The initial unwind and first controller cleanup cannot join.
-        worker.wait.side_effect = [False, False, True]
         try:
-            with patch("app.controllers.export_controller.stop_qthread_now") as delete, patch.object(
+            with patch("app.controllers.export_controller.wait_for_qthread_bounded",
+                       side_effect=[False, False, True]) as bounded_wait, patch(
+                "app.controllers.export_controller.stop_qthread_now"
+            ) as delete, patch.object(
                 controller, "notify_problem"
             ), patch.object(QMessageBox, "critical"), patch.object(
                 self.window, "_resume_close_after_export_cancel"
@@ -1610,9 +1612,9 @@ class MainWindowExportTests(MainWindowTestCase):
                 self.assertFalse(staging.exists())
                 self.assertIsNone(self.window._export_ui_lock_state)
                 delete.assert_called_once_with(worker)
-                self.assertEqual(worker.wait.call_count, 3)
-                for call in worker.wait.call_args_list:
-                    self.assertEqual(call.args, (5000,))
+                self.assertEqual(bounded_wait.call_count, 3)
+                for call in bounded_wait.call_args_list:
+                    self.assertEqual(call.args, (worker, 5000))
                 resume.assert_called_once()
                 QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
                 self.assertFalse(self.window.findChildren(RenderOutcomeGate))
@@ -1641,6 +1643,31 @@ class MainWindowExportTests(MainWindowTestCase):
                 self.assertEqual(controller._pending_live_workers, [])
                 self.assertEqual(stop.call_count, 2)
                 self.assertEqual(cancel_streams.call_count, 2)
+        finally:
+            controller._pending_live_workers.clear()
+
+    def test_live_cleanup_reentrancy_does_not_release_owned_worker(self):
+        controller = self.window.export_orchestrator
+        worker = MagicMock()
+        cancel_streams = MagicMock()
+        controller._pending_live_workers.append(worker)
+
+        def wait(_worker, _timeout):
+            with self.assertRaisesRegex(RenderError, "already in progress"):
+                controller.stop_live_preparation_workers(cancel_streams)
+            self.assertEqual(controller._pending_live_workers, [worker])
+            return True
+
+        try:
+            with patch("app.controllers.export_controller.wait_for_qthread_bounded",
+                       side_effect=wait), patch(
+                "app.controllers.export_controller.stop_qthread_now"
+            ) as stop:
+                controller.stop_live_preparation_workers(cancel_streams)
+                stop.assert_called_once_with(worker)
+                cancel_streams.assert_called_once()
+                self.assertEqual(controller._pending_live_workers, [])
+                self.assertFalse(controller._live_cleanup_in_progress)
         finally:
             controller._pending_live_workers.clear()
 

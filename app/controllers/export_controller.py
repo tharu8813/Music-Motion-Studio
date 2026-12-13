@@ -103,7 +103,7 @@ from app.services.video_encoder_service import (
 )
 from app.utils.logging_setup import report_unexpected_error
 from app.renderer.native_project_overlays import visualizer_overlays
-from app.utils.qt_worker_lifecycle import stop_qthread_now
+from app.utils.qt_worker_lifecycle import stop_qthread_now, wait_for_qthread_bounded
 from app.video.timeline import build_video_occurrences
 
 if TYPE_CHECKING:
@@ -205,6 +205,7 @@ class ExportOrchestrator:
         # Live final encoders are owned here until confirmed stopped or handed
         # to the regular terminal coordinator. Never rely on a local list.
         self._pending_live_workers: list[RenderWorker] = []
+        self._live_cleanup_in_progress = False
 
     def record_video_export_total_wall_time(self, *, completed: bool = False) -> None:
         """Measure full export wall time, distinguishing success from failure."""
@@ -814,6 +815,16 @@ class ExportOrchestrator:
         )
 
     def stop_live_preparation_workers(self, cancel_streams) -> None:
+        """Stop pending live workers; reject reentrant cleanup while pumping Qt."""
+        if self._live_cleanup_in_progress:
+            raise RenderError("Final render cleanup is already in progress.")
+        self._live_cleanup_in_progress = True
+        try:
+            self._stop_live_preparation_workers(cancel_streams)
+        finally:
+            self._live_cleanup_in_progress = False
+
+    def _stop_live_preparation_workers(self, cancel_streams) -> None:
         """Stop all pending live workers, retaining any whose join fails."""
         failures = []
 
@@ -833,9 +844,9 @@ class ExportOrchestrator:
         attempt("cancel capture streams", cancel_streams)
 
         def join(worker):
-            # RenderWorker.run does not require GUI event-loop callbacks.
-            # Bound the wait before the existing verified Qt deletion helper.
-            if not worker.wait(5000):
+            # Keep Qt paints and cancellation timers flowing without
+            # relinquishing the worker or accepting user input mid-cleanup.
+            if not wait_for_qthread_bounded(worker, 5000):
                 raise RenderError("Final render worker shutdown could not be confirmed.")
             stop_qthread_now(worker)
 
