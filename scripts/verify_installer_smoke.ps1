@@ -75,6 +75,9 @@ function Confirm-Installed {
     }
     python (Join-Path $PSScriptRoot 'verify_distribution.py') $installDir
     if ($LASTEXITCODE -ne 0) { throw "$Phase installed an incomplete or corrupted distribution." }
+    $installedWorker = Join-Path $installDir '_internal\native\MusicMotionRenderEngine.exe'
+    # Inspect the installed PE, not just the build-tree executable.
+    & (Join-Path $PSScriptRoot 'verify_render_engine_branding.ps1') -Executable $installedWorker
     Invoke-CheckedProcess -Executable $executable -Arguments '--smoke-test' -Description "$Phase frozen-app launch" -Seconds 45
 }
 
