@@ -784,8 +784,8 @@ class MainWindowProjectTests(MainWindowTestCase):
                 self.window.autosave = original
 
     def test_legacy_export_edit_rearms_expired_autosave_debounce_and_close_cancel_keeps_recovery(self) -> None:
-        from time import monotonic
-        from PySide6.QtTest import QTest
+        from time import monotonic, sleep
+        from PySide6.QtCore import QThread
         from app.services.app_settings_service import AppSettings
 
         window = self.window
@@ -797,10 +797,16 @@ class MainWindowProjectTests(MainWindowTestCase):
         release, started = threading.Event(), threading.Event()
 
         def until(predicate, message):
-            deadline = monotonic() + 5
+            deadline = monotonic() + 10
             while not predicate() and monotonic() < deadline:
-                QTest.qWait(10)
-            self.assertTrue(predicate(), message)
+                self.application.processEvents()
+                # Release the GIL explicitly so the Python writer can run.
+                sleep(.01)
+            self.assertTrue(predicate(), f"{message}; captured={captured}, "
+                f"serial={window.project_session.change_serial}, "
+                f"dirty={window.project_session.dirty}, timer={timer.isActive()}, "
+                f"worker_present={window.autosave_controller.worker is not None}, "
+                f"status={window.statusBar().currentMessage()}")
 
         with TemporaryDirectory(prefix="pvs-export-autosave-") as directory:
             root = Path(directory)
@@ -827,6 +833,13 @@ class MainWindowProjectTests(MainWindowTestCase):
                 options.output_format = "srt"
                 write = window.autosave.write_document_data
                 captured = []
+                finish_threads = []
+                controller = window.autosave_controller
+                actual_finished = controller.thread_finished
+
+                def record_finished(worker):
+                    finish_threads.append(QThread.currentThread() == window.thread())
+                    actual_finished(worker)
 
                 def delayed_write(document_data, *args, **kwargs):
                     captured.append(document_data["settings"]["export_preferences"]["fps"])
@@ -839,7 +852,8 @@ class MainWindowProjectTests(MainWindowTestCase):
                 # Use the real Qt timer, controller, worker and recovery file.
                 # Only the renderer is mocked; it must not create media.
                 with patch.object(window.autosave, "write_document_data", side_effect=delayed_write), patch.object(
-                        window.export_orchestrator, "export_subtitles"):
+                        window.export_orchestrator, "export_subtitles"), patch.object(
+                        controller, "thread_finished", side_effect=record_finished):
                     window.export_orchestrator.export_video(options)
                     self.assertTrue(window.project_session.dirty)
                     until(started.is_set, "first debounce did not start writer")
@@ -848,6 +862,7 @@ class MainWindowProjectTests(MainWindowTestCase):
                     until(lambda: not timer.isActive(), "second debounce did not expire")
                     self.assertIsNotNone(window.autosave_controller.worker)
                     self.assertEqual(captured, [60])
+                    self.assertNotEqual(controller._worker_change_serial, window.project_session.change_serial)
                     release.set()
 
                     def latest_is_current():
@@ -858,6 +873,7 @@ class MainWindowProjectTests(MainWindowTestCase):
 
                     until(latest_is_current, "newer settings were not autosaved after first worker")
                     self.assertEqual(captured, [60, 120])
+                    self.assertEqual(finish_threads, [True, True])
                     recovery = window.autosave.latest_recovery()
                     self.assertEqual(recovery.document.settings.created_at, "")
                     self.assertEqual(recovery.document.settings.export_preferences["engine"], "ffmpeg")
