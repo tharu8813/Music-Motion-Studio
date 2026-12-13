@@ -23,7 +23,7 @@ from queue import Empty, Full, Queue
 import subprocess
 import tempfile
 from threading import Event, Thread, Lock
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 from app.preview.native_canvas_layer_packets import DeferredNativeCanvasFrame, NativeCanvasFrame
@@ -210,17 +210,45 @@ def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_even
 
 
 def _abort_worker(worker: subprocess.Popen) -> None:
+    """Keep native staging and shared mappings owned until actual exit."""
+    def attempt(action):
+        try:
+            action()
+            worker.wait(timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            # Termination can race with ordinary exit. Verify via poll.
+            pass
+
     if worker.poll() is not None:
         return
-    try:
-        worker.terminate()
-    except ProcessLookupError:
-        return
-    try:
-        worker.wait(timeout=4)
-    except subprocess.TimeoutExpired:
-        worker.kill()
-        worker.wait(timeout=4)
+    attempt(worker.terminate)
+    warned = False
+    while worker.poll() is None:
+        attempt(worker.kill)
+        if worker.poll() is not None:
+            break
+        if not warned:
+            logging.getLogger(__name__).error(
+                "Native GPU PID %s shutdown unconfirmed; retaining resources and retrying", worker.pid,
+            )
+            warned = True
+        sleep(0.25)
+
+
+def _join_native_thread(thread: Thread | None) -> None:
+    """Never release a pipe or shared mapping while its thread is active."""
+    if thread is None or thread.ident is None:
+        return  # Thread.start() may have failed before spawning.
+    warned = False
+    while True:
+        thread.join(timeout=1.0)
+        if not thread.is_alive():
+            return
+        if not warned:
+            logging.getLogger(__name__).warning(
+                "Native GPU thread %s still active; retaining resources", thread.name,
+            )
+            warned = True
 
 
 def _frame_acknowledgement(
@@ -801,8 +829,7 @@ def stream_native_canvas_h264(
         finally:
             reader_stop.set()
             _abort_worker(worker)
-            if sender is not None:
-                sender.join(timeout=4)
+            _join_native_thread(sender)
             packet_executor.shutdown(wait=True, cancel_futures=True)
             if worker.stdin is not None and not worker.stdin.closed:
                 try:
@@ -811,8 +838,8 @@ def stream_native_canvas_h264(
                     pass
             # The worker is no longer running; the output pump must see EOF
             # before its pipe closes, avoiding Windows handle leaks.
-            output_reader.join(timeout=2)
-            error_reader.join(timeout=2)
+            _join_native_thread(output_reader)
+            _join_native_thread(error_reader)
             if worker.stdout is not None and not worker.stdout.closed:
                 worker.stdout.close()
             if worker.stderr is not None:
