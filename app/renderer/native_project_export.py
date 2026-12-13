@@ -132,6 +132,7 @@ def export_project_document(
     preparation_progress_callback=None, optimizations=None,
     native_nvenc_preset=DEFAULT_NATIVE_NVENC_PRESET, native_nvenc_cq=0,
     video_codec="h264_nvenc", encoder_selection="auto", crf=18, preset="medium",
+    encoder_confirmed_callback=None,
 ):
     """Render a detached project; always release the supplied GUI frame source."""
     try:
@@ -146,6 +147,7 @@ def export_project_document(
             native_nvenc_preset=native_nvenc_preset, native_nvenc_cq=native_nvenc_cq,
             video_codec=video_codec, encoder_selection=encoder_selection,
             crf=crf, preset=preset,
+            encoder_confirmed_callback=encoder_confirmed_callback,
         )
     finally:
         if frame_source is not None:
@@ -159,6 +161,7 @@ def _export_project_document(
     preparation_progress_callback=None, optimizations=None,
     native_nvenc_preset=DEFAULT_NATIVE_NVENC_PRESET, native_nvenc_cq=0,
     video_codec="h264_nvenc", encoder_selection="auto", crf=18, preset="medium",
+    encoder_confirmed_callback=None,
 ):
     """Render the entire detached document and return the usual RenderResult.
 
@@ -297,6 +300,8 @@ def _export_project_document(
             frame_source.optimizations = optimizations
             frame_source.video_sources = video_sources
     _check_cancel(cancel)
+    if encoder_confirmed_callback is not None:
+        encoder_confirmed_callback(actual_codec)
     output.parent.mkdir(parents=True, exist_ok=True)
     frames = frame_source
     raster_counters = frame_source.raster_counters if frame_source is not None else {}
