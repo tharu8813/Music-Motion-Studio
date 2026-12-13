@@ -5,7 +5,7 @@ import unittest
 
 from scripts.benchmark_video_blur_layouts import write_json
 from scripts.compare_video_blur_benchmarks import (
-    MATCH_FIELDS, change, compare, digest, load_run, memory_trend,
+    MATCH_FIELDS, change, compare, digest, load_run, memory_trend, validate_memory_trace,
 )
 
 
@@ -140,6 +140,42 @@ class CompareBlurBenchmarkTests(unittest.TestCase):
         samples[-1]["elapsed_seconds"] = 1
         with self.assertRaisesRegex(ValueError, "timestamps"):
             memory_trend(samples)
+
+    def test_time_windows_distinguish_early_allocation_and_late_growth(self):
+        def trace(values):
+            return [{"phase":"during", "elapsed_seconds":i*5,
+                     "rss_bytes":value*1024*1024,
+                     "gpu":{"GPU-a":{"used_mib":value}}}
+                    for i,value in enumerate(values)]
+
+        warmup = memory_trend(trace([100]*4+[200]*12))["time_windows"]
+        rising = memory_trend(trace([100]*4+[200]*4+[300]*4+[400]*4))["time_windows"]
+        self.assertEqual(warmup["coverage"]["sample_counts"], [4,4,4,4])
+        self.assertEqual(warmup["metrics"]["gpu_used_mib"]["early_change"], 100)
+        self.assertEqual(warmup["metrics"]["gpu_used_mib"]["late_change"], 0)
+        self.assertEqual(rising["metrics"]["gpu_used_mib"]["late_change_per_minute"], 300)
+        self.assertEqual(rising["metrics"]["rss_bytes"]["late_change"], 100*1024*1024)
+        sparse = trace([100]*8)
+        self.assertIsNone(memory_trend(sparse)["time_windows"]["metrics"])
+
+    def test_raw_memory_trace_rejects_invalid_phases_values_and_timestamps(self):
+        samples = [{"phase":phase, "elapsed_seconds":i*2, "sample_seconds":.1,
+                    "rss_bytes":100, "process_count":1,
+                    "gpu":{"GPU-a":{"used_mib":200,"total_mib":8192}}}
+                   for i,phase in enumerate(("before","during","after"))]
+        validate_memory_trace(samples)
+        for field,value in (("phase","before"),("elapsed_seconds",0),
+                            ("elapsed_seconds",float("nan")),("rss_bytes",-1),
+                            ("sample_seconds",-1),("process_count",0),("gpu",{})):
+            with self.subTest(field=field,value=value):
+                changed = deepcopy(samples)
+                changed[1][field] = value
+                with self.assertRaises(ValueError):
+                    validate_memory_trace(changed)
+        changed = deepcopy(samples)
+        changed[1]["gpu"]["GPU-a"]["used_mib"] = 8193
+        with self.assertRaises(ValueError):
+            validate_memory_trace(changed)
 
     def test_zero_or_negative_reference_has_no_percentage(self):
         self.assertIsNone(change([0],[1])["change_percent"])
