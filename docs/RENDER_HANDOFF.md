@@ -492,3 +492,11 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ```
 
 --output을 생략하면 stdout으로 출력한다. 기존 결과 또는 index를 수정하지 않으며 output은 evidence directory 외부의 새 파일만 허용한다. synthetic full/partial persisted evidence, reindexed but inconsistent comparison, worker mismatch, short/soak adapter mismatch 테스트를 추가했다. 실제 hardware 실행을 증명하는 서명이 아니며 저장된 데이터의 일관성을 재검사하는 용도다. 해시/비교 재계산 비용이 있고 검토 중 외부 동시 변경 방지까지 보장하지 않는다. 실제 GPU 측정 및 신규 CI 미검증. main/legacy/cache default/release/STEP 6 보류.
+
+### STEP 10 설치본 렌더링 엔진 검증 및 사용자 안내 초안 (CI 대기)
+
+#586/#587 HEAD 304b976 전체 workflow 13/13 성공 확인. STEP 9 검증 도구의 CI 결과와 실제 RTX 성능 측정은 구분한다. AGENTS.md와 RELEASE_NOTES_GUIDELINES.md를 읽고 native_project_export, native_project_support, native_project_video, video_encoder_service, 설치 검증 스크립트와 비교했다.
+
+설치된 frozen 앱의 --smoke-test에서 production resolve_native_executable()을 호출하여 _MEIPASS/native/MusicMotionRenderEngine.exe를 실제 찾는지 확인한다. 깨끗한 설치, 동일 버전 재설치 및 공개 1.4.0.1에서 업그레이드한 설치 디렉터리의 worker에 verify_render_engine_branding.ps1을 적용한다. 버전 리소스와 그룹 아이콘을 실제 설치 파일에서 검사하고 PowerShell 반복 호출의 Add-Type 중복을 방지한다. static contract test 추가. 기존 installer의 데이터 보존/연결 프로그램/무결성 검사 유지. 실제 GPU 실행 또는 소비자 PC 검증을 대신하지 않는다.
+
+사용자 안내 초안의 낡은 단일 영상/H.264 MP4 제한을 현재 구현(MP4/MOV/MKV, H.264/HEVC, 여러 소스 및 파일, 조건부 영상 효과)과 맞췄으며, 미지원 효과/음소거/전환 빈 구간, 장치별 인코더 제약, FFmpeg 필요, 베타 및 백업 주의, 실측 미완료를 명시했다. 확정 출시 노트가 아니다. STEP 10 신규 CI 및 실제 Windows/RTX 출력 검증 대기. STEP 1~5 미완료로 STEP 6 보류, 버전/태그/릴리스/설치본 공개/기본 엔진 변경 및 main 병합 없음.
