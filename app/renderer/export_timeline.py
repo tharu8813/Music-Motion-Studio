@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 from heapq import merge
 from itertools import pairwise
-from math import ceil
+from math import ceil, floor
 from typing import Sequence
 
 from app.animation.track_edges import bound_edge_durations, maximum_edge_durations
@@ -245,6 +245,29 @@ class ExportTimelinePlanner:
         windows = plan.presentation.windows
         previous = None
         cursor = 0.0
+        # Only retime lyric-only bands without whole-source entrance/exit
+        # effects. Other bands retain the established sparse/endpoint poses.
+        lyric_pts = bool(sources) and all(
+            source.source_type is SourceType.LYRICS
+            and source.animation_in == "none" and source.animation_out == "none"
+            for source in sources
+        ) and any(
+            source.subtitle_animation != "none" or source.subtitle_karaoke_enabled
+            or source.subtitle_intro_enabled or source.subtitle_intro_midtrack
+            for source in sources
+        )
+        emitted_seconds = 0.0
+        emitted_count = 0
+
+        def advance_output_clock(sample):
+            nonlocal emitted_seconds, emitted_count
+            first_frame = emitted_count
+            emitted_seconds += sample.duration_seconds
+            # Mirror iter_cfr_emitting_samples and the pipe writer, including
+            # the minimum first picture and the order of floating-point sums.
+            emitted_count = max(1, floor(emitted_seconds * animation_fps + 0.5))
+            return first_frame, emitted_count
+
         for segment in visual_segments(plan):
             number = segment.window_index + 1
             window = windows[segment.window_index]
@@ -266,6 +289,8 @@ class ExportTimelinePlanner:
                         duration_seconds=next_point - point,
                         keyframe_active=False,
                     )
+                    if lyric_pts:
+                        advance_output_clock(previous)
                     yield previous
 
             clip = window.tempo_clip
@@ -362,7 +387,7 @@ class ExportTimelinePlanner:
                             duration_seconds=piece_b - piece_a, elapsed_seconds=elapsed,
                             timeline_seconds=timeline,
                             junction=segment_junction(segment, timeline),
-                        )
+                        ), True
 
             def dense_samples():
                 covered = start
@@ -380,8 +405,20 @@ class ExportTimelinePlanner:
                             track, number, window_start, (hi - lo) / steps,
                             min(source_end, source_time(point)), point,
                             junction=segment_junction(segment, point),
-                        )
-            for _time, sample in merge(sparse_samples(), dense_samples(), key=lambda item: item[0]):
+                        ), False
+            for _time, sample, sparse in merge(sparse_samples(), dense_samples(), key=lambda item: item[0]):
+                if lyric_pts:
+                    first_frame, target = advance_output_clock(sample)
+                    pts = first_frame / animation_fps
+                    # A sparse state may represent zero or many repeated
+                    # pictures. Preserve those states and all duration/owner
+                    # boundaries. A single-picture state can instead evaluate
+                    # the exact output PTS if it still belongs to this segment.
+                    if (sparse and target == first_frame + 1
+                            and sample.animation_phase is None and start <= pts < end):
+                        sample = replace(sample, timeline_seconds=pts,
+                                         elapsed_seconds=window.source_at(pts),
+                                         junction=segment_junction(segment, pts))
                 previous = sample
                 yield sample
             cursor = end

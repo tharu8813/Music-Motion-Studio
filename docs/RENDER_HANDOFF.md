@@ -600,3 +600,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 AutoMix canonical source clock regression (CI 대기)
 
 #628/#629 9811eec 12/14: Windows deployment verification 2건 failure. 누적 run 49087600503 job 150996676156 로그의 tests.test_mix_visual_transitions.test_ramped_final_ttml_preview_pixels_match_scheduled_export_after_seeks가 60 FPS up/left t=5.0625에서 pixel mismatch. 다른 12개 workflow 및 Windows installer acceptance success. _iter_compiled sparse sample에서 source->timeline 역변환 후 원래 source timestamp를 유지하는 경로를 preview와 동일한 window.source_at(timeline)으로 재평가하도록 수정. 원래 pixel assertion, ownership/duration/seek assertions 유지하고 exact source clock assertion 추가. float roundtrip 원인 가설은 신규 CI로 확인해야 함. 일반 lyric CFR grid 변경 유지, AutoMix global grid 자체 재설계/물리 GPU 검증 미완료. 기존 #627 green 후보/main/legacy/default/version/release 보존.
+
+
+### STEP 11 compiled lyric-only single-picture PTS (CI 대기)
+
+#630/#631 0cd3576 최초 조회 13/14, 두 Windows deployment success (이전 60FPS pixel regression 통과). _iter_compiled에서 lyric-only band (whole-source in/out 없음, 가사 동적 기능 활성)만 원래 순서/합산/half-frame rounding을 따르는 output clock 추적. sparse sample이 정확히 1 frame 생산하고 nominal PTS가 해당 visual owner segment 안이면 canonical window.source_at(PTS)로 재평가. zero/multi-frame hold, dense endpoint, other-source band, duration 및 handoff 보존. 기존 ramp+TTML up/left exact pixel/seek/ownership 테스트 30/60/120FPS로 확장, single-picture PTS exact assertion 추가. mixed-source/whole-source animation/physical encoded PTS 및 GPU 미검증. 새 CI 필요. 기존 후보/main/legacy/default/version/release 보존.

@@ -279,19 +279,31 @@ class MixVisualTransitionTests(unittest.TestCase):
                         junction, frozenset(), t, 0.0,
                     )
 
-                for fps in (30, 60):
+                for fps in (30, 60, 120):
                     with self.subTest(fps=fps):
                         samples = ExportTimelinePlanner.build(tracks, [source], fps, plan)
+                        self.assertTrue(all(sample.duration_seconds > 0 for sample in samples))
+                        self.assertAlmostEqual(sum(sample.duration_seconds for sample in samples), duration)
                         capturer = ExportCanvasCapturer(
                             export_scene, tracks, duration, set(), [(None, None)],
                             lambda image, seconds, key: RenderFrame(image, seconds),
                             lambda: None, lambda *_: None, compiled_plan=plan,
                         )
                         owners, expected_frames, tail_images = [], {}, []
+                        checked_pts = 0
                         for sample in iter_cfr_emitting_samples(samples, fps):
-                            owners.extend([sample.track.id] *
-                                          (sample.cfr_target_frame_count-len(owners)))
+                            first_frame = len(owners)
+                            target = sample.cfr_target_frame_count
+                            owners.extend([sample.track.id] * (target - first_frame))
                             t = sample.timeline_seconds
+                            pts = first_frame / fps
+                            if (target == first_frame + 1 and sample.animation_phase is None
+                                    and (0 <= pts < handoff if sample.track.id == "a"
+                                         else handoff <= pts < duration)):
+                                self.assertEqual(t, pts, (fps, direction, "output PTS"))
+                                self.assertEqual(sample.elapsed_seconds,
+                                    plan.presentation.windows[sample.track_number - 1].source_at(pts))
+                                checked_pts += 1
                             if not (4.7 <= t < 5.3 or 5.3 <= t < 5.6 or 2.5 <= t < 3.2):
                                 continue
                             # Compare the actual export evaluation timestamp,
@@ -310,6 +322,7 @@ class MixVisualTransitionTests(unittest.TestCase):
                                 tail_images.append(image.copy())
                         self.assertEqual(owners, ["a"]*round(5.3*fps) + ["b"]*round(1.4*fps))
                         self.assertGreater(len(expected_frames), 10)
+                        self.assertGreater(checked_pts, 10)
                         self.assertGreater(len(tail_images), 2)
                         self.assertTrue(any(image != tail_images[0] for image in tail_images[1:]))
                         # Seek backwards and jump repeatedly across the handoff
