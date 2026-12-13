@@ -500,3 +500,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 설치된 frozen 앱의 --smoke-test에서 production resolve_native_executable()을 호출하여 _MEIPASS/native/MusicMotionRenderEngine.exe를 실제 찾는지 확인한다. 깨끗한 설치, 동일 버전 재설치 및 공개 1.4.0.1에서 업그레이드한 설치 디렉터리의 worker에 verify_render_engine_branding.ps1을 적용한다. 버전 리소스와 그룹 아이콘을 실제 설치 파일에서 검사하고 PowerShell 반복 호출의 Add-Type 중복을 방지한다. static contract test 추가. 기존 installer의 데이터 보존/연결 프로그램/무결성 검사 유지. 실제 GPU 실행 또는 소비자 PC 검증을 대신하지 않는다.
 
 사용자 안내 초안의 낡은 단일 영상/H.264 MP4 제한을 현재 구현(MP4/MOV/MKV, H.264/HEVC, 여러 소스 및 파일, 조건부 영상 효과)과 맞췄으며, 미지원 효과/음소거/전환 빈 구간, 장치별 인코더 제약, FFmpeg 필요, 베타 및 백업 주의, 실측 미완료를 명시했다. 확정 출시 노트가 아니다. STEP 10 신규 CI 및 실제 Windows/RTX 출력 검증 대기. STEP 1~5 미완료로 STEP 6 보류, 버전/태그/릴리스/설치본 공개/기본 엔진 변경 및 main 병합 없음.
+
+
+### STEP 10 엔진 전환 동의 및 인코더 표시 (CI 대기)
+
+#588/#589 HEAD 00118c9 기준. GPU 동기 사전 검사 및 비동기 하드웨어 초기화/렌더 실패 시 legacy FFmpeg 전환은 Yes/No(기본 No)로 확인한다. 거절 시 작업 종료, 취소·기존 파일 충돌 시 재시도 금지. 승인한 재시도는 해당 실행에만 적용하고 engine combo 및 저장된 프로젝트 엔진 선호값을 바꾸지 않는다. 자동 인코더는 probe 전 확인 중, 이후 worker가 선택한 실제 codec 및 FFmpeg pipe 옵션으로 표시한다. 명시 인코더는 기존 실제 인코딩 옵션을 표시하며 Rust GPU 합성 및 인코더 자동 선택 정책 자체는 변경하지 않는다. GPU 오류 원문은 로그에 남기고 재시도 질문은 선택 언어로 표시한다. UI mock 회귀를 갱신했다. 신규 CI 및 실제 Windows/RTX 출력은 미확인; main/legacy/release/version 변경 없음.

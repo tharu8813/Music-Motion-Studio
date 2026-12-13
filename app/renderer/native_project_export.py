@@ -129,7 +129,7 @@ def export_project_document(
     project, output_path, *, native_exe=None, fps=60, scale=0.5,
     ffmpeg=None, cancel_event=None, progress_callback=None, frame_source=None,
     mux_progress_callback=None, audio_bitrate="192k", storage_path_callback=None,
-    preparation_progress_callback=None, optimizations=None,
+    preparation_progress_callback=None, optimizations=None, encoder_resolved_callback=None,
     native_nvenc_preset=DEFAULT_NATIVE_NVENC_PRESET, native_nvenc_cq=0,
     video_codec="h264_nvenc", encoder_selection="auto", crf=18, preset="medium",
 ):
@@ -142,6 +142,7 @@ def export_project_document(
             mux_progress_callback=mux_progress_callback, audio_bitrate=audio_bitrate,
             storage_path_callback=storage_path_callback,
             preparation_progress_callback=preparation_progress_callback,
+            encoder_resolved_callback=encoder_resolved_callback,
             optimizations=optimizations,
             native_nvenc_preset=native_nvenc_preset, native_nvenc_cq=native_nvenc_cq,
             video_codec=video_codec, encoder_selection=encoder_selection,
@@ -156,7 +157,7 @@ def _export_project_document(
     project, output_path, *, native_exe=None, fps=60, scale=0.5,
     ffmpeg=None, cancel_event=None, progress_callback=None, frame_source=None,
     mux_progress_callback=None, audio_bitrate="192k", storage_path_callback=None,
-    preparation_progress_callback=None, optimizations=None,
+    preparation_progress_callback=None, optimizations=None, encoder_resolved_callback=None,
     native_nvenc_preset=DEFAULT_NATIVE_NVENC_PRESET, native_nvenc_cq=0,
     video_codec="h264_nvenc", encoder_selection="auto", crf=18, preset="medium",
 ):
@@ -278,6 +279,8 @@ def _export_project_document(
             f"The selected encoder '{settings.video_codec}' was not used. "
             f"The worker reported '{actual_codec}'."
         )
+    if encoder_resolved_callback is not None:
+        encoder_resolved_callback(actual_codec, tuple(encoder.get("arguments", ())))
     if capabilities is not None:
         layer_limit = (capabilities["canvas_layer_limit"] if required_schema >= 4
                        else optimizations.canvas_layer_limit)

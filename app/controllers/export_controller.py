@@ -23,6 +23,7 @@ a project with one already configured.
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import sys
@@ -910,14 +911,18 @@ class ExportOrchestrator:
 
     # -- core export orchestration -----------------------------------------
 
-    def export_video(self, _options=None) -> None:
+    def export_video(self, _options=None, *, _force_ffmpeg=False) -> None:
         """Render the static Canvas and enabled playlist tracks to an MP4 file."""
         window = self.window
         korean = window.translator.is_korean
         if window._render_worker is not None or window._export_preparation_cancel is not None:
             return
         if _options is not None and Path(_options.output_path).exists():
-            QMessageBox.warning(window, "FFmpeg", "Output now exists; choose a new filename before retrying.")
+            QMessageBox.warning(
+                window, "내보내기 파일 충돌" if korean else "Output file conflict",
+                "출력 파일이 이미 존재합니다. 다른 이름을 선택해 주세요." if korean
+                else "Output now exists; choose a new filename before retrying.",
+            )
             return
         # Offer the empty-playlist fix before FFmpeg setup, so a new project
         # on a machine without FFmpeg still gets the "add music" recovery.
@@ -978,7 +983,7 @@ class ExportOrchestrator:
         output = str(export_options.output_path)
         # Persist each confirmed project's choices immediately without
         # changing defaults for a different project.
-        needs_document_save = remember_export_preferences(
+        needs_document_save = not _force_ffmpeg and remember_export_preferences(
             window.project_settings, requested_app_settings,
             engine=str(export_options.engine_combo.currentData() or "ffmpeg"),
             kind=str(export_options.export_type_combo.currentData() or "video"),
@@ -1039,12 +1044,19 @@ class ExportOrchestrator:
                 window.settings_service.save(requested_app_settings)
             self.start_audio_export(renderer, active_tracks, output, render_settings)
             return
-        if (getattr(export_options, "engine_combo", None) is not None
+        if (not _force_ffmpeg and getattr(export_options, "engine_combo", None) is not None
                 and export_options.engine_combo.currentData() == "native_gpu"):
             renderer.prevent_output_overwrite = True
             if self.start_gpu_export(renderer, active_tracks, output, export_options):
                 return
-            export_options.engine_combo.setCurrentIndex(export_options.engine_combo.findData("ffmpeg"))
+            # Fallback consent applies only to this export, not saved preferences.
+            if Path(output).exists():
+                QMessageBox.warning(
+                    window, "내보내기 파일 충돌" if korean else "Output file conflict",
+                    "출력 파일이 이미 존재합니다. 다른 이름을 선택해 주세요." if korean
+                    else "Output now exists; choose a new filename before retrying.",
+                )
+                return
         resolved = self.resolve_render_settings(
             renderer, requested_app_settings, output,
             export_options.save_as_default,
@@ -1416,7 +1428,11 @@ class ExportOrchestrator:
         window._render_worker.start()
 
     def start_gpu_export(self, renderer, tracks, output, options) -> bool:
-        """Preflight before capture; retain the GUI bridge through queued close."""
+        """Return False only for an approved legacy FFmpeg fallback.
+
+        True means GPU handling is complete or ongoing (including refusal).
+        Retain the GUI bridge through queued close.
+        """
         from copy import deepcopy
         from app.renderer.native_project_export import resolve_native_executable
         from app.renderer.native_project_support import validate_project_for_gpu_capture
@@ -1530,7 +1546,7 @@ class ExportOrchestrator:
                     f"{detail_ko}\n\n"
                     f"프로젝트 캔버스: {canvas_size}\n"
                     f"선택한 출력 해상도: {output_size}\n\n"
-                    "기존 FFmpeg 방식으로 내보내기를 계속합니다."
+                    "이번 내보내기만 기존 FFmpeg 방식으로 계속할까요?"
                 )
             else:
                 title = "GPU export unavailable"
@@ -1538,10 +1554,17 @@ class ExportOrchestrator:
                     f"{detail_en}\n\n"
                     f"Project Canvas: {canvas_size}\n"
                     f"Selected output: {output_size}\n\n"
-                    "Continuing with FFmpeg export."
+                    "Continue this export only with the legacy FFmpeg engine?"
                 )
-            QMessageBox.information(window, title, message)
-            return False
+            if Path(output).exists():
+                QMessageBox.warning(window, title, detail_ko if korean else detail_en)
+                return True
+            answer = QMessageBox.question(
+                window, title, message,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            return answer != QMessageBox.StandardButton.Yes
 
         # Exactly two user-facing render engines: FFmpeg or Rust GPU.
         # The Rust GPU engine automatically enables its proven pipeline/ROI
@@ -1568,30 +1591,47 @@ class ExportOrchestrator:
         window._export_dialog = dialog
         dialog.set_korean(window.translator.is_korean)
         dialog.set_native_gpu_export(True)
-        encoder_name = next(
-            (label for label, codec in VIDEO_ENCODERS.items() if codec == settings.video_codec),
-            settings.video_codec,
-        )
-        if automatic_encoder:
-            encoder_name = (
-                f"자동 선택 → {encoder_name}" if window.translator.is_korean
-                else f"Automatic → {encoder_name}"
-            )
-        gpu_label = (
-            f"해상도 {settings.output_width} × {settings.output_height} · {settings.fps} FPS\n엔진 Rust GPU · {encoder_name}"
-            if window.translator.is_korean else
-            f"Resolution {settings.output_width} × {settings.output_height} · {settings.fps} FPS\nEngine Rust GPU · {encoder_name}"
-        )
         korean = window.translator.is_korean
-        quality = f"CQ {settings.native_nvenc_cq}" if settings.native_nvenc_cq else ("자동" if korean else "Auto")
-        speed = settings.native_nvenc_preset.upper()
-        gpu_label += (
-            f"\n화질 {quality} · 인코딩 속도 {speed} · 오디오 AAC {settings.audio_bitrate}"
-            if korean else
-            f"\nQuality {quality} · Encoding speed {speed} · AAC audio {settings.audio_bitrate}"
-        )
-        dialog.set_export_details(len(tracks), window._playlist_duration(tracks),
-                                  gpu_label, output)
+
+        def show_encoder(codec, worker_arguments=None):
+            if codec is None:
+                name = "자동 선택 (확인 중)" if korean else "Automatic (checking)"
+                quality = speed = "확인 중" if korean else "Checking"
+            else:
+                name = next((label for label, value in VIDEO_ENCODERS.items() if value == codec), codec)
+                if automatic_encoder:
+                    name = f"자동 선택 → {name}" if korean else f"Automatic → {name}"
+                if codec == NVIDIA_H264_ENCODER:
+                    quality = f"CQ {settings.native_nvenc_cq}" if settings.native_nvenc_cq else ("자동" if korean else "Auto")
+                    speed = settings.native_nvenc_preset.upper()
+                else:
+                    if worker_arguments and "--ffmpeg-encoder-args" in worker_arguments:
+                        index = worker_arguments.index("--ffmpeg-encoder-args")
+                        args = json.loads(worker_arguments[index + 1])
+                    else:
+                        args = FFmpegRenderer._video_encoding_arguments(replace(settings, video_codec=codec))
+
+                    def option(flag):
+                        return args[args.index(flag) + 1] if flag in args else None
+
+                    quality = next((
+                        f"{label} {option(flag)}" for flag, label in (
+                            ("-crf", "CRF"), ("-cq", "CQ"), ("-global_quality", "ICQ"),
+                            ("-qp_i", "QP"), ("-b:v", "bit/s"),
+                        ) if option(flag) is not None
+                    ), "자동" if korean else "Auto")
+                    speed = option("-preset") or option("-quality") or ("자동" if korean else "Auto")
+            gpu_label = (
+                f"해상도 {settings.output_width} × {settings.output_height} · {settings.fps} FPS\n"
+                f"엔진 Rust GPU · {name}\n화질 {quality} · 인코딩 속도 {speed} · 오디오 AAC {settings.audio_bitrate}"
+                if korean else
+                f"Resolution {settings.output_width} × {settings.output_height} · {settings.fps} FPS\n"
+                f"Engine Rust GPU · {name}\nQuality {quality} · Encoding speed {speed} · AAC audio {settings.audio_bitrate}"
+            )
+            dialog.set_export_details(len(tracks), window._playlist_duration(tracks), gpu_label, output)
+
+        show_encoder(None if automatic_encoder else settings.video_codec)
+        worker.native_encoder_resolved.connect(show_encoder, Qt.ConnectionType.QueuedConnection)
         checking_gpu = "선택한 내보내기 설정 확인 중" if korean else "Checking selected export settings"
         dialog.set_busy("Checking GPU", checking_gpu)
         dialog.setWindowModality(Qt.WindowModality.WindowModal)
@@ -1625,48 +1665,48 @@ class ExportOrchestrator:
                 if cancel.is_set():
                     self.cancelled()
                 elif not Path(output).exists():
+                    logging.warning("Native GPU export failed: %s", state["error"])
                     if state["gpu_unavailable"]:
-                        QMessageBox.information(
-                            window, "GPU 내보내기를 사용할 수 없음" if korean else "GPU export unavailable",
-                            (
-                                "선택한 설정이나 영상 소스로 Rust GPU 내보내기를 시작할 수 없습니다.\n"
-                                "그래픽 드라이버(NVIDIA·AMD·Intel), 다른 프로그램의 GPU 인코딩 사용 여부, "
-                                "선택한 출력 설정 및 영상 소스를 확인해 주세요.\n\n"
-                                "FFmpeg 방식으로 내보내기를 계속합니다."
-                            ) if korean else (
-                                "Rust GPU export could not start with the selected settings or video sources.\n"
-                                "Check the graphics driver (NVIDIA, AMD or Intel), other applications using GPU encoding, "
-                                "the selected output settings, and video sources.\n\n"
-                                "Continuing with FFmpeg export."
-                            ),
+                        title = "GPU 내보내기를 사용할 수 없음" if korean else "GPU export unavailable"
+                        message = (
+                            "선택한 설정이나 영상 소스로 Rust GPU 내보내기를 시작할 수 없습니다.\n"
+                            "그래픽 드라이버(NVIDIA·AMD·Intel), 다른 프로그램의 GPU 인코딩 사용 여부, "
+                            "선택한 출력 설정 및 영상 소스를 확인해 주세요."
+                            if korean else
+                            "Rust GPU export could not start with the selected settings or video sources.\n"
+                            "Check the graphics driver (NVIDIA, AMD or Intel), other applications using GPU encoding, "
+                            "the selected output settings, and video sources."
                         )
-                        retry = True
                     else:
-                        retry = QMessageBox.question(
-                            window, "GPU → FFmpeg",
-                            f"GPU 내보내기 오류 / GPU export failed:\n{state['error']}\n\n"
-                            "기존 FFmpeg로 다시 내보낼까요? / Retry with FFmpeg?",
-                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                            QMessageBox.StandardButton.Yes,
-                        ) == QMessageBox.StandardButton.Yes
+                        title = "GPU 내보내기 오류" if korean else "GPU export failed"
+                        message = ("Rust GPU 내보내기에 실패했습니다. 자세한 오류는 로그에서 확인할 수 있습니다."
+                                   if korean else "Rust GPU export failed. See the application log for technical details.")
+                    retry = QMessageBox.question(
+                        window, title,
+                        message + ("\n\n이번 내보내기만 기존 FFmpeg 방식으로 다시 시도할까요?"
+                                   if korean else "\n\nRetry this export only with the legacy FFmpeg engine?"),
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    ) == QMessageBox.StandardButton.Yes
                     if retry:
                         if window._export_dialog:
                             window._export_dialog.complete(False)
                             window._export_dialog = None
                     else:
-                        self.failed(state["error"])
+                        self.cancelled()
                 else:
-                    self.failed(state["error"] + "\nOutput exists; automatic retry is disabled.")
+                    logging.warning("Native GPU export failed: %s", state["error"])
+                    self.failed("출력 파일이 이미 존재하여 다시 시도할 수 없습니다." if korean
+                                else "Output exists; retry is disabled.")
             self.finished()
             source.deleteLater()
             if retry:
-                options.engine_combo.setCurrentIndex(options.engine_combo.findData("ffmpeg"))
-                # Keep the editor snapshot unchanged until FFmpeg preparation starts.
+                # Keep the engine preference and editor snapshot unchanged until FFmpeg preparation starts.
                 window._lock_main_form_for_export()
 
                 def retry_ffmpeg():
                     try:
-                        self.export_video(options)
+                        self.export_video(options, _force_ffmpeg=True)
                     finally:
                         if window._render_worker is None and window._export_preparation_cancel is None:
                             window._unlock_main_form_after_export()

@@ -27,6 +27,7 @@ class FakeWorker(QObject):
     succeeded = Signal(object)
     failed = Signal(str)
     native_preflight_failed = Signal(str)
+    native_encoder_resolved = Signal(str, object)
     cancelled = Signal()
     finished = Signal()
     storage_path_changed = Signal(str, object)
@@ -106,17 +107,40 @@ class GpuUiTests(unittest.TestCase):
 
     def test_gpu_export_summary_localizes_the_active_encoding_settings(self):
         self.window.translator.is_korean = True
-        self.start()
+        worker = self.start()
+        label = self.window._export_dialog.set_export_details.call_args.args[2]
+        self.assertIn("자동 선택 (확인 중)", label)
+        self.assertNotIn("NVENC", label)
+        worker.native_encoder_resolved.emit("h264_nvenc", ())
+        self.app.processEvents()
         label = self.window._export_dialog.set_export_details.call_args.args[2]
         self.assertIn("화질 자동 · 인코딩 속도 P3", label)
         self.assertNotIn("Encoding speed", label)
 
         self.window.translator.is_korean = False
-        self.options.app_settings = AppSettings(native_nvenc_cq=19, native_nvenc_preset="p5")
+        self.options.app_settings = AppSettings(video_codec="h264_nvenc", native_nvenc_cq=19, native_nvenc_preset="p5")
         self.start()
         label = self.window._export_dialog.set_export_details.call_args.args[2]
         self.assertIn("Quality CQ 19 · Encoding speed P5", label)
         self.assertNotIn("인코딩 속도", label)
+
+    def test_explicit_cpu_and_automatic_pipe_show_actual_quality(self):
+        self.window.translator.is_korean = False
+        self.options.app_settings = AppSettings(video_codec="libx265", crf=23, preset="slow",
+                                                native_nvenc_cq=19, native_nvenc_preset="p5")
+        self.start()
+        label = self.window._export_dialog.set_export_details.call_args.args[2]
+        self.assertIn("Quality CRF 23 · Encoding speed slow", label)
+        self.options.app_settings = AppSettings(native_nvenc_cq=0)
+        worker = self.start()
+        worker.native_encoder_resolved.emit("libx264", (
+            "--ffmpeg-encoder-args", '["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]',
+        ))
+        self.app.processEvents()
+        label = self.window._export_dialog.set_export_details.call_args.args[2]
+        self.assertIn("Automatic → CPU", label)
+        self.assertIn("Quality CRF 20 · Encoding speed veryfast", label)
+        self.assertNotIn("NVENC", label)
 
     def test_old_speed_choice_and_global_cli_flags_cannot_change_gui_gpu_mode(self):
         # Historical settings or a third-party caller may still have an old
@@ -180,7 +204,7 @@ class GpuUiTests(unittest.TestCase):
     def test_1080p_output_from_720p_project_starts_gpu_without_fallback(self):
         # Export UI resolution may be higher than the Canvas size.
         self.options.app_settings = AppSettings(render_width=1920, render_height=1080)
-        with patch.object(QMessageBox, "information") as notice:
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as notice:
             worker = self.start()
         self.assertIsNotNone(worker)
         notice.assert_not_called()
@@ -189,7 +213,7 @@ class GpuUiTests(unittest.TestCase):
     def test_gpu_preflight_fallback_is_in_selected_language_and_explains_sizes(self):
         self.options.app_settings = AppSettings(render_width=4000, render_height=2250)
         self.window.translator.is_korean = True
-        with patch.object(QMessageBox, "information") as notice:
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as notice:
             self.assertFalse(
                 self.controller.start_gpu_export(MagicMock(), [], self.output, self.options)
             )
@@ -202,7 +226,7 @@ class GpuUiTests(unittest.TestCase):
         self.assertNotIn("Continuing with FFmpeg", message)
 
         self.window.translator.is_korean = False
-        with patch.object(QMessageBox, "information") as notice:
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as notice:
             self.assertFalse(
                 self.controller.start_gpu_export(MagicMock(), [], self.output, self.options)
             )
@@ -224,7 +248,7 @@ class GpuUiTests(unittest.TestCase):
                     patch("app.controllers.export_controller.sys.frozen", frozen, create=True),
                     patch("app.renderer.native_project_export.resolve_native_executable",
                           side_effect=RenderError("Native GPU executable is missing. Expected: private/path")),
-                    patch.object(QMessageBox, "information") as notice,
+                    patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as notice,
                 ):
                     self.assertFalse(self.controller.start_gpu_export(
                         MagicMock(), [], self.output, self.options,
@@ -239,7 +263,7 @@ class GpuUiTests(unittest.TestCase):
 
     def test_unsupported_preflight_uses_ffmpeg_before_worker(self):
         self.project.settings.transition_mode = "crossfade"
-        with patch.object(QMessageBox, "information"):
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
             self.assertFalse(self.controller.start_gpu_export(MagicMock(), [], self.output, self.options))
         self.controller.start_storage_monitor.assert_not_called()
 
@@ -247,7 +271,7 @@ class GpuUiTests(unittest.TestCase):
         source = Source(SourceType.VIDEO, "Video", width=320, height=180, z_index=30,
                         video_paths=["movie.mp4"], image_fit_mode="cover")
         self.project.sources.append(source)
-        with patch.object(QMessageBox, "information") as notice:
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as notice:
             worker = self.start()
             notice.assert_not_called()
             self.assertTrue(worker.native_optimizations.gpu_video)
@@ -273,7 +297,7 @@ class GpuUiTests(unittest.TestCase):
             Source(SourceType.AUDIO_VISUALIZER, "Audio Visualizer", z_index=10),
         ])
         self.options.app_settings = AppSettings(render_width=1920, render_height=1080)
-        with patch.object(QMessageBox, "information") as notice:
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as notice:
             self.start()
         notice.assert_not_called()
 
@@ -286,29 +310,46 @@ class GpuUiTests(unittest.TestCase):
             question.assert_not_called()
             self.close_bridge()
             self.app.processEvents()
-            retry.assert_called_once_with(self.options)
-        self.options.engine_combo.findData.assert_called_once_with("ffmpeg")
-        self.options.engine_combo.setCurrentIndex.assert_called_once_with(1)
+            retry.assert_called_once_with(self.options, _force_ffmpeg=True)
+        self.options.engine_combo.setCurrentIndex.assert_not_called()
 
     def test_hardware_preflight_falls_back_after_close(self):
         self.window.translator.is_korean = True
         worker = self.start()
-        with patch.object(QMessageBox, "information") as notice, \
-             patch.object(QMessageBox, "question") as question, \
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as question, \
              patch.object(self.controller, "export_video") as retry:
             worker.native_preflight_failed.emit("driver rejected resolution")
             worker.finished.emit()
-            notice.assert_not_called()
+            question.assert_not_called()
             self.close_bridge()
             self.app.processEvents()
-            retry.assert_called_once_with(self.options)
-        self.assertIn("Rust GPU", notice.call_args.args[2])
-        self.assertIn("그래픽 드라이버(NVIDIA·AMD·Intel)", notice.call_args.args[2])
-        self.assertIn("FFmpeg", notice.call_args.args[2])
-        self.assertNotIn("driver rejected resolution", notice.call_args.args[2])
-        question.assert_not_called()
-        self.options.engine_combo.findData.assert_called_once_with("ffmpeg")
-        self.options.engine_combo.setCurrentIndex.assert_called_once_with(1)
+            retry.assert_called_once_with(self.options, _force_ffmpeg=True)
+        self.assertIn("Rust GPU", question.call_args.args[2])
+        self.assertIn("그래픽 드라이버(NVIDIA·AMD·Intel)", question.call_args.args[2])
+        self.assertIn("FFmpeg", question.call_args.args[2])
+        self.assertNotIn("driver rejected resolution", question.call_args.args[2])
+        self.assertEqual(question.call_args.args[-1], QMessageBox.StandardButton.No)
+        self.options.engine_combo.setCurrentIndex.assert_not_called()
+
+    def test_declining_gpu_fallback_stops_before_worker_or_retry(self):
+        self.options.app_settings = AppSettings(render_width=4000, render_height=2250)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as question:
+            self.assertTrue(self.controller.start_gpu_export(MagicMock(), [], self.output, self.options))
+        self.assertEqual(question.call_args.args[-1], QMessageBox.StandardButton.No)
+        self.assertFalse(self.bridges)
+        self.controller.start_storage_monitor.assert_not_called()
+
+    def test_declining_hardware_fallback_never_starts_ffmpeg(self):
+        worker = self.start()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No), \
+             patch.object(self.controller, "export_video") as retry:
+            worker.native_preflight_failed.emit("driver rejected resolution")
+            worker.finished.emit()
+            self.close_bridge()
+            self.app.processEvents()
+            retry.assert_not_called()
+        self.controller.cancelled.assert_called_once()
+        self.options.engine_combo.setCurrentIndex.assert_not_called()
 
     def test_cancel_never_offers_fallback(self):
         worker = self.start()
@@ -416,8 +457,7 @@ class GpuUiTests(unittest.TestCase):
             self.options.engine_combo.currentData.return_value = "native_gpu"
             gpu.return_value = False
             self.controller.export_video(self.options)
-            self.options.engine_combo.findData.assert_called_once_with("ffmpeg")
-            self.options.engine_combo.setCurrentIndex.assert_called_once_with(1)
+            self.options.engine_combo.setCurrentIndex.assert_not_called()
             ffmpeg.assert_called_once()
 
     def test_duplicate_export_is_blocked_before_options(self):
