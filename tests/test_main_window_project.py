@@ -783,6 +783,100 @@ class MainWindowProjectTests(MainWindowTestCase):
                     self.window.autosave_controller.worker.wait(5000)
                 self.window.autosave = original
 
+    def test_legacy_export_edit_rearms_expired_autosave_debounce_and_close_cancel_keeps_recovery(self) -> None:
+        from time import monotonic
+        from PySide6.QtTest import QTest
+        from app.services.app_settings_service import AppSettings
+
+        window = self.window
+        original = window.autosave
+        timer = window._autosave_debounce_timer
+        old_interval = timer.interval()
+        periodic = window._autosave_timer
+        periodic_active = periodic.isActive()
+        release, started = threading.Event(), threading.Event()
+
+        def until(predicate, message):
+            deadline = monotonic() + 5
+            while not predicate() and monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertTrue(predicate(), message)
+
+        with TemporaryDirectory(prefix="pvs-export-autosave-") as directory:
+            root = Path(directory)
+            window.autosave = AutosaveService(root)
+            try:
+                periodic.stop()
+                timer.stop()
+                timer.setInterval(20)
+                window.current_project_path = None
+                window.project_settings = ProjectSettings(created_at="", created_app_version="",
+                                                          content_mode="reference")
+                window.playlist_service.replace([
+                    PlaylistTrack(str(root/"missing.wav"), "Song", duration_seconds=5),
+                ])
+                window.project_session.ready = True
+                window.project_session.dirty = False
+                timer.stop()
+                window._history_timer.stop()
+                options = MagicMock()
+                options.output_path = root/"lyrics.srt"
+                options.app_settings = AppSettings(fps=60)
+                options.engine_combo.currentData.return_value = "ffmpeg"
+                options.export_type_combo.currentData.return_value = "subtitle"
+                options.output_format = "srt"
+                write = window.autosave.write_document_data
+                captured = []
+
+                def delayed_write(document_data, *args, **kwargs):
+                    captured.append(document_data["settings"]["export_preferences"]["fps"])
+                    if len(captured) == 1:
+                        started.set()
+                        if not release.wait(10):
+                            raise RuntimeError("test writer was not released")
+                    return write(document_data, *args, **kwargs)
+
+                # Use the real Qt timer, controller, worker and recovery file.
+                # Only the renderer is mocked; it must not create media.
+                with patch.object(window.autosave, "write_document_data", side_effect=delayed_write), patch.object(
+                        window.export_controller, "export_subtitles"):
+                    window.export_controller.export_video(options)
+                    self.assertTrue(window.project_session.dirty)
+                    until(started.is_set, "first debounce did not start writer")
+                    options.app_settings = AppSettings(fps=120)
+                    window.export_controller.export_video(options)
+                    until(lambda: not timer.isActive(), "second debounce did not expire")
+                    self.assertIsNotNone(window.autosave_controller.worker)
+                    self.assertEqual(captured, [60])
+                    release.set()
+
+                    def latest_is_current():
+                        recovery = window.autosave.latest_recovery()
+                        return (recovery is not None
+                                and recovery.document.settings.export_preferences.get("fps") == 120
+                                and window.autosave_controller.worker is None)
+
+                    until(latest_is_current, "newer settings were not autosaved after first worker")
+                    self.assertEqual(captured, [60, 120])
+                    recovery = window.autosave.latest_recovery()
+                    self.assertEqual(recovery.document.settings.created_at, "")
+                    self.assertEqual(recovery.document.settings.export_preferences["engine"], "ffmpeg")
+                    before = recovery.path.read_bytes()
+                    event = QCloseEvent()
+                    with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Cancel):
+                        window.closeEvent(event)
+                    self.assertFalse(event.isAccepted())
+                    self.assertTrue(window.project_session.dirty)
+                    self.assertEqual(recovery.path.read_bytes(), before)
+            finally:
+                release.set()
+                timer.stop()
+                window.autosave_controller.wait_for_pending()
+                timer.setInterval(old_interval)
+                if periodic_active:
+                    periodic.start()
+                window.autosave = original
+
     def test_autosave_drain_keeps_gui_responsive_without_starting_another_write(self) -> None:
         original = self.window.autosave
         release, started = threading.Event(), threading.Event()
