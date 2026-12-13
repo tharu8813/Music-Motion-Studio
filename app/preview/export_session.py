@@ -605,7 +605,10 @@ class ExportSession:
                         pipe_root, stream_key, self._settings.fps, capturer=self._capturer,
                         producer_cancel_event=self._cancel, producer_wait_callback=self._pipe_wait,
                         pipe_frame_step=pipe_frame_steps.get(stream_key, 1),
+                        defer_start=True,
                     )
+                    # Own the process before it can start or fail to shut down.
+                    self._pipes[stream_key].start()
                 else:
                     self._pipes[stream_key] = PipedCanvasStream(
                         pipe_root,
