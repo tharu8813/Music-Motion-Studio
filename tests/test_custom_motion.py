@@ -22,6 +22,47 @@ from tests import test_keyframe_rendering as render_tests
 
 
 class MotionModelTests(TestCase):
+    def test_translation_scaling_preserves_legacy_and_explicit_curve_metadata(self):
+        from app.animation.custom_motion import scale_motion_translation
+
+        motion = CustomMotion((
+            MotionPoint(0, dx=-100, dy=30, scale=.7, opacity=.2),
+            MotionPoint(1, dx=50, dy=-80, rotation=25),
+        )).with_key("dx", .4, value=65, interpolation="bezier",
+                    bezier=(.1, -.2, .8, 1.3), custom=True)
+        motion = motion.with_key("dy", .6, value=-30).set_field_enabled("dy", False)
+        motion = motion.with_key("rotation", .7, value=90)
+        original = deepcopy(motion)
+        self.assertIs(scale_motion_translation(motion, 1), motion)
+        self.assertIsNone(scale_motion_translation(None, .5))
+        for factor in (.5, 2):
+            with self.subTest(factor=factor):
+                scaled = scale_motion_translation(motion, factor)
+                for old, new in zip(motion.points, scaled.points):
+                    self.assertEqual(new, replace(old, dx=old.dx*factor, dy=old.dy*factor))
+                for old, new in zip(motion.curves, scaled.curves):
+                    if old.field in ("dx", "dy"):
+                        self.assertEqual(new, replace(old, keys=tuple(
+                            replace(key, value=key.value*factor) for key in old.keys)))
+                    else:
+                        self.assertEqual(new, old)
+                self.assertFalse(scaled.field_enabled("dy"))
+                for progress in (0, .25, .4, .6, .75, 1):
+                    before, after = motion.at(progress), scaled.at(progress)
+                    self.assertAlmostEqual(after.dx, before.dx*factor)
+                    self.assertAlmostEqual(after.dy, before.dy*factor)
+                    self.assertEqual((after.scale, after.rotation, after.opacity),
+                                     (before.scale, before.rotation, before.opacity))
+        self.assertEqual(motion, original)
+        saturated = scale_motion_translation(CustomMotion((
+            MotionPoint(0, dx=90000, dy=-90000), MotionPoint(1),
+        )).with_key("dx", 0, value=90000), 2)
+        self.assertEqual((saturated.points[0].dx, saturated.points[0].dy), (100000, -100000))
+        self.assertEqual(saturated.keys("dx")[0].value, 100000)
+        for invalid in (0, -1, float("nan"), float("inf")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                scale_motion_translation(motion, invalid)
+
     def test_continuity_uses_applied_tracks_tolerances_and_keeps_intentional_difference(self):
         from app.animation.custom_motion import exit_pose_differences, pose_differences
         from app.animation.curves import AnimationPose
