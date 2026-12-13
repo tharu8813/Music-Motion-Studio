@@ -165,6 +165,66 @@ class CanvasProcessStreamTests(unittest.TestCase):
             item.setTransform(QTransform().shear(.1, .05))
             self.assertFalse(parallel_canvas_supported(self.capturer, 2))
 
+    def test_cancel_keeps_unterminated_child_and_queues_available_for_retry(self):
+        stream = CanvasProcessStream.__new__(CanvasProcessStream)
+        stream.stream_key = "base"
+        stream._closed = False
+        stream._shutdown_started = False
+        stream._stop = threading.Event()
+        stream._cancel = threading.Event()
+        stream._process = Mock(pid=123)
+        stream._process.is_alive.return_value = True
+        stream._process.terminate.side_effect = OSError("terminate denied")
+        stream._process.kill.side_effect = OSError("kill denied")
+        stream._jobs = Mock()
+        stream._jobs._thread = None
+        stream._replies = Mock()
+        with self.assertRaisesRegex(CanvasPipeError, "worker base shutdown could not be confirmed"):
+            stream.cancel()
+        self.assertTrue(stream._shutdown_started)
+        self.assertTrue(stream._stop.is_set())
+        self.assertFalse(stream._closed)
+        stream._process.terminate.assert_called_once()
+        stream._process.kill.assert_called_once()
+        stream._jobs.close.assert_not_called()
+        stream._replies.close.assert_not_called()
+        with self.assertRaises(CanvasPipeCancelledError):
+            stream._check()
+
+        stream._process.kill.side_effect = lambda: setattr(
+            stream._process.is_alive, "return_value", False,
+        )
+        stream.cancel()
+        self.assertTrue(stream._closed)
+        self.assertEqual(stream._process.kill.call_count, 2)
+        stream._jobs.close.assert_called_once()
+        stream._replies.close.assert_called_once()
+        stream.cancel()
+        stream._jobs.close.assert_called_once()
+
+    def test_cancel_reports_live_queue_feeder_and_retries(self):
+        stream = CanvasProcessStream.__new__(CanvasProcessStream)
+        stream.stream_key = "layer:0"
+        stream._closed = False
+        stream._shutdown_started = False
+        stream._stop = threading.Event()
+        stream._process = Mock(pid=123)
+        stream._process.is_alive.return_value = False
+        stream._jobs = Mock()
+        stream._replies = Mock()
+        feeder = stream._jobs._thread
+        feeder.is_alive.side_effect = [True, False]
+        with self.assertRaisesRegex(CanvasPipeError, "queue shutdown could not be confirmed"):
+            stream.cancel()
+        self.assertFalse(stream._closed)
+        stream._jobs.close.assert_called_once()
+        stream._replies.close.assert_called_once()
+        stream.cancel()
+        self.assertTrue(stream._closed)
+        self.assertEqual(feeder.join.call_count, 2)
+        stream._process.terminate.assert_not_called()
+        stream._process.kill.assert_not_called()
+
     def test_cancel_interrupts_startup_or_full_queue_and_reaps_child(self):
         import numpy as np
 

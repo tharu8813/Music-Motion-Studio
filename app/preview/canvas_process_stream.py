@@ -241,6 +241,7 @@ class CanvasProcessStream:
         self._cancel = producer_cancel_event
         self._wait_callback = producer_wait_callback
         self._closed = False
+        self._shutdown_started = False
         self._finish_requested = False
         self._eof_requested_at: float | None = None
         self._eof_finished_at: float | None = None
@@ -309,7 +310,7 @@ class CanvasProcessStream:
     @property
     def pending_frames(self):
         try:
-            queued = self._jobs.qsize() if not self._closed else 0
+            queued = self._jobs.qsize() if not self._shutdown_started else 0
         except NotImplementedError:
             queued = 0
         return int(self._status[3]) + queued
@@ -357,7 +358,7 @@ class CanvasProcessStream:
             )
 
     def _check(self):
-        if self._closed or self._cancel.is_set():
+        if self._shutdown_started or self._closed or self._cancel.is_set():
             raise CanvasPipeCancelledError('Canvas rendering was cancelled.')
         self._poll()
 
@@ -425,18 +426,50 @@ class CanvasProcessStream:
     def cancel(self):
         if self._closed:
             return
-        self._closed = True
+        # Stop accepting jobs immediately, but do not mark shutdown complete
+        # until the child and the parent feeder have actually exited.
+        self._shutdown_started = True
         self._stop.set()
-        if self._process.pid is not None:
-            self._process.join(2.0)
-            if self._process.is_alive():
-                self._process.terminate()
-                self._process.join(2.0)
-            if self._process.is_alive():
-                self._process.kill()
-                self._process.join(2.0)
+        process = self._process
+        if process.pid is not None:
+            last_error = None
+            try:
+                process.join(2.0)
+            except OSError as error:
+                last_error = error
+            for stop_process in (process.terminate, process.kill):
+                if not process.is_alive():
+                    break
+                try:
+                    stop_process()
+                    process.join(2.0)
+                except OSError as error:
+                    last_error = error
+            if process.is_alive():
+                # Keep both queues intact until their reader is gone. The
+                # owning export session can retry shutdown instead of falsely
+                # reporting success and starting another capture.
+                raise CanvasPipeError(
+                    f'Canvas worker {self.stream_key} shutdown could not be confirmed.'
+                ) from last_error
+
+        errors = []
         for queue in (self._jobs, self._replies):
-            queue.cancel_join_thread()
-            queue.close()
-        if self._jobs._thread is not None:
-            self._jobs._thread.join(2.0)
+            try:
+                queue.cancel_join_thread()
+            except Exception as error:
+                errors.append(error)
+            try:
+                queue.close()
+            except Exception as error:
+                errors.append(error)
+        feeder = self._jobs._thread
+        if feeder is not None:
+            feeder.join(2.0)
+            if feeder.is_alive():
+                errors.append(RuntimeError('Canvas job feeder is still running.'))
+        if errors:
+            raise CanvasPipeError(
+                f'Canvas worker {self.stream_key} queue shutdown could not be confirmed.'
+            ) from errors[0]
+        self._closed = True
