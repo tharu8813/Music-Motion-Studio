@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from scripts.run_local_gpu_validation import (
     EXPECTED_MODULES, WORKER, check_strict_report, run_stage, stage_plan, stage_timeout, run_owned_process,
+    expected_evidence_paths, write_evidence_index, verify_evidence_index, save_manifest,
 )
 
 
@@ -102,6 +103,70 @@ class LocalGpuValidationTests(unittest.TestCase):
                 run_owned_process(["worker"], cwd=Path("."), env={}, stdout=None,
                                   stderr=None, check=False, timeout=10)
             stop.assert_called_once_with(child, None)
+
+    def make_evidence(self, output, soak):
+        manifest = {"schema":1, "status":"completed_for_review" if soak else "partial",
+                    "soak_requested":soak, "strict_tests":20,
+                    "settings":{"short_seconds":10,"repeats":3,"soak_seconds":600,
+                                "memory_interval":2},
+                    "stages":[{"name":name,"status":"pass","returncode":0,"log":name+".log"}
+                              for name,_ in stage_plan(output,10,3,600 if soak else 0,2)]}
+        paths = expected_evidence_paths(output, manifest)
+        # Independently calculated expected counts, including all encoded clips.
+        self.assertEqual(len(paths), 94 if soak else 60)
+        for relative in paths:
+            path = output/relative
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(relative.encode("utf-8"))
+        rows = [dict(module=name,status="pass",returncode=0,strict_no_skips=True,
+                     strict_summary_passed=True,tests=10,skipped=0)
+                for name in sorted(EXPECTED_MODULES)]
+        (output/"gpu-tests.json").write_text(json.dumps(rows),encoding="utf-8")
+        save_manifest(output, manifest)
+        return manifest
+
+    def test_evidence_index_complete_and_partial_and_immutable_verification(self):
+        for soak in (True, False):
+            with self.subTest(soak=soak), TemporaryDirectory() as tmp:
+                output = Path(tmp)
+                manifest = self.make_evidence(output,soak)
+                write_evidence_index(output,manifest)
+                index_path = output/"evidence.json"
+                original = index_path.read_bytes()
+                index = verify_evidence_index(output)
+                self.assertEqual(index["scope"],manifest["status"])
+                self.assertIn("short-single/1-same.mp4",index["files"])
+                self.assertEqual("soak-lru/1-mixed.memory.json" in index["files"],soak)
+                self.assertEqual(index_path.read_bytes(), original)
+                # The final validation.json is itself indexed.
+                manifest["unrelated_edit"] = True
+                save_manifest(output,manifest)
+                with self.assertRaisesRegex(RuntimeError,"does not match"):
+                    verify_evidence_index(output)
+
+    def test_evidence_rejects_missing_extra_changed_and_incomplete_results(self):
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            manifest = self.make_evidence(output,True)
+            path = output/"soak-lru/1-mixed.memory.json"
+            original = path.read_bytes()
+            path.unlink()
+            with self.assertRaisesRegex(RuntimeError,"coverage mismatch"):
+                write_evidence_index(output,manifest)
+            self.assertFalse((output/"evidence.json").exists())
+            path.write_bytes(original)
+            write_evidence_index(output,manifest)
+            path.write_bytes(b"x"*len(original))
+            with self.assertRaisesRegex(RuntimeError,"does not match"):
+                verify_evidence_index(output)
+            path.write_bytes(original)
+            (output/"unexpected.log").write_text("extra",encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError,"coverage mismatch"):
+                verify_evidence_index(output)
+            (output/"unexpected.log").unlink()
+            manifest["stages"][-1]["status"] = "timeout"
+            with self.assertRaisesRegex(RuntimeError,"stage coverage"):
+                write_evidence_index(output,manifest)
 
     def test_stage_records_command_log_returncode_and_failure(self):
         with TemporaryDirectory() as tmp:
