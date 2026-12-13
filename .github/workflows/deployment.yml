@@ -88,6 +88,7 @@ jobs:
         run: python -m unittest -v tests.test_rust_prerequisites tests.test_rust_export_analysis tests.test_rust_export_pcm tests.test_distribution_verification
 
       - name: Benchmark optional Rust export analysis kernel
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance')
         run: python tools/benchmark_rust_export_analysis.py
 
       - name: Compile Python sources
@@ -183,13 +184,14 @@ jobs:
         run: python -m unittest -v tests.test_low_fps_canvas_overlay
 
       - name: Benchmark Canvas preview Z-band optimization
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance')
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m tools.preview_ordered_canvas_benchmark --output preview-zband-benchmark.json
         continue-on-error: true
 
       - name: Upload preview rendering benchmark
-        if: always()
+        if: always() && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance'))
         uses: actions/upload-artifact@v6
         with:
           name: preview-zband-benchmark
