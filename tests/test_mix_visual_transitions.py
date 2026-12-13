@@ -297,6 +297,12 @@ class MixVisualTransitionTests(unittest.TestCase):
                             # Compare the actual export evaluation timestamp,
                             # not the nominal CFR PTS of a held sparse sample.
                             self.assertEqual(sample.track.id, "a" if t < handoff else "b")
+                            # A tolerance check hides the one-ULP discrepancy
+                            # that can change actual Qt text pixels (60 FPS,
+                            # 5.0625s). Use the exact preview-side source clock.
+                            window = plan.presentation.windows[sample.track_number - 1]
+                            self.assertEqual(sample.elapsed_seconds, window.source_at(t),
+                                             (fps, direction, t, "source clock"))
                             image = capturer.capture(sample).image
                             self.assertEqual(preview_image(t), image, (fps, direction, t))
                             expected_frames[t] = image.copy()

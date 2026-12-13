@@ -350,6 +350,12 @@ class ExportTimelinePlanner:
                                       max(lo + (nudge if piece_a > a else 0.0),
                                           sample.elapsed_seconds))
                         timeline = global_time(elapsed)
+                        # The preview resolves this published timeline timestamp
+                        # with window.source_at(). The inverse of a tempo map is
+                        # not bit-exact: keeping the original source timestamp
+                        # can change subpixel lyric rasterization after a seek.
+                        # Evaluate both paths using the same canonical clock.
+                        elapsed = window.source_at(timeline)
                         yield piece_a, replace(
                             sample, track=track, track_number=number,
                             track_start_seconds=window_start,

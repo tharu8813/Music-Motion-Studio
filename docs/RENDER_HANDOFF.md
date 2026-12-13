@@ -595,3 +595,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 연속 가사 구간 global CFR grid (CI 대기)
 
 #626/#627 846d8ce 14/14 success. 기존 cue start/end transition은 이미 global PTS grid; TTML word/intro/interlude/horizontal prefetch interval은 구간별 균등분할이라 fractional track start/offset에서 CFR grid와 어긋났다. _lyric_frame_range로 endpoint 유지 및 내부 global frame grid 적용, lyric animation/word/marker가 활성화된 grid sample은 기존 0.5ms nudge 생략. 30/60/120FPS×4 종류 fractional fixture의 내부 emitting sample PTS, positive durations, total duration, 원본 보존 회귀. event boundary의 half-frame rounding, compiled/tempo mapping, 실제 encoded PTS 및 물리 GPU 검증은 별도. 신규 CI 대기. 기존 후보/main/legacy/default/version/release 보존.
+
+
+### STEP 11 AutoMix canonical source clock regression (CI 대기)
+
+#628/#629 9811eec 12/14: Windows deployment verification 2건 failure. 누적 run 49087600503 job 150996676156 로그의 tests.test_mix_visual_transitions.test_ramped_final_ttml_preview_pixels_match_scheduled_export_after_seeks가 60 FPS up/left t=5.0625에서 pixel mismatch. 다른 12개 workflow 및 Windows installer acceptance success. _iter_compiled sparse sample에서 source->timeline 역변환 후 원래 source timestamp를 유지하는 경로를 preview와 동일한 window.source_at(timeline)으로 재평가하도록 수정. 원래 pixel assertion, ownership/duration/seek assertions 유지하고 exact source clock assertion 추가. float roundtrip 원인 가설은 신규 CI로 확인해야 함. 일반 lyric CFR grid 변경 유지, AutoMix global grid 자체 재설계/물리 GPU 검증 미완료. 기존 #627 green 후보/main/legacy/default/version/release 보존.
