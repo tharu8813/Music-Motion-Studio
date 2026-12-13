@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PySide6.QtWidgets import QApplication
@@ -73,6 +73,79 @@ class WorkerCountTests(unittest.TestCase):
         for profile in ("standard", "accelerated", "cpu_parallel"):
             options = NativeGpuOptimizations.for_profile(profile)
             self.assertEqual((options.canvas_workers, options.early_packet_ack), (0, False))
+
+
+class ParallelShutdownTests(unittest.TestCase):
+    def test_reap_escalates_and_retries_until_child_exit(self):
+        process = Mock(pid=123)
+        process.is_alive.return_value = True
+        process.terminate.side_effect = OSError("terminate denied")
+
+        def kill():
+            if process.kill.call_count == 1:
+                raise OSError("kill denied")
+            if process.kill.call_count == 3:
+                process.is_alive.return_value = False
+
+        process.kill.side_effect = kill
+        with patch.object(parallel, "sleep") as pause:
+            with self.assertLogs(parallel.LOGGER, level="ERROR") as logs:
+                parallel._reap_parallel_worker(process)
+        process.terminate.assert_called_once()
+        self.assertEqual(process.kill.call_count, 3)
+        self.assertEqual(process.join.call_count, 3)
+        self.assertTrue(all(call.kwargs == {"timeout": 5.0} for call in process.join.call_args_list))
+        self.assertEqual(pause.call_count, 2)
+        self.assertEqual(len(logs.records), 1)
+        self.assertFalse(process.is_alive())
+
+    def test_unstarted_worker_does_not_join_or_terminate(self):
+        process = Mock(pid=None)
+        parallel._reap_parallel_worker(process)
+        process.join.assert_not_called()
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+
+    def test_close_reaps_all_workers_before_releasing_shared_views(self):
+        source = parallel.ParallelProjectFrameSource.__new__(parallel.ParallelProjectFrameSource)
+        source._closed = False
+        source._next_index, source.total_frames, source.worker_count = 0, 2, 2
+        source.cancel_event = None
+        source._stop = NS(value=0)
+        source._unreleased = deque()
+        source._previous, source._retired = [], []
+        source._first_frame_at = None
+        source._wait_seconds = source._receive_seconds = 0
+        source._shared_view_bytes = source._digest_reused_bytes = 0
+        source.raster_counters = {}
+        memories = [Mock(), Mock()]
+        source._workers = [
+            parallel._ParentWorker(Mock(pid=i + 1), Mock(), Mock(), {0: memory}, Mock())
+            for i, memory in enumerate(memories)
+        ]
+        order = []
+
+        def reap(process):
+            self.assertEqual(source._stop.value, 1)
+            self.assertFalse(source._closed)
+            self.assertTrue(all(worker.attached for worker in source._workers))
+            order.append(("process", process.pid))
+
+        def close_view(memory):
+            self.assertEqual(order[:2], [("process", 1), ("process", 2)])
+            order.append(("view", memory))
+
+        with patch.object(parallel, "_reap_parallel_worker", side_effect=reap), patch.object(
+                parallel, "_close_shared_view", side_effect=close_view):
+            source.close()
+            source.close()
+        self.assertEqual(order, [("process", 1), ("process", 2),
+                                 ("view", memories[0]), ("view", memories[1])])
+        self.assertTrue(source._closed)
+        for worker in source._workers:
+            self.assertFalse(worker.attached)
+            for channel in (worker.jobs, worker.results, worker.releases):
+                channel.close.assert_called_once()
 
 
 class StridedOverlayTests(unittest.TestCase):
