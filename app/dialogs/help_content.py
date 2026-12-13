@@ -380,8 +380,8 @@ _CANVAS = (
 <li><b>어떻게 재생할까요?</b> 한 번만 재생 · 첫 번째 영상 계속 반복 · 여러 영상을 순서대로 반복 · 여러 영상을 무작위로 반복, 그리고 <b>끝날 때까지 반복</b> 또는 <b>반복 횟수</b></li>
 <li><b>속도와 화면 효과</b>: 재생 속도, 채도, 흑백으로 표시</li>
 </ol>
-<p>영상의 시작·끝 효과 출력은 없음·페이드·<a href='topic:custom_motion'>사용자 지정 키프레임</a>을 지원합니다. 그 외 프리셋과 반복 모션은 내보내기 전에 바꿔야 합니다. 사용자 지정 편집 창의 <b>영상 동기화</b>는 재생 위치에 맞춰 영상을 갱신합니다. 끄면 정지 화면을 유지합니다.</p>
-<div class='note'>영상의 소리는 플레이리스트 음악과 섞이지 않도록 항상 사용하지 않습니다. 미리보기에서는 부드러운 재생을 위해 저화질 프록시를 자동으로 만들 수 있으며, 내보내기는 원본으로 렌더링합니다.</div>""",
+<p>Rust GPU 영상 요소는 기본 등장·퇴장 프리셋, <a href='topic:custom_motion'>사용자 지정 키프레임</a>, 일반 반복 모션을 처리하도록 구현되어 있습니다. 지원하지 않는 효과 조합은 내보내기 전에 확인되며, 필요한 경우 FFmpeg (레거시)를 선택할 수 있습니다. 사용자 지정 편집 창의 <b>영상 동기화</b>는 재생 위치에 맞춰 영상을 갱신합니다. 끄면 정지 화면을 유지합니다.</p>
+<div class='note'>영상의 소리는 플레이리스트 음악과 섞이지 않도록 항상 사용하지 않습니다. 미리보기에서는 부드러운 재생을 위해 저화질 프록시를 자동으로 만들 수 있으며, 내보내기는 원본으로 렌더링합니다. Rust GPU의 영상 소스는 지원되는 SDR H.264 MP4·MOV·M4V로 제한됩니다. MOV·M4V 실장치 검증은 아직 완료되지 않았습니다.</div>""",
        """<p>A <b>Video</b> source plays clips inside the canvas. Adding one, or its settings button in the inspector, opens <b>Video playback settings</b>.</p>
 <ol>
 <li><b>Where do the videos come from?</b>
@@ -390,8 +390,8 @@ _CANVAS = (
 <li><b>How should they play?</b> Once · loop the first video · loop all in order · loop all shuffled, then <b>until the end</b> or a <b>number of cycles</b></li>
 <li><b>Speed and look</b>: playback speed, saturation, black and white</li>
 </ol>
-<p>Video entrance/exit export supports None, Fade and <a href='topic:custom_motion'>custom keyframes</a>. Change other presets and disable loop motion before exporting. The custom editor's <b>Sync video</b> updates frames at the playhead. Turn it off to keep a still.</p>
-<div class='note'>Video sound is never used, so it cannot mix into the playlist music. Preview may build low-resolution proxies for smooth playback; Export always renders the originals.</div>""",
+<p>Rust GPU video sources implement built-in entrance/exit presets, <a href='topic:custom_motion'>custom keyframes</a> and ordinary loop motion. Unsupported combinations are checked before export; choose FFmpeg (Legacy) when necessary. The custom editor's <b>Sync video</b> updates frames at the playhead. Turn it off to keep a still.</p>
+<div class='note'>Video sound is never used, so it cannot mix into the playlist music. Preview may build low-resolution proxies for smooth playback; Export always renders the originals. Rust GPU video sources are limited to supported SDR H.264 MP4, MOV and M4V files. Physical MOV/M4V validation is pending.</div>""",
        ("track_details", "sources"),
        ("영상 클립 반복 무작위 재생 속도 흑백 채도 프록시 동영상", "video clip loop shuffle playback speed black and white saturation proxy movie")),
 
@@ -1719,7 +1719,7 @@ _OTHER = (
 <li><b>해상도</b>(HD·Full HD·QHD·4K, 프로젝트 비율 유지)와 <b>프레임 레이트</b>. 예상 작업량이 함께 표시됩니다.</li>
 <li><b>고급 인코딩 설정</b>: 비디오 인코더(자동 선택 권장, CPU H.264/H.265, 지원되는 GPU 인코더), 화질 CRF(낮을수록 고화질), 인코딩 속도(preset), 오디오 품질(AAC). <b>권장 설정으로 되돌리기</b></li>
 <li><b>설정 자동 저장</b>: 프로젝트의 첫 내보내기는 프로그램 기본 설정을 사용하고 이후에는 이 프로젝트의 마지막 내보내기 설정을 기억합니다. 다른 프로젝트 기본값은 변경하지 않습니다.</li>
-<li><b>엔진</b>: <b>Rust GPU (베타)</b>는 지원되는 NVIDIA 환경에서 H.264 MP4 영상을 만듭니다. 다른 형식은 <b>FFmpeg (레거시)</b>를 선택하세요. <a href='topic:export_engines'>엔진 비교</a>에서 지원 범위를 확인할 수 있습니다.</li>
+<li><b>엔진</b>: <b>Rust GPU (베타)</b>는 Direct3D 11 화면 합성 후 MP4·MOV·MKV 영상으로 저장하며, H.264/H.265 인코더의 가용성을 시작할 때 검사합니다. 지원되지 않는 프로젝트에서는 <b>FFmpeg (레거시)</b>를 선택할 수 있습니다. <a href='topic:export_engines'>엔진 비교</a>에서 지원 범위를 확인할 수 있습니다.</li>
 </ul>
 <p>내보내기에 포함된 곡만 들어가며(플레이리스트에서 제외한 곡은 빠짐), 곡 전환·곡별 볼륨/EQ·가사·애니메이션이 미리보기와 같게 적용됩니다. 저장되는 <code>thumbnail.png</code>는 항상 프로젝트 캔버스를 새로 캡처합니다.</p>
 <div class='note'>4K나 60 FPS는 화면 준비와 인코딩 시간을 크게 늘립니다. 잘 모르겠으면 <b>권장</b>과 Full HD 30 FPS로 시작하세요.</div>""",
@@ -1733,7 +1733,7 @@ _OTHER = (
 <li><b>Resolution</b> (HD, Full HD, QHD, 4K — the project ratio is kept) and <b>frame rate</b>, with the estimated workload</li>
 <li><b>Advanced encoding</b>: video encoder (automatic recommended, CPU H.264/H.265, supported GPU encoders), quality CRF (lower is better), encoding speed (preset), audio quality (AAC). <b>Back to recommended</b></li>
 <li><b>Automatic settings</b>: the first export uses app defaults. Later exports remember this project's last export settings without changing defaults for other projects.</li>
-<li><b>Engine</b>: <b>Rust GPU (Beta)</b> exports H.264 MP4 video on supported NVIDIA hardware. Choose <b>FFmpeg (Legacy)</b> for other formats. See the <a href='topic:export_engines'>engine comparison</a> for supported options.</li>
+<li><b>Engine</b>: <b>Rust GPU (Beta)</b> composites through Direct3D 11 and exports MP4, MOV or MKV, checking H.264/H.265 encoder availability at startup. Choose <b>FFmpeg (Legacy)</b> for unsupported projects. See the <a href='topic:export_engines'>engine comparison</a> for supported options.</li>
 </ul>
 <p>Only tracks included in export go in (tracks excluded in the playlist are left out); transitions, per-track volume/EQ, lyrics and animations are applied just like in Preview. The project's <code>thumbnail.png</code> is captured from the actual canvas at save time.</p>
 <div class='note'>4K or 60 FPS greatly lengthen screen preparation and encoding. When unsure, start with <b>Recommended</b> at Full HD 30 FPS.</div>""",
@@ -1744,9 +1744,11 @@ _OTHER = (
     _e("other", "export_engines", ("내보내기 엔진 비교", "Export engine comparison"),
        ("Rust GPU,FFmpeg,내보내기", "Rust GPU,FFmpeg,export"),
        """<h2>Rust GPU</h2>
-<p>Windows의 NVIDIA GPU와 Direct3D 11 기반 화면 처리, NVENC H.264 하드웨어 인코딩을 사용하는 엔진입니다. 결과물은 MP4로 저장하며, 인코딩된 영상과 오디오를 마지막에 결합합니다.</p>
-<ul><li>복잡한 장면·가사·효과에 따라 실제 처리 속도와 GPU 사용률이 달라집니다.</li>
-<li>진행 창의 프레임 수와 FPS는 실제 처리된 프레임 기준이며, 표시된 남은 시간은 <b>프레임 처리 단계만</b> 추정합니다. MP4 마무리 시간은 별도입니다.</li>
+<p>Windows의 Direct3D 11 기반 화면 합성 엔진입니다. H.264 NVENC는 전용 고속 경로를 사용하고, 나머지 H.264/H.265 인코더는 같은 GPU 합성 결과를 FFmpeg로 인코딩합니다. 결과물은 MP4·MOV·MKV 중 선택한 형식으로 저장합니다. GPU 합성 가능 여부와 인코더 가용성은 별도로 검사합니다.</p>
+<ul><li>직접 선택한 인코더를 다른 인코더로 몰래 바꾸지 않습니다. 자동 선택일 때만 사용 가능한 후보를 검사합니다. AMD·Intel 실장치 검증은 완료되지 않았습니다.</li>
+<li>영상 요소의 입력 형식과 최종 출력 형식은 서로 다릅니다. Rust GPU의 영상 소스는 지원되는 H.264 MP4·MOV·M4V로 제한되며 MOV·M4V 실장치 검증은 진행 중입니다.</li>
+<li>복잡한 장면·가사·효과에 따라 실제 처리 속도와 GPU 사용률이 달라집니다.</li>
+<li>진행 창의 프레임 수와 FPS는 실제 처리된 프레임 기준이며, 표시된 남은 시간은 <b>프레임 처리 단계만</b> 추정합니다. 출력 파일 마무리 시간은 별도입니다.</li>
 <li>지원되지 않는 소스·효과·환경에서는 FFmpeg 방식으로 전환할 수 있습니다.</li></ul>
 <h2>FFmpeg (레거시)</h2>
 <p>다양한 비디오 포맷과 CPU/GPU 인코더를 지원하는 범용 엔진입니다. 캔버스 프레임·오디오·효과를 준비한 후 영상 파일로 합칩니다.</p>
@@ -1755,9 +1757,11 @@ _OTHER = (
 <li>진행률은 여러 작업 단계의 가중치이므로 남은 시간은 <b>추정치</b>이며 파일 내용과 컴퓨터 상태에 따라 달라집니다.</li></ul>
 <div class='note'>빠른 엔진이 항상 같은 것은 아닙니다. 긴 영상과 복잡한 애니메이션은 실제 테스트로 비교하세요.</div>""",
        """<h2>Rust GPU</h2>
-<p>Uses Windows Direct3D 11 and NVIDIA NVENC H.264 hardware encoding. It exports MP4 and muxes video and audio in a final step.</p>
-<ul><li>Speed and GPU load depend on scene complexity, lyrics, and effects.</li>
-<li>The frame counter and throughput are measured from accepted frames. Its ETA covers <b>frame processing only</b>, not final MP4 muxing.</li>
+<p>Composites frames using Windows Direct3D 11. H.264 NVENC uses a dedicated fast path; other H.264/H.265 encoders use FFmpeg to encode the same GPU-composited frames. Output is muxed into the selected MP4, MOV or MKV container. GPU compositing and encoder availability are checked separately.</p>
+<ul><li>An explicitly selected encoder is not silently replaced. Only automatic selection checks alternative candidates. Physical AMD/Intel device validation is incomplete.</li>
+<li>Video source formats differ from final output formats. Rust GPU video sources are limited to supported H.264 MP4, MOV and M4V files; physical MOV/M4V validation is pending.</li>
+<li>Speed and GPU load depend on scene complexity, lyrics, and effects.</li>
+<li>The frame counter and throughput are measured from accepted frames. Its ETA covers <b>frame processing only</b>, not final output muxing.</li>
 <li>Unsupported sources, effects or hardware can be handled by switching to FFmpeg.</li></ul>
 <h2>FFmpeg (Legacy)</h2>
 <p>A general-purpose engine supporting different containers and CPU/GPU codecs. It prepares canvas frames, audio and effects before producing the final file.</p>
@@ -1780,7 +1784,7 @@ _OTHER = (
 <li><b>영상 만들기</b>: FFmpeg가 화면과 오디오를 선택한 출력 형식으로 인코딩합니다.</li>
 </ol>
 <h2>Rust GPU 진행 단계</h2>
-<p>렌더링 중에는 처리한 프레임 수와 전체 프레임 수가 표시됩니다. 이때 남은 시간은 프레임 처리 기준입니다. 모든 프레임을 처리하면 영상과 오디오를 MP4에 담는 마무리 단계로 넘어갑니다.</p>
+<p>렌더링 중에는 처리한 프레임 수와 전체 프레임 수가 표시됩니다. 이때 남은 시간은 프레임 처리 기준입니다. 모든 프레임을 처리하면 영상과 오디오를 선택한 MP4·MOV·MKV 파일에 담는 마무리 단계로 넘어갑니다.</p>
 <p>진행 창에는 전체 진행률과 현재 작업 진행률이 표시됩니다. <b>저장 공간 사용량</b> 아이콘을 누르면 출력 드라이브의 여유 공간과 임시 파일 사용량을 확인할 수 있습니다.</p>
 <ul>
 <li>내보내기 중에는 프로젝트가 바뀌지 않도록 편집 화면이 잠깁니다. <b>최소화</b>해도 작업은 계속되며, 작업 표시줄에서 창을 복원하면 진행 창도 다시 나옵니다.</li>
@@ -1799,7 +1803,7 @@ _OTHER = (
 <li><b>Video</b>: FFmpeg encodes the picture and sound into the selected output format.</li>
 </ol>
 <h2>Rust GPU stages</h2>
-<p>During rendering, the window shows processed frames and the total frame count. The ETA at this point covers frame processing. Once all frames are processed, the final step combines the video and audio into the MP4.</p>
+<p>During rendering, the window shows processed frames and the total frame count. The ETA at this point covers frame processing. Once all frames are processed, the final step combines the video and audio into the selected MP4, MOV or MKV file.</p>
 <p>The progress window shows overall and current task progress. Select <b>Storage use</b> to see free space on the output drive and temporary file sizes.</p>
 <ul>
 <li>The editor is locked during export so the project cannot change. <b>Minimize</b> keeps it running; restoring the app from the taskbar brings the progress window back.</li>
