@@ -174,6 +174,61 @@ class ProjectExportPreferencesTests(TestCase):
                     self.assertEqual(sha256(target.read_bytes()).hexdigest(), original_hashes[target])
                 factory.assert_not_called()
 
+    def test_confirmed_legacy_export_schedules_history_and_autosave_once(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from app.controllers.export_controller import ExportOrchestrator
+        from app.controllers.history_controller import HistoryController
+        from app.models.playlist import PlaylistTrack
+        from app.services.project_session import ProjectSession
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for identity in ("", "2026-01-01T00:00:00+00:00"):
+                with self.subTest(identity=identity):
+                    storage = _MemorySettings()
+                    project = ProjectSettings(created_at=identity)
+                    session = ProjectSession(ready=True)
+                    window = SimpleNamespace(
+                        project_settings=project, _render_worker=None,
+                        _export_preparation_cancel=None,
+                        translator=SimpleNamespace(is_korean=False),
+                        playlist_service=SimpleNamespace(tracks=[
+                            PlaylistTrack(str(root/"missing.wav"), "Song", duration_seconds=5)]),
+                        settings_service=SimpleNamespace(current=AppSettings(),
+                            default_output_directory=lambda: root),
+                        _update_project_status=MagicMock(), _history_timer=MagicMock(),
+                        _autosave_debounce_timer=MagicMock(),
+                    )
+                    history = HistoryController(window, session)
+                    window._schedule_history = history.schedule
+                    orchestrator = ExportOrchestrator(window)
+                    options = MagicMock()
+                    options.output_path = root/"lyrics.srt"
+                    options.app_settings = AppSettings(fps=60)
+                    options.engine_combo.currentData.return_value = "ffmpeg"
+                    options.export_type_combo.currentData.return_value = "subtitle"
+                    options.output_format = "srt"
+                    with patch("app.services.project_export_preferences.QSettings",
+                               return_value=storage), patch.object(orchestrator, "export_subtitles") as dispatch:
+                        orchestrator.export_video(options)
+                        orchestrator.export_video(options)
+                        self.assertEqual(dispatch.call_count, 2)
+                        self.assertEqual(project.export_preferences["fps"], 60)
+                        self.assertEqual(session.dirty, not identity)
+                        self.assertEqual(session.change_serial, 0 if identity else 1)
+                        self.assertEqual(window._history_timer.start.call_count, 0 if identity else 1)
+                        self.assertEqual(window._autosave_debounce_timer.start.call_count, 0 if identity else 1)
+                        if not identity:
+                            saved_serial = session.change_serial
+                            options.app_settings = AppSettings(fps=120)
+                            orchestrator.export_video(options)
+                            self.assertFalse(session.mark_saved(saved_serial))
+                            self.assertEqual(window._autosave_debounce_timer.start.call_count, 2)
+                            self.assertEqual(project.export_preferences["fps"], 120)
+                            self.assertEqual(storage.values, {})
+
     def test_missing_creation_version_is_not_inferred_from_last_writer(self) -> None:
         data = ProjectDocument().to_dict()
         data["app_version"] = "1.1.0"
