@@ -381,7 +381,7 @@ _CANVAS = (
 <li><b>속도와 화면 효과</b>: 재생 속도, 채도, 흑백으로 표시</li>
 </ol>
 <p>Rust GPU 영상 요소는 기본 등장·퇴장 프리셋, <a href='topic:custom_motion'>사용자 지정 키프레임</a>, 일반 반복 모션을 처리하도록 구현되어 있습니다. 지원하지 않는 효과 조합은 내보내기 전에 확인되며, 필요한 경우 FFmpeg (레거시)를 선택할 수 있습니다. 사용자 지정 편집 창의 <b>영상 동기화</b>는 재생 위치에 맞춰 영상을 갱신합니다. 끄면 정지 화면을 유지합니다.</p>
-<div class='note'>영상의 소리는 플레이리스트 음악과 섞이지 않도록 항상 사용하지 않습니다. 미리보기에서는 부드러운 재생을 위해 저화질 프록시를 자동으로 만들 수 있으며, 내보내기는 원본으로 렌더링합니다. Rust GPU의 영상 소스는 지원되는 SDR H.264 MP4·MOV·M4V로 제한됩니다. MOV·M4V 실장치 검증은 아직 완료되지 않았습니다.</div>""",
+<div class='note'>영상의 소리는 플레이리스트 음악과 섞이지 않도록 항상 사용하지 않습니다. 미리보기에서는 부드러운 재생을 위해 저화질 프록시를 자동으로 만들 수 있으며, 내보내기는 원본으로 렌더링합니다. Rust GPU의 영상 소스는 지원되는 SDR H.264 MP4·MOV·M4V로 제한됩니다.</div>""",
        """<p>A <b>Video</b> source plays clips inside the canvas. Adding one, or its settings button in the inspector, opens <b>Video playback settings</b>.</p>
 <ol>
 <li><b>Where do the videos come from?</b>
@@ -391,7 +391,7 @@ _CANVAS = (
 <li><b>Speed and look</b>: playback speed, saturation, black and white</li>
 </ol>
 <p>Rust GPU video sources implement built-in entrance/exit presets, <a href='topic:custom_motion'>custom keyframes</a> and ordinary loop motion. Unsupported combinations are checked before export; choose FFmpeg (Legacy) when necessary. The custom editor's <b>Sync video</b> updates frames at the playhead. Turn it off to keep a still.</p>
-<div class='note'>Video sound is never used, so it cannot mix into the playlist music. Preview may build low-resolution proxies for smooth playback; Export always renders the originals. Rust GPU video sources are limited to supported SDR H.264 MP4, MOV and M4V files. Physical MOV/M4V validation is pending.</div>""",
+<div class='note'>Video sound is never used, so it cannot mix into the playlist music. Preview may build low-resolution proxies for smooth playback; Export always renders the originals. Rust GPU video sources are limited to supported SDR H.264 MP4, MOV and M4V files.</div>""",
        ("track_details", "sources"),
        ("영상 클립 반복 무작위 재생 속도 흑백 채도 프록시 동영상", "video clip loop shuffle playback speed black and white saturation proxy movie")),
 
@@ -1746,7 +1746,7 @@ _OTHER = (
        """<h2>Rust GPU</h2>
 <p>Windows의 Direct3D 11 기반 화면 합성 엔진입니다. H.264 NVENC는 전용 고속 경로를 사용하고, 나머지 H.264/H.265 인코더는 같은 GPU 합성 결과를 FFmpeg로 인코딩합니다. 결과물은 MP4·MOV·MKV 중 선택한 형식으로 저장합니다. GPU 합성 가능 여부와 인코더 가용성은 별도로 검사합니다.</p>
 <ul><li>직접 선택한 인코더를 다른 인코더로 몰래 바꾸지 않습니다. 자동 선택일 때만 사용 가능한 후보를 검사합니다. AMD·Intel 실장치 검증은 완료되지 않았습니다.</li>
-<li>영상 요소의 입력 형식과 최종 출력 형식은 서로 다릅니다. Rust GPU의 영상 소스는 지원되는 H.264 MP4·MOV·M4V로 제한되며 MOV·M4V 실장치 검증은 진행 중입니다.</li>
+<li>영상 요소의 입력 형식과 최종 출력 형식은 서로 다릅니다. Rust GPU의 영상 소스는 지원되는 H.264 MP4·MOV·M4V로 제한됩니다.</li>
 <li>복잡한 장면·가사·효과에 따라 실제 처리 속도와 GPU 사용률이 달라집니다.</li>
 <li>진행 창의 프레임 수와 FPS는 실제 처리된 프레임 기준이며, 표시된 남은 시간은 <b>프레임 처리 단계만</b> 추정합니다. 출력 파일 마무리 시간은 별도입니다.</li>
 <li>지원되지 않는 소스·효과·환경에서는 FFmpeg 방식으로 전환할 수 있습니다.</li></ul>
@@ -1759,7 +1759,7 @@ _OTHER = (
        """<h2>Rust GPU</h2>
 <p>Composites frames using Windows Direct3D 11. H.264 NVENC uses a dedicated fast path; other H.264/H.265 encoders use FFmpeg to encode the same GPU-composited frames. Output is muxed into the selected MP4, MOV or MKV container. GPU compositing and encoder availability are checked separately.</p>
 <ul><li>An explicitly selected encoder is not silently replaced. Only automatic selection checks alternative candidates. Physical AMD/Intel device validation is incomplete.</li>
-<li>Video source formats differ from final output formats. Rust GPU video sources are limited to supported H.264 MP4, MOV and M4V files; physical MOV/M4V validation is pending.</li>
+<li>Video source formats differ from final output formats. Rust GPU video sources are limited to supported H.264 MP4, MOV and M4V files.</li>
 <li>Speed and GPU load depend on scene complexity, lyrics, and effects.</li>
 <li>The frame counter and throughput are measured from accepted frames. Its ETA covers <b>frame processing only</b>, not final output muxing.</li>
 <li>Unsupported sources, effects or hardware can be handled by switching to FFmpeg.</li></ul>

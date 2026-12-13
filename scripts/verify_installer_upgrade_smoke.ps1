@@ -24,7 +24,7 @@ $currentSetup = (Resolve-Path -LiteralPath $CurrentSetupPath -ErrorAction Stop).
 $runnerRoot = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\', '/')
 $runName = "mms-upgrade-$ExpectedPreviousVersion-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
 $installDir = Join-Path $runnerRoot $runName
-$logDir = Join-Path $runnerRoot 'mms-installer-acceptance-logs'
+$logDir = Join-Path $runnerRoot "mms-installer-acceptance-logs/upgrade-$ExpectedPreviousVersion"
 $exe = Join-Path $installDir 'Music Motion Studio.exe'
 
 if (Test-Path -LiteralPath $installDir) {
