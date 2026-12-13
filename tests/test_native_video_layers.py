@@ -309,9 +309,11 @@ class NativeVideoLayerTests(unittest.TestCase):
                 ("animation_out", "unsupported"), ("loop_motion", "unknown"), ("mask_shape", "unknown"),
                 ("music_reactive_enabled", True),
             )
+            from app.renderer.native_project_video import native_video_setting_issues
             for name, value in blocked:
                 with self.subTest(effect=name):
                     setattr(source, name, value)
+                    self.assertTrue(native_video_setting_issues(source))
                     with self.assertRaises(TimelineValidationError):
                         validate_project_for_gpu_capture(
                             project, scale=1, source_policy="dynamic-audio", gpu_video=True,
