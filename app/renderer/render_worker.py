@@ -41,6 +41,7 @@ class RenderWorker(QThread):
     succeeded = Signal(object)
     failed = Signal(str)
     native_preflight_failed = Signal(str)
+    native_encoder_confirmed = Signal(str)
     cancelled = Signal()
     storage_path_changed = Signal(str, object)
 
@@ -131,6 +132,7 @@ class RenderWorker(QThread):
                     native_nvenc_cq=self.settings.native_nvenc_cq,
                     video_codec=self.settings.video_codec,
                     encoder_selection=self.native_encoder_selection,
+                    encoder_confirmed_callback=self.native_encoder_confirmed.emit,
                     crf=self.settings.crf, preset=self.settings.preset,
                     optimizations=self.native_optimizations,
                     storage_path_callback=self.storage_path_changed.emit,
