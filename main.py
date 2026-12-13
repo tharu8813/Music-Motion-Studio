@@ -225,6 +225,13 @@ def main() -> int:
     splash.set_status("준비 완료", "Ready", 100)
     splash.finish(window)
     if "--smoke-test" in sys.argv:
+        if getattr(sys, "frozen", False):
+            # Exercise the production resolver inside the installed app, not
+            # a source checkout or PATH. This is not a GPU rendering test.
+            from app.renderer.native_project_export import resolve_native_executable, NATIVE_EXECUTABLE
+            expected = (Path(sys._MEIPASS) / "native" / NATIVE_EXECUTABLE).resolve()
+            if resolve_native_executable() != expected:
+                raise RuntimeError("Frozen smoke did not resolve the bundled render engine")
         QTimer.singleShot(0, application.quit)
         return application.exec()
     window.set_project_open(False)
