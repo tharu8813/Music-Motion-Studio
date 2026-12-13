@@ -23,7 +23,8 @@ MATCH_FIELDS = (
 )
 COUNTERS = ("filter_calls", "shader_passes", "layout_allocations",
             "layout_reuses", "layout_replacements", "grade_allocations",
-            "texture_allocations", "peak_retained_bytes_estimate")
+            "texture_allocations", "peak_retained_bytes_estimate",
+            "peak_cached_layouts", "peak_reserved_bytes_estimate")
 VIDEO_MATCH = ("composited_frames", "placement_draws", "decoded_samples",
                "converted_samples", "seeks", "cpu_readbacks", "cpu_pixel_bytes")
 
@@ -76,6 +77,7 @@ def load_run(directory, mode):
         require(digest(directory / name) == sha, f"Fixture changed: {name}")
     require(set(summary["cases"]) == {"same", "mixed"}, "Missing benchmark case")
     result = {}
+    adapters = set()
     for case in ("same", "mixed"):
         records = summary["cases"][case]["samples"]
         require(len(records) == repeats, f"Incomplete repeats: {case}")
@@ -91,6 +93,7 @@ def load_run(directory, mode):
             require(record["native_report"] == native_name, "Unexpected native report path")
             raw = read_json(directory / native_name)
             video, blur = validate_report(raw, frames, record["frames"])
+            adapters.add(raw["adapter_luid"])
             require(video == record["video"] and blur == record["blur"],
                     f"Native counters changed: {stem}")
             require(blur["cache_mode"] == mode, "Wrong actual worker cache mode")
@@ -107,7 +110,8 @@ def load_run(directory, mode):
             elapsed = positive(record["seconds"], "wall seconds")
             require(math.isclose(positive(record["wall_fps"], "wall FPS"),
                                  frames / elapsed, rel_tol=1e-9), "Wall FPS inconsistent")
-            item = {"seconds": elapsed, "blur": blur, "video": video}
+            item = {"seconds": elapsed, "blur": blur, "video": video,
+                    "adapter_luid": raw["adapter_luid"]}
             if meta["memory_interval_seconds"] is not None:
                 memory_name = stem + ".memory.json"
                 require(record["memory_report"] == memory_name, "Unexpected memory report path")
@@ -124,6 +128,7 @@ def load_run(directory, mode):
                 require("memory" not in record, "Unexpected memory sampling")
             by_repeat[index] = item
         result[case] = [by_repeat[i] for i in range(1, repeats+1)]
+    require(len(adapters) == 1, "GPU adapter changed within benchmark run")
     return meta, result
 
 
@@ -162,6 +167,9 @@ def change(before, after):
 def compare(single_meta, single, lru_meta, lru):
     for key in MATCH_FIELDS:
         require(single_meta[key] == lru_meta[key], f"Unmatched measurement condition: {key}")
+    adapters = {item["adapter_luid"] for run in (single, lru)
+                for case in ("same", "mixed") for item in run[case]}
+    require(len(adapters) == 1, "Different actual GPU adapter LUIDs")
     result = {}
     for case in ("same", "mixed"):
         a, b = single[case], lru[case]
@@ -193,6 +201,7 @@ def compare(single_meta, single, lru_meta, lru):
             }
         result[case] = case_result
     return {"metadata": {k:single_meta[k] for k in MATCH_FIELDS},
+            "actual_adapter_luid": next(iter(adapters)),
             "cases": result, "repeat_warning": single_meta["repeats"] < 3,
             "limitations": ["separate runs; thermal and background load may differ",
                             "whole-device GPU memory; summed RSS may double-count shared pages",
