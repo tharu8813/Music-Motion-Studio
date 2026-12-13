@@ -55,6 +55,7 @@ class _CapturerStub:
     def __init__(self, *_args, **_kwargs) -> None:
         _CapturerStub.instances.append(self)
         self.output_scale = _kwargs.get("output_scale", 1.0)
+        self.bass_fps = _kwargs.get("bass_fps")
         self.invariant_stream_keys: set[str] = set()
         self.captured: list[tuple[str, float]] = []
         self.full_frame_source_pixels = 100
@@ -200,6 +201,7 @@ class ExportSessionTests(unittest.TestCase):
         self.assertEqual(session.capture_count, 2)
         # The plan's output/artboard ratio must reach the Canvas capturer.
         self.assertEqual(_CapturerStub.instances[0].output_scale, 1.5)
+        self.assertEqual(_CapturerStub.instances[0].bass_fps, 60)
 
     def test_png_fallback_path_returns_render_frames(self) -> None:
         with (
@@ -318,6 +320,51 @@ class ExportSessionTests(unittest.TestCase):
         self.assertTrue(finished.is_set())
         self.assertIsNone(session._bass_envelopes)
         self.assertFalse(any(thread.name.startswith("export-bass") for thread in threading.enumerate()))
+
+    def test_canvas_reaction_fft_is_independent_of_output_fps(self):
+        from app.renderer.python_visualizer import CANVAS_REACTION_FPS, PythonVisualizerRenderer
+        from app.renderer.native_dynamic_layers import prepare_project_frame_audio
+        from app.dialogs.export_preview_dialog import PREVIEW_SAMPLE_FPS
+
+        self.assertEqual(CANVAS_REACTION_FPS, PREVIEW_SAMPLE_FPS)
+        source = Source(SourceType.TEXT, "Reaction", music_reactive_enabled=True)
+        seconds = np.arange(16000, dtype=np.float32) / 8000
+        pcm = (np.sin(2 * np.pi * 80 * seconds) * (.2 + .15 * np.sin(2 * np.pi * 3 * seconds))
+               + .1 * np.sin(2 * np.pi * 600 * seconds)).astype(np.float32)
+        renderer = PythonVisualizerRenderer(None)
+        levels = renderer._analyze_levels(pcm, CANVAS_REACTION_FPS, 24, threading.Event())
+        expected_bass = renderer.bass_envelope(levels, CANVAS_REACTION_FPS)
+        expected_music = renderer.music_envelope(
+            levels, CANVAS_REACTION_FPS, source.music_reaction_profile, threading.Event(),
+        )
+        for fps in (30, 60, 120):
+            with self.subTest(fps=fps):
+                session = self._session(_plan(streamed=False, direct=False), _StagingRecorder(),
+                                        None, threading.Event())
+                session._settings = SimpleNamespace(fps=fps)
+                session._scene = SimpleNamespace(items=lambda: [SimpleNamespace(source=source)])
+                with patch.object(PythonVisualizerRenderer, "_decode_mono_audio", return_value=pcm):
+                    result = session._prepare_bass_envelopes()
+                track = session._tracks[0]
+                np.testing.assert_array_equal(result[track.id], expected_bass)
+                np.testing.assert_array_equal(result[(track.id, source.music_reaction_profile)], expected_music)
+                self.assertEqual(len(result[track.id]), 120)
+
+                # Native preparation must keep mixed visualizer analysis at
+                # output FPS while requesting Canvas envelopes at the fixed rate.
+                project = SimpleNamespace(playlist=[track], sources=[source])
+                with patch("app.renderer.native_project_overlays.project_visualizers", return_value=[object()]), \
+                     patch("app.renderer.native_dynamic_layers.FFmpegRenderer",
+                           return_value=SimpleNamespace(executable=Path("ffmpeg"))), \
+                     patch.object(PythonVisualizerRenderer, "_audio_levels",
+                                  return_value=(None, None, None)) as mixed, \
+                     patch("app.renderer.native_dynamic_layers.analyze_reactive_canvas_tracks",
+                           return_value=result) as reactive:
+                    prepared = prepare_project_frame_audio(project, None, fps=fps, scale=1,
+                        prepared_audio=Path("mix.wav"), ffmpeg=None, cancel_event=threading.Event())
+                self.assertIs(prepared.envelopes, result)
+                self.assertEqual(mixed.call_args.args[2], fps)
+                self.assertEqual(reactive.call_args.kwargs["fps"], CANVAS_REACTION_FPS)
 
     def test_repeated_audio_is_analyzed_once_and_reused_by_a_fallback_session(self) -> None:
         session = self._session(_plan(streamed=False, direct=False), _StagingRecorder(), None, threading.Event())

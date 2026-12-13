@@ -74,7 +74,7 @@ from app.controllers.preview_audio_controller import PreviewAudioController
 from app.widgets.audio_sync_warning import AudioSyncWarning
 from app.models.audio_effects import has_audio_effects
 from app.renderer.ffmpeg_renderer import FFmpegRenderer, VisualizerOverlay, uses_gapless_playlist
-from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, PythonVisualizerRenderer
+from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, CANVAS_REACTION_FPS, PythonVisualizerRenderer
 from app.services.source_store import SourceStore
 from app.services.preview_audio_settings import preview_volume, save_preview_volume
 from app.services.playlist_service import PlaylistService
@@ -116,7 +116,7 @@ from app.widgets.playlist_timeline import (
     PlaylistTimeline, TIMELINE_SCALE, _transition_display_regions,
 )
 
-PREVIEW_SAMPLE_FPS = 60
+PREVIEW_SAMPLE_FPS = CANVAS_REACTION_FPS
 PREVIEW_BASE_SCALE = 1.0
 VIDEO_PROXY_ACTIVITY = "preview_video_proxy"
 AUDIO_ANALYSIS_ACTIVITY = "preview_audio_analysis"

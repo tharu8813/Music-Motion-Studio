@@ -28,7 +28,7 @@ from app.renderer.cfr_sample_pruning import (
     CfrPruningStats, iter_cfr_emitting_samples, uniform_cfr_frame_step,
     low_fps_overlay_pipe_enabled,
 )
-from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, PythonVisualizerRenderer
+from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, CANVAS_REACTION_FPS, PythonVisualizerRenderer
 from app.renderer.canvas_pipe import (
     CanvasPipeCancelledError,
     CanvasPipeError,
@@ -224,7 +224,7 @@ class ExportSession:
             retain_static_frames=not (plan.use_streamed_visuals or piped),
             output_scale=plan.canvas_render_scale,
             bass_envelopes=self._prepare_bass_envelopes(),
-            bass_fps=self._settings.fps,
+            bass_fps=CANVAS_REACTION_FPS,
             track_tempos=self._track_tempos,
             output_fps=self._settings.fps if plan.use_streamed_visuals or piped else None,
             instrumental_spans_by_track=instrumental_by_track,
@@ -287,9 +287,9 @@ class ExportSession:
         def analyze(path: Path) -> object:
             self._ensure_not_cancelled()
             samples = analyzer._decode_mono_audio(path, self._cancel)
-            levels = analyzer._analyze_levels(samples, self._settings.fps, CANVAS_REACTION_BANDS, self._cancel)
-            return (analyzer.bass_envelope(levels, self._settings.fps), {
-                profile: analyzer.music_envelope(levels, self._settings.fps, profile, self._cancel)
+            levels = analyzer._analyze_levels(samples, CANVAS_REACTION_FPS, CANVAS_REACTION_BANDS, self._cancel)
+            return (analyzer.bass_envelope(levels, CANVAS_REACTION_FPS), {
+                profile: analyzer.music_envelope(levels, CANVAS_REACTION_FPS, profile, self._cancel)
                 for profile in profiles
             })
 

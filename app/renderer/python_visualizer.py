@@ -35,6 +35,9 @@ from app.renderer.native_export import analyze_pcm_windows, reduce_frequency_ban
 
 
 CANVAS_REACTION_BANDS = 24
+# Canvas reactions use a fixed source-audio analysis clock. Output FPS only
+# determines when those envelopes are sampled, not how they are constructed.
+CANVAS_REACTION_FPS = 60
 
 
 class PythonVisualizerError(RuntimeError):

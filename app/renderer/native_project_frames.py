@@ -43,6 +43,7 @@ from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_text_layers import split_gpu_text_bands
 from app.renderer.native_project_video import NativeVideoSource
 from app.renderer.export_timeline import ExportTimelinePlanner
+from app.renderer.python_visualizer import CANVAS_REACTION_FPS
 from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
 from app.utils.native_staging_owner import current_native_child_scope, use_native_child_scope
 
@@ -287,7 +288,7 @@ def produce_complete_project_frames(
             if len(overlays) + len(video_sources) != len(stack.source_ids):
                 raise TimelineValidationError("Dynamic overlay count differs from original project")
             envelopes = analysis.envelopes if analysis is not None else analyze_reactive_canvas_tracks(
-                project, tracks, fps=fps, ffmpeg=ffmpeg, cancel_event=cancel,
+                project, tracks, fps=CANVAS_REACTION_FPS, ffmpeg=ffmpeg, cancel_event=cancel,
             ) if reactive else {}
             total_frames = math.ceil(plan.duration_seconds * fps - 1e-9)
             if frame_start >= total_frames:
@@ -299,7 +300,7 @@ def produce_complete_project_frames(
                     project, frame_index / fps, plan=plan, frame_lookup=frame_lookup,
                 )
                 bass, music = canvas_reaction_at(
-                    state["track"], state["track_elapsed_seconds"], fps,
+                    state["track"], state["track_elapsed_seconds"], CANVAS_REACTION_FPS,
                     reactive, envelopes,
                 )
                 for index, schedule in enumerate(band_schedules):
@@ -312,7 +313,7 @@ def produce_complete_project_frames(
                     if band_states[index] is not None and band_states[index][0] is sample:
                         continue
                     band_bass, band_music = canvas_reaction_at(
-                        sample.track, sample.elapsed_seconds, fps, reactive, envelopes,
+                        sample.track, sample.elapsed_seconds, CANVAS_REACTION_FPS, reactive, envelopes,
                     )
                     # A held CFR sample keeps the same evaluated state object.
                     band_states[index] = (sample, band_bass, band_music,
