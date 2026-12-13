@@ -106,6 +106,74 @@ class ProjectExportPreferencesTests(TestCase):
                 self.assertEqual(settings_for_project(defaults, project)[0].fps, 60)
                 factory.assert_not_called()
 
+    def test_legacy_package_and_recovery_keep_independent_export_snapshots(self) -> None:
+        from hashlib import sha256
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from zipfile import ZipFile
+
+        from app.services.autosave_service import AutosaveService
+        from app.services.project_service import ProjectService
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            storage = _MemorySettings()
+            storage.values["project_exports/" + sha256(b"").hexdigest()] = json.dumps(
+                {"engine": "native_gpu", "fps": 120})
+            defaults = AppSettings(fps=24)
+            snapshots = {}
+            original_hashes = {}
+            with patch("app.services.project_export_preferences.QSettings", return_value=storage) as factory:
+                autosave = AutosaveService(root)
+                for name, engine, fps, fmt in (
+                        ("legacy-a", "ffmpeg", 30, "mkv"),
+                        ("legacy-b", "native_gpu", 60, "mp4")):
+                    target = root / (name + ".pvsproj")
+                    payload = ProjectDocument(settings=ProjectSettings(
+                        title=name, content_mode="reference",
+                        export_preferences={"engine": engine, "kind": "video",
+                                            "format": fmt, "fps": fps})).to_dict()
+                    payload["version"] = 1
+                    for key in ("created_at", "created_app_version", "modified_at"):
+                        payload["settings"].pop(key)
+                    with ZipFile(target, "w") as archive:
+                        archive.writestr(ProjectService.MANIFEST_NAME, json.dumps(payload))
+                    original_hashes[target] = sha256(target.read_bytes()).hexdigest()
+                    doc, revision = ProjectService.load_with_revision(target)
+                    self.assertEqual(doc.settings.created_at, "")
+                    restored, prefs = settings_for_project(defaults, doc.settings)
+                    self.assertEqual((restored.fps, prefs["engine"], prefs["format"]),
+                                     (fps, engine, fmt))
+                    remember_export_preferences(doc.settings,
+                        AppSettings(fps=fps*2, native_nvenc_cq=21, native_nvenc_preset="p5"),
+                        engine=engine, kind="video", file_format=fmt)
+                    snapshot = autosave.save(doc, target, base_revision=revision)
+                    snapshots[name] = (target, snapshot.path, revision, dict(doc.settings.export_preferences))
+
+                self.assertNotEqual(snapshots["legacy-a"][1], snapshots["legacy-b"][1])
+                for name, (target, recovery_path, revision, expected) in snapshots.items():
+                    recovery = autosave.load_snapshot(recovery_path)
+                    self.assertEqual(recovery.project_path, target.resolve())
+                    self.assertEqual(recovery.base_revision, revision)
+                    self.assertTrue(recovery.dirty)
+                    self.assertEqual(recovery.document.settings.export_preferences, expected)
+                    self.assertEqual(recovery.document.settings.created_at, "")
+                    # Preserve original package: save recovered work separately.
+                    saved = ProjectService.save(root / (name + "-recovered.pvsproj"),
+                                                recovery.document, expected_revision=None)
+                    reopened = ProjectService.load(saved)
+                    self.assertEqual(reopened.settings.export_preferences, expected)
+                    self.assertEqual(reopened.settings.created_at, "")
+                    self.assertEqual(reopened.settings.created_app_version, "")
+                    restored, prefs = settings_for_project(defaults, reopened.settings)
+                    self.assertEqual(restored.fps, expected["fps"])
+                    self.assertEqual(restored.native_nvenc_cq, 21)
+                    self.assertEqual(restored.native_nvenc_preset, "p5")
+                    self.assertEqual(prefs["engine"], expected["engine"])
+                    self.assertEqual(sha256(target.read_bytes()).hexdigest(), original_hashes[target])
+                factory.assert_not_called()
+
     def test_missing_creation_version_is_not_inferred_from_last_writer(self) -> None:
         data = ProjectDocument().to_dict()
         data["app_version"] = "1.1.0"
