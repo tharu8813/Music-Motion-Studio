@@ -57,6 +57,30 @@ def project_for_video(video, audio, *, loop=True):
 
 
 class NativeVideoLayerTests(unittest.TestCase):
+    def test_mpeg4_video_containers_share_the_native_h264_preflight(self):
+        from app.renderer.ffmpeg_renderer import RenderError
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for suffix in (".mp4", ".MOV", ".m4v", ".mkv"):
+                with self.subTest(suffix=suffix):
+                    path = root / ("clip" + suffix)
+                    path.touch()
+                    project = project_for_video(path, "unused.wav")
+                    plan = compile_playlist(project.playlist)
+                    with (
+                        patch("app.renderer.native_project_video._find_ffprobe", return_value=Path("ffprobe")),
+                        patch("app.renderer.native_project_video._probe_video", return_value=1.0) as probe,
+                    ):
+                        if suffix == ".mkv":
+                            with self.assertRaisesRegex(RenderError, "MP4, MOV or M4V"):
+                                prepare_native_video_sources(project, plan, 1.0, None, Event())
+                            probe.assert_not_called()
+                        else:
+                            video, = prepare_native_video_sources(project, plan, 1.0, None, Event()).values()
+                            probe.assert_called_once_with(Path("ffprobe"), path.resolve(), unittest.mock.ANY)
+                            self.assertEqual(video.path, path.resolve())
+                            self.assertEqual(video.layer_at(.25).media_time, 0)
+
     def test_single_clip_cycles_match_preview_after_seek_and_at_decimal_boundaries(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "clip.mp4"
@@ -1860,13 +1884,19 @@ class NativeVideoLayerTests(unittest.TestCase):
     def test_real_gpu_export_ends_after_two_single_asset_cycles(self):
         self._check_real_gpu_export("sequence")
 
-    def _check_real_gpu_export(self, mode):
+    @unittest.skipUnless(WORKER and shutil.which("ffmpeg"), "Set PLAYLIST_NATIVE_VIDEO_WORKER for actual DXVA/NVENC")
+    def test_real_gpu_export_accepts_mov_and_m4v_sources(self):
+        for extension in ("mov", "m4v"):
+            with self.subTest(extension=extension):
+                self._check_real_gpu_export("sequence", extension=extension)
+
+    def _check_real_gpu_export(self, mode, *, extension="mp4"):
         app = QApplication.instance() or QApplication([])
         if not QFontDatabase.families():
             self.skipTest("Run the GPU export test with the Windows Qt platform")
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            video, audio, output = (root / name for name in ("video.mp4", "audio.wav", "gpu.mp4"))
+            video, audio, output = (root / name for name in (f"video.{extension}", "audio.wav", "gpu.mp4"))
 
             def ffmpeg(*args):
                 return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args], check=True,
@@ -1875,7 +1905,8 @@ class NativeVideoLayerTests(unittest.TestCase):
             ffmpeg("-f", "lavfi", "-i", "color=red:s=320x180:r=20:d=0.5",
                    "-f", "lavfi", "-i", "color=green:s=320x180:r=20:d=0.5",
                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
-                   "-c:v", "libx264", "-g", "10", "-bf", "2", "-colorspace", "bt709", str(video))
+                   "-c:v", "libx264", "-g", "10", "-bf", "2", "-colorspace", "bt709",
+                   "-f", "mov" if extension == "mov" else "mp4", str(video))
             ffmpeg("-f", "lavfi", "-i", "sine=f=550:r=48000:d=2.5", str(audio))
             project = project_for_video(video, audio)
             project.sources[1].video_repeat_mode = mode
