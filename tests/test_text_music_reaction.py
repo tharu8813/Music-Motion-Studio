@@ -389,6 +389,19 @@ class TextMusicReactionTests(unittest.TestCase):
         })
         preview.refresh_preview()
         self.assertNotEqual(preview._image, quiet)
+        self.assertIn(track.id, preview._track_levels)
+        preview.close()
+        self.assertFalse(preview._track_levels)
+        self.assertIsNone(preview._mixed_overlay_analysis)
+        self.assertFalse(preview._idle_overlay_analyses)
+        # Queued analysis delivery after close must not retain large arrays
+        # or repopulate either the dialog or shared reaction cache.
+        with patch("app.preview.audio_reaction_cache.REACTION_CACHE.store") as store:
+            preview._store_track_levels(track.id, preview.preview_fps, {
+                "bass": np.ones(480), "music_envelopes": {},
+            })
+        store.assert_not_called()
+        self.assertFalse(preview._track_levels)
 
     def test_inspector_groups_karaoke_and_hides_conflicting_accent_toggle(self):
         store = SourceStore()

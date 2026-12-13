@@ -210,3 +210,33 @@ class ReactionCacheStabilityTests(TestCase):
             self.assertEqual(cache.get(a)[1], [3])
             path.unlink()
             self.assertIsNone(cache.get(a))
+
+    def test_reaction_cache_byte_limit_counts_backing_arrays_and_evicts_old_entries(self):
+        import numpy as np
+
+        with TemporaryDirectory() as raw:
+            path = Path(raw) / "song.wav"
+            path.write_bytes(b"test")
+            tracks = [PlaylistTrack(str(path), str(i)) for i in range(3)]
+            first = np.ones(256, dtype=np.float32)
+            size = AudioReactionCache._payload_bytes(first, {})
+            cache = AudioReactionCache(max_bytes=size + 32)
+            cache.store(tracks[0], 60, {"bass": first, "music_envelopes": {("same",): first}})
+            self.assertEqual(cache.retained_bytes, size)
+            second = np.zeros_like(first)
+            cache.store(tracks[1], 60, {"bass": second})
+            self.assertIsNone(cache.get(tracks[0]))
+            self.assertIs(cache.get(tracks[1])[1], second)
+            self.assertEqual(cache.retained_bytes, size)
+            # A tiny slice can retain a very large backing array.
+            large = np.ones(4096, dtype=np.float32)
+            cache.store(tracks[2], 60, {"bass": large[:1]})
+            self.assertIsNone(cache.get(tracks[2]))
+            self.assertIs(cache.get(tracks[1])[1], second)
+            self.assertEqual(cache.retained_bytes, size)
+            # Replacing a formerly cached entry with oversized data removes
+            # the old result rather than leaving it available as a stale hit.
+            cache.store(tracks[1], 60, {"bass": large})
+            self.assertIsNone(cache.get(tracks[1]))
+            self.assertEqual(cache.retained_bytes, 0)
+            self.assertEqual(len(cache.entries), 0)

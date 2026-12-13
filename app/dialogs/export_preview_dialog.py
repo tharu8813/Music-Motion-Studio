@@ -3456,7 +3456,7 @@ class ExportPreviewDialog(QDialog):
 
     def _store_track_levels(self, track_id: str, fps: int, levels: object) -> None:
         """Receive full-track FFT levels and refresh the current preview image."""
-        if fps != self.preview_fps:
+        if getattr(self, "_closing", False) or fps != self.preview_fps:
             return
         from app.preview.audio_reaction_cache import REACTION_CACHE
         track = next((track for track in self.tracks if track.id == track_id), None)
@@ -4266,6 +4266,12 @@ class ExportPreviewDialog(QDialog):
         if self._overlay_worker is not None and self._overlay_worker.isRunning():
             self._overlay_worker.cancel()
             self._finish_or_detach_worker(self._overlay_worker)
+        # Workers retain their own inputs until they finish. Release only
+        # dialog-owned references now; the bounded shared reaction cache
+        # remains available for a subsequent export.
+        self._track_levels.clear()
+        self._mixed_overlay_analysis = None
+        self._idle_overlay_analyses.clear()
         self._video_probe_queue.clear()
         self._video_probe_queued.clear()
         if self._video_probe_worker is not None and self._video_probe_worker.isRunning():
