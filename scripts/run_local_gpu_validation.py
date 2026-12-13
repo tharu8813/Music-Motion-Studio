@@ -131,7 +131,7 @@ def evidence_inventory(output, manifest):
     expected = expected_evidence_paths(output, manifest)
     actual = set()
     for path in output.rglob("*"):
-        if path.is_symlink() or path.is_junction():
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
             raise RuntimeError(f"Linked evidence path is not allowed: {path}")
         if path.is_file():
             relative = path.relative_to(output).as_posix()
@@ -146,11 +146,13 @@ def evidence_inventory(output, manifest):
     files = {}
     for relative in sorted(expected):
         path = output/relative
-        size = path.stat().st_size
+        before = path.stat()
+        size = before.st_size
         if size <= 0 and not relative.endswith(".log"):
             raise RuntimeError(f"Empty evidence file: {relative}")
         files[relative] = {"bytes": size, "sha256": sha256(path)}
-        if path.stat().st_size != size:
+        after = path.stat()
+        if (after.st_size, after.st_mtime_ns, after.st_ino) != (size, before.st_mtime_ns, before.st_ino):
             raise RuntimeError(f"Evidence file changed during hashing: {relative}")
     return {"schema": 1, "scope": manifest["status"], "files": files,
             "limitation": "Unsigned integrity index; not proof of hardware execution or release approval"}
@@ -173,7 +175,10 @@ def verify_evidence_index(output):
     if path.is_symlink() or not path.is_file():
         raise RuntimeError("Missing or linked evidence index")
     recorded = json.loads(path.read_text(encoding="utf-8"))
-    manifest = json.loads((output/"validation.json").read_text(encoding="utf-8"))
+    manifest_path = output/"validation.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise RuntimeError("Missing or linked validation manifest")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     computed = evidence_inventory(output, manifest)
     if recorded != computed:
         raise RuntimeError("Evidence index does not match current files")
