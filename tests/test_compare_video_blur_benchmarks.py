@@ -177,6 +177,54 @@ class CompareBlurBenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_memory_trace(changed)
 
+    def test_memory_windows_flow_from_raw_trace_to_comparison(self):
+        import json
+        from scripts.video_blur_memory_sampler import summarize_samples
+
+        def read(path):
+            return json.loads(path.read_text(encoding="utf-8"))
+
+        def save(path, data):
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, mode, values in (("a","single",[100]*4+[200]*12),
+                                        ("b","bounded_lru",[100]*4+[200]*4+[300]*4+[400]*4)):
+                directory = root/name
+                fixture(directory, mode)
+                meta = read(directory/"metadata.json")
+                meta["memory_interval_seconds"] = 5
+                summary = read(directory/"summary.json")
+                summary["metadata"] = meta
+                for case in ("same","mixed"):
+                    record = summary["cases"][case]["samples"][0]
+                    samples = []
+                    for i, value in enumerate([100]+values+[100]):
+                        samples.append({"phase":"before" if i == 0 else "after" if i == 17 else "during",
+                                        "elapsed_seconds":i*5, "sample_seconds":.1,
+                                        "rss_bytes":value*1024*1024, "process_count":1,
+                                        "gpu":{"GPU-a":{"used_mib":value,"total_mib":8192}}})
+                    memory = summarize_samples(samples)
+                    record["memory"] = memory
+                    record["memory_report"] = f"1-{case}.memory.json"
+                    save(directory/record["memory_report"], {"interval_seconds":5,
+                        "samples":samples, "summary":memory})
+                    save(directory/f"1-{case}.sample.json", record)
+                save(directory/"metadata.json", meta)
+                save(directory/"summary.json", summary)
+            a, left = load_run(root/"a", "single")
+            b, right = load_run(root/"b", "bounded_lru")
+            trends = compare(a,left,b,right)["cases"]["mixed"]["memory"]["trends"]
+            self.assertEqual(trends["single"][0]["time_windows"]["metrics"]["gpu_used_mib"]["GPU-a"]["late_change"], 0)
+            self.assertEqual(trends["bounded_lru"][0]["time_windows"]["metrics"]["gpu_used_mib"]["GPU-a"]["late_change"], 100)
+            path = root/"b"/"1-mixed.memory.json"
+            trace = read(path)
+            trace["samples"][1]["elapsed_seconds"] = -1
+            save(path, trace)
+            with self.assertRaisesRegex(ValueError, "timestamps"):
+                load_run(root/"b", "bounded_lru")
+
     def test_zero_or_negative_reference_has_no_percentage(self):
         self.assertIsNone(change([0],[1])["change_percent"])
         self.assertIsNone(change([-2],[-1])["change_percent"])
