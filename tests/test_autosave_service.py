@@ -137,6 +137,61 @@ class AutosaveServiceTests(unittest.TestCase):
             self.assertEqual(service.latest_recovery().document.playlist[0].title, "Updated")
             self.assertEqual(list(service.directory.glob("*.tmp")), [])
 
+    def test_windows_publication_conflict_retries_without_deleting_previous_snapshot(self):
+        with TemporaryDirectory(prefix="pvs-autosave-retry-") as directory:
+            service = AutosaveService(Path(directory))
+            baseline = service.save(_document(), None)
+            previous = baseline.path.read_bytes()
+            updated = _document()
+            updated.playlist[0].title = "Updated"
+            replace_path = Path.replace
+            calls = []
+
+            def transient(source, target):
+                self.assertEqual(baseline.path.read_bytes(), previous)
+                calls.append(source)
+                if len(calls) == 1:
+                    error = PermissionError("sharing violation")
+                    error.winerror = 32
+                    raise error
+                return replace_path(source, target)
+
+            with patch.object(Path, "replace", transient), patch(
+                    "app.services.autosave_service.sleep") as pause:
+                service.write_document_data(updated.to_dict(), None,
+                                            expected_generation=service.generation)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], calls[1])
+            pause.assert_called_once_with(.025)
+            self.assertEqual(service.latest_recovery().document.playlist[0].title, "Updated")
+            self.assertEqual(list(service.directory.glob("*.tmp")), [])
+
+    def test_windows_publication_retry_is_bounded_and_clear_supersedes_pending_write(self):
+        with TemporaryDirectory(prefix="pvs-autosave-retry-") as directory:
+            service = AutosaveService(Path(directory))
+            baseline = service.save(_document(), None)
+            previous = baseline.path.read_bytes()
+            error = PermissionError("destination locked")
+            error.winerror = 5
+            with patch.object(Path, "replace", side_effect=error) as publish, patch(
+                    "app.services.autosave_service.sleep") as pause:
+                with self.assertRaises(ProjectError):
+                    service.write_document_data(_document().to_dict(), None,
+                                                expected_generation=service.generation)
+                self.assertEqual(publish.call_count, 6)
+                self.assertEqual(pause.call_count, 5)
+            self.assertEqual(baseline.path.read_bytes(), previous)
+            self.assertEqual(list(service.directory.glob("*.tmp")), [])
+            generation = service.generation
+            with patch.object(Path, "replace", side_effect=error) as publish, patch(
+                    "app.services.autosave_service.sleep", side_effect=lambda _: service.clear(None)):
+                with self.assertRaises(AutosaveSuperseded):
+                    service.write_document_data(_document().to_dict(), None,
+                                                expected_generation=generation)
+                publish.assert_called_once()
+            self.assertFalse(baseline.path.exists())
+            self.assertEqual(list(service.directory.glob("*.tmp")), [])
+
     def test_failed_sync_or_replace_keeps_last_good_snapshot(self) -> None:
         with TemporaryDirectory(prefix="pvs-autosave-") as directory:
             service = AutosaveService(Path(directory))
