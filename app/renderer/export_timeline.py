@@ -428,10 +428,15 @@ class ExportTimelinePlanner:
                 return False
             if source.source_type is SourceType.LYRICS:
                 continue  # Preserve the existing lyric-only policy.
-            if (source.uses_bass_reaction or source.timeline_start != 0
-                    or source.timeline_duration != 0):
+            if source.timeline_start != 0 or source.timeline_duration != 0:
                 return False
             if source.source_type is SourceType.SHAPE:
+                continue
+            # Plain text with a track-clock reaction is evaluated from the
+            # same source-time envelope as lyrics. Template clocks retain
+            # their independent sparse boundary policy.
+            if (source.source_type is SourceType.TEXT
+                    and source.uses_bass_reaction and "%" not in source.text):
                 continue
             # Disc rotation uses the canonical source clock; ambient artwork
             # uses global timeline seconds. Both are deterministic functions

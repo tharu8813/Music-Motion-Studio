@@ -261,7 +261,8 @@ class MixVisualTransitionTests(unittest.TestCase):
 
         for direction, mixed in (("up", False), ("left", False), ("up", True), ("left", True),
                                  ("up", "motion"), ("left", "motion"),
-                                 ("up", "global_keys"), ("left", "track_keys")):
+                                 ("up", "global_keys"), ("left", "track_keys"),
+                                 ("up", "reaction"), ("left", "reaction")):
             with self.subTest(direction=direction, mixed=mixed):
                 source = Source(SourceType.LYRICS, "TTML", x=8, y=4, width=176, height=100,
                     font_size=18, subtitle_animation="cascade", subtitle_animation_duration=.6,
@@ -298,6 +299,18 @@ class MixVisualTransitionTests(unittest.TestCase):
                             "b": {"x": [Keyframe(0, 100, "linear"), Keyframe(1.5, 4)]},
                         })
                     self.assertTrue(companions[2].keyframes.animated)
+                if mixed == "reaction":
+                    companions[0].background_bass_reactive = True
+                    companions[0].background_bass_strength = .2
+                    companions.append(Source(SourceType.TEXT, "Reactive text",
+                        text="Pulse", x=5, y=82, width=85, height=24, font_size=16,
+                        z_index=2, music_reactive_enabled=True, music_reactive_strength=.3,
+                        music_reactive_offset=.023))
+                    source.music_reactive_enabled = True
+                    source.music_reactive_strength = .35
+                    source.music_reactive_offset = -.017
+                    self.assertTrue(all(item.uses_bass_reaction for item in
+                        (companions[0], companions[-1], source)))
                 band_sources = [*companions, source]
                 saved = {item.id: deepcopy(item.to_dict()) for item in band_sources}
                 self.assertTrue(ExportTimelinePlanner._can_retime_lyric_band(band_sources))
@@ -318,6 +331,32 @@ class MixVisualTransitionTests(unittest.TestCase):
                 )
                 preview._animation_state = lambda track, elapsed: ExportPreviewDialog._animation_state(preview, track, elapsed)
                 preview._keyframes_active_at = lambda t: ExportPreviewDialog._keyframes_active_at(preview, t)
+                bass_envelopes = {}
+                if mixed == "reaction":
+                    # Fixed analysis rate, deliberately independent of output
+                    # FPS. Give each song/profile distinguishable envelopes.
+                    analysis_fps = 50
+                    preview.preview_fps = analysis_fps
+                    preview._bass_reactive = True
+                    preview._ensure_track_analysis = lambda *_: None
+                    preview._cached_music_reaction_items = tuple(
+                        item for item in preview_scene.items()
+                        if isinstance(item, SourceItem) and item.source.uses_bass_reaction)
+                    preview._track_levels = {}
+                    for index, track in enumerate(tracks):
+                        count = int(track.duration_seconds * analysis_fps) + 3
+                        bass = [((i * 3 + index * 7) % 19) / 18 for i in range(count)]
+                        profiles = {item.source.music_reaction_profile for item in
+                            preview._cached_music_reaction_items
+                            if item.source.source_type in {SourceType.TEXT, SourceType.LYRICS}}
+                        music = {profile: [((i * 5 + index * 11) % 23) / 22
+                                            for i in range(count)] for profile in profiles}
+                        preview._track_levels[track.id] = {"bass": bass, "music_envelopes": music}
+                        bass_envelopes[track.id] = bass
+                        bass_envelopes.update({(track.id, profile): values
+                                               for profile, values in music.items()})
+                    preview._music_reaction_levels = lambda track, elapsed: (
+                        ExportPreviewDialog._music_reaction_levels(preview, track, elapsed))
 
                 def preview_image(t):
                     (index, track, local, start), junction = ExportPreviewDialog._visual_track_at(preview, t)
@@ -327,7 +366,9 @@ class MixVisualTransitionTests(unittest.TestCase):
                     phase, progress, length = ExportPreviewDialog._frame_animation_state(preview, track, local, junction)
                     return ExportPreviewDialog._capture_flat_preview(
                         preview, track, index, start, local, phase, progress, length,
-                        junction, frozenset(), t, 0.0,
+                        junction, frozenset(), t,
+                        ExportPreviewDialog._bass_level(preview, track, local)
+                        if mixed == "reaction" else 0.0,
                     )
 
                 for fps in (30, 60, 120):
@@ -339,6 +380,7 @@ class MixVisualTransitionTests(unittest.TestCase):
                             export_scene, tracks, duration, set(), [(None, None)],
                             lambda image, seconds, key: RenderFrame(image, seconds),
                             lambda: None, lambda *_: None, compiled_plan=plan,
+                            bass_envelopes=bass_envelopes, bass_fps=50,
                         )
                         owners, expected_frames, tail_images = [], {}, []
                         checked_pts = 0
@@ -366,6 +408,11 @@ class MixVisualTransitionTests(unittest.TestCase):
                             window = plan.presentation.windows[sample.track_number - 1]
                             self.assertEqual(sample.elapsed_seconds, window.source_at(t),
                                              (fps, direction, t, "source clock"))
+                            if mixed == "reaction":
+                                self.assertEqual(capturer._bass_level(sample),
+                                    ExportPreviewDialog._bass_level(preview, sample.track, sample.elapsed_seconds))
+                                self.assertEqual(capturer._music_reaction_levels(sample, "base"),
+                                    preview._music_reaction_levels(sample.track, sample.elapsed_seconds))
                             image = capturer.capture(sample).image
                             self.assertEqual(preview_image(t), image, (fps, direction, t))
                             expected_frames[t] = image.copy()
@@ -406,6 +453,10 @@ class MixVisualTransitionTests(unittest.TestCase):
             Source(SourceType.ALBUM_COVER, "Disc", album_frame_style="cd"),
             Source(SourceType.BACKGROUND, "Ambient", background_mode="album_art",
                    background_ambient=True),
+            Source(SourceType.BACKGROUND, "Bass reaction", background_mode="album_art",
+                   background_bass_reactive=True),
+            Source(SourceType.TEXT, "Reactive text", text="Pulse", music_reactive_enabled=True,
+                   music_reactive_strength=.3),
         ):
             with self.subTest(companion=companion.name):
                 self.assertTrue(can_retime([lyrics, companion]))
@@ -414,8 +465,8 @@ class MixVisualTransitionTests(unittest.TestCase):
             Source(SourceType.SHAPE, "Timed", timeline_start=.25),
             Source(SourceType.SHAPE, "Ends", timeline_duration=1),
             Source(SourceType.SHAPE, "Fade", animation_in="fade"),
-            Source(SourceType.BACKGROUND, "Bass reaction", background_mode="album_art",
-                   background_bass_reactive=True),
+            Source(SourceType.TEXT, "Reactive clock", text="%current_time%",
+                   music_reactive_enabled=True, music_reactive_strength=.3),
             Source(SourceType.BACKGROUND, "Crossfade", background_mode="album_art",
                    background_track_transition=True),
             Source(SourceType.PROGRESS_BAR, "Progress"),
