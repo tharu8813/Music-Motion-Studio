@@ -616,6 +616,39 @@ class PipedExportSessionTests(unittest.TestCase):
         self.assertTrue(session.live_encoder_reached)
         self.assertEqual(leftovers, [])
 
+    def test_failed_parallel_start_keeps_session_owned_worker_until_cleanup_succeeds(self):
+        from unittest.mock import Mock
+
+        recorder = _StagingRecorder()
+        with TemporaryDirectory() as directory:
+            session = self._session(
+                _plan(streamed=True, direct=True, piped=True), Path(directory),
+                threading.Event(), recorder,
+            )
+            worker = Mock(connected=False)
+            def fail_start():
+                self.assertIs(session._pipes['base'], worker)
+                raise CanvasPipeError('worker startup failed')
+            worker.start.side_effect = fail_start
+            worker.cancel.side_effect = OSError('worker still alive')
+            start_final = Mock()
+            with (
+                patch.object(export_session_module, 'ExportCanvasCapturer', _CapturerStub),
+                patch.object(export_session_module, 'parallel_canvas_supported', return_value=True),
+                patch.object(export_session_module, 'CanvasProcessStream', return_value=worker) as factory,
+                self.assertLogs(export_session_module.LOGGER, level='ERROR'),
+                self.assertRaisesRegex(RenderError, 'cleanup could not be confirmed'),
+            ):
+                session.run_piped(start_final, lambda: None)
+            self.assertTrue(factory.call_args.kwargs['defer_start'])
+            self.assertIs(session._pipes['base'], worker)
+            self.assertTrue(recorder.cancelled)
+            start_final.assert_not_called()
+            worker.cancel.side_effect = None
+            session.cancel_streams()
+            self.assertFalse(session._pipes)
+            self.assertEqual(worker.cancel.call_count, 2)
+
     def test_failed_final_render_stops_capture(self) -> None:
         failure: list[str] = []
 
