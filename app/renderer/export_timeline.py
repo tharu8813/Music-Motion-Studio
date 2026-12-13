@@ -245,17 +245,10 @@ class ExportTimelinePlanner:
         windows = plan.presentation.windows
         previous = None
         cursor = 0.0
-        # Only retime lyric-only bands without whole-source entrance/exit
-        # effects. Other bands retain the established sparse/endpoint poses.
-        lyric_pts = bool(sources) and all(
-            source.source_type is SourceType.LYRICS
-            and source.animation_in == "none" and source.animation_out == "none"
-            for source in sources
-        ) and any(
-            source.subtitle_animation != "none" or source.subtitle_karaoke_enabled
-            or source.subtitle_intro_enabled or source.subtitle_intro_midtrack
-            for source in sources
-        )
+        # A static companion can share the lyric PTS without changing its
+        # pixels. Do not retime bands containing independent motion, timed
+        # visibility or whole-source entrance/exit endpoints.
+        lyric_pts = ExportTimelinePlanner._can_retime_lyric_band(sources)
         emitted_seconds = 0.0
         emitted_count = 0
 
@@ -422,6 +415,35 @@ class ExportTimelinePlanner:
                 previous = sample
                 yield sample
             cursor = end
+
+    @staticmethod
+    def _can_retime_lyric_band(sources: Sequence[Source]) -> bool:
+        if not any(source.source_type is SourceType.LYRICS and (
+                source.subtitle_animation != "none" or source.subtitle_karaoke_enabled
+                or source.subtitle_intro_enabled or source.subtitle_intro_midtrack)
+                for source in sources):
+            return False
+        for source in sources:
+            if source.animation_in != "none" or source.animation_out != "none":
+                return False
+            if source.source_type is SourceType.LYRICS:
+                continue  # Preserve the existing lyric-only policy.
+            if (source.loop_motion != "none" or source.keyframes.animated
+                    or source.uses_bass_reaction or source.timeline_start != 0
+                    or source.timeline_duration != 0):
+                return False
+            if source.source_type is SourceType.SHAPE:
+                continue
+            if (source.source_type is SourceType.ALBUM_COVER
+                    and source.album_frame_style != "cd"):
+                continue
+            if (source.source_type is SourceType.BACKGROUND
+                    and source.background_mode in {"color", "album_art"}
+                    and not source.background_ambient
+                    and not source.background_track_transition):
+                continue
+            return False
+        return True
 
     @staticmethod
     def _screen_clock_ranges(

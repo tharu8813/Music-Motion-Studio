@@ -243,19 +243,30 @@ class MixVisualTransitionTests(unittest.TestCase):
                 return 3.2075 + (t-3.15)*1.15
             return 4.415 + (t-4.2)*1.2
 
-        for direction in ("up", "left"):
-            with self.subTest(direction=direction):
+        for direction, mixed in (("up", False), ("left", False), ("up", True), ("left", True)):
+            with self.subTest(direction=direction, mixed=mixed):
                 source = Source(SourceType.LYRICS, "TTML", x=8, y=4, width=176, height=100,
                     font_size=18, subtitle_animation="cascade", subtitle_animation_duration=.6,
                     subtitle_flow_direction=direction, subtitle_context_lines=1,
                     subtitle_next_lines=1, subtitle_intro_enabled=False, subtitle_intro_midtrack=False,
                     subtitle_karaoke_enabled=True)
-                saved = deepcopy(source.to_dict())
+                companions = [
+                    Source(SourceType.BACKGROUND, "Static background", width=192, height=108,
+                           fill_color="#17243B", background_mode="color", z_index=-3),
+                    Source(SourceType.ALBUM_COVER, "Static cover", x=4, y=4, width=32, height=32,
+                           album_frame_style="rounded", z_index=-2),
+                    Source(SourceType.SHAPE, "Static accent", x=4, y=96, width=184, height=6,
+                           fill_color="#44AA88", z_index=-1),
+                ] if mixed else []
+                band_sources = [*companions, source]
+                saved = {item.id: deepcopy(item.to_dict()) for item in band_sources}
+                self.assertTrue(ExportTimelinePlanner._can_retime_lyric_band(band_sources))
                 def make_scene():
                     scene = CanvasScene()
                     scene.set_artboard_size(192, 108)
                     scene.artboard_color = scene.artboard_border_color = QColor("#000000")
-                    scene.addItem(SourceItem(Source.from_dict(saved)))
+                    for data in saved.values():
+                        scene.addItem(SourceItem(Source.from_dict(deepcopy(data))))
                     return scene
 
                 preview_scene, export_scene = make_scene(), make_scene()
@@ -281,7 +292,7 @@ class MixVisualTransitionTests(unittest.TestCase):
 
                 for fps in (30, 60, 120):
                     with self.subTest(fps=fps):
-                        samples = ExportTimelinePlanner.build(tracks, [source], fps, plan)
+                        samples = ExportTimelinePlanner.build(tracks, band_sources, fps, plan)
                         self.assertTrue(all(sample.duration_seconds > 0 for sample in samples))
                         self.assertAlmostEqual(sum(sample.duration_seconds for sample in samples), duration)
                         capturer = ExportCanvasCapturer(
@@ -331,11 +342,44 @@ class MixVisualTransitionTests(unittest.TestCase):
                             self.assertEqual(preview_image(t), expected_frames[t], (fps, direction, t))
                         for t in (min(expected_frames), max(expected_frames), min(expected_frames)):
                             self.assertEqual(preview_image(t), expected_frames[t])
-                self.assertEqual(source.to_dict(), saved)
+                self.assertEqual({item.id: item.to_dict() for item in band_sources}, saved)
                 for scene in (preview_scene, export_scene):
-                    self.assertEqual(scene.items()[0].source.to_dict(), saved)
+                    self.assertEqual({item.source.id: item.source.to_dict()
+                                      for item in scene.items() if isinstance(item, SourceItem)}, saved)
                     scene.clear()
         self.assertEqual([track.to_dict() for track in tracks], before_tracks)
+
+    def test_compiled_lyric_band_retime_rejects_independent_motion(self):
+        lyrics = Source(SourceType.LYRICS, "Lyrics", subtitle_animation="cascade")
+        can_retime = ExportTimelinePlanner._can_retime_lyric_band
+        self.assertTrue(can_retime([lyrics]))
+        for companion in (
+            Source(SourceType.SHAPE, "Static"),
+            Source(SourceType.ALBUM_COVER, "Cover", album_frame_style="rounded"),
+            Source(SourceType.BACKGROUND, "Color", background_mode="color"),
+            Source(SourceType.BACKGROUND, "Artwork", background_mode="album_art",
+                   background_ambient=False, background_track_transition=False),
+        ):
+            with self.subTest(companion=companion.name):
+                self.assertTrue(can_retime([lyrics, companion]))
+                self.assertFalse(can_retime([companion]))
+        for companion in (
+            Source(SourceType.SHAPE, "Timed", timeline_start=.25),
+            Source(SourceType.SHAPE, "Ends", timeline_duration=1),
+            Source(SourceType.SHAPE, "Loop", loop_motion="float"),
+            Source(SourceType.SHAPE, "Fade", animation_in="fade"),
+            Source(SourceType.ALBUM_COVER, "Disc", album_frame_style="cd"),
+            Source(SourceType.BACKGROUND, "Ambient", background_mode="album_art",
+                   background_ambient=True),
+            Source(SourceType.BACKGROUND, "Crossfade", background_mode="album_art",
+                   background_track_transition=True),
+            Source(SourceType.PROGRESS_BAR, "Progress"),
+            Source(SourceType.TIME, "Clock"),
+            Source(SourceType.AUDIO_VISUALIZER, "Visualizer"),
+            Source(SourceType.VIDEO, "Video"),
+        ):
+            with self.subTest(companion=companion.name):
+                self.assertFalse(can_retime([lyrics, companion]))
 
     def test_inspector_shows_mix_rows_only_while_the_project_mixes(self) -> None:
         store = SourceStore()

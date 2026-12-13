@@ -605,3 +605,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 compiled lyric-only single-picture PTS (CI 대기)
 
 #630/#631 0cd3576 최초 조회 13/14, 두 Windows deployment success (이전 60FPS pixel regression 통과). _iter_compiled에서 lyric-only band (whole-source in/out 없음, 가사 동적 기능 활성)만 원래 순서/합산/half-frame rounding을 따르는 output clock 추적. sparse sample이 정확히 1 frame 생산하고 nominal PTS가 해당 visual owner segment 안이면 canonical window.source_at(PTS)로 재평가. zero/multi-frame hold, dense endpoint, other-source band, duration 및 handoff 보존. 기존 ramp+TTML up/left exact pixel/seek/ownership 테스트 30/60/120FPS로 확장, single-picture PTS exact assertion 추가. mixed-source/whole-source animation/physical encoded PTS 및 GPU 미검증. 새 CI 필요. 기존 후보/main/legacy/default/version/release 보존.
+
+
+### STEP 11 AutoMix static companions in lyric bands (CI 대기)
+
+#632/#633 c0e834c 최초 조회 13/14, Windows deployment 2건 success. _can_retime_lyric_band allows conservative static shape, non-CD album cover, color/non-ambient non-crossfading album-art background alongside dynamic lyrics. Reject independent whole-source motion, loop/keyframe/bass reaction, timed companion visibility, CD, video, progress, time, visualizer or unknown companion. Existing lyric-only rules and duration/owner/rounding/dense endpoint behavior retained. Existing independent tempo reference + exact PTS + pixel/seek fixture additionally renders same-band background/cover/shape at 30/60/120FPS, retains isolated lyric cases, asserts model state. Eligibility tests for excluded dynamic sources. Cover fixture may use fallback artwork; real media/GPU and mixed dynamic sources remain unverified. New CI pending; prior candidates/main/legacy/default/version/release preserved.
