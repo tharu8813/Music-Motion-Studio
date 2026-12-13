@@ -20,7 +20,7 @@ REGIONS = ("first100", "startup", "interior", "tail", "last100")
 STATUSES = ("passed", "startup-reference-mismatch", "reference-mismatch",
             "native-window-mismatch")
 CHECKS = ("passed", "localized_timeline_passed", "localized_reference_passed")
-FAILURE_CHECKS = (*CHECKS, "full_reference_failed_regions")
+MAE_LIMIT = 0.002  # Current verifier contract; not a decoder policy.
 
 
 def _error(index, reason):
@@ -77,6 +77,12 @@ def _summarize(index, result):
                     or len(set(values)) != len(values)):
                 raise ValueError("Invalid window indices")
             indices[key] = values
+        if (report["passed"] != (report["status"] == "passed")
+                or (report["passed"] and mae >= MAE_LIMIT)
+                or report["localized_timeline_passed"] != (not indices["localized_timeline_failed_windows"])
+                or report["localized_reference_passed"] != (
+                    max(block_mae) < MAE_LIMIT and not indices["localized_reference_failed_windows"])):
+            raise ValueError("Inconsistent metrics and flags")
         return {
             "case": index, "outcome": "passed" if strict else "failed",
             "status": report["status"], "sample_rate": rate, "channels": channels,
