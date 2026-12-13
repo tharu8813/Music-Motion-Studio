@@ -601,11 +601,15 @@ class ExportSession:
         try:
             for stream_key in piped_keys:
                 if parallel:
-                    self._pipes[stream_key] = CanvasProcessStream(
+                    pipe = CanvasProcessStream(
                         pipe_root, stream_key, self._settings.fps, capturer=self._capturer,
                         producer_cancel_event=self._cancel, producer_wait_callback=self._pipe_wait,
-                        pipe_frame_step=pipe_frame_steps.get(stream_key, 1),
+                        pipe_frame_step=pipe_frame_steps.get(stream_key, 1), defer_start=True,
                     )
+                    # Register before spawning: a startup error can still leave
+                    # a live child or feeder whose shutdown must be retried.
+                    self._pipes[stream_key] = pipe
+                    pipe.start()
                 else:
                     self._pipes[stream_key] = PipedCanvasStream(
                         pipe_root,

@@ -222,7 +222,7 @@ class CanvasProcessStream:
 
     def __init__(self, directory, stream_key, fps, *, capturer,
                  producer_cancel_event, producer_wait_callback,
-                 pipe_frame_step: int = 1) -> None:
+                 pipe_frame_step: int = 1, defer_start: bool = False) -> None:
         from app.canvas.source_item import SourceItem
         from app.models.source import SourceType
         from app.services.lyrics_intro_service import instrumental_spans
@@ -248,12 +248,7 @@ class CanvasProcessStream:
         self._queue_put_wall_seconds = 0.0
         self._queue_full_events = 0
         self._queue_submit_count = 0
-        context = multiprocessing.get_context('spawn')
-        self._jobs = context.Queue(maxsize=2)
-        self._jobs._ignore_epipe = True  # A cancelled reader can close during a queued write.
-        self._replies = context.Queue()
-        self._stop = context.Event()
-        self._status = context.Array('d', (monotonic(), 0, 0, 0))
+        self._start_attempted = False
         scene = capturer.scene
         self._track_indexes = {id(track): index for index, track in enumerate(capturer.tracks)}
         sources = [item.source.to_dict() | {'visible': item.isVisible() and item.source.visible}
@@ -278,18 +273,42 @@ class CanvasProcessStream:
                 for track in capturer.tracks
             }),
         )
+        context = multiprocessing.get_context('spawn')
+        self._jobs = context.Queue(maxsize=2)
+        self._jobs._ignore_epipe = True  # A cancelled reader can close during a queued write.
+        self._replies = context.Queue()
+        self._stop = context.Event()
+        self._status = context.Array('d', (monotonic(), 0, 0, 0))
         self._process = context.Process(
             target=_render_band, args=(self._jobs, self._replies, self._stop, self._status),
             name=f'canvas-render-{stream_key}', daemon=True,
         )
+        self._startup_config = config
+        if not defer_start:
+            # Compatibility for standalone callers. ExportSession uses deferred
+            # start so it can retain ownership even when cleanup itself fails.
+            try:
+                self.start()
+            except Exception:
+                self.cancel()
+                raise
+
+    def start(self) -> None:
+        """Start once, leaving failed shutdown to the already registered owner."""
+        if self._shutdown_started or self._cancel.is_set():
+            raise CanvasPipeCancelledError('Canvas rendering was cancelled.')
+        if self._start_attempted:
+            raise CanvasPipeError('Canvas worker startup was already attempted.')
+        self._start_attempted = True
         try:
             self._process.start()
             # Only the child reads jobs; retaining a reader here strands the feeder after a crash.
             self._jobs._reader.close()
-            self._jobs.put(config)
+            self._jobs.put(self._startup_config)
         except Exception as error:
-            self.cancel()
             raise CanvasPipeError(f'Could not start Canvas worker: {error}') from error
+        finally:
+            self._startup_config = None
 
     @property
     def started(self):
@@ -429,6 +448,7 @@ class CanvasProcessStream:
         # Stop accepting jobs immediately, but do not mark shutdown complete
         # until the child and the parent feeder have actually exited.
         self._shutdown_started = True
+        self._startup_config = None
         self._stop.set()
         process = self._process
         if process.pid is not None:

@@ -225,6 +225,86 @@ class CanvasProcessStreamTests(unittest.TestCase):
         stream._process.terminate.assert_not_called()
         stream._process.kill.assert_not_called()
 
+    def test_deferred_worker_does_not_spawn_until_registered(self):
+        with TemporaryDirectory() as root:
+            stream = CanvasProcessStream(
+                Path(root), 'base', 24, capturer=self.capturer,
+                producer_cancel_event=self.cancel,
+                producer_wait_callback=self.application.processEvents,
+                defer_start=True,
+            )
+            try:
+                self.assertIsNone(stream._process.pid)
+                self.cancel.set()
+                with self.assertRaises(CanvasPipeCancelledError):
+                    stream.start()
+                self.assertIsNone(stream._process.pid)
+            finally:
+                stream.cancel()
+            self.assertTrue(stream._closed)
+
+    @unittest.skipUnless(piped_export_supported(), 'Video pipes are unavailable')
+    def test_session_retains_worker_when_startup_and_shutdown_both_fail(self):
+        from app.preview import export_session as session_module
+        from app.preview.export_plan import ExportPlan
+        from app.preview.export_session import ExportSession, PngStaging
+        from app.renderer.export_timeline import ExportTimelinePlanner
+        from app.renderer.ffmpeg_renderer import RenderError, RenderSettings
+
+        for item in self.scene.items():
+            item.source.loop_motion = 'float'
+        sources = [item.source for item in self.scene.items()]
+        bands = [(None, 0), (1, None)]
+        plan = ExportPlan(
+            bands, set(), False, True,
+            ExportTimelinePlanner.build_by_z_band([self.track], sources, set(), bands, 6, lazy=True),
+            6, 6, use_piped_visuals=True,
+        )
+        workers = []
+        class FailingStartupStream(CanvasProcessStream):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                workers.append(self)
+                self._process = Mock(pid=123)
+                self._process.is_alive.return_value = True
+                self._process.terminate.side_effect = OSError("terminate denied")
+                self._process.kill.side_effect = OSError("kill denied")
+                self._jobs.put = Mock(side_effect=OSError("startup packet failed"))
+
+        with TemporaryDirectory() as root:
+            session = ExportSession(
+                scene=self.scene, renderer=SimpleNamespace(executable=Path('unused')),
+                plan=plan, render_settings=RenderSettings(fps=6), active_tracks=[self.track],
+                stream_root=Path(root), preparation_cancel=self.cancel, korean=False,
+                staging=PngStaging(self.stage, lambda *_: None, lambda: None,
+                                   lambda: None, lambda: 0, 2),
+                layer_worker_count=lambda _: 2, report_progress=lambda *_: None,
+                pump_ui=self.application.processEvents,
+            )
+            final_start = Mock()
+            try:
+                with patch.object(session_module, 'CanvasProcessStream', FailingStartupStream), patch(
+                    'app.preview.canvas_process_stream.os.cpu_count', return_value=8,
+                ):
+                    with self.assertRaisesRegex(RenderError, "cleanup could not be confirmed"):
+                        session.run_piped(final_start, lambda: None)
+                self.assertEqual(len(workers), 1)
+                worker = workers[0]
+                self.assertIs(session._pipes[worker.stream_key], worker)
+                worker._process.start.assert_called_once()
+                worker._jobs.put.assert_called_once()
+                self.assertFalse(worker._closed)
+                final_start.assert_not_called()
+                with self.assertRaises(RenderError):
+                    session.cancel_streams()
+                self.assertIs(session._pipes[worker.stream_key], worker)
+            finally:
+                for worker in workers:
+                    worker._process.is_alive.return_value = False
+                session.cancel_streams()
+            self.assertEqual(session._pipes, {})
+            self.assertTrue(workers[0]._closed)
+
     def test_cancel_interrupts_startup_or_full_queue_and_reaps_child(self):
         import numpy as np
 
