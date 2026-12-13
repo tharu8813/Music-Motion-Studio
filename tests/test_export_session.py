@@ -239,7 +239,7 @@ class ExportSessionTests(unittest.TestCase):
     def test_cleanup_attempts_all_streams_and_retries_only_failed_resources(self):
         from dataclasses import replace
         from unittest.mock import Mock
-        from app.controllers.export_controller import ExportController
+        from app.controllers.export_controller import ExportOrchestrator
 
         recorder = _StagingRecorder()
         session = self._session(_plan(streamed=True, direct=True), recorder, None, threading.Event())
@@ -264,14 +264,14 @@ class ExportSessionTests(unittest.TestCase):
 
         with self.assertLogs(export_session_module.LOGGER, level="ERROR"):
             with self.assertRaisesRegex(RenderError, "cleanup could not be confirmed"):
-                ExportController.cancel_active_session(controller)
+                ExportOrchestrator.cancel_active_session(controller)
         self.assertEqual(calls, ["bad encoder", "good encoder", "bad pipe", "good pipe", "PNG"])
         self.assertEqual(session._active_encoders, {"bad": bad_encoder})
         self.assertEqual(session._pipes, {"bad": bad_pipe})
         self.assertTrue(session.live_encoder_reached)
         self.assertIs(window._active_export_session, session)
 
-        ExportController.cancel_active_session(controller)
+        ExportOrchestrator.cancel_active_session(controller)
         self.assertEqual(calls[-3:], ["bad encoder", "bad pipe", "PNG"])
         self.assertEqual(calls.count("good encoder"), 1)
         self.assertEqual(calls.count("good pipe"), 1)
