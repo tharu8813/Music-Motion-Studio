@@ -192,6 +192,12 @@ def _worker_main(jobs, results, releases, stop) -> None:
     slots: list[_WorkerSlot] = []
     iterator = None
     try:
+        # The child only reads jobs/releases and writes results. Drop
+        # duplicate endpoints so a dead peer can actually produce EOF/EPIPE.
+        jobs._writer.close()
+        releases._writer.close()
+        results._reader.close()
+        results._ignore_epipe = True
         # Large analysis arrays use the queue feeder thread, never the
         # synchronous spawn bootstrap pipe, which blocks the parent.
         while True:
@@ -350,7 +356,7 @@ def _worker_main(jobs, results, releases, stop) -> None:
 
 @dataclass
 class _ParentWorker:
-    process: multiprocessing.Process
+    process: multiprocessing.Process | None
     results: object
     releases: object
     attached: dict
@@ -360,8 +366,8 @@ class _ParentWorker:
 
 def _reap_parallel_worker(process) -> None:
     """Do not release frame storage or permit fallback before child exit."""
-    if process.pid is None:
-        return  # Registered before start; spawn may never have succeeded.
+    if process is None or process.pid is None:
+        return  # Allocation or spawn may never have succeeded.
 
     def attempt(action):
         try:
@@ -385,6 +391,31 @@ def _reap_parallel_worker(process) -> None:
                          process.pid)
             warned = True
         sleep(0.25)
+
+
+def _close_parallel_channel(channel) -> None:
+    """Close a parent-owned queue only after its child has exited."""
+    if channel is None:
+        return
+    channel.cancel_join_thread()
+    channel.close()
+    feeder = channel._thread
+    if feeder is not None:
+        # The child is gone. The parent never receives on a feeder-owned
+        # jobs/releases channel; drop its unused read endpoint so a pending
+        # write cannot wait for a reader that will never consume it.
+        channel._reader.close()
+        warned = False
+        while True:
+            feeder.join(timeout=1.0)
+            if not feeder.is_alive():
+                break
+            if not warned:
+                LOGGER.warning("Parallel Canvas queue feeder still active; retaining ownership")
+                warned = True
+    # An unused queue or EPIPE-aborted feeder may not run its finalizer.
+    channel._reader.close()
+    channel._writer.close()
 
 
 class ParallelProjectFrameSource:
@@ -445,19 +476,27 @@ class ParallelProjectFrameSource:
         )
         try:
             for index in range(worker_count):
-                jobs = context.Queue()
-                results = context.Queue()
-                releases = context.Queue()
-                process = context.Process(
+                # Register each resource as soon as it is allocated, even
+                # before all three queues or the process object exist.
+                worker = _ParentWorker(None, None, None, {})
+                self._workers.append(worker)
+                worker.jobs = context.Queue()
+                worker.results = context.Queue()
+                worker.releases = context.Queue()
+                worker.jobs._ignore_epipe = True
+                worker.releases._ignore_epipe = True
+                worker.process = context.Process(
                     target=_worker_main,
-                    args=(jobs, results, releases, self._stop),
+                    args=(worker.jobs, worker.results, worker.releases, self._stop),
                     name=f"mms-native-canvas-{index}", daemon=True,
                 )
-                # Own the worker before spawn so a failed start is covered
-                # by the same rollback as a failed configuration submission.
-                self._workers.append(_ParentWorker(process, results, releases, {}, jobs))
-                process.start()
-                jobs.put(dict(base, worker_index=index))
+                worker.process.start()
+                # Spawn has transferred the handles. The parent only sends
+                # jobs/releases and only receives results.
+                worker.jobs._reader.close()
+                worker.releases._reader.close()
+                worker.results._writer.close()
+                worker.jobs.put(dict(base, worker_index=index))
         except Exception as error:
             self.close()
             raise ParallelCanvasStartupError(f"Could not start Canvas workers: {error}") from error
@@ -633,11 +672,7 @@ class ParallelProjectFrameSource:
             self._retired = []
             for worker in self._workers:
                 for channel in (worker.jobs, worker.results, worker.releases):
-                    try:
-                        channel.cancel_join_thread()
-                        channel.close()
-                    except (OSError, ValueError, AttributeError):
-                        pass
+                    _close_parallel_channel(channel)
             self.raster_counters.update(
                 parallel_canvas_workers=self.worker_count,
                 parallel_canvas_frames=self._next_index,
