@@ -630,3 +630,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 Canvas reaction fixed analysis clock (CI 대기)
 
 #640/#641 675671e 14/14 success. Existing preview uses 60Hz; FFmpeg export and native project Canvas reaction analysis previously used output FPS. Share CANVAS_REACTION_FPS=60 for production per-track FFT/envelope creation and lookup (including worker capture config, native prepared/unprepared paths); mixed visualizer analysis and frame generation retain output FPS. Synthetic PCM real FFT regression compares legacy envelope arrays at 30/60/120 outputs with 60Hz reference; native preparation routing and legacy capturer rate assertions. Preview default rate unchanged, decoder/FFT parity with user media, nondefault preview analysis rate and hardware not proven. New CI pending; main/legacy/default engine/version/release preserved.
+
+
+### STEP 11 fixed reaction clock parity fixture repair (CI 대기)
+
+#642/#643 6407be4: 12/15 success, 3 failure (native reactive Canvas GPU packet smoke 49095523909 and both Windows deployment). Logs agree on test_production_frames_match_existing_canvas_capture_for_music_lyrics_and_particles at line 206 exact Canvas pixel comparison. Production prepares 60Hz envelopes, fixture still read them as 15Hz. Update independent reference: separately decode actual generated WAV and FFT at CANVAS_REACTION_FPS, assert native arrays exactly equal and 60 samples, mixed visualizer 15 samples, reference capture at 60Hz. Existing exact base/particle bytes and 15 output frames assertions preserved. No production change in this repair; CI needed to verify diagnosis. Decoder parity of different backends still outstanding. #641 last green candidate/main/legacy/default/version/release preserved.
