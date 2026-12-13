@@ -115,8 +115,15 @@ def validate_export_output(
     ffmpeg_executable: str | Path | None = None,
     cancel_event: Event | None = None,
     require_audio: bool = False,
+    expected_video_codec: str | None = None,
+    expected_audio_codec: str | None = None,
 ) -> ExportValidationResult:
-    """Probe the completed file without failing exports when ffprobe is absent."""
+    """Probe metadata, including optional bitstream codecs; warnings are advisory.
+
+    Codec expectations are FFprobe codec names (e.g. h264, hevc, aac),
+    not hardware encoder implementation names.
+    """
+    require_audio = require_audio or expected_audio_codec is not None
     probe = _find_ffprobe(ffmpeg_executable)
     if probe is None:
         return ExportValidationResult(False, error="FFprobe was not found.")
@@ -160,6 +167,13 @@ def validate_export_output(
         raw_count = stream.get("nb_frames")
         frame_count = _nonnegative_integer(raw_count)
         warnings: list[str] = []
+        video_codec = str(stream.get("codec_name") or "")
+        if expected_video_codec is not None and video_codec != expected_video_codec:
+            warnings.append(f"Video codec {video_codec or 'unknown'} (expected {expected_video_codec})")
+        if audio is not None and expected_audio_codec is not None:
+            audio_codec = str(audio.get("codec_name") or "")
+            if audio_codec != expected_audio_codec:
+                warnings.append(f"Audio codec {audio_codec or 'unknown'} (expected {expected_audio_codec})")
         if width <= 0 or height <= 0 or width != int(expected_width) or height != int(expected_height):
             warnings.append(f"resolution {width}×{height} (expected {expected_width}×{expected_height})")
         if frame_count is None and raw_count not in (None, "", "N/A"):
@@ -186,7 +200,7 @@ def validate_export_output(
                     )
         return ExportValidationResult(
             True, width, height, observed_fps, duration or 0.0, frame_count or 0,
-            str(stream.get("codec_name") or ""),
+            video_codec,
             str(stream.get("pix_fmt") or ""), tuple(warnings),
         )
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as error:

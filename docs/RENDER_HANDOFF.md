@@ -510,3 +510,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 10 내보내기 설정 화면의 실제 인코더 및 컨테이너 선택 (CI 대기)
 
 #590/#591 HEAD a1a5803: workflow 12/13 success, installer acceptance 진행 중으로 확인. Rust GPU 설정 화면의 고정 NVENC 콤보와 MP4 강제를 제거하여 공통 실제 인코더 선택값 및 MP4/MOV/MKV를 표시한다. Rust GPU + auto/h264_nvenc에만 native CQ/P1·P3·P5를 사용하고, 명시적 HEVC NVENC/CPU/QSV/AMF에는 기존 FFmpeg pipe의 CRF 계열 값과 preset을 노출한다. CQ/CRF/ICQ/QP 라벨 및 auto에서 P preset은 NVENC 전용이라는 안내를 제공한다. 기존 선택한 codec과 format을 엔진 전환·번역·권장 화질 초기화 시 유지한다. 해상도 경고는 GPU 합성 엔진 기준 유지. 오디오/자막 모드 및 두 계열의 저장 설정을 유지하며 렌더 알고리즘/기본 engine/codec 값은 변경하지 않는다. UI 회귀 테스트 갱신, 신규 CI 및 실제 Windows/RTX 출력 미확인. main/legacy/version/release 변경 없음.
+
+
+### STEP 10 출력 코덱 검증 및 HEVC 컨테이너 회귀 (CI 대기)
+
+#592/#593 HEAD 2f145c5: workflow 12/13 success, installer acceptance 진행 중 확인. 기존 Rust GPU finalizer는 게시 전에 실제 bitstream codec, AAC, CFR, frame count, container/timing 등을 엄격하게 검증한다. 공통 FFmpeg metadata 검증에 optional expected video/audio codec을 추가해 실제 bitstream h264/hevc 및 AAC를 비교하고 mismatch 또는 미확인 값을 경고한다. ExportPolicy에서 현재 선택된 concrete encoder의 codec family를 매핑하며 장치/vendor 실행 자체를 ffprobe가 입증하지 못함을 구분한다. 레거시 metadata 검증의 advisory 정책(파일 보존), probe 취소 및 native strict publication은 유지. synthetic codec matrix와 실제 FFmpeg 기반 HEVC mux 회귀의 MP4/MOV/MKV 및 AAC/frame rate/count 검사를 확장했다. 테스트 실행 결과는 신규 CI 대기, 실제 RTX/NVENC/QSV/AMF는 미검증. main/legacy/version/release 변경 없음.

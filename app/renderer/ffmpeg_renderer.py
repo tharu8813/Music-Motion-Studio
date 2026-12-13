@@ -1063,6 +1063,7 @@ class FFmpegRenderer:
                         duration_seconds=total_duration,
                         ffmpeg_executable=self.executable,
                         cancel_event=cancel_event,
+                        video_encoder=selected_settings.video_codec,
                     )
                 except CancelledError as error:
                     raise RenderCancelledError("Rendering was cancelled.") from error
