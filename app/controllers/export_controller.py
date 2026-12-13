@@ -978,12 +978,17 @@ class ExportOrchestrator:
         output = str(export_options.output_path)
         # Persist each confirmed project's choices immediately without
         # changing defaults for a different project.
-        remember_export_preferences(
+        needs_document_save = remember_export_preferences(
             window.project_settings, requested_app_settings,
             engine=str(export_options.engine_combo.currentData() or "ffmpeg"),
             kind=str(export_options.export_type_combo.currentData() or "video"),
             file_format=export_options.output_format,
         )
+        if needs_document_save:
+            # Unknown legacy creation identities have no safe QSettings key.
+            # Use ordinary edit tracking so autosave, undo and close prompts
+            # preserve the confirmed settings even if rendering later fails.
+            window._schedule_history()
         sequential_subtitles = is_subtitle_export(output) and window.project_settings.transition_mode == "none"
         if sequential_subtitles and (not uses_gapless_playlist(active_tracks)
                                      or not all(Path(track.file_path).is_file() for track in active_tracks)):
