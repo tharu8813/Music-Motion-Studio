@@ -39,10 +39,42 @@ def case_order(repeats):
             yield index, case
 
 
+def build_benchmark_project(output, case, seconds):
+    """Build the same real project for both cache modes, without generating media."""
+    from app.models.playlist import PlaylistTrack
+    from app.models.project import CanvasSettings, ProjectDocument
+    from app.models.source import Source, SourceType
+
+    sources = [Source(SourceType.BACKGROUND, "Canvas", width=CANVAS[0],
+                      height=CANVAS[1], fill_color="#14233f", z_index=0)]
+    for index, (w, h) in enumerate(LAYOUTS[case]):
+        sources.append(Source(SourceType.VIDEO, f"Video {index}",
+                              x=index*640, y=0, width=w, height=h, z_index=index+1,
+                              blur=4, video_paths=[str(output / f"{case}-{index}.mp4")],
+                              video_speed=1, image_fit_mode="stretch",
+                              video_repeat_mode="loop_one", video_cycle_unlimited=True))
+    return ProjectDocument(canvas=CanvasSettings(*CANVAS),
+        playlist=[PlaylistTrack(str(output / "audio.wav"), "Tone", duration_seconds=seconds)],
+        sources=sources)
+
+
+def benchmark_optimizations(cache):
+    from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
+    if cache not in ("single", "bounded_lru"):
+        raise ValueError("Unknown blur cache mode")
+    return replace(NativeGpuOptimizations.for_profile("automatic"), gpu_video=True,
+                   experimental_video_blur_cache=cache == "bounded_lru")
+
+
 def validate_report(report, frames, counted_frames):
     """Fail closed on missing frames, fallback or inconsistent counters."""
     if report.get("status") != "measured" or report.get("video_encoder") != "nvenc":
         raise RuntimeError("Expected a measured in-process NVENC export")
+    if report.get("production_export_scope") != "production_complete_playlist":
+        raise RuntimeError("Expected complete production playlist export")
+    adapter = report.get("adapter_luid")
+    if type(adapter) is not int or not 0 <= adapter < 2**64:
+        raise RuntimeError("Missing or invalid GPU adapter identity")
     if report.get("frames_encoded") != frames or counted_frames != frames:
         raise RuntimeError("Encoded or probed frame count mismatch")
     video = report["d3d11_video_sources"]
@@ -110,11 +142,8 @@ def main():
     from scripts.video_blur_memory_sampler import MemorySampler
     from PySide6.QtGui import QFontDatabase
     from PySide6.QtWidgets import QApplication
-    from app.models.playlist import PlaylistTrack
-    from app.models.project import CanvasSettings, ProjectDocument
-    from app.models.source import Source, SourceType
-    from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
     from app.renderer.native_project_export import export_project_document
+    from app.renderer.native_project_support import validate_project_for_gpu_capture
 
     application = QApplication.instance() or QApplication([])
     if not QFontDatabase.families():
@@ -144,21 +173,15 @@ def main():
         f"sine=f=440:r=48000:d={args.seconds}", str(audio))
     projects = {}
     for case, sizes in LAYOUTS.items():
-        sources = [Source(SourceType.BACKGROUND, "Canvas", width=CANVAS[0],
-                          height=CANVAS[1], fill_color="#14233f", z_index=0)]
         for index, (w, h) in enumerate(sizes):
             path = output / f"{case}-{index}.mp4"
             run(ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i",
                 f"testsrc2=s={w}x{h}:r={FPS}:d={min(args.seconds, 10)}", "-c:v", "libx264",
                 "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p",
                 "-colorspace", "bt709", str(path))
-            sources.append(Source(SourceType.VIDEO, f"Video {index}",
-                                  x=index*640, y=0, width=w, height=h, z_index=index+1,
-                                  blur=4, video_paths=[str(path)], video_speed=1,
-                                  image_fit_mode="stretch", video_repeat_mode="loop_one"))
-        projects[case] = ProjectDocument(canvas=CanvasSettings(*CANVAS),
-            playlist=[PlaylistTrack(str(audio), "Tone", duration_seconds=args.seconds)],
-            sources=sources)
+        projects[case] = build_benchmark_project(output, case, args.seconds)
+        validate_project_for_gpu_capture(projects[case], scale=1,
+                                        source_policy="dynamic-audio", gpu_video=True)
 
     metadata["fixture_sha256"] = {}
     for fixture in (audio, *(output / f"{case}-{index}.mp4"
@@ -180,8 +203,7 @@ def main():
                 result = export_project_document(
                     projects[case], path, native_exe=worker, fps=FPS, scale=1,
                     ffmpeg=ffmpeg, encoder_selection="nvenc",
-                    optimizations=replace(NativeGpuOptimizations.for_profile("automatic"),
-                                          experimental_video_blur_cache=args.cache == "bounded_lru"),
+                    optimizations=benchmark_optimizations(args.cache),
                 )
                 elapsed = perf_counter() - started
         finally:
