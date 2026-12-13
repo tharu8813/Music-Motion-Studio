@@ -632,6 +632,7 @@ class ExportSession:
                         queue_capacity=3 if stream_key == "base" else 2,
                         producer_cancel_event=self._cancel,
                         producer_wait_callback=self._pipe_wait,
+                        shutdown_wait_callback=self._shutdown_wait_callback,
                     )
             LOGGER.info(
                 "Canvas live capture: piped=%s sparse_invariant=%d parallel=%s",

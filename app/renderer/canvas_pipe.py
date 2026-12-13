@@ -40,6 +40,7 @@ from app.renderer.bounded_pipeline import (
     BoundedExportPipeline,
     ExportPipelineCancelledError,
     ExportPipelineError,
+    ExportPipelineTimeoutError,
 )
 from app.renderer.native_export import native_bgr24_packer, pack_rgb32_for_bgr24
 
@@ -395,6 +396,7 @@ class PipedCanvasStream:
         queue_capacity: int = 3,
         producer_cancel_event: threading.Event | None = None,
         producer_wait_callback: Callable[[], None] | None = None,
+        shutdown_wait_callback: Callable[[], None] | None = None,
     ) -> None:
         if fps <= 0:
             raise ValueError("Canvas pipe FPS must be greater than zero.")
@@ -407,6 +409,9 @@ class PipedCanvasStream:
         self.queue_capacity = queue_capacity
         self.producer_cancel_event = producer_cancel_event
         self.producer_wait_callback = producer_wait_callback
+        self._shutdown_wait_callback = shutdown_wait_callback
+        self._shutdown_in_progress = False
+        self._endpoint_closed = False
         safe_name = stream_key.replace(":", "-")
         self._endpoint = _create_endpoint(directory, f"canvas-{safe_name}")
         self._pipeline: BoundedExportPipeline[_QueuedCanvasFrame] | None = None
@@ -555,7 +560,7 @@ class PipedCanvasStream:
         self._finished = True
         pipeline = self._pipeline
         if pipeline is None:
-            self._endpoint.close()
+            self._close_endpoint()
             raise CanvasPipeError("No Canvas frames were submitted to the pipe.")
         try:
             pipeline.finish(wait_callback=self.producer_wait_callback)
@@ -565,7 +570,7 @@ class PipedCanvasStream:
         except ExportPipelineError as error:
             self.cancel()
             raise CanvasPipeError(str(getattr(error, "cause", error))) from error
-        self._endpoint.close()
+        self._close_endpoint()
         LOGGER.info("Canvas pipe finished: %s", self.diagnostics())
         return PipedCanvasStreamResult(
             self._frame_count,
@@ -574,22 +579,39 @@ class PipedCanvasStream:
             pipeline.peak_buffered_items,
         )
 
+    def _close_endpoint(self) -> None:
+        if not self._endpoint_closed:
+            self._endpoint.close()
+            self._endpoint_closed = True
+
     def cancel(self) -> None:
-        """Stop the writer, abandon queued frames, and close the pipe."""
-        if not self._stop.is_set():
-            LOGGER.info("Canvas pipe cancelled: %s", self.diagnostics())
-        self._finished = True
-        self._stop.set()
-        pipeline = self._pipeline
-        if pipeline is not None:
-            pipeline.cancel()
-            try:
-                pipeline.finish(timeout_seconds=5.0)
-            except ExportPipelineError:
-                pass
-        # Close only after the writer noticed the stop, so no I/O is pending
-        # on the handle.
-        self._endpoint.close()
+        """Stop the writer; retain the endpoint until shutdown is confirmed."""
+        if self._endpoint_closed:
+            return
+        if self._shutdown_in_progress:
+            raise CanvasPipeError("Canvas pipe shutdown is already in progress.")
+        self._shutdown_in_progress = True
+        try:
+            if not self._stop.is_set():
+                LOGGER.info("Canvas pipe cancelled: %s", self.diagnostics())
+            self._finished = True
+            self._stop.set()
+            pipeline = self._pipeline
+            if pipeline is not None:
+                pipeline.cancel()
+                try:
+                    pipeline.finish(timeout_seconds=5.0, wait_callback=self._shutdown_wait_callback)
+                except ExportPipelineTimeoutError as error:
+                    # The writer may still be using the endpoint. Keep it
+                    # reachable for the session's explicit cleanup retry.
+                    raise CanvasPipeError("Canvas pipe writer shutdown could not be confirmed.") from error
+                except ExportPipelineError:
+                    # Ordinary cancellation/consumer failure is reported
+                    # after finish has joined the already-started writer.
+                    pass
+            self._close_endpoint()
+        finally:
+            self._shutdown_in_progress = False
 
     # -- consumer side (writer thread) --------------------------------
 

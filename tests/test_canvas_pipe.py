@@ -23,6 +23,7 @@ from app.renderer.canvas_pipe import (
     _windows_pipe_write_chunk_bytes,
     piped_export_supported,
 )
+from app.renderer.bounded_pipeline import ExportPipelineCancelledError, ExportPipelineTimeoutError
 from app.renderer.ffmpeg_renderer import (
     FFmpegRenderer,
     PipedStaticOverlayLayer,
@@ -134,6 +135,60 @@ class WindowsPipeWriteRegressionTests(unittest.TestCase):
 # Windows named pipes and POSIX FIFOs alike: a plain open() is the reader.
 @unittest.skipUnless(piped_export_supported(), "named pipes unavailable")
 class PipedCanvasStreamTests(unittest.TestCase):
+    def test_cancel_timeout_keeps_endpoint_until_successful_retry(self):
+        with patch("app.renderer.canvas_pipe._create_endpoint") as endpoint:
+            stream = PipedCanvasStream(Path("unused"), "base", 60, preserve_alpha=True)
+            pipeline = Mock()
+            stream._pipeline = pipeline
+            pipeline.finish.side_effect = [
+                ExportPipelineTimeoutError("writer alive"),
+                ExportPipelineCancelledError("writer stopped"),
+            ]
+            with self.assertRaisesRegex(CanvasPipeError, "shutdown could not be confirmed"):
+                stream.cancel()
+            endpoint.return_value.close.assert_not_called()
+            self.assertFalse(stream._endpoint_closed)
+            self.assertFalse(stream._shutdown_in_progress)
+            self.assertTrue(stream._stop.is_set())
+            self.assertTrue(stream._finished)
+            stream.cancel()
+            self.assertTrue(stream._endpoint_closed)
+            endpoint.return_value.close.assert_called_once()
+            stream.cancel()
+            endpoint.return_value.close.assert_called_once()
+            self.assertEqual(pipeline.finish.call_count, 2)
+
+    def test_cancel_pumps_shutdown_callback_without_producer_watchdog(self):
+        with patch("app.renderer.canvas_pipe._create_endpoint") as endpoint:
+            producer = Mock(side_effect=AssertionError("capture watchdog during shutdown"))
+            pulses = []
+
+            def pump():
+                pulses.append(True)
+                self.assertTrue(stream._shutdown_in_progress)
+                endpoint.return_value.close.assert_not_called()
+                with self.assertRaisesRegex(CanvasPipeError, "already in progress"):
+                    stream.cancel()
+
+            stream = PipedCanvasStream(
+                Path("unused"), "base", 60, preserve_alpha=True,
+                producer_wait_callback=producer, shutdown_wait_callback=pump,
+            )
+            pipeline = Mock()
+            stream._pipeline = pipeline
+
+            def finish(*, timeout_seconds, wait_callback):
+                self.assertEqual(timeout_seconds, 5.0)
+                wait_callback()
+                raise ExportPipelineCancelledError("writer stopped")
+
+            pipeline.finish.side_effect = finish
+            stream.cancel()
+            self.assertEqual(pulses, [True])
+            producer.assert_not_called()
+            endpoint.return_value.close.assert_called_once()
+            self.assertFalse(stream._shutdown_in_progress)
+
     def test_subframe_state_skips_conversion_and_pipe_io(self) -> None:
         with patch("app.renderer.canvas_pipe._create_endpoint") as endpoint:
             stream = PipedCanvasStream(Path("unused"), "base", 60, preserve_alpha=True)
