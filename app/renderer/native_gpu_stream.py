@@ -407,6 +407,35 @@ def stream_native_canvas_h264(
                                  "--shared-packet-capacity", str(capacity)))
         # Frames that may be written before the oldest is acknowledged.
         outstanding_limit = max(1, len(shared_packets))
+        reader_stop = Event()
+        output_reader = error_reader = sender = None
+        packet_executor = source = None
+        def cleanup_worker() -> None:
+            reader_stop.set()
+            _abort_worker(worker)
+            _join_native_thread(sender)
+            if packet_executor is not None:
+                packet_executor.shutdown(wait=True, cancel_futures=True)
+            # Join every started reader before closing any owned pipe or
+            # allowing the surrounding ExitStack to release shared mappings.
+            _join_native_thread(output_reader)
+            _join_native_thread(error_reader)
+            for stream in (worker.stdin, worker.stdout, worker.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        logging.getLogger(__name__).exception("Cannot close native worker pipe")
+            if source is not None:
+                close = getattr(source, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        logging.getLogger(__name__).exception("Cannot close native frame producer")
+            # Output paths may belong to a competing owner. Only the
+            # surrounding private staging owner may remove abandoned files.
+
         try:
             worker = subprocess.Popen(
                 args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -415,9 +444,11 @@ def stream_native_canvas_h264(
             )
         except OSError as exc:
             raise RenderError(f"Could not launch native GPU exporter: {exc}") from exc
+        # Register immediately after spawn, before recording ownership or
+        # creating readers/executor. LIFO cleanup precedes mapping release.
+        resources.callback(cleanup_worker)
         record_native_staging_process(stream_root, worker_pid=worker.pid, job_id=job_id)
         events: Queue[str | None] = Queue(maxsize=2)
-        reader_stop = Event()
         error_tail = ""
         error_lock = Lock()
 
@@ -460,8 +491,6 @@ def stream_native_canvas_h264(
         error_reader = Thread(target=collect_stderr, daemon=True,
                               name="mms-native-gpu-errors")
         error_reader.start()
-        source = None
-        sender = None
         transport_bytes = 0
         transport_seconds = 0.0
         frame_production_seconds = 0.0
@@ -826,34 +855,6 @@ def stream_native_canvas_h264(
             if detail:
                 raise RenderError(f"{exc}\nNative worker: {detail}") from exc
             raise
-        finally:
-            reader_stop.set()
-            _abort_worker(worker)
-            _join_native_thread(sender)
-            packet_executor.shutdown(wait=True, cancel_futures=True)
-            if worker.stdin is not None and not worker.stdin.closed:
-                try:
-                    worker.stdin.close()
-                except OSError:
-                    pass
-            # The worker is no longer running; the output pump must see EOF
-            # before its pipe closes, avoiding Windows handle leaks.
-            _join_native_thread(output_reader)
-            _join_native_thread(error_reader)
-            if worker.stdout is not None and not worker.stdout.closed:
-                worker.stdout.close()
-            if worker.stderr is not None:
-                worker.stderr.close()
-            if source is not None:
-                close = getattr(source, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        logging.getLogger(__name__).exception("Cannot close native frame producer")
-            # A path appearing after preflight may belong to a competing
-            # worker. Only the native owner or the production caller owning
-            # the entire private directory may remove abandoned staging.
 
 
 def render_native_gpu_playlist(
