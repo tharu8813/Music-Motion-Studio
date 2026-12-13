@@ -470,3 +470,15 @@ scripts/run_local_gpu_validation.py stage_timeout으로 prerequisites 300s, rust
 #580/#581 HEAD 0560255 전체 13/13 workflow 성공 및 Windows deployment job 전부 성공 확인. 기존 memory_trend의 early/late median은 유지한다. 실제 raw telemetry를 load_run에서 분석하기 전 before/during/after 순서, 유한하고 엄격히 증가하는 elapsed_seconds, 비음수 sample_seconds/RSS, 양의 process_count, GPU UUID와 유효한 memory capacity를 확인한다. 기존 summary 재계산/일치 및 GPU identity 검사 유지.
 
 추가 time_windows는 during 첫/마지막 측정 시각 사이를 4개 동일 시간 폭 구간으로 나누고 각 구간에 최소 3개 표본이 있을 때만 median, early_change, late_change, first_to_last_change 및 마지막 두 구간 median timestamp 간격으로 계산한 late_change_per_minute를 RSS bytes와 GPU used MiB별로 제공한다. 표본 수와 최대 sampling gap을 별도 기록하며 불충분하면 metrics=null(기존 early/late 통계도 부족하면 trend=null). 초기 할당 후 plateau와 지속 증가의 synthetic fixture, 잘못된 raw sample, sparse coverage, 실제 persisted A/B report 연결 테스트를 추가했다. 구간 수/최소 표본 수는 개발자 정책이며 누수 판정 threshold가 아니다. whole-device VRAM 및 summed RSS의 한계 유지. 실제 GPU 장시간 측정/메모리 누수 판정/신규 CI는 미검증. main/legacy/cache default/release/STEP 6 보류.
+
+### STEP 9 메모리 분석 CI 수정 및 검증 증거 무결성 인덱스 (CI 대기)
+
+#582/#583 HEAD 3915744 11/13 workflow 성공, 두 Windows deployment 실패(49058188212/49058182657). 두 other-modules-2 job에서 test_time_windows_distinguish_early_allocation_and_late_growth의 GPU별 dict 조회가 GPU-a UUID를 누락하여 KeyError. 나머지 comparator tests(실제 persisted A/B 포함)는 통과. 세 assertion을 GPU-a로 인덱싱하도록 수정, 분석 수치/생산 로직 변경 없음.
+
+run_local_gpu_validation.py는 요청된 stage plan의 성공 상태, returncode, 로그 이름, strict test count를 재검사하고 expected artifact set을 도출한다. 기본 3 repeats의 full scope 94개 파일(인덱스 자체 제외), skip-soak scope 60개. 입력 미디어/출력 영상/로그/metadata/sample/native/soak memory/comparison/validation.json의 byte count 및 SHA-256을 evidence.json에 기록한다. 누락/예상 외 파일, 비어 있는 non-log 파일, linked files/junction, 해시 중 크기/mtime/inode 변경을 거부한다. index 기록 실패는 validation 실패로 처리한다. Windows local GPU 없이도 다음 명령으로 이미 생성한 index를 읽기 전용 검증할 수 있다:
+
+```powershell
+python scripts/run_local_gpu_validation.py --output-dir "<evidence directory>" --verify-evidence
+```
+
+완료 scope와 partial scope, missing/extra/modified files 및 incomplete stage synthetic tests 추가. 인덱스는 서명되지 않은 일관성 확인 자료이며 모든 파일과 인덱스를 함께 바꾸는 조작, 실제 GPU 실행 여부, 픽셀 정합성, 누수 부재 또는 release 승인 자체를 증명하지 않는다. Hashing 장시간 영상에는 추가 I/O 시간이 필요하다. 신규 CI, 실제 RTX 하드웨어 측정 및 legacy 프로젝트 실검증은 미완료. main/legacy/cache default/release/STEP 6 보류.
