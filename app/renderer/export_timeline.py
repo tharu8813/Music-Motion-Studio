@@ -245,9 +245,9 @@ class ExportTimelinePlanner:
         windows = plan.presentation.windows
         previous = None
         cursor = 0.0
-        # A static companion can share the lyric PTS without changing its
-        # pixels. Do not retime bands containing independent motion, timed
-        # visibility or whole-source entrance/exit endpoints.
+        # Static companions and deterministic disc/ambient motion can share
+        # the lyric PTS. Keep independently scheduled visibility, keyframes,
+        # whole-source endpoints and background crossfades out of this path.
         lyric_pts = ExportTimelinePlanner._can_retime_lyric_band(sources)
         emitted_seconds = 0.0
         emitted_count = 0
@@ -434,12 +434,13 @@ class ExportTimelinePlanner:
                 return False
             if source.source_type is SourceType.SHAPE:
                 continue
-            if (source.source_type is SourceType.ALBUM_COVER
-                    and source.album_frame_style != "cd"):
+            # Disc rotation uses the canonical source clock; ambient artwork
+            # uses global timeline seconds. Both are deterministic functions
+            # of the same PTS, including after a backwards seek.
+            if source.source_type is SourceType.ALBUM_COVER:
                 continue
             if (source.source_type is SourceType.BACKGROUND
                     and source.background_mode in {"color", "album_art"}
-                    and not source.background_ambient
                     and not source.background_track_transition):
                 continue
             return False

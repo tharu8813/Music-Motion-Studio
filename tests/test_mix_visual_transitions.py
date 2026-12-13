@@ -230,6 +230,21 @@ class MixVisualTransitionTests(unittest.TestCase):
         plan = CompiledRenderPlan(AudioRenderPlan(clips, (
             AudioRenderTransition("a", "b", 5.2, .2, TransitionType.EQUAL_POWER),
         )), presentation, metadata, duration)
+        # Use different, asymmetric artwork files so disc rotation and
+        # ambient background rendering exercise real image pixels.
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        artwork = TemporaryDirectory()
+        self.addCleanup(artwork.cleanup)
+        for index, track in enumerate(tracks):
+            cover = QImage(48, 48, QImage.Format.Format_RGB32)
+            cover.fill(QColor("#E05A47" if index == 0 else "#5187C2"))
+            for y in range(8, 34):
+                for x in range(3, 17):
+                    cover.setPixelColor(x, y, QColor("#F8E397"))
+            path = Path(artwork.name) / f"cover-{index}.png"
+            self.assertTrue(cover.save(str(path)))
+            track.cover_path = str(path)
         before_tracks = [deepcopy(track.to_dict()) for track in tracks]
         handoff = visual_segments(plan)[1].start
         self.assertAlmostEqual(handoff, 5.3, places=9)
@@ -243,7 +258,8 @@ class MixVisualTransitionTests(unittest.TestCase):
                 return 3.2075 + (t-3.15)*1.15
             return 4.415 + (t-4.2)*1.2
 
-        for direction, mixed in (("up", False), ("left", False), ("up", True), ("left", True)):
+        for direction, mixed in (("up", False), ("left", False), ("up", True), ("left", True),
+                                 ("up", "motion"), ("left", "motion")):
             with self.subTest(direction=direction, mixed=mixed):
                 source = Source(SourceType.LYRICS, "TTML", x=8, y=4, width=176, height=100,
                     font_size=18, subtitle_animation="cascade", subtitle_animation_duration=.6,
@@ -258,6 +274,12 @@ class MixVisualTransitionTests(unittest.TestCase):
                     Source(SourceType.SHAPE, "Static accent", x=4, y=96, width=184, height=6,
                            fill_color="#44AA88", z_index=-1),
                 ] if mixed else []
+                if mixed == "motion":
+                    companions[0].background_mode = "album_art"
+                    companions[0].background_ambient = True
+                    companions[0].background_ambient_motion = 1.2
+                    companions[1].album_frame_style = "cd"
+                    companions[1].album_disc_rpm = 45
                 band_sources = [*companions, source]
                 saved = {item.id: deepcopy(item.to_dict()) for item in band_sources}
                 self.assertTrue(ExportTimelinePlanner._can_retime_lyric_band(band_sources))
@@ -349,7 +371,7 @@ class MixVisualTransitionTests(unittest.TestCase):
                     scene.clear()
         self.assertEqual([track.to_dict() for track in tracks], before_tracks)
 
-    def test_compiled_lyric_band_retime_rejects_independent_motion(self):
+    def test_compiled_lyric_band_retime_allows_clock_driven_companions(self):
         lyrics = Source(SourceType.LYRICS, "Lyrics", subtitle_animation="cascade")
         can_retime = ExportTimelinePlanner._can_retime_lyric_band
         self.assertTrue(can_retime([lyrics]))
@@ -359,6 +381,9 @@ class MixVisualTransitionTests(unittest.TestCase):
             Source(SourceType.BACKGROUND, "Color", background_mode="color"),
             Source(SourceType.BACKGROUND, "Artwork", background_mode="album_art",
                    background_ambient=False, background_track_transition=False),
+            Source(SourceType.ALBUM_COVER, "Disc", album_frame_style="cd"),
+            Source(SourceType.BACKGROUND, "Ambient", background_mode="album_art",
+                   background_ambient=True),
         ):
             with self.subTest(companion=companion.name):
                 self.assertTrue(can_retime([lyrics, companion]))
@@ -368,9 +393,8 @@ class MixVisualTransitionTests(unittest.TestCase):
             Source(SourceType.SHAPE, "Ends", timeline_duration=1),
             Source(SourceType.SHAPE, "Loop", loop_motion="float"),
             Source(SourceType.SHAPE, "Fade", animation_in="fade"),
-            Source(SourceType.ALBUM_COVER, "Disc", album_frame_style="cd"),
-            Source(SourceType.BACKGROUND, "Ambient", background_mode="album_art",
-                   background_ambient=True),
+            Source(SourceType.BACKGROUND, "Bass reaction", background_mode="album_art",
+                   background_bass_reactive=True),
             Source(SourceType.BACKGROUND, "Crossfade", background_mode="album_art",
                    background_track_transition=True),
             Source(SourceType.PROGRESS_BAR, "Progress"),
