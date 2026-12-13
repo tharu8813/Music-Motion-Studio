@@ -121,6 +121,7 @@ class CanvasProcessStreamTests(unittest.TestCase):
                 release.wait(5.0)
                 raise EOFError()
 
+            reader.poll.return_value = True
             reader.recv.side_effect = recv
             stream._reply_reader = reader
             stream._reply_thread = threading.Thread(target=stream._read_replies, daemon=True)
@@ -144,6 +145,43 @@ class CanvasProcessStreamTests(unittest.TestCase):
             reader.close.assert_called_once()
             self.assertTrue(stream._closed)
 
+    def test_idle_reply_reader_stops_without_pipe_eof(self):
+        with TemporaryDirectory() as root:
+            stream = CanvasProcessStream(
+                Path(root), 'base', 24, capturer=self.capturer,
+                producer_cancel_event=self.cancel,
+                producer_wait_callback=self.application.processEvents,
+                defer_start=True,
+            )
+            # Model Windows spawn leaving a send handle open after the child
+            # dies before importing its target. No incoming data or EOF.
+            stream._reply_reader.close()
+            entered = threading.Event()
+            reader = Mock()
+
+            def poll(timeout):
+                entered.set()
+                self.assertLessEqual(timeout, 0.05)
+                stream._reply_stop.wait(timeout)
+                return False
+
+            reader.poll.side_effect = poll
+            stream._reply_reader = reader
+            stream._reply_thread = threading.Thread(target=stream._read_replies, daemon=True)
+            stream._reply_thread.start()
+            try:
+                self.assertTrue(entered.wait(1.0))
+                stream.cancel()
+                self.assertTrue(stream._reply_stop.is_set())
+                self.assertTrue(stream._reply_done.is_set())
+                self.assertFalse(stream._reply_thread.is_alive())
+                self.assertTrue(stream._closed)
+                reader.recv.assert_not_called()
+                reader.close.assert_called_once()
+            finally:
+                stream._reply_stop.set()
+                stream.cancel()
+
     def test_exited_worker_reply_drain_has_bounded_grace(self):
         stream = CanvasProcessStream.__new__(CanvasProcessStream)
         stream.stream_key = 'base'
@@ -164,7 +202,9 @@ class CanvasProcessStreamTests(unittest.TestCase):
         stream._process = Mock(exitcode=-9)
         stream._replies = Queue()
         stream._reply_done = threading.Event()
+        stream._reply_stop = threading.Event()
         stream._reply_reader = Mock()
+        stream._reply_reader.poll.return_value = True
         stream._reply_reader.recv.side_effect = OSError("incomplete message")
         stream._read_replies()
         self.assertTrue(stream._reply_done.is_set())

@@ -322,6 +322,7 @@ class CanvasProcessStream:
         self._reply_reader, self._reply_writer = context.Pipe(duplex=False)
         self._replies = Queue()
         self._reply_done = threading.Event()
+        self._reply_stop = threading.Event()
         self._reply_thread: threading.Thread | None = None
         self._reply_exit_seen_at: float | None = None
         self._stop = _CanvasStopFlag(context)
@@ -354,8 +355,9 @@ class CanvasProcessStream:
             self._process.start()
             # Only the child reads jobs; retaining a reader here strands the feeder after a crash.
             self._jobs._reader.close()
-            # The parent must not hold a sending handle: when the worker dies
-            # even halfway through a reply, the reader can observe EOF.
+            # Close the parent's original sending handle. An early Windows
+            # spawn failure can still leave an outstanding duplicated handle,
+            # so receiver shutdown must not depend solely on EOF.
             self._reply_writer.close()
             self._reply_thread = threading.Thread(
                 target=self._read_replies,
@@ -412,9 +414,17 @@ class CanvasProcessStream:
         }
 
     def _read_replies(self) -> None:
-        """Only this thread performs potentially blocking IPC receives."""
+        """Receive off-GUI; idle waits must be interruptible even without EOF."""
         try:
-            while True:
+            while not self._reply_stop.is_set():
+                # An early Windows worker crash may leave a duplicated pipe
+                # handle open. An unconditional recv would never observe EOF.
+                if not self._reply_reader.poll(0.05):
+                    continue
+                if self._reply_stop.is_set():
+                    break
+                # A partial receive can still block on a damaged transport.
+                # Keep it on this thread and retain its handle on join failure.
                 self._replies.put(self._reply_reader.recv())
         except EOFError:
             pass
@@ -581,6 +591,10 @@ class CanvasProcessStream:
             errors.append(error)
         reader = self._reply_thread
         try:
+            if reader is not None:
+                # Cancellation has confirmed child exit. Stop an idle reader
+                # even if the OS never delivers EOF; no more replies are needed.
+                self._reply_stop.set()
             if reader is not None and reader.is_alive():
                 _join_with_shutdown_pump(reader, 2.0, pump)
             if reader is not None and reader.is_alive():
