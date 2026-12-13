@@ -151,9 +151,9 @@ class CompareBlurBenchmarkTests(unittest.TestCase):
         warmup = memory_trend(trace([100]*4+[200]*12))["time_windows"]
         rising = memory_trend(trace([100]*4+[200]*4+[300]*4+[400]*4))["time_windows"]
         self.assertEqual(warmup["coverage"]["sample_counts"], [4,4,4,4])
-        self.assertEqual(warmup["metrics"]["gpu_used_mib"]["early_change"], 100)
-        self.assertEqual(warmup["metrics"]["gpu_used_mib"]["late_change"], 0)
-        self.assertEqual(rising["metrics"]["gpu_used_mib"]["late_change_per_minute"], 300)
+        self.assertEqual(warmup["metrics"]["gpu_used_mib"]["GPU-a"]["early_change"], 100)
+        self.assertEqual(warmup["metrics"]["gpu_used_mib"]["GPU-a"]["late_change"], 0)
+        self.assertEqual(rising["metrics"]["gpu_used_mib"]["GPU-a"]["late_change_per_minute"], 300)
         self.assertEqual(rising["metrics"]["rss_bytes"]["late_change"], 100*1024*1024)
         sparse = trace([100]*8)
         self.assertIsNone(memory_trend(sparse)["time_windows"]["metrics"])
