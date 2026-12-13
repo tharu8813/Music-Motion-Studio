@@ -116,6 +116,15 @@ LOGGER = logging.getLogger(__name__)
 EXPORT_PREPARATION_PROGRESS_WEIGHT = 0.25
 
 
+@dataclass(frozen=True, slots=True)
+class _RetryExportOptions:
+    """Accepted settings and destination, independent of the closed Qt dialog."""
+
+    app_settings: AppSettings
+    output_path: Path
+    save_as_default: bool = False
+
+
 @dataclass(slots=True)
 class ExportFrameStagingMetrics:
     """Read-only export diagnostics collected without changing staged frames."""
@@ -1059,7 +1068,7 @@ class ExportOrchestrator:
                 return
         resolved = self.resolve_render_settings(
             renderer, requested_app_settings, output,
-            export_options.save_as_default,
+            not _force_ffmpeg and export_options.save_as_default,
         )
         if resolved is None:
             return
@@ -1446,6 +1455,7 @@ class ExportOrchestrator:
 
         window = self.window
         requested = options.app_settings
+        retry_options = _RetryExportOptions(requested, Path(output).resolve())
         automatic_encoder = requested.video_codec == AUTO_VIDEO_ENCODER
         selected_codec = NVIDIA_H264_ENCODER if automatic_encoder else requested.video_codec
         encoder_selection = (
@@ -1704,16 +1714,24 @@ class ExportOrchestrator:
             self.finished()
             source.deleteLater()
             if retry:
-                # Keep the engine preference and editor snapshot unchanged until FFmpeg preparation starts.
+                # Reserve the export slot until the deferred worker release
+                # and retry. A window-close request in this gap must cancel
+                # the retry, not close the editor underneath it.
+                window._export_preparation_cancel = cancel
                 window._lock_main_form_for_export()
 
                 def retry_ffmpeg():
+                    if window._export_preparation_cancel is not cancel:
+                        return
+                    window._export_preparation_cancel = None
                     try:
                         if not cancel.is_set():
-                            self.export_video(options, _force_ffmpeg=True)
+                            self.export_video(retry_options, _force_ffmpeg=True)
                     finally:
                         if window._render_worker is None and window._export_preparation_cancel is None:
                             window._unlock_main_form_after_export()
+                            if cancel.is_set():
+                                window._resume_close_after_export_cancel()
 
                 QTimer.singleShot(0, retry_ffmpeg)
 

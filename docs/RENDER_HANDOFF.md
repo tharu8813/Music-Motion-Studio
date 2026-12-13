@@ -520,3 +520,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 10 출력 검증 CI 회귀 수정 및 fallback 취소 경계 (CI 대기)
 
 #592/#593 HEAD 2f145c5 workflow 13/13 success. #594/#595 HEAD 0f74e2a workflow 12/14 success, Windows deployment 49066960279/49066952763 실패. jobs 150931507530/150931449641 모두 test_visualizer_streaming.test_staged_video_validation_precedes_publication(outcome=pass)만 실패(97/98 modules, 1083 tests, 2 skips). 기존 WAV 직접 전달은 production AAC copy 계약과 달라 새 codec warning이 정상 발생할 수 있다. 테스트 정상 경로는 실제 prepare_playlist_audio의 AAC를 사용하고 별도 codec_warning에서 WAV 직접 전달 및 advisory warning/게시/임시 파일 정리를 검증한다. 기존 취소·late cancel·기존 파일 보존 assertions 유지. GPU fallback 확인창의 nested event loop 중 취소되거나 승인 후 queued retry 직전에 취소되면 다시 시작하지 않도록 guard를 유지한다. mock UI regression 추가. 신규 CI 미확인, 실제 GPU 미검증. main/legacy/version/release 변경 없음.
+
+
+### STEP 10 fallback 승인 스냅샷 및 파일 충돌 경계 (CI 대기)
+
+#596/#597 HEAD c79016f: workflow 13/14 success, installer acceptance 진행 중. 이전 Windows deployment 두 실패 해결 확인. GPU 시작 시 immutable AppSettings 및 확정 출력 경로로 별도 retry snapshot을 캡처하고, 비동기 FFmpeg fallback이 닫힌 Qt dialog에서 설정/경로를 다시 읽지 않도록 변경. 강제 fallback은 사용자/프로젝트 기본값을 저장하지 않음. queued retry 구간에 취소 guard로 export slot을 예약, close/cancel이 오면 재시도하지 않고 정상 cleanup/close 경로를 사용. 기존 exclusive publication과 retry 시 output exists 검사는 유지. 동의 중 외부 파일 생성, 승인 설정 변경, forced retry에서 설정 저장/GPU 재진입 금지 회귀 추가. native CQ/P와 legacy CRF/preset은 별도의 인코더 설정 계열로 유지하며 실제 값의 동등성은 보장하지 않는다. 신규 CI 대기, 실제 GPU 미검증. main/legacy/version/release 변경 없음.

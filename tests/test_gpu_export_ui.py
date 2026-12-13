@@ -12,7 +12,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from app.controllers.export_controller import ExportOrchestrator
+from app.controllers.export_controller import ExportOrchestrator, _RetryExportOptions
 from app.models.source import Source, SourceType
 from app.renderer.render_worker import RenderWorker
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
@@ -310,7 +310,10 @@ class GpuUiTests(unittest.TestCase):
             question.assert_not_called()
             self.close_bridge()
             self.app.processEvents()
-            retry.assert_called_once_with(self.options, _force_ffmpeg=True)
+            retry.assert_called_once_with(
+                _RetryExportOptions(self.options.app_settings, Path(self.output).resolve()),
+                _force_ffmpeg=True,
+            )
         self.options.engine_combo.setCurrentIndex.assert_not_called()
 
     def test_hardware_preflight_falls_back_after_close(self):
@@ -323,7 +326,10 @@ class GpuUiTests(unittest.TestCase):
             question.assert_not_called()
             self.close_bridge()
             self.app.processEvents()
-            retry.assert_called_once_with(self.options, _force_ffmpeg=True)
+            retry.assert_called_once_with(
+                _RetryExportOptions(self.options.app_settings, Path(self.output).resolve()),
+                _force_ffmpeg=True,
+            )
         self.assertIn("Rust GPU", question.call_args.args[2])
         self.assertIn("그래픽 드라이버(NVIDIA·AMD·Intel)", question.call_args.args[2])
         self.assertIn("FFmpeg", question.call_args.args[2])
@@ -381,6 +387,78 @@ class GpuUiTests(unittest.TestCase):
             self.app.processEvents()
             retry.assert_not_called()
         self.controller.finished.assert_called_once()
+
+    def test_retry_uses_accepted_snapshot_and_reserves_export_slot(self):
+        accepted = AppSettings(video_codec="libx265", crf=23, preset="slow",
+                               render_width=1280, render_height=720, fps=50,
+                               audio_bitrate="320k")
+        self.options.app_settings = accepted
+        worker = self.start()
+        alternate = Path(self.directory.name) / "different.mov"
+
+        def accept_after_settings_changed(*args):
+            self.options.app_settings = AppSettings()
+            self.options.output_path = alternate
+            return QMessageBox.StandardButton.Yes
+
+        with patch.object(QMessageBox, "question", side_effect=accept_after_settings_changed), \
+             patch.object(self.controller, "export_video") as retry:
+            worker.failed.emit("device lost")
+            worker.finished.emit()
+            self.close_bridge()
+            self.assertIsNotNone(self.window._export_preparation_cancel)
+            self.app.processEvents()
+            retry.assert_called_once_with(
+                _RetryExportOptions(accepted, Path(self.output).resolve()), _force_ffmpeg=True,
+            )
+        self.assertIsNone(self.window._export_preparation_cancel)
+        self.window.settings_service.save.assert_not_called()
+        self.options.engine_combo.setCurrentIndex.assert_not_called()
+
+    def test_file_created_during_confirmation_blocks_actual_retry(self):
+        worker = self.start()
+
+        def accept_after_file_created(*args):
+            Path(self.output).write_bytes(b"external output")
+            return QMessageBox.StandardButton.Yes
+
+        def release_worker():
+            self.window._render_worker = None
+
+        self.controller.finished.side_effect = release_worker
+        with patch.object(QMessageBox, "question", side_effect=accept_after_file_created), \
+             patch.object(QMessageBox, "warning") as warning, \
+             patch("app.controllers.export_controller.FFmpegRenderer") as renderer, \
+             patch("app.controllers.export_controller.remember_export_preferences") as remember:
+            worker.failed.emit("device lost")
+            worker.finished.emit()
+            self.close_bridge()
+            self.app.processEvents()
+            warning.assert_called_once()
+            renderer.assert_not_called()
+            remember.assert_not_called()
+        self.assertEqual(Path(self.output).read_bytes(), b"external output")
+        self.assertIsNone(self.window._export_preparation_cancel)
+        self.window._unlock_main_form_after_export.assert_called_once()
+
+    def test_forced_retry_never_persists_settings_or_enters_gpu(self):
+        self.window._render_worker = None
+        self.window._export_preparation_cancel = None
+        self.window.playlist_service.tracks = self.project.playlist
+        self.window.settings_service.current = AppSettings()
+        self.window.settings_service.default_output_directory.return_value = Path(self.directory.name)
+        accepted = AppSettings(video_codec="libx265", crf=23, preset="slow", fps=50)
+        snapshot = _RetryExportOptions(accepted, Path(self.output), save_as_default=True)
+        with patch("app.controllers.export_controller.FFmpegRenderer") as renderer, \
+             patch("app.controllers.export_controller.remember_export_preferences") as remember, \
+             patch.object(self.controller, "start_gpu_export") as gpu, \
+             patch.object(self.controller, "resolve_render_settings", return_value=None) as resolve:
+            self.controller.export_video(snapshot, _force_ffmpeg=True)
+            remember.assert_not_called()
+            gpu.assert_not_called()
+            resolve.assert_called_once_with(renderer.return_value, accepted, self.output, False)
+        self.assertTrue(renderer.return_value.prevent_output_overwrite)
+        self.window.settings_service.save.assert_not_called()
 
     def test_cancel_never_offers_fallback(self):
         worker = self.start()
