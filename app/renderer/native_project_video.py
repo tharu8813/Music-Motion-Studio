@@ -42,9 +42,11 @@ _NATIVE_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".m4v"})
 
 
 def video_preflight_reason(source):
+    issues = native_video_setting_issues(source)
+    detail = ", ".join(issues) if issues else "output geometry or scale"
     return (
         f"{source.name or source.id} [video; {source.id}]: "
-        "native_video_frame_provider_unavailable for these export settings. "
+        f"native_video_frame_provider_unavailable ({detail}). "
         "Use the existing FFmpeg export engine for the entire project."
     )
 
@@ -269,25 +271,34 @@ def supports_native_video(source):
     sources are scheduled independently. Effects the GPU video shader does not
     draw yet still fail closed instead of being dropped.
     """
+    return not native_video_setting_issues(source)
+
+
+def native_video_setting_issues(source):
+    """Name the actual rejected settings; keep the existing support contract."""
     if source.video_timing_mode not in {"timeline", "track"}:
-        return False
+        return ("video timing mode",)
     if source.video_timing_mode == "timeline" and not source.video_paths:
-        return False
-    return (
-        source.video_repeat_mode in {"once", "loop_one", "sequence", "random"}
-        and source.video_muted and 0.05 <= source.video_speed <= 5.0
-        and source.image_fit_mode in {"stretch", "cover"}
-        and _loop_supported(source) and _edge_supported(source)
-        and source.mask_shape in NATIVE_VIDEO_MASK_SHAPES
-        and video_keyframes_fit_native(source)
-        and _frame_supported(source)
-        and _blur_supported(source)
-        and _shadow_supported(source)
-        and not (source.music_reactive_enabled or source.uses_bass_reaction)
-        and -100.0 <= source.brightness <= 100.0 and -100.0 <= source.contrast <= 100.0
-        and -360.0 <= source.rotation <= 360.0
-        and 0.0 <= source.video_saturation <= 3.0
+        return ("missing timeline video files",)
+    checks = (
+        ("repeat mode", source.video_repeat_mode in {"once", "loop_one", "sequence", "random"}),
+        ("video audio", source.video_muted),
+        ("playback speed", 0.05 <= source.video_speed <= 5.0),
+        ("fit mode", source.image_fit_mode in {"stretch", "cover"}),
+        ("loop motion", _loop_supported(source)),
+        ("entrance/exit motion", _edge_supported(source)),
+        ("mask", source.mask_shape in NATIVE_VIDEO_MASK_SHAPES),
+        ("keyframes", video_keyframes_fit_native(source)),
+        ("frame decoration", _frame_supported(source)),
+        ("blur", _blur_supported(source)),
+        ("shadow", _shadow_supported(source)),
+        ("music reaction", not (source.music_reactive_enabled or source.uses_bass_reaction)),
+        ("brightness", -100.0 <= source.brightness <= 100.0),
+        ("contrast", -100.0 <= source.contrast <= 100.0),
+        ("rotation", -360.0 <= source.rotation <= 360.0),
+        ("saturation", 0.0 <= source.video_saturation <= 3.0),
     )
+    return tuple(name for name, supported in checks if not supported)
 
 
 @dataclass(frozen=True, slots=True)
