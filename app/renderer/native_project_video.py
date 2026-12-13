@@ -36,6 +36,11 @@ from app.video.timeline import (
 from app.timeline.render_plan import visual_segments
 
 
+# Windows Media Foundation's MPEG-4 file source supports all three
+# containers. The actual stream still must pass the strict H.264 probe.
+_NATIVE_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".m4v"})
+
+
 def video_preflight_reason(source):
     return (
         f"{source.name or source.id} [video; {source.id}]: "
@@ -657,8 +662,8 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
         key = (source.id, str(path))
         if key in registry:
             return registry[key]
-        if path.suffix.lower() != ".mp4" or not path.is_file():
-            raise RenderError(f"Native video requires a local H.264 MP4 file: {path.name}")
+        if path.suffix.lower() not in _NATIVE_VIDEO_SUFFIXES or not path.is_file():
+            raise RenderError(f"Native video requires a local H.264 MP4, MOV or M4V file: {path.name}")
         filter_box = blur_filter_box(source, scale) if source.blur else None
         duration_key = (path, filter_box)
         if duration_key not in durations:
