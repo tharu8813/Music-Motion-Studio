@@ -8,8 +8,9 @@ import hashlib
 import multiprocessing
 from multiprocessing import shared_memory
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace as NS
+from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 
@@ -206,6 +207,59 @@ class ParallelShutdownTests(unittest.TestCase):
                         )
                 self.assertEqual(len(created), fail_at - 1)
                 self.assertTrue(all(queue._reader.closed and queue._writer.closed for queue in created))
+
+
+class ParallelReceiveTests(unittest.TestCase):
+    def test_partial_result_receive_does_not_block_timeout_or_cancel(self):
+        source = parallel.ParallelProjectFrameSource.__new__(parallel.ParallelProjectFrameSource)
+        source._first_frame_at = None
+        source.startup_timeout = 0.15
+        source.cancel_event = Event()
+        source._wait_seconds = 0.0
+        entered, release = Event(), Event()
+
+        def partial_receive(*, timeout):
+            entered.set()
+            release.wait()
+            raise EOFError("partial result")
+
+        process = Mock()
+        process.is_alive.return_value = True
+        worker = parallel._ParentWorker(process, NS(get=partial_receive), None, {})
+        worker.reader = Thread(target=parallel._read_parallel_results, args=(worker,), daemon=True)
+        worker.reader.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            started = monotonic()
+            with self.assertRaisesRegex(parallel.ParallelCanvasStartupError, "Timed out"):
+                source._receive(worker, 0)
+            self.assertLess(monotonic() - started, 2)
+            source.cancel_event.set()
+            with self.assertRaises(parallel.RenderCancelledError):
+                source._receive(worker, 0)
+        finally:
+            worker.reader_stop.set()
+            release.set()
+            parallel._join_parallel_reader(worker)
+
+    def test_result_transport_error_preserves_frame_order_and_error_class(self):
+        source = parallel.ParallelProjectFrameSource.__new__(parallel.ParallelProjectFrameSource)
+        source._first_frame_at = None
+        source.startup_timeout = source.frame_timeout = 1.0
+        source.cancel_event = Event()
+        source._wait_seconds = 0.0
+        process = Mock()
+        process.is_alive.return_value = False
+        frame = ("frame", 0)
+        worker = parallel._ParentWorker(
+            process, Mock(get=Mock(side_effect=[frame, EOFError("truncated")])), None, {},
+        )
+        parallel._read_parallel_results(worker)
+        self.assertEqual(source._receive(worker, 0), frame)
+        source._first_frame_at = monotonic()
+        with self.assertRaisesRegex(parallel.RenderError, "result transport failed") as caught:
+            source._receive(worker, 1)
+        self.assertNotIsInstance(caught.exception, parallel.ParallelCanvasStartupError)
 
 
 class StridedOverlayTests(unittest.TestCase):
