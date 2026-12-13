@@ -493,6 +493,89 @@ class GpuUiTests(unittest.TestCase):
             self.assertIsNone(self.window._render_worker)
             self.assertIsNone(self.window._export_preparation_cancel)
 
+    def test_prepared_worker_start_failure_releases_owned_staging(self):
+        for failure in ("factory", "connect", "start", "cancel"):
+            with self.subTest(failure=failure), TemporaryDirectory() as root:
+                audio = TemporaryDirectory(dir=root, prefix="audio-")
+                frames = TemporaryDirectory(dir=root, prefix="frames-")
+                audio_path, frame_path = Path(audio.name), Path(frames.name)
+                (audio_path / "prepared.wav").write_bytes(b"audio")
+                (frame_path / "frame.png").write_bytes(b"frame")
+                original = Path(root) / "original.wav"
+                original.write_bytes(b"original")
+                self.controller._audio_staging = audio
+                self.controller.frames.staging = frames
+                self.window._render_worker = None
+                self.window._export_preparation_cancel = Event()
+                token = self.window._export_preparation_cancel
+                self.window._export_dialog = MagicMock()
+                dialog = self.window._export_dialog
+                self.window._active_export_output_path = Path(self.output)
+                self.window._clear_export_frame_staging.side_effect = self.controller.clear_frame_staging
+                self.controller.failed.reset_mock()
+                self.controller.cancelled.reset_mock()
+                self.window._unlock_main_form_after_export.reset_mock()
+                self.window._resume_close_after_export_cancel.reset_mock()
+                worker = MagicMock()
+                worker.isRunning.return_value = False
+                worker.isFinished.return_value = False
+                make_worker = MagicMock(return_value=worker)
+                if failure == "factory":
+                    make_worker.side_effect = OSError("creation failed")
+                elif failure == "connect":
+                    worker.succeeded.connect.side_effect = RuntimeError("signal failed")
+                elif failure == "start":
+                    worker.start.side_effect = RuntimeError("start failed")
+                else:
+                    token.set()
+                with patch("app.controllers.export_controller.report_unexpected_error"):
+                    self.controller.start_prepared_video_worker(make_worker, token, token.set, False)
+                self.assertIsNone(self.window._render_worker)
+                self.assertIsNone(self.window._export_preparation_cancel)
+                self.assertIsNone(self.window._export_dialog)
+                self.assertIsNone(self.window._active_export_output_path)
+                self.assertFalse(audio_path.exists())
+                self.assertFalse(frame_path.exists())
+                self.assertEqual(original.read_bytes(), b"original")
+                dialog.complete.assert_called_once_with(False)
+                self.window._unlock_main_form_after_export.assert_called_once()
+                self.window._resume_close_after_export_cancel.assert_called_once()
+                if failure == "cancel":
+                    make_worker.assert_not_called()
+                    self.controller.cancelled.assert_called_once()
+                    self.controller.failed.assert_not_called()
+                else:
+                    self.controller.failed.assert_called_once()
+                    self.controller.cancelled.assert_not_called()
+                    if failure != "factory":
+                        worker.deleteLater.assert_called_once()
+                if failure != "start":
+                    worker.start.assert_not_called()
+
+    def test_prepared_worker_start_exception_after_launch_keeps_staging(self):
+        with TemporaryDirectory() as root:
+            staging = TemporaryDirectory(dir=root, prefix="audio-")
+            self.controller._audio_staging = staging
+            path = Path(staging.name) / "prepared.wav"
+            path.write_bytes(b"audio")
+            worker = MagicMock()
+            worker.isRunning.return_value = True
+            worker.start.side_effect = RuntimeError("wrapper raised after start")
+            token = Event()
+            self.window._export_preparation_cancel = token
+            self.window._export_dialog = MagicMock()
+            with patch("app.controllers.export_controller.report_unexpected_error") as report:
+                self.controller.start_prepared_video_worker(lambda: worker, token, token.set, False)
+            report.assert_called_once()
+            worker.cancel.assert_called_once()
+            worker.deleteLater.assert_not_called()
+            self.assertIs(self.window._render_worker, worker)
+            self.assertIsNone(self.window._export_preparation_cancel)
+            self.assertEqual(path.read_bytes(), b"audio")
+            self.controller.failed.assert_not_called()
+            self.window._unlock_main_form_after_export.assert_not_called()
+            self.controller.clear_audio_staging()
+
     def test_aborted_preparation_cleans_independent_resources_after_failure(self):
         for failed_step in ("audio", "frames", "dialog", "activity"):
             with self.subTest(failed_step=failed_step), TemporaryDirectory() as root:

@@ -555,3 +555,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 중단된 FFmpeg 준비 단계 독립 정리 (CI 대기)
 
 #608/#609 14/14 success, #610/#611 최초 조회 13/14 success. export_video의 준비 단계 실패/취소 4개 분기에 공통 cleanup_aborted_preparation을 적용한다. render worker 시작 전이며 기존 session 취소가 완료된 경우에만 사용. audio/frame staging, progress dialog, timing/activity, UI unlock의 개별 예외는 terminal logger로 남기고 후속 정리를 시도한다. preparation token은 정리 및 UI callback이 끝날 때 해제한다. 실제 임시 audio/frame 파일, 원본 sentinel 및 네 가지 fault injection 회귀 추가. 파일 삭제 자체의 OS 오류를 해결하거나 running encoder 종료를 보장하는 변경은 아님. 신규 CI 및 실기기 미검증. main/legacy/default/version/release 보존.
+
+
+### STEP 11 최종 FFmpeg 작업자 시작 실패 정리 (CI 대기)
+
+#612/#613 97116dd 최초 조회 13/14 success. non-piped video export capture 완료 후 final worker 생성/signal wiring/start가 준비 예외 처리 밖에 있던 결함 수정. capture session 참조 해제, preparation reservation을 start 성공까지 보존, 시작 전 취소 또는 factory/wiring/start 오류 시 미실행 worker 해제 및 독립 staging/UI cleanup. start 호출 후 예외라도 worker running/finished이면 terminal signal 경로에 정리 소유권을 유지하고 cooperative cancel 시도; 실행 중 staging 삭제 금지. 실제 임시 파일과 mock fault injection 4종 및 started-then-raise 회귀 추가. 실제 QThread/FFmpeg/GPU 오류 재현 미실행. 신규 CI 대기, 기존 후보/main/legacy/default/version/release 보존.
