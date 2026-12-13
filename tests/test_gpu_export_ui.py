@@ -39,12 +39,19 @@ class FakeWorker(QObject):
         self.cancel = kwargs["cancel_event"].set
         self.native_optimizations = kwargs.get("native_optimizations")
         self.start = MagicMock()
+        self.isRunning = MagicMock(return_value=False)
+        self.isFinished = MagicMock(return_value=False)
 
 
 class Bridge(QObject):
     closed = Signal()
     def __init__(self, *args, **kwargs):
         super().__init__()
+        self.close_count = 0
+
+    def close(self):
+        self.close_count += 1
+        self.closed.emit()
 
 
 class GpuUiTests(unittest.TestCase):
@@ -159,6 +166,95 @@ class GpuUiTests(unittest.TestCase):
         auto = NativeGpuOptimizations.for_profile("automatic")
         self.assertEqual(worker.native_optimizations, auto)
         self.assertEqual(self.bridge_kwargs[-1]["optimizations"], auto)
+
+    def test_gpu_setup_failure_closes_unstarted_bridge_and_releases_reservation(self):
+        for stage in ("bridge", "worker", "dialog", "details", "lock"):
+            with self.subTest(stage=stage):
+                self.bridges.clear()
+                self.window._render_worker = None
+                self.window._export_preparation_cancel = None
+                self.window._export_dialog = None
+                self.window._lock_main_form_for_export.reset_mock(side_effect=True)
+                self.window._unlock_main_form_after_export.reset_mock()
+                self.window._resume_close_after_export_cancel.reset_mock()
+                self.controller.failed.reset_mock()
+                self.controller.finished.reset_mock()
+                dialog = MagicMock()
+                if stage == "details":
+                    dialog.set_native_gpu_export.side_effect = RuntimeError("dialog configuration")
+                if stage == "lock":
+                    self.window._lock_main_form_for_export.side_effect = RuntimeError("lock")
+                def make_bridge(*args, **kwargs):
+                    if stage == "bridge":
+                        raise RuntimeError("bridge creation")
+                    source = Bridge()
+                    self.bridges.append(source)
+                    return source
+                def make_worker(*args, **kwargs):
+                    if stage == "worker":
+                        raise RuntimeError("worker creation")
+                    return FakeWorker(*args, **kwargs)
+                with (
+                    patch("app.renderer.native_project_frames.GuiProjectFrameSource", side_effect=make_bridge),
+                    patch("app.controllers.export_controller.RenderWorker", side_effect=make_worker),
+                    patch("app.controllers.export_controller.ExportProgressDialog",
+                          return_value=dialog,
+                          side_effect=RuntimeError("dialog creation") if stage == "dialog" else None),
+                    patch("app.controllers.export_controller.report_unexpected_error"),
+                    patch.object(QMessageBox, "question") as question,
+                ):
+                    self.assertTrue(self.controller.start_gpu_export(
+                        MagicMock(), self.project.playlist, self.output, self.options))
+                self.assertIsNone(self.window._render_worker)
+                self.assertIsNone(self.window._export_preparation_cancel)
+                self.assertIsNone(self.window._export_dialog)
+                self.assertIsNone(self.window._active_export_output_path)
+                self.controller.failed.assert_called_once()
+                self.controller.finished.assert_not_called()
+                self.window._unlock_main_form_after_export.assert_called_once()
+                self.window._resume_close_after_export_cancel.assert_called_once()
+                question.assert_not_called()
+                if stage != "bridge":
+                    self.assertEqual(len(self.bridges), 1)
+                    self.assertEqual(self.bridges[0].close_count, 1)
+
+    def test_gpu_start_exception_after_launch_keeps_bridge_until_both_signals(self):
+        workers = []
+        def make_worker(*args, **kwargs):
+            worker = FakeWorker(*args, **kwargs)
+            worker.isRunning.return_value = True
+            worker.start.side_effect = RuntimeError("wrapper raised after start")
+            workers.append(worker)
+            return worker
+        with (
+            patch("app.controllers.export_controller.RenderWorker", side_effect=make_worker),
+            patch("app.controllers.export_controller.report_unexpected_error") as report,
+        ):
+            worker = self.start()
+        source = self.bridges[-1]
+        self.assertIs(worker, workers[0])
+        report.assert_called_once()
+        self.assertTrue(self.window._export_preparation_cancel.is_set())
+        self.assertEqual(source.close_count, 0)
+        self.controller.finished.assert_not_called()
+        worker.cancelled.emit()
+        worker.finished.emit()
+        self.controller.finished.assert_not_called()
+        source.close()
+        self.controller.cancelled.assert_called_once()
+        self.controller.finished.assert_called_once()
+        self.assertIsNone(self.window._export_preparation_cancel)
+
+    def test_gpu_cancel_during_dialog_show_never_starts_worker(self):
+        dialog = MagicMock()
+        dialog.show.side_effect = lambda: self.window._export_preparation_cancel.set()
+        with patch("app.controllers.export_controller.ExportProgressDialog", return_value=dialog):
+            worker = self.start()
+        worker.start.assert_not_called()
+        self.assertEqual(self.bridges[-1].close_count, 1)
+        self.controller.cancelled.assert_called_once()
+        self.controller.finished.assert_called_once()
+        self.assertIsNone(self.window._export_preparation_cancel)
 
     def test_success_waits_for_worker_and_gui_close(self):
         worker = self.start()

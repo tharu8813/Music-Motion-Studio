@@ -565,3 +565,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 오디오 전용 작업자 시작 안전성 (CI 대기)
 
 #614/#615 a0ac69d 14/14 success. 영상 final worker handoff를 audio_only/before_start 공통 start_prepared_worker로 확장, 시작 전 cancel signal 유지 후 성공 시 disconnect. audio dialog 생성/설정부터 reservation을 두고 setup 오류는 공통 abort_unstarted_worker로 전달한다. storage monitor/show/start 오류와 show 중 cancel, 정상/started-then-raise의 mock 회귀 6종. 실제 running worker에는 정상 terminal cleanup 소유권을 남기며 강제 종료/사용 중 파일 삭제 금지. 실제 오디오 인코딩/장치 실패 재현은 미실행. 기존 후보/main/legacy/default/version/release 보존.
+
+
+### STEP 11 Rust GPU 초기화 실패 및 frame source lifetime (CI 대기)
+
+#616/#617 7c351fa 14/14 success. GPU preflight 승인 이후 bridge/worker/dialog 생성, signal 연결, UI lock 오류를 별도 보호한다. 아직 시작하지 않은 bridge는 GUI thread에서 close 후 release하고 공통 abort 경로를 사용한다. dialog 표시 전후 cancel 확인; start 예외라도 worker running/finished이면 기존 두 lifetime signals를 기다리며 cooperative cancel, bridge premature close 금지. 시작 전 일반 start 오류의 기존 사용자 동의 fallback 유지, 새 초기화 오류는 오류 안내 후 중단. mock bridge/worker/dialog/lock fault injection 및 started-then-raise/show-cancel 회귀 추가. 실제 GPU/OS 자원 실패 미재현; 기존 후보/main/legacy/default/version/release 보존.

@@ -1636,27 +1636,43 @@ class ExportOrchestrator:
         # optimizations and adaptively offloads large BGRA conversion jobs.
         # No per-export GUI speed selector or global environment mutation.
         cancel = threading.Event()
-        source = GuiProjectFrameSource(
-            project, fps=settings.fps, scale=scale, cancel_event=cancel,
-            optimizations=optimization_profile,
-        )
-        worker = RenderWorker(
-            renderer, QImage(), tracks, output, settings,
-            native_project=project, native_frame_source=source,
-            native_scale=scale, cancel_event=cancel,
-            native_optimizations=optimization_profile,
-        )
-        worker.native_encoder_selection = encoder_selection
-        window._export_notified_steps.clear()
-        window._active_export_output_path = Path(output).resolve()
-        window._pending_export_result = None
-        window._export_preparation_cancel = cancel
-        window._render_worker = worker
-        dialog = ExportProgressDialog(window)
-        window._export_dialog = dialog
-        dialog.set_korean(window.translator.is_korean)
-        dialog.set_native_gpu_export(True)
+        source = worker = None
         korean = window.translator.is_korean
+        window._export_preparation_cancel = cancel
+        window._export_dialog = None
+
+        def abort_gpu_setup(error):
+            # No worker has started: close on the GUI thread, then release
+            # the bridge. There can be no in-flight frame request.
+            if source is not None:
+                self.terminal._finish_step("close unstarted GPU frame source", source.close)
+                self.terminal._finish_step("release unstarted GPU frame source", source.deleteLater)
+            self.abort_unstarted_worker(worker, cancel, error, "Starting GPU export")
+
+        try:
+            window._export_notified_steps.clear()
+            window._active_export_output_path = retry_options.output_path
+            window._pending_export_result = None
+            source = GuiProjectFrameSource(
+                project, fps=settings.fps, scale=scale, cancel_event=cancel,
+                optimizations=optimization_profile,
+            )
+            worker = RenderWorker(
+                renderer, QImage(), tracks, output, settings,
+                native_project=project, native_frame_source=source,
+                native_scale=scale, cancel_event=cancel,
+                native_optimizations=optimization_profile,
+            )
+            window._render_worker = worker
+            worker.native_encoder_selection = encoder_selection
+            dialog = ExportProgressDialog(window)
+            window._export_dialog = dialog
+            dialog.cancel_requested.connect(cancel.set)
+            dialog.set_korean(korean)
+            dialog.set_native_gpu_export(True)
+        except Exception as error:
+            abort_gpu_setup(error)
+            return True
 
         def show_encoder(codec, worker_arguments=None):
             if codec is None:
@@ -1695,17 +1711,20 @@ class ExportOrchestrator:
             )
             dialog.set_export_details(len(tracks), window._playlist_duration(tracks), gpu_label, output)
 
-        show_encoder(None if automatic_encoder else settings.video_codec)
-        worker.native_encoder_resolved.connect(show_encoder, Qt.ConnectionType.QueuedConnection)
-        checking_gpu = "선택한 내보내기 설정 확인 중" if korean else "Checking selected export settings"
-        dialog.set_busy("Checking GPU", checking_gpu)
-        dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        dialog.cancel_requested.connect(worker.cancel)
-        dialog.minimize_requested.connect(window._minimize_during_export)
-        worker.progress.connect(lambda stage, fraction, message: self.handle_render_progress(
-            dialog, stage, fraction, message, 0.0,
-        ))
-        worker.storage_path_changed.connect(window._handle_export_storage_path)
+        try:
+            show_encoder(None if automatic_encoder else settings.video_codec)
+            worker.native_encoder_resolved.connect(show_encoder, Qt.ConnectionType.QueuedConnection)
+            checking_gpu = "선택한 내보내기 설정 확인 중" if korean else "Checking selected export settings"
+            dialog.set_busy("Checking GPU", checking_gpu)
+            dialog.setWindowModality(Qt.WindowModality.WindowModal)
+            dialog.minimize_requested.connect(window._minimize_during_export)
+            worker.progress.connect(lambda stage, fraction, message: self.handle_render_progress(
+                dialog, stage, fraction, message, 0.0,
+            ))
+            worker.storage_path_changed.connect(window._handle_export_storage_path)
+        except Exception as error:
+            abort_gpu_setup(error)
+            return True
         state = {
             "closed": False, "finished": False, "finalized": False,
             "outcome": None, "error": None, "gpu_unavailable": False,
@@ -1821,23 +1840,44 @@ class ExportOrchestrator:
             logging.warning("Native GPU hardware preflight rejected: %s", message)
             record_outcome("error", message, gpu_unavailable=True)
 
-        source.closed.connect(mark_closed)
-        worker.finished.connect(mark_finished)
-        worker.failed.connect(record_error)
-        worker.native_preflight_failed.connect(record_probe_error)
-        worker.succeeded.connect(lambda result: record_outcome("success", result))
-        worker.cancelled.connect(lambda: record_outcome("cancelled"))
-        window._lock_main_form_for_export()
-        self._video_export_started_at = monotonic()
-        window.activity_progress.begin("export", "GPU export", detail=checking_gpu)
         try:
+            source.closed.connect(mark_closed)
+            worker.finished.connect(mark_finished)
+            worker.failed.connect(record_error)
+            worker.native_preflight_failed.connect(record_probe_error)
+            worker.succeeded.connect(lambda result: record_outcome("success", result))
+            worker.cancelled.connect(lambda: record_outcome("cancelled"))
+            window._lock_main_form_for_export()
+            self._video_export_started_at = monotonic()
+            window.activity_progress.begin("export", "GPU export", detail=checking_gpu)
+        except Exception as error:
+            abort_gpu_setup(error)
+            return True
+
+        start_attempted = False
+        try:
+            if cancel.is_set():
+                raise RenderCancelledError("GPU export preparation was cancelled.")
             if options.save_as_default:
                 window.settings_service.save(options.app_settings)
             self.start_storage_monitor(output)
             dialog.show()
+            if cancel.is_set():
+                raise RenderCancelledError("GPU export preparation was cancelled.")
+            start_attempted = True
             worker.start()
         except Exception as error:
-            record_error(str(error))
+            if start_attempted and (worker.isRunning() or worker.isFinished()):
+                # A wrapper can raise after start. The running worker and
+                # bridge still own their normal terminal/lifetime signals.
+                self.terminal._finish_step("report GPU worker startup failure",
+                    lambda: report_unexpected_error("Starting GPU export", error))
+                self.terminal._finish_step("cancel started GPU worker", worker.cancel)
+                return True
+            if isinstance(error, RenderCancelledError) or cancel.is_set():
+                record_outcome("cancelled")
+            else:
+                record_error(str(error))
             state["finished"] = True
             source.close()
             finish_when_closed()
