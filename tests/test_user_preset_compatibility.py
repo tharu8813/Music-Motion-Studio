@@ -167,6 +167,70 @@ class UserPresetCompatibilityTests(unittest.TestCase):
             self.assertEqual(Source.from_dict(adapted.to_dict()).to_dict(),adapted.to_dict())
             self.assertEqual(source.to_dict(),original)
 
+    def test_track_bound_preset_keeps_drafts_and_warns_without_rebinding(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from app.animation.keyframes import Keyframe, KeyframeAnimation, evaluate, missing_active_track_ids
+        from app.models.playlist import PlaylistTrack
+        from app.ui.main_window import MainWindow
+        from app.utils.i18n import Language
+
+        source = Source(SourceType.VIDEO, "Video", x=100, y=60, width=200, height=100)
+        source.keyframes = KeyframeAnimation(mode="per_track", target_track_id="old",
+            global_curves={"x": [Keyframe(0, 12)]},
+            single_track_curves={"old": {"x": [Keyframe(0, 30)]}},
+            per_track_curves={"old": {"x": [Keyframe(0, 50)]},
+                              "kept": {"x": [Keyframe(0, 70)]},
+                              "empty": {}})
+        original = copy.deepcopy(source.to_dict())
+        tracks = [PlaylistTrack("new.wav", "Same title", id="new", duration_seconds=5),
+                  PlaylistTrack("kept.wav", "Kept", id="kept", duration_seconds=5)]
+        ids = {track.id for track in tracks}
+        with TemporaryDirectory() as raw, patch.object(UserPresetService, "directory",
+                                                        return_value=Path(raw)):
+            preset = UserPresetService.save("Track motion", [source], 800, 400)
+            authored = preset.builder()[0]
+            self.assertEqual(missing_active_track_ids(authored, ids), {"old"})
+            self.assertEqual(evaluate(authored, 1, "new", 1), {})
+            self.assertEqual(evaluate(authored, 1, "kept", 1), {"x": 70})
+            self.assertEqual(evaluate(authored, 1, "old", 1), {"x": 50})
+            for mode, expected in (("single_track", {"old"}), ("global", set())):
+                item = replace(authored, keyframes=replace(authored.keyframes, mode=mode))
+                self.assertEqual(missing_active_track_ids(item, ids), expected)
+                if mode == "single_track":
+                    self.assertEqual(evaluate(item, 1, "new", 1), {})
+                    self.assertEqual(evaluate(item, 1, "kept", 1), {})
+            self.assertFalse(missing_active_track_ids(
+                replace(authored, keyframes=replace(authored.keyframes, enabled=False)), ids))
+            self.assertFalse(missing_active_track_ids(replace(authored, animation_in="custom"), ids))
+
+            # Exercise the actual apply handler without creating a live Qt window.
+            for language in (Language.KOREAN, Language.ENGLISH):
+                window = MagicMock()
+                window.translator = SimpleNamespace(language=language)
+                window.playlist_service.tracks = tracks
+                window.canvas.scene_model.artboard_rect.width.return_value = 800
+                window.canvas.scene_model.artboard_rect.height.return_value = 400
+                window._preset_sources_for_canvas.side_effect = MainWindow._preset_sources_for_canvas
+                MainWindow._apply_preset(window, preset)
+                applied = window.store.replace.call_args.args[0][0]
+                self.assertEqual(applied.keyframes, authored.keyframes)
+                self.assertEqual(evaluate(applied, 1, "new", 1), {})
+                self.assertEqual(evaluate(applied, 1, "kept", 1), {"x": 70})
+                message, timeout = window.statusBar.return_value.showMessage.call_args.args
+                self.assertIn("1", message)
+                self.assertIn("적용되지 않습니다" if language is Language.KOREAN else "retained but inactive",
+                              message)
+                self.assertEqual(timeout, 8000)
+                self.assertEqual([track.id for track in window.playlist_service.tracks], ["new", "kept"])
+                window.playlist_service.tracks = tracks + [
+                    PlaylistTrack("old.wav", "Original", id="old", duration_seconds=5)]
+                MainWindow._apply_preset(window, preset)
+                self.assertEqual(window.statusBar.return_value.showMessage.call_args.args[1], 4000)
+            self.assertEqual(preset.builder()[0].keyframes, authored.keyframes)
+            self.assertEqual(source.to_dict(), original)
+
     def test_invalid_presets_are_skipped_and_import_does_not_create_files(self):
         valid = {"format": "playlist-canvas-preset", "version": 1, "name": "Valid",
                  "sources": [Source(SourceType.TEXT, "Title").to_dict()]}
