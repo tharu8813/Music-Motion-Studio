@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import threading
+from time import sleep
 from math import isfinite
 from collections import deque
 from collections.abc import Callable
@@ -12,12 +14,62 @@ from app.utils.subprocess_utils import hidden_process_kwargs
 from app.utils.native_staging_owner import record_scoped_process
 
 
+LOGGER = logging.getLogger(__name__)
+_SHUTDOWN_WAIT_SECONDS = 3.0
+_SHUTDOWN_RETRY_SECONDS = 0.25
+
+
 class FFmpegProcessError(RuntimeError):
     """FFmpeg failed to start, report progress, or complete."""
 
 
 class FFmpegProcessCancelled(FFmpegProcessError):
     """The process has stopped after a cancellation request."""
+
+
+def _reap_ffmpeg(process: subprocess.Popen) -> None:
+    """Keep ownership until exit is confirmed, even after OS stop errors.
+
+    Returning while FFmpeg is alive would allow enclosing TemporaryDirectory
+    scopes to delete its inputs. Each stop attempt is bounded; an exceptional
+    persistent OS failure deliberately keeps the owning render worker alive
+    rather than reporting a false cancellation or allowing fallback.
+    """
+    def attempt(action) -> None:
+        try:
+            action()
+            process.wait(timeout=_SHUTDOWN_WAIT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            # Even if the stop or wait raised, the child may have exited.
+            # The caller checks poll before deciding whether to escalate.
+            pass
+
+    if process.poll() is not None:
+        return
+    attempt(process.terminate)
+    warned = False
+    while process.poll() is None:
+        attempt(process.kill)
+        if process.poll() is not None:
+            break
+        if not warned:
+            LOGGER.error("FFmpeg PID %s shutdown unconfirmed; retaining inputs and retrying",
+                         process.pid)
+            warned = True
+        sleep(_SHUTDOWN_RETRY_SECONDS)
+
+
+def _join_readers(readers: list[threading.Thread]) -> None:
+    """Never close a text stream while its reader may hold the I/O lock."""
+    warned = False
+    for reader in readers:
+        while True:
+            reader.join(timeout=1.0)
+            if not reader.is_alive():
+                break
+            if not warned:
+                LOGGER.warning("FFmpeg output reader still active; waiting before closing pipes")
+                warned = True
 
 
 def run_ffmpeg(
@@ -81,34 +133,17 @@ def run_ffmpeg(
             except subprocess.TimeoutExpired:
                 pass
     finally:
-        try:
-            if process.poll() is None:
+        # Do not unwind the caller's staging scope before the child exits.
+        _reap_ffmpeg(process)
+        _join_readers(started)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
                 try:
-                    process.terminate()
+                    stream.close()
                 except OSError:
-                    pass  # The process can exit between poll and terminate.
-                try:
-                    process.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        process.kill()
-                    except OSError:
-                        pass
-                    process.wait(timeout=3.0)
-        finally:
-            for reader in started:
-                reader.join(timeout=1.0)
-            for stream in (process.stdout, process.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            for reader in started:
-                if reader.is_alive():
-                    reader.join(timeout=1.0)
-            if capture_stderr is not None:
-                capture_stderr.extend(stderr_lines)
+                    pass
+        if capture_stderr is not None:
+            capture_stderr.extend(stderr_lines)
     if cancelled:
         raise FFmpegProcessCancelled("Rendering was cancelled.")
     if reader_errors:
