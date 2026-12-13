@@ -61,6 +61,23 @@ def parallel_canvas_supported(capturer, stream_count: int) -> bool:
     return True
 
 
+class _CanvasStopFlag:
+    """One-way cancellation flag that a terminated child cannot lock forever.
+
+    The parent only sets it; the child only polls it. A single shared byte
+    suffices, with no cross-process Event condition/semaphore to abandon.
+    """
+
+    def __init__(self, context) -> None:
+        self._value = context.RawValue('B', 0)
+
+    def set(self) -> None:
+        self._value.value = 1
+
+    def is_set(self) -> bool:
+        return bool(self._value.value)
+
+
 def _render_band(jobs, replies, stop, status) -> None:
     """Only this process touches its scene; images go straight to FFmpeg."""
     pipe = None
@@ -114,6 +131,8 @@ def _render_band(jobs, replies, stop, status) -> None:
                 raise CanvasPipeCancelledError('Canvas rendering was cancelled.')
 
         def update_status():
+            # Publish independently sampled watchdog hints. Completion and
+            # process ownership are still verified by replies and process exit.
             status[:] = (pipe.last_activity, pipe.connected, pipe.reader_closed, pipe.pending_frames)
             check()
 
@@ -277,8 +296,11 @@ class CanvasProcessStream:
         self._jobs = context.Queue(maxsize=2)
         self._jobs._ignore_epipe = True  # A cancelled reader can close during a queued write.
         self._replies = context.Queue()
-        self._stop = context.Event()
-        self._status = context.Array('d', (monotonic(), 0, 0, 0))
+        self._stop = _CanvasStopFlag(context)
+        # Single child writer, independent advisory fields (not a coherent
+        # snapshot). A forcibly killed writer must not strand a shared lock
+        # and block parent diagnostics or cancellation before process.join().
+        self._status = context.RawArray('d', (monotonic(), 0, 0, 0))
         self._process = context.Process(
             target=_render_band, args=(self._jobs, self._replies, self._stop, self._status),
             name=f'canvas-render-{stream_key}', daemon=True,

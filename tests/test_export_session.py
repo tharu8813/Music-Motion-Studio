@@ -260,7 +260,7 @@ class ExportSessionTests(unittest.TestCase):
         session._pipes = {"bad": bad_pipe, "good": good_pipe}
         session._staging = replace(session._staging, cancel_pipeline=fail_once("PNG"))
         window = SimpleNamespace(_active_export_session=session)
-        controller = SimpleNamespace(window=window)
+        controller = SimpleNamespace(window=window, _pending_live_workers=[])
 
         with self.assertLogs(export_session_module.LOGGER, level="ERROR"):
             with self.assertRaisesRegex(RenderError, "cleanup could not be confirmed"):

@@ -225,6 +225,33 @@ class CanvasProcessStreamTests(unittest.TestCase):
         stream._process.terminate.assert_not_called()
         stream._process.kill.assert_not_called()
 
+    def test_worker_status_and_stop_flag_have_no_process_shared_lock(self):
+        with TemporaryDirectory() as root:
+            stream = CanvasProcessStream(
+                Path(root), 'base', 24, capturer=self.capturer,
+                producer_cancel_event=self.cancel,
+                producer_wait_callback=self.application.processEvents,
+                defer_start=True,
+            )
+            try:
+                # Both are accessed even during a failed child shutdown.
+                # Synchronized Array or Event would permit a dead child to
+                # strand the parent's next read/set indefinitely.
+                self.assertFalse(hasattr(stream._status, "get_lock"))
+                self.assertFalse(hasattr(stream._stop._value, "get_lock"))
+                self.assertFalse(stream._stop.is_set())
+                stream._status[:] = (12.5, 1, 0, 3)
+                self.assertTrue(stream.connected)
+                self.assertFalse(stream.reader_closed)
+                self.assertEqual(stream.last_activity, 12.5)
+                self.assertEqual(stream.pending_frames, 3)
+                stream._stop.set()
+                stream._stop.set()
+                self.assertTrue(stream._stop.is_set())
+            finally:
+                stream.cancel()
+            self.assertTrue(stream._closed)
+
     def test_deferred_worker_does_not_spawn_until_registered(self):
         with TemporaryDirectory() as root:
             stream = CanvasProcessStream(
