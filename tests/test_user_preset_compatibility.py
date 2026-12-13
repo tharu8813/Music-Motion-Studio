@@ -44,6 +44,74 @@ class UserPresetCompatibilityTests(unittest.TestCase):
                 self.assertEqual(len(UserPresetService.all()), 2)
             self.assertEqual(incoming.read_bytes(), original)
 
+    def test_video_preset_roundtrip_preserves_render_properties_without_orphan_groups(self):
+        from app.animation.custom_motion import CustomMotion, MotionPoint
+        from app.animation.keyframes import Keyframe, KeyframeAnimation
+        from app.models.project import ProjectDocument, ProjectSettings, CanvasSettings
+        from app.services.project_service import ProjectService
+        from app.ui.main_window import MainWindow
+
+        source = Source(SourceType.VIDEO, "Video", x=40, y=20, width=240, height=120,
+                        group_id="old-project-group", video_paths=["external.mp4"],
+                        image_fit_mode="cover", mask_shape="heart", blur=6,
+                        brightness=15, contrast=-20, video_saturation=.65,
+                        flip_horizontal=True, rotation=15, opacity=.75,
+                        animation_in="custom", animation_out="flip",
+                        animation_in_duration=.5, animation_out_duration=.8,
+                        loop_motion="wobble", loop_motion_period=1.3, loop_motion_amount=1.5)
+        source.shadow.enabled = True
+        source.shadow.offset_x, source.shadow.offset_y = 12, 8
+        source.custom_intro_keyframes = CustomMotion((
+            MotionPoint(0, dx=-12, scale=.8, opacity=0, interpolation="linear"),
+            MotionPoint(1, dx=12, scale=1.1, rotation=10, opacity=.8),
+        ))
+        source.keyframes = KeyframeAnimation(global_curves={
+            "rotation": [Keyframe(0, 90, "linear"), Keyframe(2, -30, "ease_in_out")],
+            "opacity": [Keyframe(0, .5, "linear"), Keyframe(2, .9, "linear")],
+        })
+        source = Source.from_dict(source.to_dict())
+        original = source.to_dict()
+        def comparable(item):
+            data = item.to_dict()
+            data.pop("id")
+            return data
+
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            legacy = root / "legacy.json"
+            legacy.write_text(json.dumps({
+                "format":"playlist-canvas-preset", "version":1, "name":"Legacy video",
+                "source_width":320, "source_height":180, "sources":[original],
+            }), encoding="utf-8")
+            legacy_bytes = legacy.read_bytes()
+            with patch.object(UserPresetService, "directory", return_value=root/"presets"):
+                saved = UserPresetService.save("Video", [source], 320, 180)
+                imported = UserPresetService.import_from(legacy)
+                exported = root / "portable.json"
+                UserPresetService.export_to(imported.identifier, exported)
+                again = UserPresetService.import_from(exported)
+                expected = comparable(source)
+                expected["group_id"] = None
+                ids = {source.id}
+                for preset in (saved, imported, again, *UserPresetService.all()):
+                    first, second = preset.builder()[0], preset.builder()[0]
+                    for item in (first, second):
+                        self.assertNotIn(item.id, ids)
+                        ids.add(item.id)
+                        self.assertEqual(comparable(item), expected)
+                    first.shadow.offset_x = 99
+                    self.assertEqual(comparable(preset.builder()[0]), expected)
+                    adapted = MainWindow._preset_sources_for_canvas(preset,320,180)
+                    self.assertEqual(comparable(adapted[0]), expected)
+                    document = ProjectDocument(sources=adapted, canvas=CanvasSettings(320,180),
+                        settings=ProjectSettings(content_mode="reference"))
+                    path = ProjectService.save(root/"applied.pvsproj", document)
+                    loaded = ProjectService.load(path)
+                    self.assertEqual(comparable(loaded.sources[0]), expected)
+                self.assertIsNone(json.loads(exported.read_text("utf-8"))["sources"][0]["group_id"])
+            self.assertEqual(source.to_dict(), original)
+            self.assertEqual(legacy.read_bytes(), legacy_bytes)
+
     def test_invalid_presets_are_skipped_and_import_does_not_create_files(self):
         valid = {"format": "playlist-canvas-preset", "version": 1, "name": "Valid",
                  "sources": [Source(SourceType.TEXT, "Title").to_dict()]}
