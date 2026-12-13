@@ -95,6 +95,9 @@ if ($upgradedVersion -ne $ExpectedCurrentVersion) {
 }
 python (Join-Path $PSScriptRoot 'verify_distribution.py') $installDir
 if ($LASTEXITCODE -ne 0) { throw 'Upgraded distribution integrity verification failed.' }
+$installedWorker = Join-Path $installDir '_internal\native\MusicMotionRenderEngine.exe'
+# Inspect the installed PE, not just the build-tree executable.
+& (Join-Path $PSScriptRoot 'verify_render_engine_branding.ps1') -Executable $installedWorker
 Invoke-CheckedProcess -Executable $exe -Arguments '--smoke-test' -Phase 'upgraded-frozen-app-launch' -Seconds 45
 
 foreach ($marker in $markers) {
