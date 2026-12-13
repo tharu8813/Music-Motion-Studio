@@ -16,6 +16,7 @@ from app.renderer.bounded_pipeline import (
     BoundedExportPipeline,
     ExportPipelineCancelledError,
     ExportPipelineError,
+    ExportPipelineTimeoutError,
 )
 from app.utils.subprocess_utils import hidden_process_kwargs
 
@@ -209,6 +210,12 @@ class StaticVideoStreamEncoder:
         if pipeline is not None:
             try:
                 pipeline.finish(timeout_seconds=5.0)
+            except ExportPipelineTimeoutError as error:
+                # Unlike ordinary cancellation/consumer errors, this means
+                # the consumer may still own queued images or process pipes.
+                raise StaticVideoStreamError(
+                    "Static Canvas writer shutdown could not be confirmed."
+                ) from error
             except ExportPipelineError:
                 pass
         self._join_stderr_thread()
@@ -333,18 +340,26 @@ class StaticVideoStreamEncoder:
             process = self._process
             if process is None:
                 return
+            last_error = None
             if process.poll() is None:
                 try:
                     process.terminate()
                     process.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        process.kill()
-                        process.wait(timeout=3.0)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
-                except OSError:
-                    pass
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    last_error = error
+            if process.poll() is None:
+                try:
+                    process.kill()
+                    process.wait(timeout=3.0)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    last_error = error
+            if process.poll() is None:
+                # Retain the process and its pipes. Closing a buffered pipe
+                # while a live writer is blocked can itself hang indefinitely.
+                # ExportSession retains this encoder for a later cleanup retry.
+                raise StaticVideoStreamError(
+                    "Intermediate FFmpeg shutdown could not be confirmed."
+                ) from last_error
             self._close_process_pipes()
 
     def _join_stderr_thread(self) -> None:
@@ -352,6 +367,10 @@ class StaticVideoStreamEncoder:
         if thread is None or thread is threading.current_thread():
             return
         thread.join(timeout=1.0)
+        if thread.is_alive():
+            raise StaticVideoStreamError(
+                "Intermediate FFmpeg diagnostics thread shutdown could not be confirmed."
+            )
 
     def _close_process_pipes(self) -> None:
         process = self._process

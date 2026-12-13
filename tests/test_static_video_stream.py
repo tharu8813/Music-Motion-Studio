@@ -76,6 +76,58 @@ class _SlowFlushProcess(_FakeProcess):
 
 
 class StaticVideoStreamEncoderTests(unittest.TestCase):
+    def test_shutdown_escalates_after_terminate_error_and_retains_live_process(self):
+        encoder = StaticVideoStreamEncoder(Path("ffmpeg"), Path("unused.mkv"), 30)
+        process = _FakeProcess(["ffmpeg"])
+        encoder._process = process
+        process.terminate = Mock(side_effect=OSError("terminate denied"))
+        process.kill = Mock(side_effect=OSError("kill denied"))
+        with self.assertRaisesRegex(StaticVideoStreamError, "FFmpeg shutdown could not be confirmed"):
+            encoder.cancel()
+        process.terminate.assert_called_once()
+        process.kill.assert_called_once()
+        self.assertIs(encoder._process, process)
+        self.assertIsNone(process.poll())
+        self.assertFalse(process.stdin.closed)
+        self.assertFalse(process.stderr.closed)
+
+        # A later cancellation succeeds after the OS allows termination.
+        process.kill.side_effect = lambda: setattr(process, "returncode", -9)
+        process.wait = Mock(return_value=-9)
+        encoder.cancel()
+        self.assertEqual(process.poll(), -9)
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(process.stderr.closed)
+        self.assertEqual(process.kill.call_count, 2)
+
+    def test_shutdown_timeout_is_not_reported_as_success(self):
+        encoder = StaticVideoStreamEncoder(Path("ffmpeg"), Path("unused.mkv"), 30)
+        process = _FakeProcess(["ffmpeg"])
+        encoder._process = process
+        process.terminate = Mock()
+        process.kill = Mock()
+        process.wait = Mock(side_effect=subprocess.TimeoutExpired("ffmpeg", 3))
+        with self.assertRaisesRegex(StaticVideoStreamError, "shutdown could not be confirmed"):
+            encoder.cancel()
+        process.terminate.assert_called_once()
+        process.kill.assert_called_once()
+        self.assertEqual(process.wait.call_count, 2)
+        self.assertFalse(process.stdin.closed)
+
+    def test_writer_timeout_is_not_swallowed_as_normal_cancellation(self):
+        from app.renderer.bounded_pipeline import ExportPipelineTimeoutError, ExportPipelineCancelledError
+
+        encoder = StaticVideoStreamEncoder(Path("ffmpeg"), Path("unused.mkv"), 30)
+        pipeline = Mock()
+        encoder._pipeline = pipeline
+        pipeline.finish.side_effect = ExportPipelineTimeoutError("writer still running")
+        with self.assertRaisesRegex(StaticVideoStreamError, "writer shutdown could not be confirmed"):
+            encoder.cancel()
+        self.assertIs(encoder._pipeline, pipeline)
+        pipeline.finish.side_effect = ExportPipelineCancelledError("cancelled")
+        encoder.cancel()
+        self.assertEqual(pipeline.finish.call_count, 2)
+
     def test_subframe_state_skips_conversion_and_encoder_io(self) -> None:
         stream = StaticVideoStreamEncoder(Path("ffmpeg"), Path("unused.mkv"), 60)
         stream._duration_seconds = 0.001
