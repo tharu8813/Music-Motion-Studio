@@ -529,7 +529,7 @@ class GpuUiTests(unittest.TestCase):
                 else:
                     token.set()
                 with patch("app.controllers.export_controller.report_unexpected_error"):
-                    self.controller.start_prepared_video_worker(make_worker, token, token.set, False)
+                    self.controller.start_prepared_worker(make_worker, token, token.set, False)
                 self.assertIsNone(self.window._render_worker)
                 self.assertIsNone(self.window._export_preparation_cancel)
                 self.assertIsNone(self.window._export_dialog)
@@ -565,7 +565,7 @@ class GpuUiTests(unittest.TestCase):
             self.window._export_preparation_cancel = token
             self.window._export_dialog = MagicMock()
             with patch("app.controllers.export_controller.report_unexpected_error") as report:
-                self.controller.start_prepared_video_worker(lambda: worker, token, token.set, False)
+                self.controller.start_prepared_worker(lambda: worker, token, token.set, False)
             report.assert_called_once()
             worker.cancel.assert_called_once()
             worker.deleteLater.assert_not_called()
@@ -575,6 +575,74 @@ class GpuUiTests(unittest.TestCase):
             self.controller.failed.assert_not_called()
             self.window._unlock_main_form_after_export.assert_not_called()
             self.controller.clear_audio_staging()
+
+    def test_audio_only_startup_failure_and_cancel_use_shared_cleanup(self):
+        for failure in ("dialog", "storage", "show-cancel", "start", "started-then-raise", "success"):
+            with self.subTest(failure=failure):
+                self.window._render_worker = None
+                self.window._export_preparation_cancel = None
+                self.window._export_dialog = None
+                self.window.translator.is_korean = False
+                self.window._playlist_duration.return_value = 1.0
+                self.window._clear_export_frame_staging.side_effect = self.controller.clear_frame_staging
+                self.window._unlock_main_form_after_export.reset_mock()
+                self.window._resume_close_after_export_cancel.reset_mock()
+                self.controller.failed.reset_mock()
+                self.controller.cancelled.reset_mock()
+                self.controller.start_storage_monitor.reset_mock(side_effect=True)
+                worker = MagicMock()
+                worker.isRunning.return_value = failure == "started-then-raise"
+                worker.isFinished.return_value = False
+                dialog = MagicMock()
+                if failure == "storage":
+                    self.controller.start_storage_monitor.side_effect = OSError("storage monitor")
+                if failure == "show-cancel":
+                    dialog.show.side_effect = lambda: self.window._export_preparation_cancel.set()
+                if failure in ("start", "started-then-raise"):
+                    worker.start.side_effect = RuntimeError("worker start failure")
+                output = str(Path(self.directory.name) / "audio.wav")
+                renderer = MagicMock()
+                with (
+                    patch("app.controllers.export_controller.ExportProgressDialog",
+                          side_effect=OSError("dialog setup") if failure == "dialog" else None,
+                          return_value=dialog),
+                    patch.object(self.controller, "create_render_worker", return_value=worker) as factory,
+                    patch("app.controllers.export_controller.report_unexpected_error"),
+                ):
+                    self.controller.start_audio_export(
+                        renderer, self.project.playlist, output, RenderSettings())
+                self.assertIsNone(self.window._export_preparation_cancel)
+                if failure in ("success", "started-then-raise"):
+                    self.assertIs(self.window._render_worker, worker)
+                    self.assertIs(self.window._export_dialog, dialog)
+                    self.window._unlock_main_form_after_export.assert_not_called()
+                    worker.deleteLater.assert_not_called()
+                    worker.start.assert_called_once()
+                    if failure == "started-then-raise":
+                        worker.cancel.assert_called_once()
+                    self.controller.failed.assert_not_called()
+                else:
+                    self.assertIsNone(self.window._render_worker)
+                    self.assertIsNone(self.window._export_dialog)
+                    self.assertIsNone(self.window._active_export_output_path)
+                    self.window._unlock_main_form_after_export.assert_called_once()
+                    self.window._resume_close_after_export_cancel.assert_called_once()
+                    if failure == "dialog":
+                        factory.assert_not_called()
+                    else:
+                        worker.deleteLater.assert_called_once()
+                        dialog.complete.assert_called_once_with(False)
+                    if failure == "show-cancel":
+                        self.controller.cancelled.assert_called_once()
+                        self.controller.failed.assert_not_called()
+                    else:
+                        self.controller.failed.assert_called_once()
+                    if failure != "start":
+                        worker.start.assert_not_called()
+                self.assertFalse(Path(output).exists())
+                if failure != "dialog":
+                    dialog.set_audio_only.assert_called_once_with(True)
+                    self.assertEqual(factory.call_args.kwargs["preparation_weight"], 0.0)
 
     def test_aborted_preparation_cleans_independent_resources_after_failure(self):
         for failed_step in ("audio", "frames", "dialog", "activity"):

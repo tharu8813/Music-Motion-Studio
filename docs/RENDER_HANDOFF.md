@@ -560,3 +560,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 최종 FFmpeg 작업자 시작 실패 정리 (CI 대기)
 
 #612/#613 97116dd 최초 조회 13/14 success. non-piped video export capture 완료 후 final worker 생성/signal wiring/start가 준비 예외 처리 밖에 있던 결함 수정. capture session 참조 해제, preparation reservation을 start 성공까지 보존, 시작 전 취소 또는 factory/wiring/start 오류 시 미실행 worker 해제 및 독립 staging/UI cleanup. start 호출 후 예외라도 worker running/finished이면 terminal signal 경로에 정리 소유권을 유지하고 cooperative cancel 시도; 실행 중 staging 삭제 금지. 실제 임시 파일과 mock fault injection 4종 및 started-then-raise 회귀 추가. 실제 QThread/FFmpeg/GPU 오류 재현 미실행. 신규 CI 대기, 기존 후보/main/legacy/default/version/release 보존.
+
+
+### STEP 11 오디오 전용 작업자 시작 안전성 (CI 대기)
+
+#614/#615 a0ac69d 14/14 success. 영상 final worker handoff를 audio_only/before_start 공통 start_prepared_worker로 확장, 시작 전 cancel signal 유지 후 성공 시 disconnect. audio dialog 생성/설정부터 reservation을 두고 setup 오류는 공통 abort_unstarted_worker로 전달한다. storage monitor/show/start 오류와 show 중 cancel, 정상/started-then-raise의 mock 회귀 6종. 실제 running worker에는 정상 terminal cleanup 소유권을 남기며 강제 종료/사용 중 파일 삭제 금지. 실제 오디오 인코딩/장치 실패 재현은 미실행. 기존 후보/main/legacy/default/version/release 보존.

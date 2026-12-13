@@ -1408,7 +1408,7 @@ class ExportOrchestrator:
         # not to the session. Retain the preparation reservation until the
         # final worker has accepted ownership.
         window._active_export_session = None
-        self.start_prepared_video_worker(
+        self.start_prepared_worker(
             lambda: self.create_render_worker(
                 renderer, frames, static_layers, output, render_settings,
                 visualizers, video_clips, compiled_plan, prepared_audio_path,
@@ -1416,11 +1416,13 @@ class ExportOrchestrator:
             preparation_cancel, request_preparation_cancel, korean,
         )
 
-    def start_prepared_video_worker(
+    def start_prepared_worker(
         self, make_worker, preparation_cancel: threading.Event,
-        request_preparation_cancel, korean: bool,
+        request_preparation_cancel, korean: bool, *, audio_only: bool = False,
+        before_start=None,
     ) -> None:
-        """Hand completed capture to the final worker, or abort safely."""
+        """Hand prepared video or audio to a final worker, or abort safely."""
+        context = "Starting audio export" if audio_only else "Starting video export"
         window = self.window
         worker = None
         start_attempted = False
@@ -1428,11 +1430,9 @@ class ExportOrchestrator:
             if preparation_cancel.is_set():
                 raise RenderCancelledError("Export preparation was cancelled.")
             dialog = window._export_dialog
-            try:
-                dialog.cancel_requested.disconnect(request_preparation_cancel)
-            except (RuntimeError, TypeError):
-                pass
-            if korean:
+            # Keep preparation cancellation connected until start succeeds.
+            # A cancel during dialog callbacks must prevent a new worker.
+            if korean and not audio_only:
                 dialog.setWindowTitle("내보내기 진행 상황")
                 dialog.cancel_button.setText("취소")
             # Preserve the measured preparation result until render progress.
@@ -1443,7 +1443,10 @@ class ExportOrchestrator:
             worker.cancelled.connect(window._export_cancelled)
             worker.finished.connect(window._export_finished)
             dialog.cancel_requested.connect(worker.cancel)
-            window.statusBar().showMessage("렌더링 중..." if korean else "Rendering...")
+            if before_start is not None:
+                before_start()
+            if not audio_only:
+                window.statusBar().showMessage("렌더링 중..." if korean else "Rendering...")
             if preparation_cancel.is_set():
                 raise RenderCancelledError("Export preparation was cancelled.")
             start_attempted = True
@@ -1454,29 +1457,39 @@ class ExportOrchestrator:
                 # A worker may have started before a wrapper raised. Its
                 # terminal signals own cleanup; never delete its input files.
                 self.terminal._finish_step("report worker start failure",
-                    lambda: report_unexpected_error("Starting video export", error))
+                    lambda: report_unexpected_error(context, error))
                 self.terminal._finish_step("cancel started export worker", worker.cancel)
                 window._export_preparation_cancel = None
                 return
-            if worker is not None and window._render_worker is worker:
-                self.terminal._finish_step("release unstarted render worker", self.release_render_worker)
-            self.cleanup_aborted_preparation()
-            window._active_export_output_path = None
-            window._pending_export_result = None
-            cancelled = isinstance(error, RenderCancelledError) or preparation_cancel.is_set()
-            try:
-                if cancelled:
-                    self.cancelled()
-                else:
-                    report_unexpected_error("Starting video export", error)
-                    self.failed(str(error))
-            finally:
-                window._resume_close_after_export_cancel()
+            self.abort_unstarted_worker(worker, preparation_cancel, error, context)
             return
         # Transfer any cancellation during start to the worker's own event.
         if preparation_cancel.is_set():
             self.terminal._finish_step("cancel newly started worker", worker.cancel)
+        try:
+            dialog.cancel_requested.disconnect(request_preparation_cancel)
+        except (RuntimeError, TypeError):
+            pass
         window._export_preparation_cancel = None
+
+    def abort_unstarted_worker(self, worker, preparation_cancel, error, context: str) -> None:
+        """Recover from setup failure only when the worker has not started."""
+        window = self.window
+        if worker is not None and window._render_worker is worker:
+            self.terminal._finish_step("release unstarted render worker", self.release_render_worker)
+        self.cleanup_aborted_preparation()
+        window._active_export_output_path = None
+        window._pending_export_result = None
+        cancelled = isinstance(error, RenderCancelledError) or preparation_cancel.is_set()
+        try:
+            if cancelled:
+                self.cancelled()
+            else:
+                self.terminal._finish_step("report worker setup failure",
+                    lambda: report_unexpected_error(context, error))
+                self.failed(str(error))
+        finally:
+            window._resume_close_after_export_cancel()
 
     def start_gpu_export(self, renderer, tracks, output, options) -> bool:
         """Return False only for an approved legacy FFmpeg fallback.
@@ -1922,47 +1935,51 @@ class ExportOrchestrator:
         window._export_notified_steps.clear()
         window._active_export_output_path = Path(output).resolve()
         window._pending_export_result = None
-        window._export_dialog = ExportProgressDialog(window)
-        dialog = window._export_dialog
-        dialog.set_korean(korean)
-        dialog.set_audio_only(True)
-        format_name = Path(output).suffix.lstrip(".").upper()
-        quality = "무손실" if korean else "Lossless"
-        if format_name not in {"WAV", "FLAC"}:
-            quality = settings.audio_bitrate
-        dialog.set_export_details(
-            len(tracks), window._playlist_duration(tracks),
-            f"{'오디오만 내보내기' if korean else 'Audio only'} · {format_name} · {quality}", output,
-        )
-        dialog.set_storage_estimate(estimate_audio_export_storage(
-            window._playlist_duration(tracks), format_name.lower(), settings.audio_bitrate,
-        ))
-        dialog.set_busy("Preparing audio", "오디오 준비 중" if korean else "Preparing audio")
-        dialog.minimize_requested.connect(window._minimize_during_export)
-        dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        window._lock_main_form_for_export()
-        window.activity_progress.begin(
-            "export", "오디오 내보내기" if korean else "Exporting audio",
-            detail="오디오 준비 중" if korean else "Preparing audio",
-        )
+        preparation_cancel = threading.Event()
+        request_preparation_cancel = preparation_cancel.set
+        window._export_preparation_cancel = preparation_cancel
+        window._export_dialog = None
         try:
-            worker = self.create_render_worker(
-                renderer, QImage(), [], output, settings, [], [], None, None,
-                preparation_weight=0.0,
+            dialog = ExportProgressDialog(window)
+            window._export_dialog = dialog
+            dialog.cancel_requested.connect(request_preparation_cancel)
+            dialog.set_korean(korean)
+            dialog.set_audio_only(True)
+            format_name = Path(output).suffix.lstrip(".").upper()
+            quality = "무손실" if korean else "Lossless"
+            if format_name not in {"WAV", "FLAC"}:
+                quality = settings.audio_bitrate
+            dialog.set_export_details(
+                len(tracks), window._playlist_duration(tracks),
+                f"{'오디오만 내보내기' if korean else 'Audio only'} · {format_name} · {quality}", output,
             )
-            window._render_worker = worker
-            worker.succeeded.connect(window._export_succeeded)
-            worker.failed.connect(window._export_failed)
-            worker.cancelled.connect(window._export_cancelled)
-            worker.finished.connect(window._export_finished)
-            dialog.cancel_requested.connect(worker.cancel)
+            dialog.set_storage_estimate(estimate_audio_export_storage(
+                window._playlist_duration(tracks), format_name.lower(), settings.audio_bitrate,
+            ))
+            dialog.set_busy("Preparing audio", "오디오 준비 중" if korean else "Preparing audio")
+            dialog.minimize_requested.connect(window._minimize_during_export)
+            dialog.setWindowModality(Qt.WindowModality.WindowModal)
+            window._lock_main_form_for_export()
+            window.activity_progress.begin(
+                "export", "오디오 내보내기" if korean else "Exporting audio",
+                detail="오디오 준비 중" if korean else "Preparing audio",
+            )
+        except Exception as error:
+            self.abort_unstarted_worker(None, preparation_cancel, error, "Starting audio export")
+            return
+
+        def show_audio_progress():
             self.start_storage_monitor(output)
             dialog.show()
-            worker.start()
-        except Exception as error:
-            report_unexpected_error("Starting audio export", error)
-            window._export_failed(str(error))
-            window._export_finished()
+
+        self.start_prepared_worker(
+            lambda: self.create_render_worker(
+                renderer, QImage(), [], output, settings, [], [], None, None,
+                preparation_weight=0.0,
+            ),
+            preparation_cancel, request_preparation_cancel, korean,
+            audio_only=True, before_start=show_audio_progress,
+        )
 
     def create_render_worker(
         self, renderer: "FFmpegRenderer", frames: object, static_layers: list,
