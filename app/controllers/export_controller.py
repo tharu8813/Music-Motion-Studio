@@ -1593,6 +1593,7 @@ class ExportOrchestrator:
         from copy import deepcopy
         from app.renderer.native_project_export import resolve_native_executable
         from app.renderer.native_project_support import validate_project_for_gpu_capture
+        from app.renderer.native_project_video import native_video_setting_issues
         from app.renderer.native_dynamic_layers import build_dynamic_stack
         from app.renderer.native_project_frames import GuiProjectFrameSource
         from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
@@ -1665,6 +1666,18 @@ class ExportOrchestrator:
                   or "contains separately-rendered dynamic sources" in reason):
                 detail_ko = "현재 프로젝트에 GPU 내보내기에서 지원하지 않는 영상 또는 효과가 있습니다."
                 detail_en = "This project contains a video or effect not supported by GPU export."
+                if "native_video_frame_provider_unavailable" in reason:
+                    rejected = [
+                        s.name or s.id for s in project.sources
+                        if s.visible and s.source_type is SourceType.VIDEO
+                        and native_video_setting_issues(s)
+                    ]
+                    if rejected:
+                        names = ", ".join(rejected)
+                        detail_ko += f"\n지원하지 않는 설정이 있는 영상 요소: {names}"
+                        detail_en += f"\nVideo sources with unsupported settings: {names}"
+                    detail_ko += "\n엔진 비교 도움말에서 영상 소스와 효과의 지원 범위를 확인하세요."
+                    detail_en += "\nSee the engine comparison help for supported video sources and effects."
             elif "Image asset not found" in reason:
                 detail_ko = "프로젝트에서 사용하는 이미지 파일을 찾을 수 없습니다."
                 detail_en = "An image required by this project could not be found."
