@@ -540,3 +540,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 M4A 일괄 검증 timeout/interrupt 프로세스 정리 (CI 대기)
 
 #603/#604 9ecbd12 최초 조회 13/14 success, installer acceptance 49074031985 진행 중. 일괄 verifier를 독립 process group + 임시 stdout 파일 기반 Popen/wait로 전환한다. timeout/interrupt 시 Windows는 소유 PID에 한정한 taskkill /T /F, POSIX는 소유 process group SIGKILL, direct child kill/wait를 적용한다. cleanup 명령 실패/시간 초과/부모 종료로 tree 확인 불가능 시 cleanup-incomplete 및 나머지 case not-run-after-cleanup-failure를 기록, exit 2. raw stderr는 보존하지 않으며 256 KiB를 초과한 보고서는 성공으로 파싱하지 않는다(임시 파일 자체 write 크기 제한은 아님). 기존 검사 수치/정책/기본 엔진 변경 없음. 실제 Python child 정상/oversized/timeout, mock PID scope/failure/interrupt, Windows 실제 grandchild 종료 회귀 추가. taskkill은 이미 분리된 descendant까지 보장하지 않으며 Windows 강제 종료/전원 손실/실제 FFmpeg tree 검증은 별도. 신규 CI/실제 사용자 음원/RTX 미검증. main/legacy/default/version/release 보류.
+
+
+### STEP 11 자동 NVENC→CPU 전환 작업 모드 보존 (CI 대기)
+
+#605/#606 fd6fdc7 14/14 CI 성공 및 #607 문서 CI 성공 이후 원격 소스 리뷰. resolve_render_settings에서 자동 encoder NVENC 실패 후 사용자 승인 CPU 재검사 시 이미 선택한 workload work_mode를 원래 requested_app_settings로 되돌리는 결함을 확인했다. CPU encoder만 effective settings에서 replace하여 work_mode/해상도/FPS/CRF/preset/audio bitrate를 보존한다. 기존 사용자 저장 요청은 원래 automatic preference를 유지하며 명시 encoder 정책은 변경하지 않는다. controller mock preflight regression 두 workload cases 추가. 실제 장치·성능 개선 미입증, 기존 후보 보존, main/legacy/default/version/release 변경 금지.

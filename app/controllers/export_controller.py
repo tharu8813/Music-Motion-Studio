@@ -878,8 +878,11 @@ class ExportOrchestrator:
             if answer != QMessageBox.StandardButton.Yes:
                 return None
             effective_encoder = CPU_H264_ENCODER
+            # Preserve the workload policy resolved for this export. Only
+            # the encoder changes; the persisted defaults may have an
+            # unrelated work mode from a previous, smaller project.
             selected_app_settings = replace(
-                requested_app_settings, video_codec=effective_encoder,
+                selected_app_settings, video_codec=effective_encoder,
             )
             render_settings = selected_app_settings.render_settings()
             try:

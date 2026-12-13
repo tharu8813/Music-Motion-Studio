@@ -17,7 +17,9 @@ from app.models.source import Source, SourceType
 from app.renderer.render_worker import RenderWorker
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_gpu_stream import NativeGpuPreflightError
-from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderError, RenderSettings
+from app.renderer.ffmpeg_renderer import (
+    EncoderUnavailableError, FFmpegRenderer, RenderError, RenderSettings,
+)
 from app.services.app_settings_service import AppSettings
 from tests.test_native_canvas_project_probe import project_fixture
 
@@ -440,6 +442,49 @@ class GpuUiTests(unittest.TestCase):
         self.assertEqual(Path(self.output).read_bytes(), b"external output")
         self.assertIsNone(self.window._export_preparation_cancel)
         self.window._unlock_main_form_after_export.assert_called_once()
+
+    def test_auto_encoder_cpu_retry_preserves_resolved_workload_and_preferences(self):
+        self.window.playlist_service.tracks = self.project.playlist
+        self.assertTrue(any(track.enabled for track in self.project.playlist))
+        for selected_mode, saved_mode in (("stable", "max_speed"), ("max_speed", "stable")):
+            with self.subTest(selected_mode=selected_mode):
+                requested = AppSettings(video_codec="auto", render_width=3840,
+                                        render_height=2160, fps=60, crf=23,
+                                        preset="slow", audio_bitrate="320k",
+                                        work_mode=saved_mode)
+                renderer = MagicMock()
+                renderer.preflight_export.side_effect = [
+                    EncoderUnavailableError("NVENC unavailable"), None,
+                ]
+                self.window.settings_service.save.reset_mock()
+                with (
+                    patch("app.controllers.export_controller.VideoEncoderAdvisor.automatic_encoder",
+                          return_value="h264_nvenc"),
+                    patch("app.controllers.export_controller.ExportPolicy.choose_work_mode",
+                          return_value=selected_mode) as workload,
+                    patch.object(QMessageBox, "warning",
+                                 return_value=QMessageBox.StandardButton.Yes),
+                ):
+                    resolved = self.controller.resolve_render_settings(
+                        renderer, requested, self.output, True)
+                self.assertIsNotNone(resolved)
+                _, settings, effective, _, automatic = resolved
+                self.assertTrue(automatic)
+                self.assertEqual(settings.video_codec, "libx264")
+                self.assertEqual(effective.work_mode, selected_mode)
+                self.assertEqual(requested.work_mode, saved_mode)
+                self.assertEqual(requested.video_codec, "auto")
+                workload.assert_called_once_with(3840, 2160, 60)
+                first, second = (call.args[2] for call in renderer.preflight_export.call_args_list)
+                self.assertEqual(first.video_codec, "h264_nvenc")
+                self.assertEqual(second.video_codec, "libx264")
+                self.assertEqual(first.work_mode, selected_mode)
+                self.assertEqual(second.work_mode, selected_mode)
+                self.assertEqual(second, settings)
+                self.assertEqual((second.output_width, second.output_height, second.fps,
+                                  second.crf, second.preset, second.audio_bitrate),
+                                 (3840, 2160, 60, 23, "slow", "320k"))
+                self.window.settings_service.save.assert_called_once_with(requested)
 
     def test_forced_retry_never_persists_settings_or_enters_gpu(self):
         self.window._render_worker = None
