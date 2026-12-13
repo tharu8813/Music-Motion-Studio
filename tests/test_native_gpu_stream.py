@@ -25,12 +25,50 @@ from app.preview.native_canvas_layer_packets import (
 from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderCancelledError, RenderError, RenderSettings, RenderResult
 from app.renderer.native_gpu_stream import (
     NativeGpuPreflightError, probe_native_gpu, render_native_gpu_playlist, stream_native_canvas_h264,
-    _publish_enriched_report,
+    _publish_enriched_report, _abort_worker, _join_native_thread,
 )
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_frame_transport import supports_lz4_transport
 from app.timeline.compiler import compile_playlist
 from app.models.playlist import PlaylistTrack
+
+
+class NativeShutdownTests(unittest.TestCase):
+    def test_abort_retries_os_errors_and_wait_timeout_until_confirmed_exit(self):
+        worker = MagicMock(pid=123)
+        worker.poll.side_effect = [None, None, None, None, None, 0]
+        worker.terminate.side_effect = ProcessLookupError('exit race')
+        worker.kill.side_effect = [OSError('kill denied'), None, None]
+        worker.wait.side_effect = [subprocess.TimeoutExpired('native', 4), 0]
+        with patch('app.renderer.native_gpu_stream.sleep') as pause:
+            with self.assertLogs('app.renderer.native_gpu_stream', level='ERROR') as logs:
+                _abort_worker(worker)
+        worker.terminate.assert_called_once()
+        self.assertEqual(worker.kill.call_count, 3)
+        self.assertEqual(worker.wait.call_count, 2)
+        self.assertEqual(pause.call_count, 2)
+        self.assertEqual(len(logs.records), 1)
+
+    def test_abort_does_not_stop_already_exited_worker(self):
+        worker = MagicMock()
+        worker.poll.return_value = 0
+        _abort_worker(worker)
+        worker.terminate.assert_not_called()
+        worker.kill.assert_not_called()
+        worker.wait.assert_not_called()
+
+    def test_native_thread_join_waits_for_exit_and_skips_unstarted_thread(self):
+        thread = MagicMock(ident=123, name='native test sender')
+        thread.is_alive.side_effect = [True, True, False]
+        with self.assertLogs('app.renderer.native_gpu_stream', level='WARNING') as logs:
+            _join_native_thread(thread)
+        self.assertEqual(thread.join.call_count, 3)
+        self.assertTrue(all(call.kwargs == {'timeout': 1.0} for call in thread.join.call_args_list))
+        self.assertEqual(len(logs.records), 1)
+        unstarted = MagicMock(ident=None)
+        _join_native_thread(unstarted)
+        unstarted.join.assert_not_called()
+        _join_native_thread(None)
 
 
 class NativeEnrichedReportPublicationTests(unittest.TestCase):
