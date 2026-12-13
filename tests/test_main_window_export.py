@@ -1564,6 +1564,86 @@ class MainWindowExportTests(MainWindowTestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.assertFalse(self.window.findChildren(RenderOutcomeGate))
 
+    def test_live_join_timeout_preserves_worker_and_staging_until_retry(self):
+        controller = self.window.export_orchestrator
+        session = MagicMock()
+        worker = MagicMock()
+        token = threading.Event()
+        dialog = ExportProgressDialog(self.window)
+        self.window._active_export_session = session
+        self.window._export_preparation_cancel = token
+        self.window._export_dialog = dialog
+        controller.frames.staging = TemporaryDirectory()
+        staging = Path(controller.frames.staging.name)
+        controller.lock_main_form()
+
+        def run(start, _stopped):
+            start(MagicMock())
+            raise CanvasPipeError("broken pipe")
+
+        session.run_piped.side_effect = run
+        # The initial unwind and first controller cleanup cannot join.
+        worker.wait.side_effect = [False, False, True]
+        try:
+            with patch("app.controllers.export_controller.stop_qthread_now") as delete, patch.object(
+                controller, "notify_problem"
+            ), patch.object(QMessageBox, "critical"), patch.object(
+                self.window, "_resume_close_after_export_cancel"
+            ) as resume:
+                with self.assertRaisesRegex(RenderError, "shutdown could not be confirmed") as failure:
+                    controller.run_piped_export(session, lambda *_: worker, token, token.set, False)
+                self.assertEqual(controller._pending_live_workers, [worker])
+                delete.assert_not_called()
+                controller.abort_capture_preparation(failure.exception)
+                self.assertEqual(controller._pending_live_workers, [worker])
+                self.assertIs(self.window._active_export_session, session)
+                self.assertTrue(staging.exists())
+                self.assertIsNotNone(self.window._export_ui_lock_state)
+                self.assertTrue(dialog.cancel_button.isEnabled())
+                delete.assert_not_called()
+                resume.assert_not_called()
+
+                self.assertTrue(dialog.request_cancel())
+                self.assertEqual(controller._pending_live_workers, [])
+                self.assertIsNone(self.window._active_export_session)
+                self.assertIsNone(self.window._export_preparation_cancel)
+                self.assertFalse(staging.exists())
+                self.assertIsNone(self.window._export_ui_lock_state)
+                delete.assert_called_once_with(worker)
+                self.assertEqual(worker.wait.call_count, 3)
+                for call in worker.wait.call_args_list:
+                    self.assertEqual(call.args, (5000,))
+                resume.assert_called_once()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                self.assertFalse(self.window.findChildren(RenderOutcomeGate))
+        finally:
+            controller._pending_live_workers.clear()
+            self.window._active_export_session = None
+            self.window._export_preparation_cancel = None
+            self.window._export_dialog = None
+            controller.clear_frame_staging()
+            controller.unlock_main_form()
+            dialog.complete(False)
+
+    def test_live_join_exception_does_not_drop_worker(self):
+        controller = self.window.export_orchestrator
+        worker = MagicMock()
+        cancel_streams = MagicMock()
+        controller._pending_live_workers.append(worker)
+        worker.wait.return_value = True
+        try:
+            with patch("app.controllers.export_controller.stop_qthread_now",
+                       side_effect=[OSError("join failed"), None]) as stop:
+                with self.assertRaisesRegex(OSError, "join failed"):
+                    controller.stop_live_preparation_workers(cancel_streams)
+                self.assertEqual(controller._pending_live_workers, [worker])
+                controller.stop_live_preparation_workers(cancel_streams)
+                self.assertEqual(controller._pending_live_workers, [])
+                self.assertEqual(stop.call_count, 2)
+                self.assertEqual(cancel_streams.call_count, 2)
+        finally:
+            controller._pending_live_workers.clear()
+
     def test_live_signal_connection_failure_releases_unstarted_worker(self):
         controller = self.window.export_orchestrator
         session = MagicMock()

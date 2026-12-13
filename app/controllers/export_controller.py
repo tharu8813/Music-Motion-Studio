@@ -202,6 +202,9 @@ class ExportOrchestrator:
         # prepared_audio_path point at a deleted file before RenderWorker started.
         self._audio_staging: TemporaryDirectory[str] | None = None
         self._video_export_started_at: float | None = None
+        # Live final encoders are owned here until confirmed stopped or handed
+        # to the regular terminal coordinator. Never rely on a local list.
+        self._pending_live_workers: list[RenderWorker] = []
 
     def record_video_export_total_wall_time(self, *, completed: bool = False) -> None:
         """Measure full export wall time, distinguishing success from failure."""
@@ -810,18 +813,52 @@ class ExportOrchestrator:
             "export", fraction, detail, steps=window._export_dialog.step_progress("Preparing visual frames"),
         )
 
+    def stop_live_preparation_workers(self, cancel_streams) -> None:
+        """Stop all pending live workers, retaining any whose join fails."""
+        failures = []
+
+        def attempt(label, action):
+            try:
+                action()
+                return True
+            except Exception as error:
+                LOGGER.exception("Live export cleanup failed: %s", label)
+                failures.append(error)
+                return False
+
+        for worker in tuple(self._pending_live_workers):
+            attempt("request final render cancellation", worker.cancel)
+        # Close Canvas inputs even if cancellation itself failed; FFmpeg may
+        # be blocked reading them. Still attempt every worker join on error.
+        attempt("cancel capture streams", cancel_streams)
+
+        def join(worker):
+            # RenderWorker.run does not require GUI event-loop callbacks.
+            # Bound the wait before the existing verified Qt deletion helper.
+            if not worker.wait(5000):
+                raise RenderError("Final render worker shutdown could not be confirmed.")
+            stop_qthread_now(worker)
+
+        for worker in tuple(self._pending_live_workers):
+            if attempt("join final render worker", lambda worker=worker: join(worker)):
+                self._pending_live_workers.remove(worker)
+        if failures:
+            raise failures[0]
+
     def cancel_active_session(self) -> None:
-        """Stop the running export session's encoders and PNG pipeline, if any."""
+        """Stop capture streams and any final encoder not yet handed over."""
         window = self.window
         session = window._active_export_session
-        if session is not None:
-            # A failed shutdown may still own staging or a live process.
-            # Keep the session reachable until all cleanup has succeeded.
-            session.cancel_streams()
-            if window._active_export_session is session:
-                window._active_export_session = None
+        cancel_streams = (session.cancel_streams if session is not None
+                          else window._cancel_export_png_pipeline)
+        if self._pending_live_workers:
+            self.stop_live_preparation_workers(cancel_streams)
         else:
-            window._cancel_export_png_pipeline()
+            cancel_streams()
+        # A failed shutdown may still own staging or a live process.
+        # Keep the session reachable until all cleanup has succeeded.
+        if window._active_export_session is session:
+            window._active_export_session = None
 
     def abort_capture_preparation(self, error: Exception, *, cancelled: bool = False) -> None:
         """Keep the preparation reservation and staging until streams stop.
@@ -2112,36 +2149,25 @@ class ExportOrchestrator:
         and unrecoverable errors propagate to the caller's handlers.
         """
         window = self.window
+        if self._pending_live_workers:
+            raise RenderError("A previous final render worker still requires cleanup.")
         gate = RenderOutcomeGate(window)
-        workers: list[RenderWorker] = []
 
         def start_final_render(artifacts) -> None:
             worker = make_worker(artifacts.frames, artifacts.static_layers)
-            # Take ownership before signal wiring, which can itself fail.
-            workers.append(worker)
+            # Take durable ownership before signal wiring, which can fail.
+            self._pending_live_workers.append(worker)
             gate.watch(worker)
             worker.start()
 
         def stop_final_render() -> None:
-            # Suppress stale UI events and request cooperative cancellation
-            # before closing the pipes. Even if stream cleanup raises, join
-            # the final worker before letting preparation unwind or retry.
+            # Suppress stale UI events before stopping the producer/consumer.
+            # A failed join leaves the worker reachable for preparation retry.
             gate.discard()
             try:
-                try:
-                    for worker in workers:
-                        worker.cancel()
-                finally:
-                    # A worker cancellation callback must not prevent closing
-                    # the Canvas inputs that can be keeping FFmpeg blocked.
-                    session.cancel_streams()
+                self.stop_live_preparation_workers(session.cancel_streams)
             finally:
-                try:
-                    for worker in workers:
-                        stop_qthread_now(worker)
-                    workers.clear()
-                finally:
-                    gate.deleteLater()
+                gate.deleteLater()
 
         try:
             artifacts = session.run_piped(start_final_render, gate.failure_message)
@@ -2149,8 +2175,10 @@ class ExportOrchestrator:
             stop_final_render()
             raise
         except Exception as error:
-            reached_encoder = session.live_encoder_reached
-            stop_final_render()
+            try:
+                reached_encoder = session.live_encoder_reached
+            finally:
+                stop_final_render()
             if preparation_cancel.is_set():
                 raise RenderCancelledError(
                     "Export preparation was cancelled."
@@ -2171,24 +2199,34 @@ class ExportOrchestrator:
                 )
             return False
         if artifacts is None:
-            gate.discard()
-            gate.deleteLater()
+            if self._pending_live_workers:
+                stop_final_render()
+            else:
+                gate.discard()
+                gate.deleteLater()
             return False
 
-        worker = workers[0]
-        window._active_export_session = None
-        dialog = window._export_dialog
+        worker = self._pending_live_workers[0]
+        try:
+            dialog = window._export_dialog
+            if dialog is not None:
+                dialog.cancel_requested.connect(worker.cancel)
+            if preparation_cancel.is_set():
+                worker.cancel()
+            window.statusBar().showMessage("렌더링 중..." if korean else "Rendering...")
+        except Exception:
+            stop_final_render()
+            raise
         if dialog is not None:
-            dialog.cancel_requested.connect(worker.cancel)
             try:
                 dialog.cancel_requested.disconnect(request_preparation_cancel)
             except (RuntimeError, TypeError):
                 pass
+        # Commit handoff before replaying buffered outcomes.
         window._render_worker = worker
-        if preparation_cancel.is_set():
-            worker.cancel()
+        self._pending_live_workers.remove(worker)
+        window._active_export_session = None
         window._export_preparation_cancel = None
-        window.statusBar().showMessage("렌더링 중..." if korean else "Rendering...")
         gate.open(
             succeeded=window._export_succeeded,
             failed=window._export_failed,
