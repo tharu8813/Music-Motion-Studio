@@ -33,6 +33,7 @@ class AutosaveController:
         self.session = session
         self.worker: AutosaveWorker | None = None
         self._waiting_for_pending = False
+        self._worker_change_serial: int | None = None
 
     def autosave(self) -> None:
         """Periodically write a recovery document without changing the active project.
@@ -66,6 +67,7 @@ class AutosaveController:
         worker.failed.connect(window._autosave_failed)
         worker.finished.connect(lambda: self.thread_finished(worker))
         self.worker = worker
+        self._worker_change_serial = self.session.change_serial
         worker.start()
 
     def wait_for_pending(self) -> None:
@@ -82,6 +84,7 @@ class AutosaveController:
         finally:
             if self.worker is worker:
                 self.worker = None
+                self._worker_change_serial = None
             self._waiting_for_pending = False
             self.window.activity_progress.finish("autosave")
 
@@ -103,7 +106,18 @@ class AutosaveController:
         window = self.window
         window.activity_progress.finish("autosave")
         self.worker = None
+        captured_serial = self._worker_change_serial
+        self._worker_change_serial = None
         worker.deleteLater()
+        # A single-shot debounce can expire while this worker owns the slot.
+        # If a newer edit is still unsaved, restore that lost reservation.
+        # Explicit drains (close/project switch) never enter this branch.
+        if (captured_serial is not None and self.session.change_serial != captured_serial
+                and self.session.dirty and self.session.tracking_changes
+                and getattr(window, "_project_open", True)
+                and not window.project_controller.saving and not window.project_controller.loading
+                and not window._autosave_debounce_timer.isActive()):
+            window._autosave_debounce_timer.start()
 
     def show_recovery_problems(self, problems: list[RecoveryProblem]) -> None:
         """Explain unreadable backups without asking the user to delete them."""
