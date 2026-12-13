@@ -18,7 +18,7 @@ from app.preview.native_canvas_layer_packets import (
     DeferredNativeCanvasLayer, DeferredNativeCanvasFrame, NativeCanvasParticleLayer, straight_bgra_bytes,
     NativeCanvasVideoLayer, NativeCanvasRadialLayer, NativeCanvasRoundedRectLayer,
 )
-from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderSettings
+from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderSettings, RenderCancelledError
 from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, CANVAS_REACTION_FPS, PythonVisualizerRenderer
 from app.timeline.render_plan import reactive_layer_windows
 from app.utils.visualizer_geometry import visualizer_export_rect
@@ -204,13 +204,20 @@ def analyze_reactive_canvas_tracks(
     analyzer = PythonVisualizerRenderer(FFmpegRenderer(ffmpeg).executable)
     cancel = cancel_event or Event()
     envelopes: dict[object, object] = {}
+    from app.preview.audio_reaction_cache import REACTION_CACHE
     by_path: dict[Path, tuple[object, dict[tuple, object]]] = {}
     for track in tracks:
+        if cancel.is_set():
+            raise RenderCancelledError("Rendering was cancelled.")
         path = Path(track.file_path).resolve()
         if not path.is_file():
             raise ValueError(
                 f"Missing original track audio for music-reactive Canvas: {path}"
             )
+        if path not in by_path:
+            cached = REACTION_CACHE.get_export(track, analyzer.ffmpeg_executable, fps, profiles)
+            if cached is not None:
+                by_path[path] = cached
         if path not in by_path:
             samples = analyzer._decode_mono_audio(path, cancel)
             levels = analyzer._analyze_levels(samples, fps, CANVAS_REACTION_BANDS, cancel)

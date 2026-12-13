@@ -366,6 +366,55 @@ class ExportSessionTests(unittest.TestCase):
                 self.assertEqual(mixed.call_args.args[2], fps)
                 self.assertEqual(reactive.call_args.kwargs["fps"], CANVAS_REACTION_FPS)
 
+    def test_preview_reaction_cache_reused_only_for_matching_export_contract(self):
+        from app.preview.audio_reaction_cache import AudioReactionCache
+        from app.renderer.native_dynamic_layers import analyze_reactive_canvas_tracks
+        from app.renderer.python_visualizer import CANVAS_REACTION_FPS, PythonVisualizerRenderer
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio, exe = root / "track.wav", root / "ffmpeg.exe"
+            audio.write_bytes(b"test input")
+            exe.write_bytes(b"decoder version")
+            session = self._session(_plan(streamed=False, direct=False), _StagingRecorder(),
+                                    None, threading.Event())
+            track = session._tracks[0]
+            track.file_path = str(audio)
+            session._renderer = SimpleNamespace(executable=exe)
+            source = Source(SourceType.TEXT, "Reactive", music_reactive_enabled=True)
+            profile = source.music_reaction_profile
+            session._scene = SimpleNamespace(items=lambda: [SimpleNamespace(source=source)])
+            cache = AudioReactionCache()
+            provenance = cache.provenance(track, exe)
+            self.assertIsNotNone(provenance)
+            bass = np.linspace(0, 1, 60, dtype=np.float32)
+            music = bass[::-1].copy()
+            payload = {"bass": bass, "music_envelopes": {profile: music},
+                       "reaction_ffmpeg_mono": True, "reaction_provenance": provenance}
+            cache.store(track, CANVAS_REACTION_FPS, payload)
+            self.assertIsNone(cache.get_export(track, exe, 30, {profile}))
+            self.assertIsNone(cache.get_export(track, exe, CANVAS_REACTION_FPS, {("missing",)}))
+            with patch("app.preview.audio_reaction_cache.REACTION_CACHE", cache), \
+                 patch.object(PythonVisualizerRenderer, "_decode_mono_audio",
+                              side_effect=AssertionError("Redecoded preview PCM")) as decode, \
+                 patch("app.renderer.native_dynamic_layers.FFmpegRenderer",
+                       return_value=SimpleNamespace(executable=exe)):
+                result = session._prepare_bass_envelopes()
+                native = analyze_reactive_canvas_tracks(SimpleNamespace(sources=[source]),
+                    [track], fps=CANVAS_REACTION_FPS)
+            decode.assert_not_called()
+            for result in (result, native):
+                self.assertIs(result[track.id], bass)
+                self.assertIs(result[(track.id, profile)], music)
+            exe.write_bytes(b"updated decoder version")
+            self.assertIsNone(cache.get_export(track, exe, CANVAS_REACTION_FPS, {profile}))
+            audio.write_bytes(b"modified input")
+            # Simulate a result delivered after the file changed.
+            cache.store(track, CANVAS_REACTION_FPS, payload)
+            self.assertIsNone(cache.get_export(track, exe, CANVAS_REACTION_FPS, {profile}))
+            cache.store(track, CANVAS_REACTION_FPS, {"bass": bass, "music_envelopes": {profile: music}})
+            self.assertIsNone(cache.get_export(track, exe, CANVAS_REACTION_FPS, {profile}))
+
     def test_repeated_audio_is_analyzed_once_and_reused_by_a_fallback_session(self) -> None:
         session = self._session(_plan(streamed=False, direct=False), _StagingRecorder(), None, threading.Event())
         session._scene = SimpleNamespace(items=lambda: [SimpleNamespace(source=Source(

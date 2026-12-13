@@ -91,6 +91,9 @@ class AudioAnalysisWorker(QThread):
         # engines. Keep native decoding for non-reactive previews and stereo
         # meters; do not silently switch reaction decoders on an FFmpeg error.
         export_reaction = self.canvas_reactive and self.renderer.ffmpeg_executable is not None
+        from app.preview.audio_reaction_cache import AudioReactionCache
+        provenance = (AudioReactionCache.provenance(self.track, self.renderer.ffmpeg_executable)
+                      if export_reaction else None)
         reaction_samples = (
             self.renderer._decode_mono_audio(path, self.cancel_event)
             if export_reaction else None
@@ -145,6 +148,10 @@ class AudioAnalysisWorker(QThread):
         )
         result = self._processed_analysis(levels, waveform, raw_meter, reaction)
         result["reaction_ffmpeg_mono"] = export_reaction
+        result["reaction_provenance"] = (
+            provenance if provenance is not None and provenance == AudioReactionCache.provenance(
+                self.track, self.renderer.ffmpeg_executable) else None
+        )
         return result
 
     def _processed_analysis(self, levels, waveform, raw_meter, reaction=None) -> dict:

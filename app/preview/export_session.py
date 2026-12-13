@@ -293,6 +293,7 @@ class ExportSession:
                 for profile in profiles
             })
 
+        from app.preview.audio_reaction_cache import REACTION_CACHE
         envelopes = {}
         analyzed_paths = {}
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="export-bass") as executor:
@@ -304,6 +305,12 @@ class ExportSession:
                     f"Preparing music reaction · track {index}/{len(self._tracks)}"
                 ))
                 path = Path(track.file_path).resolve()
+                if path not in analyzed_paths:
+                    cached = REACTION_CACHE.get_export(
+                        track, analyzer.ffmpeg_executable, CANVAS_REACTION_FPS, profiles,
+                    )
+                    if cached is not None:
+                        analyzed_paths[path] = cached
                 if path in analyzed_paths:
                     bass, music = analyzed_paths[path]
                     envelopes[track.id] = bass
