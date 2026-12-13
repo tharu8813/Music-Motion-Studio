@@ -525,3 +525,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 10 fallback 승인 스냅샷 및 파일 충돌 경계 (CI 대기)
 
 #596/#597 HEAD c79016f: workflow 13/14 success, installer acceptance 진행 중. 이전 Windows deployment 두 실패 해결 확인. GPU 시작 시 immutable AppSettings 및 확정 출력 경로로 별도 retry snapshot을 캡처하고, 비동기 FFmpeg fallback이 닫힌 Qt dialog에서 설정/경로를 다시 읽지 않도록 변경. 강제 fallback은 사용자/프로젝트 기본값을 저장하지 않음. queued retry 구간에 취소 guard로 export slot을 예약, close/cancel이 오면 재시도하지 않고 정상 cleanup/close 경로를 사용. 기존 exclusive publication과 retry 시 output exists 검사는 유지. 동의 중 외부 파일 생성, 승인 설정 변경, forced retry에서 설정 저장/GPU 재진입 금지 회귀 추가. native CQ/P와 legacy CRF/preset은 별도의 인코더 설정 계열로 유지하며 실제 값의 동등성은 보장하지 않는다. 신규 CI 대기, 실제 GPU 미검증. main/legacy/version/release 변경 없음.
+
+
+### STEP 10 고정 후보 CI 완료 및 실제 장치 인수 (2026-12-13)
+
+#596/#597 c79016f 14/14 success, #598/#599 1ba8dcb 14/14 success 확인. [installer 49068988236](https://github.com/tharu8813/Music-Motion-Studio/actions/runs/49068988236)의 빌드, 설치/재설치, 1.4.0.1 upgrade, 제거, branding, candidate checksum/artifact upload 모두 성공. 실제 장치 실행은 아직 미완료이며 release가 아니다. [실기기 인수 체크리스트](STEP10_LOCAL_ACCEPTANCE.md)에 고정 후보 clean detached worktree, 기존 full GPU 검증 도구 및 evidence review 명령, installer artifact checksum, 수동 GUI G01~G13, 결과 기록 및 승인 gate를 정리했다. 문서만 추가하며 #599의 검증된 source HEAD는 그대로 둔다. STEP 10/11 및 STEP 1~5 미완료 조건, STEP 6/main/legacy/version/release 보류 유지.
