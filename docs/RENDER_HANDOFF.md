@@ -482,3 +482,13 @@ python scripts/run_local_gpu_validation.py --output-dir "<evidence directory>" -
 ```
 
 완료 scope와 partial scope, missing/extra/modified files 및 incomplete stage synthetic tests 추가. 인덱스는 서명되지 않은 일관성 확인 자료이며 모든 파일과 인덱스를 함께 바꾸는 조작, 실제 GPU 실행 여부, 픽셀 정합성, 누수 부재 또는 release 승인 자체를 증명하지 않는다. Hashing 장시간 영상에는 추가 I/O 시간이 필요하다. 신규 CI, 실제 RTX 하드웨어 측정 및 legacy 프로젝트 실검증은 미완료. main/legacy/cache default/release/STEP 6 보류.
+
+### STEP 9 로컬 GPU 검증 결과 읽기 전용 검토 보고서 (CI 대기)
+
+#584/#585 HEAD f7f2884 Windows deployment 2개 성공, 전체 12/13 PASS, installer acceptance 진행 중으로 확인했다. scripts/review_local_gpu_validation.py는 evidence.json 해시/coverage를 검증한 후 raw benchmark reports를 load_run/compare로 재계산하고 저장된 comparison과 정확히 대조한다. 각각의 git HEAD, worker SHA-256, seconds/repeats/memory interval을 validation.json과 비교하고 short/soak 사이 adapter LUID 및 공통 실행 환경 일치를 검사한다. Markdown 보고서에는 scope/strict tests, stage wall time, median wall seconds/speedup, layout allocations/peak LRU reservation, soak late RSS/whole-device VRAM MiB/min 및 insufficient sample 표시를 포함한다. 부분 scope에는 soak 미실행 안내를 표시한다.
+
+```powershell
+python scripts/review_local_gpu_validation.py --evidence-dir "<evidence directory>" --output "<outside evidence directory>/review.md"
+```
+
+--output을 생략하면 stdout으로 출력한다. 기존 결과 또는 index를 수정하지 않으며 output은 evidence directory 외부의 새 파일만 허용한다. synthetic full/partial persisted evidence, reindexed but inconsistent comparison, worker mismatch, short/soak adapter mismatch 테스트를 추가했다. 실제 hardware 실행을 증명하는 서명이 아니며 저장된 데이터의 일관성을 재검사하는 용도다. 해시/비교 재계산 비용이 있고 검토 중 외부 동시 변경 방지까지 보장하지 않는다. 실제 GPU 측정 및 신규 CI 미검증. main/legacy/cache default/release/STEP 6 보류.
