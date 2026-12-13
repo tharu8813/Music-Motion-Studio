@@ -806,7 +806,7 @@ class MainWindowProjectTests(MainWindowTestCase):
                 f"serial={window.project_session.change_serial}, "
                 f"dirty={window.project_session.dirty}, timer={timer.isActive()}, "
                 f"worker_present={window.autosave_controller.worker is not None}, "
-                f"status={window.statusBar().currentMessage()}")
+                f"status={window.statusBar().currentMessage()}, errors={write_errors}")
 
         with TemporaryDirectory(prefix="pvs-export-autosave-") as directory:
             root = Path(directory)
@@ -834,6 +834,7 @@ class MainWindowProjectTests(MainWindowTestCase):
                 write = window.autosave.write_document_data
                 captured = []
                 finish_threads = []
+                write_errors = []
                 controller = window.autosave_controller
                 actual_finished = controller.thread_finished
 
@@ -847,7 +848,11 @@ class MainWindowProjectTests(MainWindowTestCase):
                         started.set()
                         if not release.wait(10):
                             raise RuntimeError("test writer was not released")
-                    return write(document_data, *args, **kwargs)
+                    try:
+                        return write(document_data, *args, **kwargs)
+                    except Exception as error:
+                        write_errors.append(repr(error))
+                        raise
 
                 # Use the real Qt timer, controller, worker and recovery file.
                 # Only the renderer is mocked; it must not create media.
@@ -866,6 +871,11 @@ class MainWindowProjectTests(MainWindowTestCase):
                     release.set()
 
                     def latest_is_current():
+                        # On Windows, reading the destination during atomic
+                        # replace can deny delete sharing to the writer.
+                        # Wait for completion before opening recovery files.
+                        if window.autosave_controller.worker is not None:
+                            return False
                         recovery = window.autosave.latest_recovery()
                         return (recovery is not None
                                 and recovery.document.settings.export_preferences.get("fps") == 120
@@ -873,6 +883,7 @@ class MainWindowProjectTests(MainWindowTestCase):
 
                     until(latest_is_current, "newer settings were not autosaved after first worker")
                     self.assertEqual(captured, [60, 120])
+                    self.assertEqual(write_errors, [])
                     self.assertEqual(finish_threads, [True, True])
                     recovery = window.autosave.latest_recovery()
                     self.assertEqual(recovery.document.settings.created_at, "")
