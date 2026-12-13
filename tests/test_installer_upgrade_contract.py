@@ -55,5 +55,18 @@ class PreviousInstallerUpgradeContractTests(unittest.TestCase):
         self.assertIn("Confirm-PreservedMarkers -Phase 'Uninstallation'", reinstall)
 
 
+    def test_installer_checks_installed_engine_branding_and_frozen_resolver(self):
+        for name in ("verify_installer_smoke.ps1", "verify_installer_upgrade_smoke.ps1"):
+            with self.subTest(script=name):
+                script = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+                self.assertIn(r"$installedWorker = Join-Path $installDir '_internal\native\MusicMotionRenderEngine.exe'", script)
+                self.assertIn("'verify_render_engine_branding.ps1') -Executable $installedWorker", script)
+        branding = (ROOT / "scripts/verify_render_engine_branding.ps1").read_text(encoding="utf-8")
+        self.assertIn("if (-not ('RenderEngineResourceCheck' -as [type]))", branding)
+        main = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn('Path(sys._MEIPASS) / "native" / NATIVE_EXECUTABLE', main)
+        self.assertIn("if resolve_native_executable() != expected:", main)
+
+
 if __name__ == "__main__":
     unittest.main()
