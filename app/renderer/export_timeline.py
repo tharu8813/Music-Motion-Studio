@@ -245,8 +245,8 @@ class ExportTimelinePlanner:
         windows = plan.presentation.windows
         previous = None
         cursor = 0.0
-        # Static companions and deterministic disc/ambient motion can share
-        # the lyric PTS. Keep independently scheduled visibility, keyframes,
+        # Deterministic Canvas companions (including numeric keyframes and
+        # loop poses) can share the lyric PTS. Keep timed visibility,
         # whole-source endpoints and background crossfades out of this path.
         lyric_pts = ExportTimelinePlanner._can_retime_lyric_band(sources)
         emitted_seconds = 0.0
@@ -428,8 +428,7 @@ class ExportTimelinePlanner:
                 return False
             if source.source_type is SourceType.LYRICS:
                 continue  # Preserve the existing lyric-only policy.
-            if (source.loop_motion != "none" or source.keyframes.animated
-                    or source.uses_bass_reaction or source.timeline_start != 0
+            if (source.uses_bass_reaction or source.timeline_start != 0
                     or source.timeline_duration != 0):
                 return False
             if source.source_type is SourceType.SHAPE:

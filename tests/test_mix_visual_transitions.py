@@ -212,6 +212,7 @@ class MixVisualTransitionTests(unittest.TestCase):
         from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
         from app.renderer.ffmpeg_renderer import RenderFrame
         from app.timeline.render_plan import TempoRamp
+        from app.animation.keyframes import Keyframe, KeyframeAnimation
 
         tracks = [_track("a", 5.855), _track("b", 1.5)]
         tracks[0].lyrics = [
@@ -259,7 +260,8 @@ class MixVisualTransitionTests(unittest.TestCase):
             return 4.415 + (t-4.2)*1.2
 
         for direction, mixed in (("up", False), ("left", False), ("up", True), ("left", True),
-                                 ("up", "motion"), ("left", "motion")):
+                                 ("up", "motion"), ("left", "motion"),
+                                 ("up", "global_keys"), ("left", "track_keys")):
             with self.subTest(direction=direction, mixed=mixed):
                 source = Source(SourceType.LYRICS, "TTML", x=8, y=4, width=176, height=100,
                     font_size=18, subtitle_animation="cascade", subtitle_animation_duration=.6,
@@ -280,6 +282,22 @@ class MixVisualTransitionTests(unittest.TestCase):
                     companions[0].background_ambient_motion = 1.2
                     companions[1].album_frame_style = "cd"
                     companions[1].album_disc_rpm = 45
+                if mixed in {"global_keys", "track_keys"}:
+                    companions[1].loop_motion = "float"
+                    # Keep the animated accent visible throughout the test.
+                    companions[2].width = 80
+                    companions[2].height = 8
+                    if mixed == "global_keys":
+                        companions[2].keyframes = KeyframeAnimation(global_curves={
+                            "x": [Keyframe(0, 4, "linear"), Keyframe(duration, 100)],
+                            "opacity": [Keyframe(0, .3, "linear"), Keyframe(duration, 1)],
+                        })
+                    else:
+                        companions[2].keyframes = KeyframeAnimation(mode="per_track", per_track_curves={
+                            "a": {"x": [Keyframe(0, 4, "linear"), Keyframe(5.855, 100)]},
+                            "b": {"x": [Keyframe(0, 100, "linear"), Keyframe(1.5, 4)]},
+                        })
+                    self.assertTrue(companions[2].keyframes.animated)
                 band_sources = [*companions, source]
                 saved = {item.id: deepcopy(item.to_dict()) for item in band_sources}
                 self.assertTrue(ExportTimelinePlanner._can_retime_lyric_band(band_sources))
@@ -372,11 +390,15 @@ class MixVisualTransitionTests(unittest.TestCase):
         self.assertEqual([track.to_dict() for track in tracks], before_tracks)
 
     def test_compiled_lyric_band_retime_allows_clock_driven_companions(self):
+        from app.animation.keyframes import Keyframe, KeyframeAnimation
         lyrics = Source(SourceType.LYRICS, "Lyrics", subtitle_animation="cascade")
         can_retime = ExportTimelinePlanner._can_retime_lyric_band
         self.assertTrue(can_retime([lyrics]))
         for companion in (
             Source(SourceType.SHAPE, "Static"),
+            Source(SourceType.SHAPE, "Loop", loop_motion="float"),
+            Source(SourceType.SHAPE, "Keys", keyframes=KeyframeAnimation(global_curves={
+                "x": [Keyframe(0, 0), Keyframe(1, 20)]})),
             Source(SourceType.ALBUM_COVER, "Cover", album_frame_style="rounded"),
             Source(SourceType.BACKGROUND, "Color", background_mode="color"),
             Source(SourceType.BACKGROUND, "Artwork", background_mode="album_art",
@@ -391,7 +413,6 @@ class MixVisualTransitionTests(unittest.TestCase):
         for companion in (
             Source(SourceType.SHAPE, "Timed", timeline_start=.25),
             Source(SourceType.SHAPE, "Ends", timeline_duration=1),
-            Source(SourceType.SHAPE, "Loop", loop_motion="float"),
             Source(SourceType.SHAPE, "Fade", animation_in="fade"),
             Source(SourceType.BACKGROUND, "Bass reaction", background_mode="album_art",
                    background_bass_reactive=True),
