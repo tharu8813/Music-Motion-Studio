@@ -105,7 +105,8 @@ class BatchVerifierTests(unittest.TestCase):
         for returncode in (0, 1):
             process = Mock(pid=12345)
             process.poll.return_value = None
-            with self.subTest(returncode=returncode), (
+            with (
+                self.subTest(returncode=returncode),
                 patch.object(batch.subprocess, "run", return_value=Mock(returncode=returncode)) as kill,
             ):
                 if returncode == 0:
