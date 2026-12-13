@@ -665,3 +665,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 confirmed parallel Canvas worker shutdown (CI pending)
 
 #654/#655 ac29dab 14/14 success. Separate shutdown requested from shutdown complete in CanvasProcessStream; reject new jobs immediately, attempt join/terminate/kill with bounded waits and confirm process exit before closing queues. Retain live child and queues if shutdown fails, independently attempt both queue shutdowns and verify job feeder exits before marking closed. Retry remains possible through session-owned resource. Tests inject persistent termination errors then recovery, and live feeder then recovery. Real spawned worker tests retained. Persistent startup-constructor cleanup ownership, shared status locks and controller recovery UX remain outstanding; no physical hardware fault injection. Main/legacy/default/version/release unchanged. CI pending.
+
+
+### STEP 11 session ownership before parallel Canvas startup (CI pending)
+
+#656/#657 7228fb0: 14 workflow runs success, physical fault injection still pending. CanvasProcessStream can defer process startup until ExportSession registers it; existing standalone construction still starts immediately. Startup is single-use, clears its configuration reference, and failed startup/failed shutdown cannot drop the session-owned worker. Regression covers deferred spawn failure and a session-owned startup failure followed by persistent cancellation error and successful retry; final rendering is not started. Tests added but not executed locally. Shared status locks, controller recovery UX, physical hardware validation and final approval remain outstanding. Main/legacy/default/version/release unchanged.
