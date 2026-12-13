@@ -225,6 +225,23 @@ class CanvasProcessStreamTests(unittest.TestCase):
         stream._process.terminate.assert_not_called()
         stream._process.kill.assert_not_called()
 
+    def test_deferred_start_failure_can_be_cancelled_and_cannot_restart(self):
+        with TemporaryDirectory() as root:
+            stream = CanvasProcessStream(
+                Path(root), 'base', 24, capturer=self.capturer,
+                producer_cancel_event=self.cancel,
+                producer_wait_callback=self.application.processEvents,
+                defer_start=True,
+            )
+            self.assertIsNone(stream._process.pid)
+            with patch.object(stream._process, 'start', side_effect=OSError('spawn denied')):
+                with self.assertRaisesRegex(CanvasPipeError, 'Could not start Canvas worker'):
+                    stream.start()
+            self.assertTrue(stream._closed)
+            self.assertIsNone(stream._startup_config)
+            with self.assertRaisesRegex(CanvasPipeError, 'cannot be started again'):
+                stream.start()
+
     def test_cancel_interrupts_startup_or_full_queue_and_reaps_child(self):
         import numpy as np
 
