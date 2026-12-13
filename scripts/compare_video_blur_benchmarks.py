@@ -118,6 +118,7 @@ def load_run(directory, mode):
                 trace = read_json(directory / memory_name)
                 require(trace["interval_seconds"] == meta["memory_interval_seconds"],
                         "Sampling interval mismatch")
+                validate_memory_trace(trace["samples"])
                 computed = summarize_samples(trace["samples"])
                 require(computed == trace["summary"] == record["memory"]
                         and computed["complete"] and computed["during_samples"] > 0,
@@ -130,6 +131,71 @@ def load_run(directory, mode):
         result[case] = [by_repeat[i] for i in range(1, repeats+1)]
     require(len(adapters) == 1, "GPU adapter changed within benchmark run")
     return meta, result
+
+
+def validate_memory_trace(samples):
+    """Reject malformed raw evidence before computing a memory summary."""
+    require(isinstance(samples, list) and len(samples) >= 3, "Incomplete memory trace")
+    require(all(isinstance(s, dict) and not s.get("error") for s in samples),
+            "Incomplete memory trace")
+    require([s.get("phase") for s in samples] ==
+            ["before"] + ["during"] * (len(samples)-2) + ["after"],
+            "Invalid memory trace phase order")
+    times = []
+    for sample in samples:
+        timestamp = sample.get("elapsed_seconds")
+        require(type(timestamp) in (int, float) and math.isfinite(timestamp)
+                and timestamp >= 0, "Invalid trace timestamps")
+        times.append(timestamp)
+        duration = sample.get("sample_seconds")
+        require(type(duration) in (int, float) and math.isfinite(duration)
+                and duration >= 0, "Invalid sample duration")
+        count(sample.get("rss_bytes"), "RSS bytes")
+        require(count(sample.get("process_count"), "process count") > 0,
+                "Empty process sample")
+        devices = sample.get("gpu")
+        require(isinstance(devices, dict) and bool(devices), "Missing GPU memory sample")
+        for uuid, device in devices.items():
+            require(isinstance(uuid, str) and bool(uuid.strip()) and isinstance(device, dict),
+                    "Invalid GPU memory identity")
+            used = count(device.get("used_mib"), "GPU used MiB")
+            total = count(device.get("total_mib"), "GPU total MiB")
+            require(total > 0 and used <= total, "Invalid GPU memory capacity")
+    require(all(a < b for a, b in zip(times, times[1:])), "Invalid trace timestamps")
+
+
+def memory_windows(during):
+    """Four equal-time windows, with no extrapolation or leak classification.
+
+    The first-to-second median change includes early allocation; the last
+    two windows isolate a descriptive late change. Sparse windows give
+    no rate. Median sample timestamps account for uneven sampling.
+    """
+    start, end = during[0]["elapsed_seconds"], during[-1]["elapsed_seconds"]
+    span = end-start
+    windows = [[] for _ in range(4)]
+    for sample in during:
+        index = min(3, int(4*(sample["elapsed_seconds"]-start)/span))
+        windows[index].append(sample)
+    coverage = {"sample_counts": [len(window) for window in windows],
+                "span_seconds": span,
+                "max_gap_seconds": max(b["elapsed_seconds"]-a["elapsed_seconds"]
+                                       for a,b in zip(during, during[1:])),
+                "minimum_samples_per_window": 3}
+    if min(coverage["sample_counts"]) < 3:
+        return {"coverage": coverage, "metrics": None}
+    times = [statistics.median(s["elapsed_seconds"] for s in window) for window in windows]
+    def metric(extract):
+        medians = [statistics.median(extract(s) for s in window) for window in windows]
+        return {"window_medians": medians,
+                "early_change": medians[1]-medians[0],
+                "late_change": medians[3]-medians[2],
+                "late_change_per_minute": (medians[3]-medians[2])*60/(times[3]-times[2]),
+                "first_to_last_change": medians[3]-medians[0]}
+    return {"coverage": coverage, "median_sample_times_seconds": times,
+            "metrics": {"rss_bytes": metric(lambda s:s["rss_bytes"]),
+                        "gpu_used_mib": {uuid: metric(lambda s:s["gpu"][uuid]["used_mib"])
+                                         for uuid in sorted(during[0]["gpu"])}}}
 
 
 def memory_trend(samples):
@@ -151,6 +217,7 @@ def memory_trend(samples):
         return {"early_median": a, "late_median": b, "late_minus_early": b-a}
     return {"span_seconds": times[-1]-times[0],
             "early_samples": len(early), "late_samples": len(late),
+            "time_windows": memory_windows(during),
             "rss_bytes": delta(lambda s:s["rss_bytes"]),
             "gpu_used_mib": {uuid: delta(lambda s:s["gpu"][uuid]["used_mib"])
                              for uuid in sorted(during[0]["gpu"])}}
@@ -206,6 +273,7 @@ def compare(single_meta, single, lru_meta, lru):
             "limitations": ["separate runs; thermal and background load may differ",
                             "whole-device GPU memory; summed RSS may double-count shared pages",
                             "sampled maxima and descriptive trends do not prove absence of leaks",
+                            "four equal-time windows require three samples each; late rates describe only measured intervals",
                             "frame counts and counters do not prove pixel parity",
                             "no automatic cache promotion"]}
 
