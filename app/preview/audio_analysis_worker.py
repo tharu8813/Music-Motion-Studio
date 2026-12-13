@@ -87,8 +87,17 @@ class AudioAnalysisWorker(QThread):
         needs_meter = any(overlay.kind == "level_meter" for overlay in self.overlays)
         path = Path(self.track.file_path)
         channels = 2 if needs_meter else 1
+        # Canvas reactions must see the same mono PCM as both export
+        # engines. Keep native decoding for non-reactive previews and stereo
+        # meters; do not silently switch reaction decoders on an FFmpeg error.
+        export_reaction = self.canvas_reactive and self.renderer.ffmpeg_executable is not None
+        reaction_samples = (
+            self.renderer._decode_mono_audio(path, self.cancel_event)
+            if export_reaction else None
+        )
         try:
-            pcm = read_pcm(path, self.cancel_event, sample_rate=self.renderer.sample_rate, channels=channels)
+            pcm = (reaction_samples[:, None] if reaction_samples is not None and not needs_meter else
+                   read_pcm(path, self.cancel_event, sample_rate=self.renderer.sample_rate, channels=channels))
         except AudioDecodeError:
             if self.cancel_event.is_set():
                 raise CancelledError()
@@ -101,14 +110,22 @@ class AudioAnalysisWorker(QThread):
                 pcm = np.zeros((1, channels), dtype=np.float32)
             # Preserve the sample range and resolution of the FFmpeg s16le preview path.
             # Clamp finite out-of-range samples before scaling to avoid overflow.
-            np.clip(pcm, -1.0, 32767.0 / 32768.0, out=pcm)
-            pcm *= 32768.0
-            np.rint(pcm, out=pcm)
-            pcm /= 32768.0
+            if reaction_samples is None or needs_meter:
+                np.clip(pcm, -1.0, 32767.0 / 32768.0, out=pcm)
+                pcm *= 32768.0
+                np.rint(pcm, out=pcm)
+                pcm /= 32768.0
         stereo = pcm if needs_meter else None
         samples = pcm.mean(axis=1, dtype=np.float32) if needs_meter else pcm[:, 0]
         reaction = None
-        if self.canvas_reactive and self.bands != CANVAS_REACTION_BANDS:
+        if reaction_samples is not None and needs_meter:
+            # The mean of stereo meter channels is not necessarily FFmpeg's
+            # direct mono downmix. Reuse the overlay FFT only when PCM matches.
+            levels = self.renderer._analyze_levels(samples, self.fps, self.bands, self.cancel_event)
+            reaction = self.renderer._analyze_levels(
+                reaction_samples, self.fps, CANVAS_REACTION_BANDS, self.cancel_event,
+            )
+        elif self.canvas_reactive and self.bands != CANVAS_REACTION_BANDS:
             layouts = self.renderer._analyze_level_layouts(
                 samples, self.fps, (self.bands, CANVAS_REACTION_BANDS), self.cancel_event,
             )
@@ -126,7 +143,9 @@ class AudioAnalysisWorker(QThread):
             ))
             if stereo is not None else None
         )
-        return self._processed_analysis(levels, waveform, raw_meter, reaction)
+        result = self._processed_analysis(levels, waveform, raw_meter, reaction)
+        result["reaction_ffmpeg_mono"] = export_reaction
+        return result
 
     def _processed_analysis(self, levels, waveform, raw_meter, reaction=None) -> dict:
         processed = tuple(

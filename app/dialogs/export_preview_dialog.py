@@ -3379,8 +3379,14 @@ class ExportPreviewDialog(QDialog):
         cached = self._track_levels.get(track.id)
         if self._bass_reactive and isinstance(cached, dict) and "levels" in cached:
             reaction = cached.get("reaction_levels", cached["levels"])
-            if reaction.shape[1] != CANVAS_REACTION_BANDS:
-                # A visualizer-only analysis can predate enabling a Canvas reaction.
+            needs_export_mono = (
+                bool(track.file_path)
+                and getattr(self.visualizer_renderer, "ffmpeg_executable", None) is not None
+                and not cached.get("reaction_ffmpeg_mono", False)
+            )
+            if reaction.shape[1] != CANVAS_REACTION_BANDS or needs_export_mono:
+                # A visualizer-only analysis can predate enabling a Canvas reaction
+                # even when its band count already matches the reaction layout.
                 self._track_levels.pop(track.id)
                 cached = None
         needs_levels = bool(self.overlays or self._bass_reactive)
