@@ -115,6 +115,58 @@ class UserPresetCompatibilityTests(unittest.TestCase):
             self.assertEqual(source.to_dict(), original)
             self.assertEqual(legacy.read_bytes(), legacy_bytes)
 
+    def test_portrait_adaptation_scales_custom_travel_and_all_position_banks(self):
+        from app.animation.custom_motion import CustomMotion, MotionPoint
+        from app.animation.keyframes import Keyframe, KeyframeAnimation
+        from app.ui.main_window import MainWindow
+
+        source = Source(SourceType.VIDEO, "Video", x=100, y=60, width=200, height=100,
+                        animation_in="custom", animation_out="custom")
+        source.custom_intro_keyframes = CustomMotion((
+            MotionPoint(0, dx=-80, dy=40, opacity=0),
+            MotionPoint(1, dx=20, dy=0),
+        )).with_key("dx", .5, value=30, interpolation="linear", custom=True)
+        source.custom_outro_keyframes = CustomMotion((
+            MotionPoint(0, dx=20), MotionPoint(1, dx=80, dy=-40, opacity=0),
+        )).with_key("dy", .5, value=-20).set_field_enabled("dy", False)
+        banks = {"x": [Keyframe(0,100),Keyframe(1,120)],
+                 "y": [Keyframe(0,60),Keyframe(1,80)],
+                 "rotation": [Keyframe(0,15),Keyframe(1,45)]}
+        source.keyframes = KeyframeAnimation(global_curves=copy.deepcopy(banks),
+            single_track_curves={"track-a":copy.deepcopy(banks)},
+            per_track_curves={"track-b":copy.deepcopy(banks)})
+        source = Source.from_dict(source.to_dict())
+        original = source.to_dict()
+        with TemporaryDirectory() as raw, patch.object(UserPresetService, "directory",
+                                                        return_value=Path(raw)):
+            preset = UserPresetService.save("Motion", [source], 800, 400)
+            authored = preset.builder()[0]
+            adapted = MainWindow._preset_sources_for_canvas(preset,400,800)[0]
+            # Uniform source size factor .5; centres follow x=.5, y=2.
+            self.assertEqual((adapted.x, adapted.y, adapted.width, adapted.height),
+                             (50,195,100,50))
+            for before, after in ((authored.keyframes.global_curves, adapted.keyframes.global_curves),
+                                  (authored.keyframes.single_track_curves["track-a"],
+                                   adapted.keyframes.single_track_curves["track-a"]),
+                                  (authored.keyframes.per_track_curves["track-b"],
+                                   adapted.keyframes.per_track_curves["track-b"])):
+                self.assertEqual([k.value for k in after["x"]],[50,60])
+                self.assertEqual([k.value for k in after["y"]],[195,235])
+                self.assertEqual(before["rotation"],after["rotation"])
+            for before, after in ((authored.custom_intro_keyframes,adapted.custom_intro_keyframes),
+                                  (authored.custom_outro_keyframes,adapted.custom_outro_keyframes)):
+                for progress in (0,.25,.5,.75,1):
+                    old, new = before.at(progress), after.at(progress)
+                    self.assertAlmostEqual(new.dx,old.dx*.5)
+                    self.assertAlmostEqual(new.dy,old.dy*.5)
+                    self.assertEqual((new.scale,new.rotation,new.opacity),
+                                     (old.scale,old.rotation,old.opacity))
+            self.assertFalse(adapted.custom_outro_keyframes.field_enabled("dy"))
+            self.assertEqual(adapted.custom_outro_keyframes.keys("dy")[1].value,-10)
+            self.assertEqual(adapted.custom_intro_keyframes.curves[0].custom_segments,(.5,))
+            self.assertEqual(Source.from_dict(adapted.to_dict()).to_dict(),adapted.to_dict())
+            self.assertEqual(source.to_dict(),original)
+
     def test_invalid_presets_are_skipped_and_import_does_not_create_files(self):
         valid = {"format": "playlist-canvas-preset", "version": 1, "name": "Valid",
                  "sources": [Source(SourceType.TEXT, "Title").to_dict()]}
