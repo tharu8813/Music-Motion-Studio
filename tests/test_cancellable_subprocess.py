@@ -3,15 +3,15 @@ from concurrent.futures import CancelledError
 from pathlib import Path
 import subprocess
 import sys
-from threading import Event, Timer
+from threading import Event, Thread, Timer
 from time import monotonic
 import unittest
 from tempfile import TemporaryDirectory
 import json
 from app.utils.native_staging_owner import native_child_scope, record_native_staging_process
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from app.utils.cancellable_subprocess import run_probe
+from app.utils.cancellable_subprocess import _reap_probe, run_probe
 
 
 class CancellableProbeTests(unittest.TestCase):
@@ -62,6 +62,47 @@ class CancellableProbeTests(unittest.TestCase):
             timer.cancel()
         self.assertLess(monotonic() - start, 3)
         self.assertIsNotNone(children[0].poll())
+
+    def test_reap_retries_kill_denial_and_wait_timeout_until_exit(self):
+        process = Mock(pid=123)
+        process.poll.side_effect = [None, None, None, None, None, 0]
+        process.kill.side_effect = [OSError('kill denied'), None, None]
+        process.wait.side_effect = [subprocess.TimeoutExpired('probe', 3), 0]
+        with patch('app.utils.cancellable_subprocess.sleep') as pause:
+            with self.assertLogs('app.utils.cancellable_subprocess', level='ERROR') as logs:
+                _reap_probe(process)
+        self.assertEqual(process.kill.call_count, 3)
+        self.assertEqual(process.wait.call_count, 2)
+        self.assertEqual(pause.call_count, 2)
+        self.assertEqual(len(logs.records), 1)
+
+    def test_second_reader_start_failure_reaps_child_and_joins_first_reader(self):
+        children = []
+        readers = []
+        original = subprocess.Popen
+
+        def launch(*args, **kwargs):
+            child = original(*args, **kwargs)
+            children.append(child)
+            return child
+
+        def make_reader(*args, **kwargs):
+            reader = Thread(*args, **kwargs)
+            readers.append(reader)
+            if len(readers) == 2:
+                reader.start = Mock(side_effect=RuntimeError('thread start denied'))
+            return reader
+
+        with (patch('app.utils.cancellable_subprocess.subprocess.Popen', side_effect=launch),
+              patch('app.utils.cancellable_subprocess.Thread', side_effect=make_reader)):
+            with self.assertRaisesRegex(RuntimeError, 'thread start denied'):
+                run_probe([sys.executable, '-c', 'import time; time.sleep(30)'],
+                          cancel_event=Event())
+        self.assertIsNotNone(children[0].poll())
+        self.assertEqual(len(readers), 2)
+        self.assertFalse(readers[0].is_alive())
+        self.assertTrue(children[0].stdout.closed)
+        self.assertTrue(children[0].stderr.closed)
 
     def test_timeout_and_nonzero_exit(self):
         with self.assertRaises(subprocess.TimeoutExpired):
