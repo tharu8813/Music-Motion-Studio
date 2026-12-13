@@ -456,3 +456,11 @@ STEP 8: 실제 NativeGpuOptimizations.for_profile("automatic")은 기존부터 g
 AutosaveService._publish_snapshot에서 Win32 PermissionError winerror 5/32/33에 한해 최대 5회 대기(25/50/100/200/400ms, 총 775ms) 후 재시도한다. 매 시도 atomic replace 직전 lock 및 expected_generation 재검사, 대기 중 lock 해제, 원본 unlink 금지, 다른 오류는 기존처럼 전달한다. transient 성공/영구 실패 보존/clear supersession 회귀 테스트 추가. 실제 Windows 파일 핸들 경합 및 수정 후 CI는 별도 검증 필요.
 
 GPU A/B comparator는 raw native report의 adapter_luid를 모든 case/repeat 및 두 cache mode 사이 동일하게 요구한다. nvidia-smi inventory 일치만으로 동일 adapter를 사용했다고 간주하지 않는다. 결과에 actual_adapter_luid, peak_cached_layouts, peak_reserved_bytes_estimate 비교를 포함한다. synthetic reports로 run 내/간 adapter 불일치, cache metrics 및 zero-baseline percentage 검증을 추가했다. LUID는 Windows 세션 내 비교용이며 동일 GPU 재부팅 후 비교를 거부할 수 있다. 실제 RTX 측정/픽셀 정합성/장시간 안정성 미검증. main/legacy/release/STEP 6 보류.
+
+### STEP 9 로컬 GPU 검증 단계별 실행 시간 제한 및 중단 기록 (CI 대기)
+
+#578/#579 HEAD a222fd8 workflow 13/13 PASS. Windows deployment job 150886578172에서 tests.test_main_window_project PASS, shard 총 86 tests/0 skipped 확인. 이전 간헐적 recovery 실패의 실제 OS 오류 자체는 확인되지 않았으나 수정 후 해당 모듈이 통과했다.
+
+scripts/run_local_gpu_validation.py stage_timeout으로 prerequisites 300s, rust-build 3600s, rust-lib 1800s, strict-gpu 3900s(각 module 1800s 및 여유), 비교 300s, short A/B 각각 max(600,2*clip_seconds*repeats*12+300), soak A/B 각각 max(900,2*clip_seconds*12+300)의 벽시계 예산을 적용한다. 해당 수치는 측정 성능 보장이 아닌 보수적인 watchdog 정책 선택이다. run_owned_process는 별도 process group으로 실행하고 timeout/KeyboardInterrupt 발생 시 직접 시작한 PID의 tree만 Windows taskkill /PID /T /F로 정리 시도, root kill/wait fallback을 사용한다. POSIX test path는 process group SIGKILL. 이름 기준 일괄 종료 없음. 이미 종료/분리된 descendants의 정리를 보장하지 않으며 taskkill 실패는 log에 기록한다. 실행 기록은 timeout_seconds/status(timeout/interrupted/failed)/error/seconds 및 부분 log를 보존하고 이후 단계로 넘어가지 않는다. 기존 checkout/worker identity 및 strict gate 유지.
+
+테스트는 양 cache mode 예산 동일, 단계 timeout/interrupt manifest 및 log 보존, 실제 Python child timeout, KeyboardInterrupt cleanup 호출을 추가했다. 새 CI 대기. 실제 RTX 장시간 부하 및 Windows descendant 종료 완전성은 미검증. main/legacy/release/STEP 6 보류.
