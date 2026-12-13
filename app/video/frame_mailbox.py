@@ -1,4 +1,4 @@
-"""Keep one decoded preview frame before crossing the GUI event queue.
+"""Coalesce decoded preview frames before the GUI consumes them.
 
 Only QVideoFrame handles cross this bridge. Conversion, QPixmap creation and
 scene updates remain on the GUI thread. Final export never uses this bridge.
