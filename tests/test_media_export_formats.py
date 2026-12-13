@@ -100,7 +100,7 @@ class ExportDestinationTests(unittest.TestCase):
         )
         self.assertEqual(self.dialog.engine_combo.currentData(), "ffmpeg")
 
-    def test_rust_gpu_enables_only_supported_encoding_controls(self):
+    def test_rust_gpu_enables_supported_encoding_controls(self):
         dialog = self.dialog
         dialog.advanced_check.setChecked(True)
         dialog.engine_combo.setCurrentIndex(dialog.engine_combo.findData("ffmpeg"))
@@ -109,17 +109,29 @@ class ExportDestinationTests(unittest.TestCase):
         dialog.crf_spin.setValue(21)
         dialog.preset_combo.setCurrentText("slow")
         dialog.engine_combo.setCurrentIndex(dialog.engine_combo.findData("native_gpu"))
-        self.assertEqual(dialog.output_path.suffix, ".mp4")
-        self.assertFalse(dialog.format_combo.isEnabled())
-        self.assertEqual(dialog.native_codec_combo.currentText(), "H.264 (NVENC)")
-        self.assertFalse(dialog.native_codec_combo.isEnabled())
-        for widget in (dialog.codec_combo, dialog.crf_spin, dialog.preset_combo):
+        self.assertEqual(dialog.output_path.suffix, ".mkv")
+        self.assertTrue(dialog.format_combo.isEnabled())
+        self.assertTrue(dialog.codec_combo.isEnabled())
+        self.assertEqual(dialog.codec_combo.currentData(), "libx265")
+        self.assertEqual(dialog.app_settings.video_codec, "libx265")
+        self.assertEqual((dialog.app_settings.crf, dialog.app_settings.preset), (21, "slow"))
+        for widget in (dialog.crf_spin, dialog.preset_combo):
+            self.assertTrue(widget.isEnabled())
+            self.assertFalse(widget.isHidden())
+        for widget in (dialog.native_cq_spin, dialog.native_preset_combo):
             self.assertFalse(widget.isEnabled())
+            self.assertTrue(widget.isHidden())
+        for extension in VIDEO_FORMATS:
+            dialog.format_combo.setCurrentIndex(dialog.format_combo.findData(extension))
+            self.assertEqual(dialog.output_path.suffix, f".{extension}")
+
+        dialog.codec_combo.setCurrentIndex(dialog.codec_combo.findData("h264_nvenc"))
         for widget in (dialog.native_cq_spin, dialog.native_preset_combo, dialog.audio_bitrate_combo):
             self.assertTrue(widget.isEnabled())
             self.assertFalse(widget.isHidden())
         dialog.quality_mode_combo.setCurrentIndex(dialog.quality_mode_combo.findData("high"))
         self.assertEqual((dialog.native_cq_spin.value(), dialog.native_preset_combo.currentData()), (17, "p5"))
+        self.assertEqual(dialog.app_settings.video_codec, "h264_nvenc")
         dialog.native_cq_spin.setValue(19)
         self.assertEqual(dialog.quality_mode_combo.currentData(), "custom")
 
@@ -132,6 +144,7 @@ class ExportDestinationTests(unittest.TestCase):
         self.assertTrue(dialog.audio_bitrate_combo.isEnabled())
         self.assertEqual(dialog.native_cq_spin.value(), 19)
 
+        dialog.codec_combo.setCurrentIndex(dialog.codec_combo.findData("libx265"))
         dialog.engine_combo.setCurrentIndex(dialog.engine_combo.findData("ffmpeg"))
         self.assertTrue(dialog.format_combo.isEnabled())
         self.assertFalse(dialog.native_cq_spin.isEnabled())
@@ -145,6 +158,31 @@ class ExportDestinationTests(unittest.TestCase):
             restored = AppSettingsService().current
         self.assertEqual((restored.native_nvenc_cq, restored.native_nvenc_preset), (19, "p5"))
         self.assertEqual((restored.crf, restored.preset), (21, "slow"))
+
+    def test_native_encoder_selection_and_metrics_survive_retranslation(self):
+        dialog = self.dialog
+        for codec, metric, native_quality in (
+            ("auto", "CQ", True), ("h264_nvenc", "CQ", True),
+            ("hevc_nvenc", "CQ", False), ("libx264", "CRF", False),
+            ("libx265", "CRF", False), ("h264_qsv", "ICQ", False),
+            ("hevc_qsv", "ICQ", False), ("h264_amf", "QP", False),
+            ("hevc_amf", "QP", False),
+        ):
+            with self.subTest(codec=codec):
+                dialog.codec_combo.setCurrentIndex(dialog.codec_combo.findData(codec))
+                dialog.format_combo.setCurrentIndex(dialog.format_combo.findData("mov"))
+                for language in (Language.KOREAN, Language.ENGLISH):
+                    with patch.object(dialog.translator, "_language", language):
+                        dialog.retranslate()
+                        self.assertEqual(dialog.app_settings.video_codec, codec)
+                        self.assertEqual(dialog.output_format, "mov")
+                        self.assertIn(metric, dialog.crf_label.text())
+                        self.assertEqual(dialog.native_cq_spin.isEnabled(), native_quality)
+                        self.assertEqual(dialog.crf_spin.isEnabled(), not native_quality)
+                        self.assertTrue(dialog.codec_combo.isEnabled())
+                dialog._apply_balanced_optimization()
+                self.assertEqual(dialog.app_settings.video_codec, codec)
+                self.assertEqual(dialog.output_format, "mov")
 
     def test_invalid_names_do_not_start_export(self):
         for name in ("", "../escape", "a/b", "CON", "LPT1.mp3", "a:b", "bad."):

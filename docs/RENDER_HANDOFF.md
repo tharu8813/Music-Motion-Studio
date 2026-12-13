@@ -505,3 +505,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 10 엔진 전환 동의 및 인코더 표시 (CI 대기)
 
 #588/#589 HEAD 00118c9 기준. GPU 동기 사전 검사 및 비동기 하드웨어 초기화/렌더 실패 시 legacy FFmpeg 전환은 Yes/No(기본 No)로 확인한다. 거절 시 작업 종료, 취소·기존 파일 충돌 시 재시도 금지. 승인한 재시도는 해당 실행에만 적용하고 engine combo 및 저장된 프로젝트 엔진 선호값을 바꾸지 않는다. 자동 인코더는 probe 전 확인 중, 이후 worker가 선택한 실제 codec 및 FFmpeg pipe 옵션으로 표시한다. 명시 인코더는 기존 실제 인코딩 옵션을 표시하며 Rust GPU 합성 및 인코더 자동 선택 정책 자체는 변경하지 않는다. GPU 오류 원문은 로그에 남기고 재시도 질문은 선택 언어로 표시한다. UI mock 회귀를 갱신했다. 신규 CI 및 실제 Windows/RTX 출력은 미확인; main/legacy/release/version 변경 없음.
+
+
+### STEP 10 내보내기 설정 화면의 실제 인코더 및 컨테이너 선택 (CI 대기)
+
+#590/#591 HEAD a1a5803: workflow 12/13 success, installer acceptance 진행 중으로 확인. Rust GPU 설정 화면의 고정 NVENC 콤보와 MP4 강제를 제거하여 공통 실제 인코더 선택값 및 MP4/MOV/MKV를 표시한다. Rust GPU + auto/h264_nvenc에만 native CQ/P1·P3·P5를 사용하고, 명시적 HEVC NVENC/CPU/QSV/AMF에는 기존 FFmpeg pipe의 CRF 계열 값과 preset을 노출한다. CQ/CRF/ICQ/QP 라벨 및 auto에서 P preset은 NVENC 전용이라는 안내를 제공한다. 기존 선택한 codec과 format을 엔진 전환·번역·권장 화질 초기화 시 유지한다. 해상도 경고는 GPU 합성 엔진 기준 유지. 오디오/자막 모드 및 두 계열의 저장 설정을 유지하며 렌더 알고리즘/기본 engine/codec 값은 변경하지 않는다. UI 회귀 테스트 갱신, 신규 CI 및 실제 Windows/RTX 출력 미확인. main/legacy/version/release 변경 없음.
