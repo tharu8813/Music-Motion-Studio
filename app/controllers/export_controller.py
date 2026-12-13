@@ -377,9 +377,10 @@ class ExportOrchestrator:
     def cancel_png_pipeline(self) -> None:
         window = self.window
         pipeline = self.frames.png_pipeline
-        self.frames.png_pipeline = None
         if pipeline is not None:
             pipeline.cancel()
+            if self.frames.png_pipeline is pipeline:
+                self.frames.png_pipeline = None
 
     @staticmethod
     def animation_sample_rate(output_fps: int) -> int:
@@ -821,6 +822,57 @@ class ExportOrchestrator:
                 window._active_export_session = None
         else:
             window._cancel_export_png_pipeline()
+
+    def abort_capture_preparation(self, error: Exception, *, cancelled: bool = False) -> None:
+        """Keep the preparation reservation and staging until streams stop.
+
+        The progress dialog owns an explicit retry action after capture has
+        unwound. Never start fallback or unlock the form on an unconfirmed stop.
+        """
+        window = self.window
+        korean = window.translator.is_korean
+        token = window._export_preparation_cancel
+        if token is not None:
+            token.set()
+        try:
+            self.cancel_active_session()
+        except Exception as cleanup_error:
+            LOGGER.exception("Capture preparation shutdown could not be confirmed")
+            message = (
+                "내보내기 작업 종료를 확인하지 못했습니다. 임시 파일은 보존됩니다. "
+                "정리 다시 시도를 눌러 주세요."
+                if korean else
+                "Export shutdown could not be confirmed. Temporary files are retained. "
+                "Select Retry cleanup to try again."
+            )
+            dialog = window._export_dialog
+
+            def retry():
+                if window._export_preparation_cancel is token:
+                    self.abort_capture_preparation(error, cancelled=cancelled)
+
+            if dialog is not None:
+                dialog.show_cleanup_retry(message, str(cleanup_error), retry)
+            window.statusBar().showMessage(message)
+            return
+
+        self.cleanup_aborted_preparation()
+        window._active_export_output_path = None
+        try:
+            if cancelled:
+                self.notify_problem("Export preparation was cancelled.", cancelled=True)
+                window.statusBar().showMessage(
+                    "내보내기를 취소했습니다." if korean else "Export cancelled.", 5000
+                )
+            else:
+                if not isinstance(error, RenderError):
+                    report_unexpected_error("Preparing export frames", error)
+                self.notify_problem(str(error))
+                QMessageBox.critical(
+                    window, "내보내기 오류" if korean else "Export error", str(error)
+                )
+        finally:
+            window._resume_close_after_export_cancel()
 
     def resolve_render_settings(
         self, renderer: "FFmpegRenderer", requested_app_settings: AppSettings,
@@ -1374,38 +1426,11 @@ class ExportOrchestrator:
             artifacts = export_session.run()
             frames = artifacts.frames
             static_layers = artifacts.static_layers
-        except RenderCancelledError:
-            self.cancel_active_session()
-            self.cleanup_aborted_preparation()
-            self.notify_problem(
-                "Export preparation was cancelled.", cancelled=True,
-            )
-            window._active_export_output_path = None
-            window.statusBar().showMessage(
-                "내보내기를 취소했습니다." if korean else "Export cancelled.", 5000
-            )
-            window._resume_close_after_export_cancel()
-            return
-        except RenderError as error:
-            self.cancel_active_session()
-            self.cleanup_aborted_preparation()
-            self.notify_problem(str(error))
-            window._active_export_output_path = None
-            QMessageBox.critical(
-                window, "내보내기 오류" if korean else "Export error", str(error)
-            )
-            window._resume_close_after_export_cancel()
+        except RenderCancelledError as error:
+            self.abort_capture_preparation(error, cancelled=True)
             return
         except Exception as error:
-            self.cancel_active_session()
-            self.cleanup_aborted_preparation()
-            report_unexpected_error("Preparing export frames", error)
-            self.notify_problem(str(error))
-            window._active_export_output_path = None
-            QMessageBox.critical(
-                window, "내보내기 오류" if korean else "Export error", str(error)
-            )
-            window._resume_close_after_export_cancel()
+            self.abort_capture_preparation(error)
             return
         # Capture completed; the prepared artifacts now belong to staging,
         # not to the session. Retain the preparation reservation until the

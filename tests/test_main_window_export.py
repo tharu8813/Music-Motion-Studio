@@ -1467,6 +1467,76 @@ class MainWindowExportTests(MainWindowTestCase):
                              "a completed or discarded live gate must not remain on the window")
         return render_inputs, encoder_submissions, critical_message, complete_dialog
 
+    def test_failed_capture_shutdown_keeps_staging_and_allows_explicit_retry(self):
+        controller = self.window.export_orchestrator
+        token = threading.Event()
+        dialog = ExportProgressDialog(self.window)
+        session = MagicMock()
+        session.cancel_streams.side_effect = [RenderError("worker alive"),
+                                              RenderError("still alive"), None]
+        self.window._active_export_session = session
+        self.window._export_preparation_cancel = token
+        self.window._export_dialog = dialog
+        self.window._active_export_output_path = Path("pending.mp4")
+        controller.frames.staging = TemporaryDirectory()
+        staging = Path(controller.frames.staging.name)
+        controller.lock_main_form()
+        try:
+            with patch.object(controller, "notify_problem"), patch.object(
+                QMessageBox, "critical"
+            ) as critical, patch.object(
+                self.window, "_resume_close_after_export_cancel"
+            ) as resume:
+                controller.abort_capture_preparation(RenderError("capture failed"))
+                self.assertTrue(token.is_set())
+                self.assertIs(self.window._active_export_session, session)
+                self.assertIs(self.window._export_preparation_cancel, token)
+                self.assertTrue(staging.exists())
+                self.assertIsNotNone(self.window._export_ui_lock_state)
+                self.assertTrue(dialog.cancel_button.isEnabled())
+                critical.assert_not_called()
+                resume.assert_not_called()
+
+                dialog.request_cancel()
+                self.assertEqual(session.cancel_streams.call_count, 2)
+                self.assertTrue(staging.exists())
+                self.assertTrue(dialog.cancel_button.isEnabled())
+                resume.assert_not_called()
+
+                dialog.request_cancel()
+                self.assertEqual(session.cancel_streams.call_count, 3)
+                self.assertIsNone(self.window._active_export_session)
+                self.assertIsNone(self.window._export_preparation_cancel)
+                self.assertIsNone(self.window._export_dialog)
+                self.assertIsNone(self.window._active_export_output_path)
+                self.assertFalse(staging.exists())
+                self.assertIsNone(self.window._export_ui_lock_state)
+                critical.assert_called_once()
+                resume.assert_called_once()
+                self.assertFalse(dialog.request_cancel())
+        finally:
+            self.window._active_export_session = None
+            self.window._export_preparation_cancel = None
+            self.window._export_dialog = None
+            self.window._active_export_output_path = None
+            controller.clear_frame_staging()
+            controller.unlock_main_form()
+            dialog.complete(False)
+
+    def test_png_cancel_failure_retains_pipeline_for_retry(self):
+        controller = self.window.export_orchestrator
+        pipeline = MagicMock()
+        pipeline.cancel.side_effect = [OSError("writer alive"), None]
+        controller.frames.png_pipeline = pipeline
+        try:
+            with self.assertRaisesRegex(OSError, "writer alive"):
+                controller.cancel_png_pipeline()
+            self.assertIs(controller.frames.png_pipeline, pipeline)
+            controller.cancel_png_pipeline()
+            self.assertIsNone(controller.frames.png_pipeline)
+        finally:
+            controller.frames.png_pipeline = None
+
     def test_live_cleanup_joins_worker_even_if_stream_cleanup_raises(self):
         controller = self.window.export_orchestrator
         session = MagicMock()

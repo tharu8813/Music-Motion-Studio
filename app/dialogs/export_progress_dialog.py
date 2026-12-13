@@ -381,6 +381,7 @@ class ExportProgressDialog(QDialog):
         self._time_refresh_timer.timeout.connect(self._refresh_remaining_time)
         self._time_refresh_timer.start()
         self._cancelling = False
+        self._cleanup_retry = None
         self._overall_fraction = 0.0
         self._allow_close = False
         self._last_log = ""
@@ -1033,8 +1034,25 @@ class ExportProgressDialog(QDialog):
                 f"Elapsed {self._format_time(elapsed)} · Remaining ~{self._format_time(remaining)}"
             )
 
+    def show_cleanup_retry(self, message: str, detail: str, retry) -> None:
+        """Expose recovery only after the capture stack has unwound."""
+        self._cancelling = True
+        self._cleanup_retry = retry
+        self.stage_label.setText(
+            "내보내기 정리 실패" if self._korean else "Export cleanup failed"
+        )
+        self.detail_label.setText(message)
+        self.log_output.add_detail(detail)
+        self.cancel_button.setText("정리 다시 시도" if self._korean else "Retry cleanup")
+        self.cancel_button.setEnabled(True)
+
     def request_cancel(self) -> bool:
-        """Confirm and emit a cancellation request exactly once."""
+        """Confirm cancellation once, or retry a failed shutdown."""
+        if self._cleanup_retry is not None:
+            retry, self._cleanup_retry = self._cleanup_retry, None
+            self.cancel_button.setEnabled(False)
+            retry()
+            return True
         if self._cancelling:
             return False
         response = QMessageBox.question(
@@ -1075,6 +1093,7 @@ class ExportProgressDialog(QDialog):
     def complete(self, accepted: bool) -> None:
         """Close the dialog after the worker has reached a terminal state."""
         self._allow_close = True
+        self._cleanup_retry = None
         self._time_refresh_timer.stop()
         if accepted:
             self.accept()
