@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from collections import deque
 from dataclasses import replace
 import hashlib
+import multiprocessing
 from multiprocessing import shared_memory
 from pathlib import Path
 from threading import Event
@@ -101,6 +102,7 @@ class ParallelShutdownTests(unittest.TestCase):
 
     def test_unstarted_worker_does_not_join_or_terminate(self):
         process = Mock(pid=None)
+        parallel._reap_parallel_worker(None)
         parallel._reap_parallel_worker(process)
         process.join.assert_not_called()
         process.terminate.assert_not_called()
@@ -123,6 +125,9 @@ class ParallelShutdownTests(unittest.TestCase):
             parallel._ParentWorker(Mock(pid=i + 1), Mock(), Mock(), {0: memory}, Mock())
             for i, memory in enumerate(memories)
         ]
+        for worker in source._workers:
+            for channel in (worker.jobs, worker.results, worker.releases):
+                channel._thread = None
         order = []
 
         def reap(process):
@@ -146,6 +151,61 @@ class ParallelShutdownTests(unittest.TestCase):
             self.assertFalse(worker.attached)
             for channel in (worker.jobs, worker.results, worker.releases):
                 channel.close.assert_called_once()
+                channel._reader.close.assert_called_once()
+                channel._writer.close.assert_called_once()
+
+    def test_unused_queue_closes_both_endpoints(self):
+        channel = multiprocessing.get_context("spawn").Queue()
+        reader, writer = channel._reader, channel._writer
+        try:
+            self.assertIsNone(channel._thread)
+            parallel._close_parallel_channel(channel)
+            self.assertTrue(reader.closed)
+            self.assertTrue(writer.closed)
+        finally:
+            reader.close()
+            writer.close()
+
+    def test_queue_feeder_is_joined_before_writer_close(self):
+        channel = Mock()
+        feeder = channel._thread
+        feeder.is_alive.side_effect = [True, False]
+
+        def verify_join(*, timeout):
+            self.assertEqual(timeout, 1.0)
+            channel._writer.close.assert_not_called()
+
+        feeder.join.side_effect = verify_join
+        with self.assertLogs(parallel.LOGGER, level="WARNING") as logs:
+            parallel._close_parallel_channel(channel)
+        self.assertEqual(feeder.join.call_count, 2)
+        channel._writer.close.assert_called_once()
+        self.assertEqual(len(logs.records), 1)
+
+    def test_partial_queue_allocation_failure_closes_owned_endpoints(self):
+        for fail_at in (2, 3):
+            with self.subTest(fail_at=fail_at):
+                context = multiprocessing.get_context("spawn")
+                created = []
+
+                def allocate():
+                    if len(created) + 1 == fail_at:
+                        raise OSError("queue allocation denied")
+                    queue = context.Queue()
+                    created.append(queue)
+                    return queue
+
+                fake_context = NS(RawValue=context.RawValue, Queue=allocate)
+                with patch.object(parallel.multiprocessing, "get_context", return_value=fake_context):
+                    with self.assertRaisesRegex(parallel.ParallelCanvasStartupError, "allocation denied"):
+                        parallel.ParallelProjectFrameSource(
+                            None, fps=30, scale=1, worker_count=2, total_frames=2,
+                            prepared_audio=Path("unused"), ffmpeg="unused",
+                            analysis=None, instrumental_by_track={}, track_tempos={},
+                            optimizations=None, video_sources={},
+                        )
+                self.assertEqual(len(created), fail_at - 1)
+                self.assertTrue(all(queue._reader.closed and queue._writer.closed for queue in created))
 
 
 class StridedOverlayTests(unittest.TestCase):
