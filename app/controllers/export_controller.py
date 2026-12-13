@@ -2089,17 +2089,27 @@ class ExportOrchestrator:
 
         def start_final_render(artifacts) -> None:
             worker = make_worker(artifacts.frames, artifacts.static_layers)
-            gate.watch(worker)
+            # Take ownership before signal wiring, which can itself fail.
             workers.append(worker)
+            gate.watch(worker)
             worker.start()
 
         def stop_final_render() -> None:
-            session.cancel_streams()
+            # Suppress stale UI events and request cooperative cancellation
+            # before closing the pipes. Even if stream cleanup raises, join
+            # the final worker before letting preparation unwind or retry.
             gate.discard()
-            for worker in workers:
-                worker.cancel()
-                stop_qthread_now(worker)
-            workers.clear()
+            try:
+                for worker in workers:
+                    worker.cancel()
+                session.cancel_streams()
+            finally:
+                try:
+                    for worker in workers:
+                        stop_qthread_now(worker)
+                    workers.clear()
+                finally:
+                    gate.deleteLater()
 
         try:
             artifacts = session.run_piped(start_final_render, gate.failure_message)
@@ -2129,19 +2139,23 @@ class ExportOrchestrator:
                 )
             return False
         if artifacts is None:
+            gate.discard()
+            gate.deleteLater()
             return False
 
         worker = workers[0]
         window._active_export_session = None
-        window._export_preparation_cancel = None
         dialog = window._export_dialog
         if dialog is not None:
+            dialog.cancel_requested.connect(worker.cancel)
             try:
                 dialog.cancel_requested.disconnect(request_preparation_cancel)
             except (RuntimeError, TypeError):
                 pass
-            dialog.cancel_requested.connect(worker.cancel)
         window._render_worker = worker
+        if preparation_cancel.is_set():
+            worker.cancel()
+        window._export_preparation_cancel = None
         window.statusBar().showMessage("렌더링 중..." if korean else "Rendering...")
         gate.open(
             succeeded=window._export_succeeded,

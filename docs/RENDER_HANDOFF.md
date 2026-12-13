@@ -570,3 +570,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 Rust GPU 초기화 실패 및 frame source lifetime (CI 대기)
 
 #616/#617 7c351fa 14/14 success. GPU preflight 승인 이후 bridge/worker/dialog 생성, signal 연결, UI lock 오류를 별도 보호한다. 아직 시작하지 않은 bridge는 GUI thread에서 close 후 release하고 공통 abort 경로를 사용한다. dialog 표시 전후 cancel 확인; start 예외라도 worker running/finished이면 기존 두 lifetime signals를 기다리며 cooperative cancel, bridge premature close 금지. 시작 전 일반 start 오류의 기존 사용자 동의 fallback 유지, 새 초기화 오류는 오류 안내 후 중단. mock bridge/worker/dialog/lock fault injection 및 started-then-raise/show-cancel 회귀 추가. 실제 GPU/OS 자원 실패 미재현; 기존 후보/main/legacy/default/version/release 보존.
+
+
+### STEP 11 live pipe 실패 정리 및 outcome gate 수명 (CI 대기)
+
+#618/#619 1702739 최초 조회 13/14 success. live final worker 소유권을 signal wiring 전에 등록, discard와 cooperative cancel 후 stream cleanup을 진행하며 stream cleanup 예외라도 final worker stop/join을 finally에서 시도한다. cleanup 예외는 fallback을 허용하지 않고 전파. 미사용/폐기 gate와 정상 finished gate는 deleteLater로 parent window 누적 방지. 최종 handoff에서 cancel token을 worker에 전달한 뒤 해제. 실제 MainWindow 기반 mock join/stream fault, wiring fault, no-pipe gate tests 및 기존 live export test gate release assertion 추가. OS stream cleanup 실패 자체 해결 또는 join timeout 보장 아님. 신규 CI/실제 GPU 미검증. 기존 후보/main/legacy/default/version/release 보존.

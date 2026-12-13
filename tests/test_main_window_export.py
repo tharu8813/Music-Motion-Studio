@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QCloseEvent, QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QScrollArea
@@ -32,6 +32,8 @@ from app.ffmpeg.managed_installer import FFmpegReleaseOption, ManagedFFmpegInsta
 from app.services.app_settings_service import AppSettings
 from app.services.playlist_service import PlaylistService
 from app.ui.main_window import MainWindow
+from app.controllers.render_outcome_gate import RenderOutcomeGate
+from app.renderer.canvas_pipe import CanvasPipeError
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.renderer.ffmpeg_renderer import (
     FFmpegRenderer,
@@ -1460,7 +1462,65 @@ class MainWindowExportTests(MainWindowTestCase):
                 QTest.qWait(10)
             self.application.processEvents()
             QTest.qWait(20)
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertFalse(self.window.findChildren(RenderOutcomeGate),
+                             "a completed or discarded live gate must not remain on the window")
         return render_inputs, encoder_submissions, critical_message, complete_dialog
+
+    def test_live_cleanup_joins_worker_even_if_stream_cleanup_raises(self):
+        controller = self.window.export_orchestrator
+        session = MagicMock()
+        worker = MagicMock()
+        token = threading.Event()
+        order = []
+        worker.cancel.side_effect = lambda: order.append("cancel-worker")
+
+        def run(start, _stopped):
+            start(MagicMock())
+            raise CanvasPipeError("broken pipe")
+
+        def cancel_streams():
+            order.append("cancel-streams")
+            raise OSError("stream cleanup failed")
+
+        session.run_piped.side_effect = run
+        session.cancel_streams.side_effect = cancel_streams
+        with patch("app.controllers.export_controller.stop_qthread_now",
+                   side_effect=lambda value: order.append(("join", value))) as join:
+            with self.assertRaisesRegex(OSError, "stream cleanup failed"):
+                controller.run_piped_export(session, lambda *_: worker, token, token.set, False)
+        self.assertEqual(order, ["cancel-worker", "cancel-streams", ("join", worker)])
+        join.assert_called_once_with(worker)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertFalse(self.window.findChildren(RenderOutcomeGate))
+
+    def test_live_signal_connection_failure_releases_unstarted_worker(self):
+        controller = self.window.export_orchestrator
+        session = MagicMock()
+        worker = MagicMock()
+        worker.succeeded.connect.side_effect = RuntimeError("signal wiring failed")
+        token = threading.Event()
+        session.run_piped.side_effect = lambda start, _stopped: start(MagicMock())
+        with patch("app.controllers.export_controller.stop_qthread_now") as join:
+            with self.assertRaisesRegex(RuntimeError, "signal wiring failed"):
+                controller.run_piped_export(session, lambda *_: worker, token, token.set, False)
+        worker.start.assert_not_called()
+        worker.cancel.assert_called_once()
+        session.cancel_streams.assert_called_once()
+        join.assert_called_once_with(worker)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertFalse(self.window.findChildren(RenderOutcomeGate))
+
+    def test_live_no_pipe_path_releases_gate(self):
+        controller = self.window.export_orchestrator
+        session = MagicMock()
+        session.run_piped.return_value = None
+        token = threading.Event()
+        factory = MagicMock()
+        self.assertFalse(controller.run_piped_export(session, factory, token, token.set, False))
+        factory.assert_not_called()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertFalse(self.window.findChildren(RenderOutcomeGate))
 
     @unittest.skipUnless(hasattr(os, "mkfifo") or os.name == "nt", "named pipes")
     def test_live_export_hands_capture_to_the_running_final_encoder(self) -> None:
