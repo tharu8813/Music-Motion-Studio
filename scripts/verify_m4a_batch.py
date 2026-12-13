@@ -9,13 +9,18 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+from tempfile import TemporaryFile
 
 MAX_FILES = 32
 MAX_TIMEOUT = 1800
 MIN_TIMEOUT = 60
+MAX_REPORT_BYTES = 256 * 1024
+CLEANUP_TIMEOUT = 15
 REGIONS = ("first100", "startup", "interior", "tail", "last100")
 STATUSES = ("passed", "startup-reference-mismatch", "reference-mismatch",
             "native-window-mismatch")
@@ -95,22 +100,95 @@ def _summarize(index, result):
         return _error(index, "invalid-verifier-result")
 
 
+class CleanupIncomplete(RuntimeError):
+    """The owned process tree could not be confirmed stopped."""
+
+
+def _stop_owned_process(process, *, windows=None):
+    """Best-effort tree cleanup before reaping the direct child.
+
+    Windows taskkill is scoped to the PID we launched. It cannot certify
+    descendants which detached or exited the tree before the request.
+    """
+    tree_stopped = False
+    if windows is None:
+        windows = os.name == "nt"
+    try:
+        if windows:
+            # Do not target a PID after our child is known to have exited.
+            if process.poll() is None:
+                taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+                result = subprocess.run(
+                    [str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    check=False, timeout=CLEANUP_TIMEOUT,
+                )
+                tree_stopped = result.returncode == 0
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+                tree_stopped = True
+            except ProcessLookupError:
+                tree_stopped = True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=CLEANUP_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CleanupIncomplete("Direct verifier cleanup incomplete") from error
+    if not tree_stopped:
+        raise CleanupIncomplete("Verifier tree cleanup unconfirmed")
+
+
+def _run_verifier(command, *, timeout):
+    # A temporary file avoids inherited pipe handles blocking communicate()
+    # after a timeout. No raw child stderr is retained or shared.
+    launch = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+              if os.name == "nt" else {"start_new_session": True})
+    with TemporaryFile(mode="w+b") as output:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
+                                   stderr=subprocess.DEVNULL, **launch)
+        try:
+            returncode = process.wait(timeout=timeout)
+        except BaseException as error:
+            try:
+                _stop_owned_process(process)
+            except CleanupIncomplete:
+                if isinstance(error, KeyboardInterrupt):
+                    raise error
+                raise
+            raise
+        output.seek(0)
+        raw = output.read(MAX_REPORT_BYTES + 1)
+        if len(raw) > MAX_REPORT_BYTES:
+            # No truncated JSON may be interpreted as a successful result.
+            raw = b""
+        return subprocess.CompletedProcess(command, returncode, raw.decode("utf-8", "replace"), "")
+
+
 def collect(sources, ffmpeg="ffmpeg", timeout=900):
     if not 1 <= len(sources) <= MAX_FILES:
         raise ValueError("Choose 1..32 explicit files")
     if type(timeout) is not int or not MIN_TIMEOUT <= timeout <= MAX_TIMEOUT:
         raise ValueError("Invalid timeout")
     rows = []
+    cleanup_failed = False
     for index, source in enumerate(sources, 1):
+        if cleanup_failed:
+            rows.append(_error(index, "not-run-after-cleanup-failure"))
+            continue
         # No shell, no sharing paths or raw stdout/stderr in the returned JSON.
         # The original verifier enforces the per-file size/duration constraints.
         try:
-            result = subprocess.run(
+            result = _run_verifier(
                 [sys.executable, "-m", "scripts.verify_m4a_timeline", str(source),
-                 "--ffmpeg", ffmpeg, "--strict-localized"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=timeout, check=False,
+                 "--ffmpeg", ffmpeg, "--strict-localized"], timeout=timeout,
             )
+        except CleanupIncomplete:
+            rows.append(_error(index, "cleanup-incomplete"))
+            cleanup_failed = True
         except subprocess.TimeoutExpired:
             rows.append(_error(index, "timeout"))
         except OSError:

@@ -535,3 +535,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 / #256 다중 음원 로컬 검증 수집기 (CI 대기)
 
 #601/#602 51ab467 등록 workflow 14/14 success 확인. scripts/verify_m4a_batch.py는 명시적으로 선택한 1~32개 M4A에 기존 strict-localized verifier를 독립 subprocess로 순차 호출한다. source index, 상태, format, presentation frame count, 제한된 수치/실패 check/region/window만 JSON으로 기록하고 파일명/경로/child raw stdout·stderr/오디오를 출력하지 않는다. exit 0=all strict pass, 1=검증 불일치, 2=실행/결과 오류 포함. timeout/launch/error 이후 다음 파일 진행, schema/exit/gate 불일치는 fail closed. 기본 900초 per-file timeout은 verifier 직접 process에 적용하며 Windows descendant 완전 종료까지 보장하지 않는다. 실험 stereo promotion, decoder/threshold 변경 없음. 예: `python -m scripts.verify_m4a_batch "<copy1.m4a>" "<copy2.m4a>" --ffmpeg ffmpeg`. 결과 JSON의 format/frame count 등은 여전히 메타데이터이므로 공유 전에 검토한다. 실제 사용자 음원 및 RTX 실측 없음. #599와 #602 검증 후보, main/legacy/default/version/release 보존. 신규 CI 대기.
+
+
+### STEP 11 M4A 일괄 검증 timeout/interrupt 프로세스 정리 (CI 대기)
+
+#603/#604 9ecbd12 최초 조회 13/14 success, installer acceptance 49074031985 진행 중. 일괄 verifier를 독립 process group + 임시 stdout 파일 기반 Popen/wait로 전환한다. timeout/interrupt 시 Windows는 소유 PID에 한정한 taskkill /T /F, POSIX는 소유 process group SIGKILL, direct child kill/wait를 적용한다. cleanup 명령 실패/시간 초과/부모 종료로 tree 확인 불가능 시 cleanup-incomplete 및 나머지 case not-run-after-cleanup-failure를 기록, exit 2. raw stderr는 보존하지 않으며 256 KiB를 초과한 보고서는 성공으로 파싱하지 않는다(임시 파일 자체 write 크기 제한은 아님). 기존 검사 수치/정책/기본 엔진 변경 없음. 실제 Python child 정상/oversized/timeout, mock PID scope/failure/interrupt, Windows 실제 grandchild 종료 회귀 추가. taskkill은 이미 분리된 descendant까지 보장하지 않으며 Windows 강제 종료/전원 손실/실제 FFmpeg tree 검증은 별도. 신규 CI/실제 사용자 음원/RTX 미검증. main/legacy/default/version/release 보류.
