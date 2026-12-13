@@ -6,7 +6,8 @@ from dataclasses import fields
 import multiprocessing
 import os
 from pathlib import Path
-from queue import Empty, Full
+from queue import Empty, Full, Queue
+import threading
 from time import monotonic
 
 from app.renderer.canvas_pipe import CanvasPipeCancelledError, CanvasPipeError, PipedCanvasStream
@@ -197,18 +198,21 @@ def _render_band(jobs, replies, stop, status) -> None:
                     'partial_render_capture_count', 'scene_render_source_pixels',
                     'full_frame_source_pixels', 'skipped_cfr_captures',
                 )}
-                replies.put(('done', (result, metrics)))
+                replies.send(('done', (result, metrics)))
                 worker_completed = True
                 return
             current_frame_target = sample.cfr_target_frame_count
             capturer.capture_stream(sample, config['key'])
             update_status()
             if not ready:
-                replies.put(('ready', (pipe.width, pipe.height, pipe.input_arguments())))
+                replies.send(('ready', (pipe.width, pipe.height, pipe.input_arguments())))
                 ready = True
     except BaseException as error:
-        replies.put(('error', f'{type(error).__name__}: {error}'))
+        replies.send(('error', f'{type(error).__name__}: {error}'))
     finally:
+        # This is the only process that sends replies. Publish EOF even if
+        # subsequent scene/pipe cleanup takes longer than normal.
+        replies.close()
         if pipe is not None:
             pipe.cancel()
         if scene is not None:
@@ -313,14 +317,20 @@ class CanvasProcessStream:
         context = multiprocessing.get_context('spawn')
         self._jobs = context.Queue(maxsize=2)
         self._jobs._ignore_epipe = True  # A cancelled reader can close during a queued write.
-        self._replies = context.Queue()
+        # A multiprocessing Queue.get(timeout=...) can still block while
+        # reading a partial message. Keep all IPC reads off the GUI thread.
+        self._reply_reader, self._reply_writer = context.Pipe(duplex=False)
+        self._replies = Queue()
+        self._reply_done = threading.Event()
+        self._reply_thread: threading.Thread | None = None
+        self._reply_exit_seen_at: float | None = None
         self._stop = _CanvasStopFlag(context)
         # Single child writer, independent advisory fields (not a coherent
         # snapshot). A forcibly killed writer must not strand a shared lock
         # and block parent diagnostics or cancellation before process.join().
         self._status = context.RawArray('d', (monotonic(), 0, 0, 0))
         self._process = context.Process(
-            target=_render_band, args=(self._jobs, self._replies, self._stop, self._status),
+            target=_render_band, args=(self._jobs, self._reply_writer, self._stop, self._status),
             name=f'canvas-render-{stream_key}', daemon=True,
         )
         self._startup_config = config
@@ -344,6 +354,14 @@ class CanvasProcessStream:
             self._process.start()
             # Only the child reads jobs; retaining a reader here strands the feeder after a crash.
             self._jobs._reader.close()
+            # The parent must not hold a sending handle: when the worker dies
+            # even halfway through a reply, the reader can observe EOF.
+            self._reply_writer.close()
+            self._reply_thread = threading.Thread(
+                target=self._read_replies,
+                name=f'canvas-replies-{self.stream_key}', daemon=True,
+            )
+            self._reply_thread.start()
             self._jobs.put(self._startup_config)
         except Exception as error:
             raise CanvasPipeError(f'Could not start Canvas worker: {error}') from error
@@ -393,17 +411,26 @@ class CanvasProcessStream:
             "eof_drain_seconds": elapsed,
         }
 
+    def _read_replies(self) -> None:
+        """Only this thread performs potentially blocking IPC receives."""
+        try:
+            while True:
+                self._replies.put(self._reply_reader.recv())
+        except EOFError:
+            pass
+        except Exception as error:
+            self._replies.put(('error', f'Reply transport failed: {type(error).__name__}: {error}'))
+        finally:
+            self._reply_done.set()
+
     def _poll(self):
-        exit_code = self._process.exitcode
+        # Snapshot completion *before* draining the local queue. If EOF is
+        # published concurrently, the next poll will see every final reply.
+        replies_done = self._reply_done.is_set()
         while True:
             try:
-                kind, data = self._replies.get(timeout=0.05 if exit_code is not None else 0)
+                kind, data = self._replies.get_nowait()
             except Empty:
-                # The worker may flush its final reply between the empty read and exit check.
-                stopped = self._process.exitcode
-                if exit_code is None and stopped is not None:
-                    exit_code = stopped
-                    continue
                 break
             if kind == 'error':
                 raise CanvasPipeError(f'Canvas worker {self.stream_key}: {data}')
@@ -411,10 +438,24 @@ class CanvasProcessStream:
                 self.width, self.height, self._arguments = data
             elif kind == 'done':
                 self._result, self.capture_metrics = data
-        if exit_code is not None and self._result is None:
+        if self._result is not None:
+            return
+        exit_code = self._process.exitcode
+        if replies_done:
             raise CanvasPipeError(
-                f'Canvas worker {self.stream_key} stopped (exit {exit_code}).'
+                f'Canvas worker {self.stream_key} stopped sending replies (exit {exit_code}).'
             )
+        if exit_code is not None:
+            # A successful final reply may still be in the receiving thread.
+            # Allow a bounded drain grace period, without ever waiting on IPC
+            # in the GUI thread or accepting an incomplete reply as success.
+            now = monotonic()
+            if self._reply_exit_seen_at is None:
+                self._reply_exit_seen_at = now
+            elif now - self._reply_exit_seen_at >= 2.0:
+                raise CanvasPipeError(
+                    f'Canvas worker {self.stream_key} reply drain timed out (exit {exit_code}).'
+                )
 
     def _check(self):
         if self._shutdown_started or self._closed or self._cancel.is_set():
@@ -516,23 +557,38 @@ class CanvasProcessStream:
                 except OSError as error:
                     last_error = error
             if process.is_alive():
-                # Keep both queues intact until their reader is gone. The
-                # owning export session can retry shutdown instead of falsely
-                # reporting success and starting another capture.
+                # Keep the transports intact while the child is still alive.
+                # The owning export session can retry shutdown instead of
+                # falsely reporting success and starting another capture.
                 raise CanvasPipeError(
                     f'Canvas worker {self.stream_key} shutdown could not be confirmed.'
                 ) from last_error
 
         errors = []
-        for queue in (self._jobs, self._replies):
-            try:
-                queue.cancel_join_thread()
-            except Exception as error:
-                errors.append(error)
-            try:
-                queue.close()
-            except Exception as error:
-                errors.append(error)
+        try:
+            self._jobs.cancel_join_thread()
+        except Exception as error:
+            errors.append(error)
+        try:
+            self._jobs.close()
+        except Exception as error:
+            errors.append(error)
+        # Close the parent's send endpoint even when startup failed before
+        # the normal close. Do not close a receive handle during recv().
+        try:
+            self._reply_writer.close()
+        except Exception as error:
+            errors.append(error)
+        reader = self._reply_thread
+        try:
+            if reader is not None and reader.is_alive():
+                _join_with_shutdown_pump(reader, 2.0, pump)
+            if reader is not None and reader.is_alive():
+                errors.append(RuntimeError('Canvas reply reader is still running.'))
+            else:
+                self._reply_reader.close()
+        except Exception as error:
+            errors.append(error)
         feeder = self._jobs._thread
         if feeder is not None:
             _join_with_shutdown_pump(feeder, 2.0, pump)

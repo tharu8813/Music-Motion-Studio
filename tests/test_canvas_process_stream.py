@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from queue import Empty, Full
+from queue import Empty, Full, Queue
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -87,17 +87,90 @@ class CanvasProcessStreamTests(unittest.TestCase):
             with patch('app.preview.canvas_process_stream.os.cpu_count', return_value=2):
                 self.assertFalse(parallel_canvas_supported(self.capturer, 2))
 
-    def test_final_reply_is_read_when_worker_exits_during_poll(self):
+    def test_final_reply_is_read_after_process_exit_before_receiver_finishes(self):
         stream = CanvasProcessStream.__new__(CanvasProcessStream)
         stream.stream_key = 'base'
         stream._result = None
-        stream._process = Mock()
-        type(stream._process).exitcode = PropertyMock(side_effect=[None, 0, 0])
+        stream._process = Mock(exitcode=0)
+        stream._replies = Queue()
+        stream._reply_done = threading.Event()
+        stream._reply_exit_seen_at = None
         result = object()
-        stream._replies = Mock()
-        stream._replies.get.side_effect = [Empty, ('done', (result, {})), Empty]
+        stream._poll()
+        self.assertIsNone(stream._result)
+        stream._replies.put(('done', (result, {})))
+        stream._reply_done.set()
         stream._poll()
         self.assertIs(stream._result, result)
+
+    def test_reply_receive_does_not_block_poll_or_release_live_reader(self):
+        with TemporaryDirectory() as root:
+            stream = CanvasProcessStream(
+                Path(root), 'base', 24, capturer=self.capturer,
+                producer_cancel_event=self.cancel,
+                producer_wait_callback=self.application.processEvents,
+                defer_start=True,
+            )
+            stream._reply_reader.close()
+            entered = threading.Event()
+            release = threading.Event()
+            reader = Mock()
+
+            def recv():
+                entered.set()
+                release.wait(5.0)
+                raise EOFError()
+
+            reader.recv.side_effect = recv
+            stream._reply_reader = reader
+            stream._reply_thread = threading.Thread(target=stream._read_replies, daemon=True)
+            stream._reply_thread.start()
+            try:
+                self.assertTrue(entered.wait(1.0))
+                started = monotonic()
+                stream._poll()
+                self.assertLess(monotonic() - started, 0.5)
+                # A reader that has not stopped must retain its receive handle.
+                with patch('app.preview.canvas_process_stream._join_with_shutdown_pump'):
+                    with self.assertRaisesRegex(CanvasPipeError, "queue shutdown could not be confirmed"):
+                        stream.cancel()
+                reader.close.assert_not_called()
+                self.assertFalse(stream._closed)
+                self.assertTrue(stream._reply_thread.is_alive())
+            finally:
+                release.set()
+                stream.cancel()
+            self.assertTrue(stream._reply_done.is_set())
+            reader.close.assert_called_once()
+            self.assertTrue(stream._closed)
+
+    def test_exited_worker_reply_drain_has_bounded_grace(self):
+        stream = CanvasProcessStream.__new__(CanvasProcessStream)
+        stream.stream_key = 'base'
+        stream._result = None
+        stream._process = Mock(exitcode=-9)
+        stream._replies = Queue()
+        stream._reply_done = threading.Event()
+        stream._reply_exit_seen_at = None
+        with patch('app.preview.canvas_process_stream.monotonic', side_effect=[10.0, 12.0]):
+            stream._poll()
+            with self.assertRaisesRegex(CanvasPipeError, "reply drain timed out"):
+                stream._poll()
+
+    def test_truncated_reply_is_reported_without_success(self):
+        stream = CanvasProcessStream.__new__(CanvasProcessStream)
+        stream.stream_key = 'base'
+        stream._result = None
+        stream._process = Mock(exitcode=-9)
+        stream._replies = Queue()
+        stream._reply_done = threading.Event()
+        stream._reply_reader = Mock()
+        stream._reply_reader.recv.side_effect = OSError("incomplete message")
+        stream._read_replies()
+        self.assertTrue(stream._reply_done.is_set())
+        with self.assertRaisesRegex(CanvasPipeError, "Reply transport failed"):
+            stream._poll()
+        self.assertIsNone(stream._result)
 
     def test_worker_eof_request_is_idempotent_and_finish_does_not_repeat_it(self):
         stream = CanvasProcessStream.__new__(CanvasProcessStream)
@@ -180,7 +253,9 @@ class CanvasProcessStreamTests(unittest.TestCase):
         stream._process.kill.side_effect = OSError("kill denied")
         stream._jobs = Mock()
         stream._jobs._thread = None
-        stream._replies = Mock()
+        stream._reply_reader = Mock()
+        stream._reply_writer = Mock()
+        stream._reply_thread = None
         with self.assertRaisesRegex(CanvasPipeError, "worker base shutdown could not be confirmed"):
             stream.cancel()
         self.assertTrue(stream._shutdown_started)
@@ -189,7 +264,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
         stream._process.terminate.assert_called_once()
         stream._process.kill.assert_called_once()
         stream._jobs.close.assert_not_called()
-        stream._replies.close.assert_not_called()
+        stream._reply_reader.close.assert_not_called()
+        stream._reply_writer.close.assert_not_called()
         with self.assertRaises(CanvasPipeCancelledError):
             stream._check()
 
@@ -200,7 +276,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
         self.assertTrue(stream._closed)
         self.assertEqual(stream._process.kill.call_count, 2)
         stream._jobs.close.assert_called_once()
-        stream._replies.close.assert_called_once()
+        stream._reply_reader.close.assert_called_once()
+        stream._reply_writer.close.assert_called_once()
         stream.cancel()
         stream._jobs.close.assert_called_once()
 
@@ -215,14 +292,17 @@ class CanvasProcessStreamTests(unittest.TestCase):
         stream._process = Mock(pid=123)
         stream._process.is_alive.return_value = False
         stream._jobs = Mock()
-        stream._replies = Mock()
+        stream._reply_reader = Mock()
+        stream._reply_writer = Mock()
+        stream._reply_thread = None
         feeder = stream._jobs._thread
         feeder.is_alive.side_effect = [True, False]
         with self.assertRaisesRegex(CanvasPipeError, "queue shutdown could not be confirmed"):
             stream.cancel()
         self.assertFalse(stream._closed)
         stream._jobs.close.assert_called_once()
-        stream._replies.close.assert_called_once()
+        stream._reply_reader.close.assert_called_once()
+        stream._reply_writer.close.assert_called_once()
         stream.cancel()
         self.assertTrue(stream._closed)
         self.assertEqual(feeder.join.call_count, 2)
@@ -409,6 +489,8 @@ class CanvasProcessStreamTests(unittest.TestCase):
             finally:
                 stream.cancel()
             self.assertFalse(stream._process.is_alive())
+            self.assertFalse(stream._reply_thread.is_alive())
+            self.assertTrue(stream._reply_done.is_set())
 
     @unittest.skipUnless(piped_export_supported(), 'Video pipes are unavailable')
     def test_session_reaps_all_workers_on_cancel_or_encoder_failure(self):
