@@ -614,10 +614,25 @@ class CanvasProcessStream:
         except Exception as error:
             errors.append(error)
         feeder = self._jobs._thread
-        if feeder is not None:
-            _join_with_shutdown_pump(feeder, 2.0, pump)
-            if feeder.is_alive():
-                errors.append(RuntimeError('Canvas job feeder is still running.'))
+        feeder_stopped = False
+        try:
+            if feeder is not None:
+                _join_with_shutdown_pump(feeder, 2.0, pump)
+                if feeder.is_alive():
+                    raise RuntimeError('Canvas job feeder is still running.')
+            feeder_stopped = True
+        except Exception as error:
+            errors.append(error)
+        if feeder_stopped:
+            # Queue.close() only signals its feeder finalizer. An unused
+            # queue has no finalizer; an EPIPE-aborted feeder may also exit
+            # without closing its endpoints. We own both after child and
+            # feeder shutdown, so close them explicitly (and independently).
+            for endpoint in (self._jobs._reader, self._jobs._writer):
+                try:
+                    endpoint.close()
+                except Exception as error:
+                    errors.append(error)
         if errors:
             raise CanvasPipeError(
                 f'Canvas worker {self.stream_key} queue shutdown could not be confirmed.'
