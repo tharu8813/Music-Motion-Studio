@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, Slot
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from app.dialogs.recovery_selection_dialog import RecoverySelectionDialog, recovery_snapshot_description
@@ -25,10 +25,11 @@ if TYPE_CHECKING:
     from app.ui.main_window import MainWindow
 
 
-class AutosaveController:
+class AutosaveController(QObject):
     """Own periodic autosave and startup recovery on behalf of a MainWindow."""
 
     def __init__(self, window: "MainWindow", session: ProjectSession) -> None:
+        super().__init__(window if isinstance(window, QObject) else None)
         self.window = window
         self.session = session
         self.worker: AutosaveWorker | None = None
@@ -50,6 +51,7 @@ class AutosaveController:
                 or self.worker is not None):
             return
         korean = window.translator.is_korean
+        captured_serial = self.session.change_serial
         try:
             document_data = window._project_document().to_dict()
         except (TypeError, ValueError) as error:
@@ -65,9 +67,10 @@ class AutosaveController:
         )
         worker.succeeded.connect(window._autosave_succeeded)
         worker.failed.connect(window._autosave_failed)
-        worker.finished.connect(lambda: self.thread_finished(worker))
+        # A QObject slot with queued delivery owns timer and UI operations.
+        worker.finished.connect(self._worker_finished, Qt.ConnectionType.QueuedConnection)
         self.worker = worker
-        self._worker_change_serial = self.session.change_serial
+        self._worker_change_serial = captured_serial
         worker.start()
 
     def wait_for_pending(self) -> None:
@@ -98,6 +101,12 @@ class AutosaveController:
 
     def failed(self, message: str) -> None:
         self.window.statusBar().showMessage(message, 5000)
+
+    @Slot()
+    def _worker_finished(self) -> None:
+        worker = self.sender()
+        if worker is not None and worker is self.worker:
+            self.thread_finished(worker)
 
     def thread_finished(self, worker: AutosaveWorker) -> None:
         # A queued finished callback can outlive disconnect() during an explicit drain.
