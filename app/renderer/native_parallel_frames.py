@@ -32,7 +32,7 @@ import os
 from pathlib import Path
 from queue import Empty
 import threading
-from time import monotonic
+from time import monotonic, sleep
 
 from app.preview.native_canvas_layer_packets import (
     DeferredNativeCanvasFrame, NativeCanvasBgraLayer, NativeCanvasFrame,
@@ -358,6 +358,35 @@ class _ParentWorker:
     done: bool = False
 
 
+def _reap_parallel_worker(process) -> None:
+    """Do not release frame storage or permit fallback before child exit."""
+    if process.pid is None:
+        return  # Registered before start; spawn may never have succeeded.
+
+    def attempt(action):
+        try:
+            if action is not None:
+                action()
+            process.join(timeout=5.0)
+        except OSError:
+            # Stop and join can race with a normal exit. Verify below.
+            pass
+
+    attempt(None)
+    if process.is_alive():
+        attempt(process.terminate)
+    warned = False
+    while process.is_alive():
+        attempt(process.kill)
+        if not process.is_alive():
+            break
+        if not warned:
+            LOGGER.error("Parallel Canvas PID %s shutdown unconfirmed; retaining frame storage",
+                         process.pid)
+            warned = True
+        sleep(0.25)
+
+
 class ParallelProjectFrameSource:
     """Iterate complete native frames produced by Canvas worker processes.
 
@@ -424,8 +453,10 @@ class ParallelProjectFrameSource:
                     args=(jobs, results, releases, self._stop),
                     name=f"mms-native-canvas-{index}", daemon=True,
                 )
-                process.start()
+                # Own the worker before spawn so a failed start is covered
+                # by the same rollback as a failed configuration submission.
                 self._workers.append(_ParentWorker(process, results, releases, {}, jobs))
+                process.start()
                 jobs.put(dict(base, worker_index=index))
         except Exception as error:
             self.close()
@@ -581,13 +612,17 @@ class ParallelProjectFrameSource:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
         completed = self._next_index >= self.total_frames and not self._cancelled()
         try:
             if completed:
                 self._collect_worker_counters()
         finally:
             self._stop.value = 1
+            # Signal every worker before waiting for any one of them. Never
+            # release attached slots or return to the fallback caller while
+            # an owned process can still write into them.
+            for worker in self._workers:
+                _reap_parallel_worker(worker.process)
             self._unreleased.clear()
             self._previous = []
             for worker in self._workers:
@@ -597,11 +632,6 @@ class ParallelProjectFrameSource:
                 _close_shared_view(memory)
             self._retired = []
             for worker in self._workers:
-                # Let workers unlink their own shared memory, then stop them.
-                worker.process.join(timeout=5.0)
-                if worker.process.is_alive():
-                    worker.process.terminate()
-                    worker.process.join(timeout=5.0)
                 for channel in (worker.jobs, worker.results, worker.releases):
                     try:
                         channel.cancel_join_thread()
@@ -620,3 +650,4 @@ class ParallelProjectFrameSource:
                 parallel_canvas_shared_view_bytes=self._shared_view_bytes,
                 parallel_canvas_digest_reused_bytes=self._digest_reused_bytes,
             )
+            self._closed = True
