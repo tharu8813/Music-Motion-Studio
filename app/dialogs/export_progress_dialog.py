@@ -360,6 +360,7 @@ class ExportProgressDialog(QDialog):
     cancel_requested = Signal()
     minimize_requested = Signal()
     _EXPORT_STEPS = ("visuals", "audio", "effects", "encode", "complete")
+    _CANCELLATION_DELAY_SECONDS = 10.0
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -381,6 +382,9 @@ class ExportProgressDialog(QDialog):
         self._time_refresh_timer.timeout.connect(self._refresh_remaining_time)
         self._time_refresh_timer.start()
         self._cancelling = False
+        self._cancellation_started_at: float | None = None
+        self._cancellation_delay_reported = False
+        self._cleanup_failed = False
         self._cleanup_retry = None
         self._overall_fraction = 0.0
         self._allow_close = False
@@ -980,6 +984,9 @@ class ExportProgressDialog(QDialog):
     def _refresh_remaining_time(self) -> None:
         """Refresh elapsed time and ETA even when FFmpeg is quiet for a second."""
         now = monotonic()
+        if self._cancelling:
+            self._refresh_cancellation_status(now)
+            return
         remaining = (
             None if self._gpu_finalizing or self._media_finalizing else
             self._gpu_frame_eta.remaining(now)
@@ -1034,10 +1041,41 @@ class ExportProgressDialog(QDialog):
                 f"Elapsed {self._format_time(elapsed)} · Remaining ~{self._format_time(remaining)}"
             )
 
+    def _refresh_cancellation_status(self, now: float) -> None:
+        """Show shutdown elapsed time, never an obsolete render ETA."""
+        if self._cancellation_started_at is None:
+            self._cancellation_started_at = now
+        elapsed = max(0.0, now - self._cancellation_started_at)
+        self.time_label.setText(
+            f"정리 경과 {self._format_time(elapsed)} · 종료 시간 예측 불가"
+            if self._korean else
+            f"Cleanup elapsed {self._format_time(elapsed)} · Shutdown ETA unavailable"
+        )
+        # An explicit failure/retry prompt is more specific than a timer hint.
+        if self._cleanup_failed or elapsed < self._CANCELLATION_DELAY_SECONDS:
+            return
+        if not self._cancellation_delay_reported:
+            self._cancellation_delay_reported = True
+            self.stage_label.setText(
+                "내보내기 종료 확인 지연" if self._korean else "Export shutdown delayed"
+            )
+            message = (
+                "작업 종료를 아직 확인하지 못했습니다. 데이터 보호를 위해 정리 완료 전까지 "
+                "임시 파일과 내보내기 잠금을 유지합니다."
+                if self._korean else
+                "Shutdown is not yet confirmed. Temporary files and the export lock "
+                "are retained until cleanup completes."
+            )
+            self.detail_label.setText(message)
+            self.log_output.add_detail(message)
+            self._update_task_progress(None)
+
     def show_cleanup_retry(self, message: str, detail: str, retry) -> None:
         """Expose recovery only after the capture stack has unwound."""
         self._cancelling = True
+        self._cleanup_failed = True
         self._cleanup_retry = retry
+        self._refresh_cancellation_status(monotonic())
         self.stage_label.setText(
             "내보내기 정리 실패" if self._korean else "Export cleanup failed"
         )
@@ -1065,6 +1103,7 @@ class ExportProgressDialog(QDialog):
         if response != QMessageBox.StandardButton.Yes:
             return False
         self._cancelling = True
+        self._cancellation_started_at = monotonic()
         self.cancel_button.setEnabled(False)
         self.stage_label.setText("내보내기를 안전하게 취소하는 중..." if self._korean else "Cancelling export safely...")
         self._update_task_progress(None)
@@ -1073,6 +1112,7 @@ class ExportProgressDialog(QDialog):
             else "Safely stopping the current frame preparation or FFmpeg operation"
         )
         self.log_output.add_detail("취소를 요청했습니다" if self._korean else "Cancellation requested")
+        self._refresh_cancellation_status(self._cancellation_started_at)
         self.cancel_requested.emit()
         return True
 

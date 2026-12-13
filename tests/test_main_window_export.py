@@ -1868,6 +1868,63 @@ class MainWindowExportTests(MainWindowTestCase):
         finally:
             dialog.complete(False)
 
+    def test_cancelling_export_replaces_eta_and_reports_delay_once(self):
+        for korean in (False, True):
+            with self.subTest(korean=korean):
+                dialog = ExportProgressDialog(self.window)
+                dialog.set_korean(korean)
+                try:
+                    with patch.object(QMessageBox, "question",
+                                      return_value=QMessageBox.StandardButton.Yes), patch(
+                        "app.dialogs.export_progress_dialog.monotonic", return_value=100.0,
+                    ):
+                        self.assertTrue(dialog.request_cancel())
+                    initial = dialog.stage_label.text()
+                    self.assertIn("00:00", dialog.time_label.text())
+                    with patch("app.dialogs.export_progress_dialog.monotonic", return_value=109.0):
+                        dialog._refresh_remaining_time()
+                    self.assertEqual(dialog.stage_label.text(), initial)
+                    self.assertIn("00:09", dialog.time_label.text())
+                    with patch("app.dialogs.export_progress_dialog.monotonic", return_value=110.0):
+                        dialog._refresh_remaining_time()
+                    self.assertEqual(dialog.stage_label.text(),
+                                     "내보내기 종료 확인 지연" if korean else "Export shutdown delayed")
+                    self.assertIn("00:10", dialog.time_label.text())
+                    self.assertIn("예측 불가" if korean else "ETA unavailable", dialog.time_label.text())
+                    log = dialog.log_output.toPlainText()
+                    with patch("app.dialogs.export_progress_dialog.monotonic", return_value=125.0):
+                        dialog._refresh_remaining_time()
+                    self.assertEqual(dialog.log_output.toPlainText(), log)
+                    self.assertIn("00:25", dialog.time_label.text())
+                    self.assertFalse(dialog.cancel_button.isEnabled())
+                    dialog.update_progress("Encoding video", .9, "late progress")
+                    self.assertNotIn("late progress", dialog.detail_label.text())
+                finally:
+                    dialog.complete(False)
+
+    def test_cleanup_retry_message_is_not_overwritten_by_delay_timer(self):
+        dialog = ExportProgressDialog(self.window)
+        retry = MagicMock()
+        try:
+            with patch("app.dialogs.export_progress_dialog.monotonic", return_value=100.0):
+                dialog.show_cleanup_retry("Inputs retained; retry cleanup", "worker alive", retry)
+            with patch("app.dialogs.export_progress_dialog.monotonic", return_value=150.0):
+                dialog._refresh_remaining_time()
+            self.assertEqual(dialog.stage_label.text(), "Export cleanup failed")
+            self.assertEqual(dialog.detail_label.text(), "Inputs retained; retry cleanup")
+            self.assertIn("00:50", dialog.time_label.text())
+            self.assertTrue(dialog.cancel_button.isEnabled())
+            self.assertTrue(dialog.request_cancel())
+            retry.assert_called_once()
+            self.assertFalse(dialog.cancel_button.isEnabled())
+            with patch("app.dialogs.export_progress_dialog.monotonic", return_value=160.0):
+                dialog._refresh_remaining_time()
+            self.assertEqual(dialog.stage_label.text(), "Export cleanup failed")
+            self.assertFalse(dialog.request_cancel())
+        finally:
+            dialog.complete(False)
+        self.assertFalse(dialog._time_refresh_timer.isActive())
+
     def test_export_progress_translates_renderer_and_installer_messages(self) -> None:
         dialog = ExportProgressDialog(self.window)
         dialog.set_korean(True)
