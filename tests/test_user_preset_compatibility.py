@@ -45,6 +45,7 @@ class UserPresetCompatibilityTests(unittest.TestCase):
             self.assertEqual(incoming.read_bytes(), original)
 
     def test_video_preset_roundtrip_preserves_render_properties_without_orphan_groups(self):
+        from contextlib import ExitStack
         from app.animation.custom_motion import CustomMotion, MotionPoint
         from app.animation.keyframes import Keyframe, KeyframeAnimation
         from app.models.project import ProjectDocument, ProjectSettings, CanvasSettings
@@ -76,7 +77,9 @@ class UserPresetCompatibilityTests(unittest.TestCase):
             data.pop("id")
             return data
 
-        with TemporaryDirectory() as raw:
+        with TemporaryDirectory() as raw, ExitStack() as cleanup:
+            cleanup.enter_context(patch("app.services.project_service.gettempdir", return_value=raw))
+            cleanup.callback(ProjectService.release_cache_locks)
             root = Path(raw)
             legacy = root / "legacy.json"
             legacy.write_text(json.dumps({
