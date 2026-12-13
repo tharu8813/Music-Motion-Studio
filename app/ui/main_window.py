@@ -3767,6 +3767,9 @@ class MainWindow(QMainWindow):
             source.keyframes = transform_positions(source.keyframes, x_ratio, y_ratio,
                 old_width * x_ratio / 2 - source.width / 2,
                 old_height * y_ratio / 2 - source.height / 2, size_scale=factor)
+            from app.animation.custom_motion import scale_motion_translation
+            source.custom_intro_keyframes = scale_motion_translation(source.custom_intro_keyframes, factor)
+            source.custom_outro_keyframes = scale_motion_translation(source.custom_outro_keyframes, factor)
             for field in scalable_fields:
                 setattr(source, field, getattr(source, field) * factor)
             for line_style in source.subtitle_line_styles:
