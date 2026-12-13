@@ -419,7 +419,17 @@ class CanvasProcessStream:
             while not self._reply_stop.is_set():
                 # An early Windows worker crash may leave a duplicated pipe
                 # handle open. An unconditional recv would never observe EOF.
-                if not self._reply_reader.poll(0.05):
+                try:
+                    ready = self._reply_reader.poll(0.05)
+                except OSError as error:
+                    # Windows PeekNamedPipe may report ERROR_BROKEN_PIPE
+                    # instead of readiness for EOF after the writer closes.
+                    # No receive has started here. _poll still requires a
+                    # complete done reply; a broken recv remains an error.
+                    if getattr(error, 'winerror', None) == 109:
+                        break
+                    raise
+                if not ready:
                     continue
                 if self._reply_stop.is_set():
                     break
