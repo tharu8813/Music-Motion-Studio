@@ -1652,7 +1652,6 @@ class ExportOrchestrator:
                 return
             # Latch before dialogs or callbacks can re-enter the Qt event loop.
             state["finalized"] = True
-            window._export_preparation_cancel = None
             retry = False
             outcome, value = state["outcome"]
             if outcome == "success":
@@ -1688,6 +1687,9 @@ class ExportOrchestrator:
                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                         QMessageBox.StandardButton.No,
                     ) == QMessageBox.StandardButton.Yes
+                    # The modal question runs a nested Qt event loop. A
+                    # cancellation or window-close request can arrive there.
+                    retry = retry and not cancel.is_set()
                     if retry:
                         if window._export_dialog:
                             window._export_dialog.complete(False)
@@ -1698,6 +1700,7 @@ class ExportOrchestrator:
                     logging.warning("Native GPU export failed: %s", state["error"])
                     self.failed("출력 파일이 이미 존재하여 다시 시도할 수 없습니다." if korean
                                 else "Output exists; retry is disabled.")
+            window._export_preparation_cancel = None
             self.finished()
             source.deleteLater()
             if retry:
@@ -1706,7 +1709,8 @@ class ExportOrchestrator:
 
                 def retry_ffmpeg():
                     try:
-                        self.export_video(options, _force_ffmpeg=True)
+                        if not cancel.is_set():
+                            self.export_video(options, _force_ffmpeg=True)
                     finally:
                         if window._render_worker is None and window._export_preparation_cancel is None:
                             window._unlock_main_form_after_export()

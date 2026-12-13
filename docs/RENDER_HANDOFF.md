@@ -515,3 +515,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 10 출력 코덱 검증 및 HEVC 컨테이너 회귀 (CI 대기)
 
 #592/#593 HEAD 2f145c5: workflow 12/13 success, installer acceptance 진행 중 확인. 기존 Rust GPU finalizer는 게시 전에 실제 bitstream codec, AAC, CFR, frame count, container/timing 등을 엄격하게 검증한다. 공통 FFmpeg metadata 검증에 optional expected video/audio codec을 추가해 실제 bitstream h264/hevc 및 AAC를 비교하고 mismatch 또는 미확인 값을 경고한다. ExportPolicy에서 현재 선택된 concrete encoder의 codec family를 매핑하며 장치/vendor 실행 자체를 ffprobe가 입증하지 못함을 구분한다. 레거시 metadata 검증의 advisory 정책(파일 보존), probe 취소 및 native strict publication은 유지. synthetic codec matrix와 실제 FFmpeg 기반 HEVC mux 회귀의 MP4/MOV/MKV 및 AAC/frame rate/count 검사를 확장했다. 테스트 실행 결과는 신규 CI 대기, 실제 RTX/NVENC/QSV/AMF는 미검증. main/legacy/version/release 변경 없음.
+
+
+### STEP 10 출력 검증 CI 회귀 수정 및 fallback 취소 경계 (CI 대기)
+
+#592/#593 HEAD 2f145c5 workflow 13/13 success. #594/#595 HEAD 0f74e2a workflow 12/14 success, Windows deployment 49066960279/49066952763 실패. jobs 150931507530/150931449641 모두 test_visualizer_streaming.test_staged_video_validation_precedes_publication(outcome=pass)만 실패(97/98 modules, 1083 tests, 2 skips). 기존 WAV 직접 전달은 production AAC copy 계약과 달라 새 codec warning이 정상 발생할 수 있다. 테스트 정상 경로는 실제 prepare_playlist_audio의 AAC를 사용하고 별도 codec_warning에서 WAV 직접 전달 및 advisory warning/게시/임시 파일 정리를 검증한다. 기존 취소·late cancel·기존 파일 보존 assertions 유지. GPU fallback 확인창의 nested event loop 중 취소되거나 승인 후 queued retry 직전에 취소되면 다시 시작하지 않도록 guard를 유지한다. mock UI regression 추가. 신규 CI 미확인, 실제 GPU 미검증. main/legacy/version/release 변경 없음.

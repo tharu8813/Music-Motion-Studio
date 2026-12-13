@@ -351,6 +351,37 @@ class GpuUiTests(unittest.TestCase):
         self.controller.cancelled.assert_called_once()
         self.options.engine_combo.setCurrentIndex.assert_not_called()
 
+    def test_cancel_during_fallback_confirmation_prevents_retry(self):
+        worker = self.start()
+
+        def cancel_during_question(*args):
+            self.assertIsNotNone(self.window._export_preparation_cancel)
+            worker.cancel()
+            return QMessageBox.StandardButton.Yes
+
+        with patch.object(QMessageBox, "question", side_effect=cancel_during_question), \
+             patch.object(self.controller, "export_video") as retry:
+            worker.native_preflight_failed.emit("device lost")
+            worker.finished.emit()
+            self.close_bridge()
+            self.app.processEvents()
+            retry.assert_not_called()
+        self.controller.cancelled.assert_called_once()
+        self.controller.finished.assert_called_once()
+        self.assertIsNone(self.window._export_preparation_cancel)
+
+    def test_cancel_after_confirmation_before_queued_retry_prevents_retry(self):
+        worker = self.start()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+             patch.object(self.controller, "export_video") as retry:
+            worker.failed.emit("device lost")
+            worker.finished.emit()
+            self.close_bridge()
+            worker.cancel()
+            self.app.processEvents()
+            retry.assert_not_called()
+        self.controller.finished.assert_called_once()
+
     def test_cancel_never_offers_fallback(self):
         worker = self.start()
         worker.cancel()

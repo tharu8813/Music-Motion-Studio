@@ -380,7 +380,7 @@ class VisualizerStreamingIntegrationTests(unittest.TestCase):
 
         executable = Path(os.environ["PLAYLIST_CANVAS_TEST_FFMPEG"])
         original_probe = ExportPolicy.validate_output
-        for outcome in ("pass", "warning", "unavailable", "cancel", "late_cancel"):
+        for outcome in ("pass", "codec_warning", "warning", "unavailable", "cancel", "late_cancel"):
             with self.subTest(outcome=outcome), TemporaryDirectory() as raw:
                 root = Path(raw)
                 audio_path = root / "audio.wav"
@@ -396,6 +396,11 @@ class VisualizerStreamingIntegrationTests(unittest.TestCase):
                 target.write_bytes(b"original")
                 renderer = FFmpegRenderer(executable)
                 cancel = threading.Event()
+                settings = RenderSettings(output_width=64, output_height=64, fps=24)
+                # Production video export copies already encoded AAC. Keep
+                # the WAV only for the intentional wrong-codec case.
+                prepared = (audio_path if outcome == "codec_warning" else
+                            renderer.prepare_playlist_audio(tracks, root, settings, cancel_event=cancel))
                 stages = []
                 observed = []
 
@@ -422,8 +427,8 @@ class VisualizerStreamingIntegrationTests(unittest.TestCase):
                 def render():
                     return renderer.render(
                         image, tracks, target,
-                        RenderSettings(output_width=64, output_height=64, fps=24),
-                        compiled_plan=compile_playlist(tracks), prepared_audio_path=audio_path,
+                        settings,
+                        compiled_plan=compile_playlist(tracks), prepared_audio_path=prepared,
                         cancel_event=cancel,
                         progress_callback=lambda stage, *_: stages.append(stage),
                     )
@@ -444,7 +449,10 @@ class VisualizerStreamingIntegrationTests(unittest.TestCase):
                         self.assertEqual(result.output_path, target)
                         self.assertNotEqual(target.read_bytes(), b"original")
                         self.assertIn("Complete", stages)
-                        self.assertEqual(result.validation.passed, outcome == "pass")
+                        self.assertEqual(result.validation.passed, outcome == "pass", result.validation)
+                        if outcome == "codec_warning":
+                            self.assertTrue(any("expected aac" in message for message in result.validation.warnings),
+                                            result.validation)
                 self.assertEqual(len(observed), 1)
                 self.assertFalse(observed[0].exists())
                 self.assertEqual(list(root.glob("*.rendering.mp4")), [])
