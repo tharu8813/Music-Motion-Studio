@@ -45,6 +45,45 @@ class LyricsShortIntroTests(unittest.TestCase):
         self.assertIsNotNone(resolve_lyrics_intro_state(track, source, 12.7))
         self.assertIsNone(resolve_lyrics_intro_state(track, source, 12.8))
 
+    def test_interlude_exit_is_capped_at_short_incoming_cue_boundary(self):
+        for next_start, incoming_end in ((13.041, 13.041), (14.0, 12.8)):
+            track = self.track(first_end=incoming_end, next_start=next_start)
+            track.lyrics.insert(0, {"start": 1, "end": 3, "text": "Held", "format": "ttml"})
+            source = self.source(subtitle_intro_midtrack=True, subtitle_motion_easing="linear",
+                                 subtitle_animation="cascade")
+            for offset in (0, 1.25, -1.25):
+                with self.subTest(next_start=next_start, incoming_end=incoming_end, offset=offset):
+                    track.lyrics_timing_offset_seconds = offset / 2
+                    source.subtitle_timing_offset = offset / 2
+                    spans = ((3 - offset, 12.46 - offset),)
+                    duration = min(next_start, incoming_end) - 12.46 - .0005
+                    state = resolve_lyrics_intro_state(track, source, 12.46 + duration / 2 - offset, spans)
+                    self.assertFalse(state.before_first)
+                    self.assertTrue(state.exiting)
+                    self.assertEqual(state.held_cue_index, 0)
+                    self.assertAlmostEqual(state.raw_progress, .5)
+                    self.assertAlmostEqual(state.opacity, .5)
+                    for clock in (12.46 + duration + .000001, next_start, next_start + .01):
+                        self.assertIsNone(resolve_lyrics_intro_state(track, source, clock - offset, spans))
+                    self.assertEqual(source.subtitle_animation_duration, .81)
+
+    def test_measured_interlude_exit_before_next_lyric_uses_remaining_gap(self):
+        track = PlaylistTrack("", "Measured gap", duration_seconds=25, lyrics=[
+            {"start": 1, "end": 3, "text": "Held"},
+            {"start": 12.46, "end": 14, "text": "Incoming"},
+            {"start": 14, "end": 18, "text": "Next"},
+        ])
+        source = self.fixture.source(subtitle_intro_midtrack=True, subtitle_intro_enabled=False,
+            subtitle_animation_duration=.81, subtitle_animation="cascade",
+            subtitle_motion_easing="linear")
+        spans = ((3, 12.3),)
+        duration = 12.46 - 12.3 - .0005
+        state = resolve_lyrics_intro_state(track, source, 12.3 + duration / 2, spans)
+        self.assertTrue(state.exiting)
+        self.assertAlmostEqual(state.raw_progress, .5)
+        self.assertIsNone(resolve_lyrics_intro_state(track, source, 12.46, spans))
+        self.assertIsNone(resolve_lyrics_intro_state(track, source, 12.5, spans))
+
     def test_waiting_indicator_keeps_the_configured_entry_duration(self):
         source, track = self.source(), self.track()
         state = resolve_lyrics_intro_state(track, source, .2025)
@@ -85,6 +124,43 @@ class LyricsShortIntroTests(unittest.TestCase):
                 with self.subTest(direction=direction, clock=clock):
                     self.assertEqual(actual, expected)
             self.assertEqual(before, source.to_dict())
+
+    def test_short_interlude_matches_export_and_reverse_seek(self):
+        from app.canvas.live_canvas import CanvasScene
+        from app.canvas.source_item import SourceItem
+        from app.preview.canvas_snapshot import CanvasSnapshot
+        from app.preview.export_canvas_capture import ExportCanvasCapturer
+        from app.renderer.export_timeline import ExportFrameSample
+        from app.renderer.ffmpeg_renderer import RenderFrame
+
+        track = self.track()
+        track.lyrics.insert(0, {"start": 1, "end": 3, "text": "Held", "format": "ttml"})
+        spans = ((3, 12.46),)
+        original_lyrics = deepcopy(track.lyrics)
+        for direction in ("up", "down", "left", "right"):
+            with self.subTest(direction=direction):
+                source = self.source(subtitle_animation="cascade", subtitle_motion_easing="linear",
+                    subtitle_intro_midtrack=True, subtitle_flow_direction=direction, subtitle_stagger=.6)
+                original = deepcopy(source.to_dict())
+                scene = CanvasScene()
+                scene.set_artboard_size(source.width, source.height)
+                scene.addItem(SourceItem(source))
+                capturer = ExportCanvasCapturer(scene, [track], 25, set(), [(None, None)],
+                    lambda image, duration, _key: RenderFrame(image, duration), lambda: None,
+                    lambda *_: None, instrumental_spans_by_track={track.id: {source.id: spans}})
+                frames = {}
+                for clock in (12.459, 12.46, 12.7, 13.04, 13.041, 13.15, 12.7):
+                    preview = CanvasSnapshot.capture_track(scene, track, 1, 1, 0,
+                        elapsed_seconds=clock, playlist_tracks=[track], playlist_duration_seconds=25,
+                        timeline_seconds=clock, lyric_instrumental_spans=spans)
+                    actual = capturer.capture(ExportFrameSample(track, 1, 0, .1, clock, clock)).image
+                    self.assertFalse(preview.isNull())
+                    self.assertEqual(actual, preview)
+                    if clock in frames:
+                        self.assertEqual(actual, frames[clock])
+                    frames[clock] = actual
+                self.assertEqual(source.to_dict(), original)
+        self.assertEqual(track.lyrics, original_lyrics)
 
     def test_short_intro_matches_export_and_reverse_seeking_at_both_scales(self):
         from app.canvas.live_canvas import CanvasScene

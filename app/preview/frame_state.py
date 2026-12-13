@@ -73,6 +73,33 @@ class LyricsIntroState:
     held_slot: int = -1
 
 
+def _interlude_exit_duration(track: PlaylistTrack, source: Source,
+                             exit_at: float, duration: float) -> float:
+    """Keep a departing temporary row within the next stable lyric layout."""
+    if duration <= 0:
+        return 0.0
+    offset = track.lyrics_timing_offset_seconds + source.subtitle_timing_offset
+    clock = exit_at + offset
+    active, index = LyricsService.cue_indices(track.lyrics, clock)
+    if index is None:
+        return duration
+    cue = track.lyrics[index]
+    start = float(cue["start"])
+    # Measured vocal activity can resume before the next timed lyric.
+    # Do not carry the old marker across that upcoming anchor change.
+    if clock + .0005 < start:
+        return min(duration, max(0.0, start - clock - .0005))
+    if index + 1 < len(track.lyrics):
+        next_start = float(track.lyrics[index + 1]["start"])
+        duration = min(duration, max(0.0, next_start - clock - .0005))
+    # For explicit TTML intervals the incoming cue can also stop singing
+    # before another cue starts. Respect that boundary like opening intros.
+    if (active == index and source.subtitle_karaoke_enabled
+            and cue.get("format") == "ttml" and abs(start - clock) <= .0005):
+        duration = min(duration, max(0.0, float(cue["end"]) - clock - .0005))
+    return duration
+
+
 def resolve_lyrics_intro_state(track: PlaylistTrack, source: Source, elapsed: float,
                               instrumental_spans=()) -> LyricsIntroState | None:
     """First-cue wait or a measured instrumental interlude, on the audio clock."""
@@ -103,8 +130,16 @@ def resolve_lyrics_intro_state(track: PlaylistTrack, source: Source, elapsed: fl
         return None  # Ordinary lyrics retain their existing midtrack behavior.
     window = (0.0, first) if before_first else None
     if window is None and source.subtitle_intro_midtrack:
-        window = next(((a, b) for a, b in instrumental_spans
-                       if b - a >= source.subtitle_intro_gap and a <= elapsed < b + duration), None)
+        for a, b in instrumental_spans:
+            if b - a < source.subtitle_intro_gap or not a <= elapsed < b + duration:
+                continue
+            if elapsed >= b:
+                exit_duration = _interlude_exit_duration(track, source, b, duration)
+                if elapsed >= b + exit_duration:
+                    continue
+                duration = exit_duration
+            window = (a, b)
+            break
     if window is None:
         return None
     age, remaining = elapsed - window[0], window[1] - elapsed

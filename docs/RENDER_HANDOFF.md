@@ -585,3 +585,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 짧은 TTML cascade 이전 가사 blur 복원 clock (CI 대기)
 
 #622/#623 fe60173 14/14 success. 기존 순차 이동은 다음 cue 시작 전 duration을 줄이고 짧은 isolated TTML cue 종료 후 held scroll을 계속하는 정책 유지. 이전 종료 그룹 blur_restore는 active_indices가 사라지면 즉시 초기화되던 결함을 수정. held cascade 중에도 같은 motion_duration으로 복원, 다음 cue 이전 복원 완료. 일반 효과와 grouped overlap의 기존 clock 유지. 0.1초 cue, 다음 시작 간격 0.25/1초, track/source offset, 역 seek 및 동일 timestamp preview/capture parity 회귀 추가. 가사 timing 변경 없음. 실제 사용자 영상/물리 GPU 미검증, 신규 CI 대기. 기존 후보/main/legacy/default/version/release 보존.
+
+
+### STEP 11 짧은 간주 표시 종료 clock (CI 대기)
+
+#624/#625 29cff7b 최초 조회 13/14 success. 기존 opening marker cap 유지; midtrack instrumental marker exit도 다음 timed anchor 및 시작 직후 짧은 TTML end 이전에 완료하도록 _interlude_exit_duration 적용. measured quiet span이 lyric 시작 이전 끝날 때도 남은 gap으로 제한. 진입 animation duration, 실제 가사/word timing 및 measured spans 불변. 0.581/0.34초 incoming, offset ±1.25초, measured early exit, 4방향 reverse seek preview/capture parity 테스트 추가. 실기기/실제 음원 미검증. 신규 CI 대기. 기존 후보/main/legacy/default/version/release 보존.
