@@ -580,3 +580,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 자막 cascade 설정 미리보기 viewport 및 timeline parity (CI 대기)
 
 #620/#621 b570415 14/14 success. 기존 일반 cascade는 공유 CanvasSnapshot/renderer 및 cue clock을 사용하며 tail 지연 계산은 이미 보정되어 있다. 설정 dialog의 preview_count Auto에서 explicit context인 경우 synthetic viewport를 쓰던 부분을 실제 source width/height로 통일한다. wrap extent/가로 이동 거리/anchor에 영향을 주는 차이를 줄이고 manual sample count demo는 유지. 4방향 fixed context geometry 회귀, 4방향×2 stagger order 짧은 cue/멀티라인/역방향 seek의 Canvas preview vs export capture pixel equality 회귀 추가. 샘플 가사는 합성이므로 사용자 원본 재생 시간/폰트/설정 및 실제 encoded/Rust GPU 픽셀 불일치 해결을 단정하지 않음. 신규 CI 대기. 기존 후보/main/legacy/default/version/release 보존.
+
+
+### STEP 11 짧은 TTML cascade 이전 가사 blur 복원 clock (CI 대기)
+
+#622/#623 fe60173 14/14 success. 기존 순차 이동은 다음 cue 시작 전 duration을 줄이고 짧은 isolated TTML cue 종료 후 held scroll을 계속하는 정책 유지. 이전 종료 그룹 blur_restore는 active_indices가 사라지면 즉시 초기화되던 결함을 수정. held cascade 중에도 같은 motion_duration으로 복원, 다음 cue 이전 복원 완료. 일반 효과와 grouped overlap의 기존 clock 유지. 0.1초 cue, 다음 시작 간격 0.25/1초, track/source offset, 역 seek 및 동일 timestamp preview/capture parity 회귀 추가. 가사 timing 변경 없음. 실제 사용자 영상/물리 GPU 미검증, 신규 CI 대기. 기존 후보/main/legacy/default/version/release 보존.

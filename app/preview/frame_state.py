@@ -259,17 +259,29 @@ def resolve_lyrics_cue_state(
             release_progress = max(0.0, min(1.0, (lyric_elapsed - cue_end) / duration))
     blur_restore_indices = ()
     blur_restore_progress = 1.0
-    if realtime_ttml and active_indices and subtitle_animation != "none":
-        first_active = active_indices[0]
+    # A short isolated TTML cue may finish singing before its cascade
+    # scroll settles. The previous group's blur must follow that same
+    # visual clock through the held interval, not snap on at cue end.
+    # Complete the restoration before a newer cue takes over as well.
+    held_cascade = (
+        subtitle_animation == "cascade" and transitioning
+        and not active_indices and len(held_indices) == 1
+    )
+    if realtime_ttml and (active_indices or held_cascade) and subtitle_animation != "none":
+        first_active = active_indices[0] if active_indices else held_indices[0]
         entry = float(track.lyrics[first_active]["start"])
         age = lyric_elapsed - entry
-        if first_active > 0 and -.0005 <= age < duration:
+        restore_duration = (
+            motion_duration if subtitle_animation == "cascade" and transitioning
+            and len(active_indices) <= 1 else duration
+        )
+        if first_active > 0 and -.0005 <= age < restore_duration:
             previous_end, previous_indices = LyricsService.last_ending_group_before(
                 track.lyrics, first_active,
             )
             if previous_end is not None and previous_end < entry:
                 blur_restore_indices = previous_indices
-                blur_restore_progress = max(0.0, age / duration)
+                blur_restore_progress = max(0.0, min(1.0, age / restore_duration))
     return LyricsCueState(
         cue_index=cue_index,
         active_cue_index=active_cue_index,
