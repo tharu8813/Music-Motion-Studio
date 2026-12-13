@@ -1523,6 +1523,39 @@ class MainWindowExportTests(MainWindowTestCase):
             controller.unlock_main_form()
             dialog.complete(False)
 
+    def test_png_start_failure_retains_registered_pipeline_for_cleanup(self):
+        from app.renderer.png_frame_staging import PngFrameStagingError
+        controller = self.window.export_orchestrator
+        pipeline = MagicMock()
+        controller.frames.staging = TemporaryDirectory()
+        staging = Path(controller.frames.staging.name)
+
+        def start():
+            self.assertIs(controller.frames.png_pipeline, pipeline)
+            raise PngFrameStagingError("second writer startup failed")
+
+        pipeline.start.side_effect = start
+        try:
+            with patch("app.controllers.export_controller.PngFrameStagingPipeline",
+                       return_value=pipeline) as factory:
+                with self.assertRaisesRegex(RenderError, "second writer startup failed"):
+                    controller.start_png_pipeline(threading.Event())
+                self.assertTrue(factory.call_args.kwargs["defer_start"])
+            self.assertIs(controller.frames.png_pipeline, pipeline)
+            self.assertTrue(staging.exists())
+            pipeline.cancel.side_effect = PngFrameStagingError("not stopped")
+            with self.assertRaisesRegex(PngFrameStagingError, "not stopped"):
+                controller.clear_frame_staging()
+            self.assertTrue(staging.exists())
+            self.assertIs(controller.frames.png_pipeline, pipeline)
+            pipeline.cancel.side_effect = None
+            controller.clear_frame_staging()
+            self.assertIsNone(controller.frames.png_pipeline)
+            self.assertFalse(staging.exists())
+        finally:
+            pipeline.cancel.side_effect = None
+            controller.clear_frame_staging()
+
     def test_png_finish_failure_retains_pipeline_and_staging_for_cleanup(self):
         from app.renderer.png_frame_staging import PngFrameStagingError
         controller = self.window.export_orchestrator

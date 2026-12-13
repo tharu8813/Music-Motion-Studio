@@ -10,11 +10,93 @@ from PySide6.QtGui import QColor, QImage
 
 from app.renderer.png_frame_staging import (
     PngFrameStagingPipeline, PngFrameStagingError, PngFrameStagingCancelled,
+    PngFrameStagingStartupError,
 )
 from app.renderer.bounded_pipeline import ExportPipelineCancelledError, ExportPipelineTimeoutError
 
 
 class PngFrameStagingPipelineTests(unittest.TestCase):
+    def test_partial_start_failure_retains_attempted_writers_for_retry(self):
+        with patch("app.renderer.png_frame_staging.BoundedExportPipeline") as factory:
+            first, second, third = Mock(), Mock(), Mock()
+            factory.side_effect = [first, second, third]
+            second.start.side_effect = RuntimeError("thread startup failed")
+            first.finish.side_effect = [
+                ExportPipelineTimeoutError("still alive"),
+                ExportPipelineCancelledError("stopped"),
+            ]
+            second.finish.side_effect = ExportPipelineCancelledError("stopped")
+            pipeline = PngFrameStagingPipeline(
+                Mock(), cancel_event=threading.Event(), queue_capacity=3,
+                worker_count=3, defer_start=True,
+            )
+            first.start.assert_not_called()
+            with self.assertRaisesRegex(PngFrameStagingError, "not been started"):
+                pipeline.finish()
+            with self.assertRaisesRegex(PngFrameStagingError, "thread startup failed"):
+                pipeline.start()
+            self.assertEqual(pipeline._pending_shutdown, [first, second])
+            third.start.assert_not_called()
+            with self.assertRaisesRegex(PngFrameStagingError, "already attempted"):
+                pipeline.start()
+            with self.assertRaisesRegex(PngFrameStagingError, "shutdown could not be confirmed"):
+                pipeline.cancel()
+            self.assertEqual(pipeline._pending_shutdown, [first])
+            pipeline.cancel()
+            self.assertTrue(pipeline._shutdown_complete)
+            third.cancel.assert_not_called()
+            third.finish.assert_not_called()
+
+    def test_eager_partial_start_failure_reaps_real_started_thread(self):
+        real_start = threading.Thread.start
+        started = []
+
+        def start(thread):
+            if thread.name == "png-frame-writer-2":
+                raise RuntimeError("thread startup failed")
+            real_start(thread)
+            started.append(thread)
+
+        with patch.object(threading.Thread, "start", start):
+            with self.assertRaisesRegex(PngFrameStagingError, "thread startup failed"):
+                PngFrameStagingPipeline(
+                    Mock(), cancel_event=threading.Event(), queue_capacity=2, worker_count=2,
+                )
+        self.assertEqual(len(started), 1)
+        self.assertFalse(started[0].is_alive())
+
+    def test_eager_cleanup_failure_exposes_owned_pipeline(self):
+        with patch("app.renderer.png_frame_staging.BoundedExportPipeline") as factory:
+            first, second = Mock(), Mock()
+            factory.side_effect = [first, second]
+            second.start.side_effect = RuntimeError("thread startup failed")
+            first.finish.side_effect = [
+                ExportPipelineTimeoutError("still alive"),
+                ExportPipelineCancelledError("stopped"),
+            ]
+            with self.assertRaises(PngFrameStagingStartupError) as failure:
+                PngFrameStagingPipeline(
+                    Mock(), cancel_event=threading.Event(), queue_capacity=2, worker_count=2,
+                )
+            pipeline = failure.exception.pipeline
+            self.assertEqual(pipeline._pending_shutdown, [first])
+            pipeline.cancel()
+            self.assertTrue(pipeline._shutdown_complete)
+
+    def test_deferred_precancelled_start_never_spawns(self):
+        cancel = threading.Event()
+        with patch("app.renderer.png_frame_staging.BoundedExportPipeline") as factory:
+            pipeline = PngFrameStagingPipeline(
+                Mock(), cancel_event=cancel, queue_capacity=1, defer_start=True,
+            )
+            cancel.set()
+            with self.assertRaises(PngFrameStagingCancelled):
+                pipeline.start()
+            factory.return_value.start.assert_not_called()
+            pipeline.cancel()
+            factory.return_value.cancel.assert_not_called()
+            self.assertTrue(pipeline._shutdown_complete)
+
     def test_cancel_timeout_retains_only_unconfirmed_writers(self):
         with patch("app.renderer.png_frame_staging.BoundedExportPipeline") as factory:
             first, second = Mock(), Mock()

@@ -354,7 +354,7 @@ class ExportOrchestrator:
             if metrics is not None:
                 metrics.record_file(stream_key, image, byte_count)
 
-        self.frames.png_pipeline = PngFrameStagingPipeline(
+        pipeline = PngFrameStagingPipeline(
             record_written,
             cancel_event=cancel_event,
             wait_callback=QApplication.processEvents,
@@ -362,7 +362,17 @@ class ExportOrchestrator:
                 QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
             ),
             queue_capacity=max(1, queue_capacity),
+            defer_start=True,
         )
+        # Take ownership before starting any writer; a later start failure
+        # must flow through the normal preparation cleanup/retry path.
+        self.frames.png_pipeline = pipeline
+        try:
+            pipeline.start()
+        except PngFrameStagingCancelled as error:
+            raise RenderCancelledError(str(error)) from error
+        except PngFrameStagingError as error:
+            raise RenderError(str(error)) from error
 
     def finish_png_pipeline(self) -> None:
         window = self.window

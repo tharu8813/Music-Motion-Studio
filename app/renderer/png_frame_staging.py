@@ -26,6 +26,14 @@ class PngFrameStagingCancelled(PngFrameStagingError):
     """Raised when the producer cancels PNG staging."""
 
 
+class PngFrameStagingStartupError(PngFrameStagingError):
+    """An eager caller must retain this pipeline for a failed cleanup retry."""
+
+    def __init__(self, pipeline: PngFrameStagingPipeline) -> None:
+        super().__init__("PNG staging startup failed and shutdown could not be confirmed.")
+        self.pipeline = pipeline
+
+
 @dataclass(frozen=True, slots=True)
 class _PngWriteRequest:
     image: QImage
@@ -45,6 +53,7 @@ class PngFrameStagingPipeline:
         shutdown_wait_callback: Callable[[], None] | None = None,
         queue_capacity: int = 3,
         worker_count: int | None = None,
+        defer_start: bool = False,
     ) -> None:
         self._on_written = on_written
         self._cancel_event = cancel_event
@@ -68,9 +77,40 @@ class PngFrameStagingPipeline:
         self._finished = False
         self._shutdown_complete = False
         self._cleanup_in_progress = False
-        self._pending_shutdown = list(self._pipelines)
-        for pipeline in self._pipelines:
-            pipeline.start()
+        self._pending_shutdown: list[BoundedExportPipeline[_PngWriteRequest]] = []
+        self._start_attempted = False
+        self._started = False
+        if not defer_start:
+            try:
+                self.start()
+            except Exception:
+                try:
+                    self.cancel()
+                except Exception as cleanup_error:
+                    # Standalone callers can recover ownership from the
+                    # exception if their eager constructor could not clean up.
+                    raise PngFrameStagingStartupError(self) from cleanup_error
+                raise
+
+    def start(self) -> None:
+        """Start once; the deferred caller owns all attempted writers."""
+        if self._start_attempted or self._finished:
+            raise PngFrameStagingError("PNG staging startup was already attempted or closed.")
+        self._start_attempted = True
+        try:
+            for pipeline in self._pipelines:
+                if self._cancel_event.is_set():
+                    raise PngFrameStagingCancelled("PNG frame staging was cancelled.")
+                # Register before invoking Thread.start(), which may fail.
+                # Never join a later writer that was not even attempted.
+                self._pending_shutdown.append(pipeline)
+                pipeline.start()
+            self._started = True
+        except Exception as error:
+            self._finished = True
+            if isinstance(error, PngFrameStagingError):
+                raise
+            raise PngFrameStagingError(f"Could not start PNG staging: {error}") from error
 
     @staticmethod
     def _resolve_worker_count(
@@ -97,6 +137,8 @@ class PngFrameStagingPipeline:
     def submit(self, image: QImage, path: Path, stream_key: str) -> None:
         if self._finished:
             raise PngFrameStagingError("PNG frame staging has already finished.")
+        if not self._started:
+            raise PngFrameStagingError("PNG frame staging has not been started.")
         pipeline = self._select_pipeline()
         try:
             pipeline.submit(
@@ -146,6 +188,8 @@ class PngFrameStagingPipeline:
             return
         if self._finished:
             raise PngFrameStagingError("PNG staging requires cleanup before reuse.")
+        if not self._started:
+            raise PngFrameStagingError("PNG frame staging has not been started.")
         self._finished = True
         self._cleanup_in_progress = True
         try:
