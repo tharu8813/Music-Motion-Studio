@@ -1713,22 +1713,27 @@ class ExportOrchestrator:
                     logging.warning("Native GPU export failed: %s", state["error"])
                     self.failed("출력 파일이 이미 존재하여 다시 시도할 수 없습니다." if korean
                                 else "Output exists; retry is disabled.")
-            window._export_preparation_cancel = None
+            # Keep the existing reservation across terminal cleanup as well
+            # as the queued handoff. Unlock/cleanup can invoke UI callbacks.
+            if not retry:
+                window._export_preparation_cancel = None
             self.finished()
             source.deleteLater()
             if retry:
-                # Reserve the export slot until the deferred worker release
-                # and retry. A window-close request in this gap must cancel
-                # the retry, not close the editor underneath it.
-                window._export_preparation_cancel = cancel
                 window._lock_main_form_for_export()
 
                 def retry_ffmpeg():
                     if window._export_preparation_cancel is not cancel:
                         return
+                    # The two zero-delay callbacks have no ordering contract.
+                    # Both lifetime signals were received, so release this
+                    # completed worker here if its queued release is pending.
+                    # Never release or retry over a replacement worker.
+                    if window._render_worker is worker:
+                        self.release_render_worker()
                     window._export_preparation_cancel = None
                     try:
-                        if not cancel.is_set():
+                        if window._render_worker is None and not cancel.is_set():
                             self.export_video(retry_options, _force_ffmpeg=True)
                     finally:
                         if window._render_worker is None and window._export_preparation_cancel is None:

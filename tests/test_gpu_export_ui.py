@@ -8,7 +8,7 @@ from threading import Event
 import unittest
 from unittest.mock import MagicMock, patch
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -416,6 +416,82 @@ class GpuUiTests(unittest.TestCase):
         self.assertIsNone(self.window._export_preparation_cancel)
         self.window.settings_service.save.assert_not_called()
         self.options.engine_combo.setCurrentIndex.assert_not_called()
+
+    def _use_real_terminal_cleanup(self):
+        self.controller.finished.side_effect = self.controller.terminal.finished
+        self.window._release_render_worker.side_effect = self.controller.release_render_worker
+        self.window._resume_close_after_export_cancel.side_effect = self.controller.resume_close_after_cancel
+        self.window._close_after_export_cancel = False
+
+    def test_retry_before_deferred_release_uses_real_terminal_coordinator(self):
+        self._use_real_terminal_cleanup()
+        worker = self.start()
+        queued = []
+        replacement = object()
+
+        def start_replacement(*args, **kwargs):
+            self.assertIsNone(self.window._render_worker)
+            self.assertIsNone(self.window._export_preparation_cancel)
+            self.window._render_worker = replacement
+
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+            patch.object(QTimer, "singleShot", side_effect=lambda _delay, callback: queued.append(callback)),
+            patch.object(self.controller, "export_video", side_effect=start_replacement) as retry,
+            patch("app.utils.performance.save"),
+        ):
+            worker.failed.emit("device lost")
+            worker.finished.emit()
+            self.close_bridge()
+            self.assertEqual(len(queued), 2)
+            self.assertIs(self.window._render_worker, worker)
+            self.assertIsNotNone(self.window._export_preparation_cancel)
+            # Deliberately execute retry before terminal coordinator release.
+            queued[1]()
+            retry.assert_called_once_with(
+                _RetryExportOptions(self.options.app_settings, Path(self.output).resolve()),
+                _force_ffmpeg=True,
+            )
+            queued[0]()
+            self.assertIs(self.window._render_worker, replacement)
+            self.assertIsNone(self.window._export_preparation_cancel)
+        self.window._unlock_main_form_after_export.assert_called_once()
+
+    def test_close_requested_during_real_terminal_cleanup_cancels_retry(self):
+        self._use_real_terminal_cleanup()
+        worker = self.start()
+        queued = []
+        observed = []
+
+        def close_during_unlock():
+            token = self.window._export_preparation_cancel
+            if not observed:
+                self.assertIsNotNone(token)
+                observed.append(token)
+                token.set()
+                self.window._close_after_export_cancel = True
+
+        self.window._unlock_main_form_after_export.side_effect = close_during_unlock
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+            patch.object(QTimer, "singleShot", side_effect=lambda _delay, callback: queued.append(callback)),
+            patch.object(self.controller, "export_video") as retry,
+            patch("app.utils.performance.save"),
+        ):
+            worker.failed.emit("device lost")
+            worker.finished.emit()
+            self.close_bridge()
+            self.assertEqual(len(observed), 1)
+            self.assertEqual(len(queued), 3)
+            self.assertTrue(observed[0].is_set())
+            # Deferred worker release, close and retry can run in any order.
+            queued[2]()
+            queued[0]()
+            queued[1]()
+            retry.assert_not_called()
+            self.window.close.assert_called_once()
+            self.assertIsNone(self.window._render_worker)
+            self.assertIsNone(self.window._export_preparation_cancel)
 
     def test_file_created_during_confirmation_blocks_actual_retry(self):
         worker = self.start()

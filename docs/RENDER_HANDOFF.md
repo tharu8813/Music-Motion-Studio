@@ -545,3 +545,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### STEP 11 자동 NVENC→CPU 전환 작업 모드 보존 (CI 대기)
 
 #605/#606 fd6fdc7 14/14 CI 성공 및 #607 문서 CI 성공 이후 원격 소스 리뷰. resolve_render_settings에서 자동 encoder NVENC 실패 후 사용자 승인 CPU 재검사 시 이미 선택한 workload work_mode를 원래 requested_app_settings로 되돌리는 결함을 확인했다. CPU encoder만 effective settings에서 replace하여 work_mode/해상도/FPS/CRF/preset/audio bitrate를 보존한다. 기존 사용자 저장 요청은 원래 automatic preference를 유지하며 명시 encoder 정책은 변경하지 않는다. controller mock preflight regression 두 workload cases 추가. 실제 장치·성능 개선 미입증, 기존 후보 보존, main/legacy/default/version/release 변경 금지.
+
+
+### STEP 11 GPU 실패 후 FFmpeg 재시도 소유권 및 종료 경쟁 수정 (CI 대기)
+
+#608/#609 3b49d29 최초 조회 10/14 success, 4 진행 중. GPU terminal callback이 finished() 전 cancel reservation을 해제하고 이후 재설정하던 구간을 제거. 승인된 retry에는 기존 cancel token을 terminal cleanup 동안에도 유지한다. 별개 Qt zero-delay release/retry 순서에 의존하지 않고 재시도 콜백에서 양 lifetime signal이 끝난 동일 worker만 해제, replacement worker는 건드리지 않으며 cancel 또는 replacement 존재 시 retry 하지 않는다. 실제 ExportTerminalCoordinator를 연결한 mock hardware 테스트에서 타이머를 역순 실행하고 cleanup 중 close 요청을 모사한다. 실제 창/물리 GPU 결과는 별도. 이전 후보 및 main/legacy/default/version/release 보존.
