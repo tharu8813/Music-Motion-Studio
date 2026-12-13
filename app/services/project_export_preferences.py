@@ -1,4 +1,4 @@
-"""Per-project export defaults, durable even before the project is saved again."""
+"""Per-project export defaults, with a local cache for known project identities."""
 
 from __future__ import annotations
 
@@ -67,15 +67,22 @@ def settings_for_project(
 def remember_export_preferences(
     project: ProjectSettings, settings: AppSettings,
     *, engine: str, kind: str, file_format: str,
-) -> None:
-    """Store confirmed export values for this project, not global defaults."""
+) -> bool:
+    """Store confirmed values; return whether a document-only change needs saving.
+
+    Known identities keep their immediate local persistence policy. Unknown
+    identities have no safe local key, so callers must track changed settings
+    as an edit to the project document.
+    """
     if not isinstance(project, ProjectSettings):
-        return
+        return False
     data: dict[str, Any] = {
         key: getattr(settings, key) for key in _RENDER_FIELDS
     }
     data.update(engine=engine, kind=kind, format=file_format)
+    changed = project.export_preferences != data
     project.export_preferences = data
     key = _storage_key(project)
     if key is not None:
         QSettings().setValue(key, json.dumps(data, ensure_ascii=False))
+    return key is None and changed
