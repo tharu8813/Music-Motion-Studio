@@ -34,6 +34,7 @@ def fixture(directory, mode):
                     peak_reserved_bytes_estimate=1000 if mode == "bounded_lru" else 0,
                     peak_retained_bytes_estimate=800)
         native = dict(status="measured", video_encoder="nvenc", frames_encoded=30,
+                      production_export_scope="production_complete_playlist", adapter_luid=42,
                       d3d11_video_sources=video, d3d11_video_blur_scratch=blur)
         seconds = 2 if mode == "single" else 1.5
         stem = f"1-{case}"
