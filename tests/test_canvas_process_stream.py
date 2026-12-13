@@ -195,6 +195,52 @@ class CanvasProcessStreamTests(unittest.TestCase):
             with self.assertRaisesRegex(CanvasPipeError, "reply drain timed out"):
                 stream._poll()
 
+    def test_windows_broken_pipe_during_poll_requires_complete_final_reply(self):
+        for completed in (True, False):
+            with self.subTest(completed=completed):
+                stream = CanvasProcessStream.__new__(CanvasProcessStream)
+                stream.stream_key = 'base'
+                stream._result = None
+                stream._process = Mock(exitcode=0 if completed else -9)
+                stream._replies = Queue()
+                stream._reply_done = threading.Event()
+                stream._reply_stop = threading.Event()
+                stream._reply_reader = Mock()
+                broken = BrokenPipeError('pipe ended')
+                broken.winerror = 109
+                result = object()
+                stream._reply_reader.poll.side_effect = [True, broken] if completed else [broken]
+                stream._reply_reader.recv.return_value = ('done', (result, {}))
+                stream._read_replies()
+                self.assertTrue(stream._reply_done.is_set())
+                if completed:
+                    stream._poll()
+                    self.assertIs(stream._result, result)
+                    stream._reply_reader.recv.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(CanvasPipeError, 'stopped sending replies'):
+                        stream._poll()
+                    self.assertIsNone(stream._result)
+                    stream._reply_reader.recv.assert_not_called()
+
+    def test_windows_broken_pipe_during_receive_remains_transport_error(self):
+        stream = CanvasProcessStream.__new__(CanvasProcessStream)
+        stream.stream_key = 'base'
+        stream._result = None
+        stream._process = Mock(exitcode=-9)
+        stream._replies = Queue()
+        stream._reply_done = threading.Event()
+        stream._reply_stop = threading.Event()
+        stream._reply_reader = Mock()
+        stream._reply_reader.poll.return_value = True
+        broken = BrokenPipeError('incomplete receive')
+        broken.winerror = 109
+        stream._reply_reader.recv.side_effect = broken
+        stream._read_replies()
+        with self.assertRaisesRegex(CanvasPipeError, 'Reply transport failed'):
+            stream._poll()
+        self.assertIsNone(stream._result)
+
     def test_truncated_reply_is_reported_without_success(self):
         stream = CanvasProcessStream.__new__(CanvasProcessStream)
         stream.stream_key = 'base'
