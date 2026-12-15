@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QCloseEvent, QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QScrollArea
@@ -32,6 +32,7 @@ from app.ffmpeg.managed_installer import FFmpegReleaseOption, ManagedFFmpegInsta
 from app.services.app_settings_service import AppSettings
 from app.services.playlist_service import PlaylistService
 from app.ui.main_window import MainWindow
+from app.controllers.render_outcome_gate import RenderOutcomeGate
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.renderer.ffmpeg_renderer import (
     FFmpegRenderer,
@@ -51,16 +52,10 @@ from app.services.video_encoder_service import (
     NVIDIA_H264_ENCODER,
     VideoEncoderAdvisor,
 )
-from app.renderer.static_video_stream import DirectVideoEncodingProfile, StaticVideoStreamResult
 from tests.main_window_base import MainWindowTestCase, accept_ffmpeg_export, accept_native_gpu_export
 
 
 class MainWindowExportTests(MainWindowTestCase):
-    @staticmethod
-    def _accept_legacy_export(dialog):
-        dialog.engine_combo.setCurrentIndex(dialog.engine_combo.findData("ffmpeg"))
-        return QDialog.DialogCode.Accepted
-
     def test_close_during_export_preparation_cancels_then_resumes_close(self) -> None:
         preparation_cancel = threading.Event()
         dialog = MagicMock()
@@ -222,22 +217,20 @@ class MainWindowExportTests(MainWindowTestCase):
             select_height(1920)
             self.assertTrue(dialog.native_dimensions_warning.isHidden())
             select_height(3840)
+            # Portrait 4K (2160x3840) is now supported by MotionCore.
+            self.assertTrue(dialog.native_dimensions_warning.isHidden())
+            dialog._update_native_dimensions_warning(3842, 2160)
             self.assertFalse(dialog.native_dimensions_warning.isHidden())
-            self.assertIn("3840", dialog.native_dimensions_warning.text())
-            self.assertIn("FFmpeg", dialog.native_dimensions_warning.text())
+            self.assertIn("3842", dialog.native_dimensions_warning.text())
+            self.assertIn("MotionCore", dialog.native_dimensions_warning.text())
             self.assertEqual(dialog.engine_combo.currentData(), "native_gpu")
             with patch.object(type(dialog.translator), "is_korean", False):
-                dialog._update_workload_hint()
-                self.assertIn("Choose a supported resolution", dialog.native_dimensions_warning.text())
+                dialog._update_native_dimensions_warning(3842, 2160)
+                self.assertIn("Choose even dimensions up to 4K", dialog.native_dimensions_warning.text())
 
-            dialog.engine_combo.setCurrentIndex(dialog.engine_combo.findData("ffmpeg"))
-            self.assertTrue(dialog.native_dimensions_warning.isHidden())
-            dialog.engine_combo.setCurrentIndex(dialog.engine_combo.findData("native_gpu"))
-            self.assertFalse(dialog.native_dimensions_warning.isHidden())
             dialog.export_type_combo.setCurrentIndex(dialog.export_type_combo.findData("audio"))
             self.assertTrue(dialog.native_dimensions_warning.isHidden())
             dialog.export_type_combo.setCurrentIndex(dialog.export_type_combo.findData("video"))
-            self.assertFalse(dialog.native_dimensions_warning.isHidden())
             select_height(1920)
             self.assertTrue(dialog.native_dimensions_warning.isHidden())
         finally:
@@ -248,7 +241,8 @@ class MainWindowExportTests(MainWindowTestCase):
 
         for width, height, expected in (
             (64, 64, True), (3840, 2160, True), (1080, 1920, True),
-            (2160, 3840, False), (3842, 2160, False), (1920, 2162, False),
+            (2160, 3840, True), (1080, 1080, True), (1440, 1080, True),
+            (3840, 3840, False), (3842, 2160, False), (1920, 2162, True),
             (62, 64, False), (65, 64, False), (64, 65, False),
         ):
             with self.subTest(width=width, height=height):
@@ -269,7 +263,7 @@ class MainWindowExportTests(MainWindowTestCase):
             self.assertEqual(
                 accept_ffmpeg_export(dialog), QDialog.DialogCode.Accepted,
             )
-            self.assertEqual(dialog.engine_combo.currentData(), "ffmpeg")
+            self.assertEqual(dialog.engine_combo.currentData(), "native_gpu")
             self.assertEqual(
                 accept_native_gpu_export(dialog), QDialog.DialogCode.Accepted,
             )
@@ -1110,20 +1104,21 @@ class MainWindowExportTests(MainWindowTestCase):
         )
         self.window.playlist_service.replace([track])
         with (
-            patch("app.controllers.export_controller.FFmpegRenderer") as renderer_type,
+            patch("app.controllers.export_controller.FFmpegRenderer"),
             patch("app.controllers.export_controller.RenderWorker") as worker_type,
-            patch.object(ExportSettingsDialog, "exec", self._accept_legacy_export),
+            patch.object(ExportSettingsDialog, "exec", accept_native_gpu_export),
+            patch(
+                "app.renderer.native_project_support.validate_project_for_gpu_capture",
+                side_effect=RenderError("Audio file is missing: missing-before-capture.mp3"),
+            ),
             patch.object(CanvasSnapshot, "capture_track") as capture,
-            patch.object(QMessageBox, "critical") as critical_message,
+            patch.object(QMessageBox, "warning") as warning_message,
         ):
-            renderer_type.return_value.preflight_export.side_effect = RenderError(
-                "Audio file is missing: missing-before-capture.mp3"
-            )
             self.window._export_video()
 
         capture.assert_not_called()
         worker_type.assert_not_called()
-        critical_message.assert_called_once()
+        warning_message.assert_called_once()
         self.assertIsNone(self.window._export_dialog)
         self.assertIsNone(self.window.export_orchestrator.frames.staging)
 
@@ -1144,377 +1139,6 @@ class MainWindowExportTests(MainWindowTestCase):
                 AppSettings().render_settings().video_codec,
                 CPU_H264_ENCODER,
             )
-
-    def test_export_static_layers_keep_intro_stable_outro_timeline_order(self) -> None:
-        """Transparent Z bands must be captured in the same order as base frames."""
-        track = PlaylistTrack(
-            file_path="animation-order.mp3", title="Animation order",
-            duration_seconds=2.0, start_time_seconds=0.5,
-        )
-        self.window.playlist_service.replace([track])
-        self.window.store.add(Source(
-            SourceType.TEXT, "Animated", animation_in="fade",
-            animation_out="fade", animation_duration=0.2, z_index=2.0,
-        ))
-        self.window.store.add(Source(
-            SourceType.TIME, "Export clock", text="%current_time%", z_index=3.0,
-        ))
-        captured_worker_arguments: list[tuple[object, ...]] = []
-
-        class SignalStub:
-            def connect(self, _callback: object) -> None:
-                pass
-
-        class WorkerStub:
-            def __init__(self, *arguments: object, **keywords: object) -> None:
-                captured_worker_arguments.append(arguments)
-                self.progress = SignalStub()
-                self.succeeded = SignalStub()
-                self.failed = SignalStub()
-                self.cancelled = SignalStub()
-                self.finished = SignalStub()
-
-            def start(self) -> None:
-                pass
-
-            def cancel(self) -> None:
-                pass
-
-            def isRunning(self) -> bool:
-                return False
-
-            def deleteLater(self) -> None:
-                pass
-
-        phase_colors = {
-            "in": QColor("#ff0000"),
-            "stable": QColor("#00ff00"),
-            "out": QColor("#0000ff"),
-        }
-        captured_states: list[dict[str, object]] = []
-
-        def capture_phase(*_arguments: object, **state: object) -> QImage:
-            captured_states.append(dict(state))
-            image = QImage(4, 4, QImage.Format.Format_ARGB32)
-            image.fill(phase_colors[str(state.get("animation_phase") or "stable")])
-            return image
-
-        def stage_image(image: QImage, duration: float, _key: str) -> RenderFrame:
-            return RenderFrame(image.copy(), duration)
-
-        try:
-            with (
-                patch("app.controllers.export_controller.FFmpegRenderer") as renderer_type,
-                patch("app.controllers.export_controller.RenderWorker", WorkerStub),
-                # This test covers the intermediate-file path.
-                patch("app.preview.export_plan.piped_export_supported",
-                      return_value=False),
-                patch.object(ExportSettingsDialog, "exec", self._accept_legacy_export),
-                patch.object(CanvasSnapshot, "z_bands",
-                             return_value=[(None, 1.0), (1.0, None)]),
-                patch.object(
-                    CanvasSnapshot, "split_mixed_capture_bands",
-                    return_value=[(None, 1.0), (1.0, None)],
-                ),
-                patch.object(CanvasSnapshot, "capture_track", side_effect=capture_phase),
-                patch.object(self.window, "_stage_export_frame", side_effect=stage_image),
-                patch.object(self.window, "_export_visualizers", return_value=[]),
-                patch.object(QMessageBox, "critical") as critical_message,
-            ):
-                renderer_type.return_value.ensure_encoder_available.side_effect = (
-                    lambda encoder: (
-                        (_ for _ in ()).throw(RenderError("ffv1 unavailable"))
-                        if encoder == "ffv1" else None
-                    )
-                )
-                self.window._export_video()
-
-            critical_message.assert_not_called()
-            self.assertEqual(len(captured_worker_arguments), 1)
-            static_layers = captured_worker_arguments[0][6]
-            self.assertEqual(len(static_layers), 1)
-            colors = [
-                frame.image.pixelColor(0, 0).name()
-                for frame in static_layers[0].frames
-            ]
-            self.assertIn("#ff0000", colors)
-            self.assertIn("#00ff00", colors)
-            self.assertIn("#0000ff", colors)
-            self.assertLess(max(i for i, color in enumerate(colors) if color == "#ff0000"),
-                            min(i for i, color in enumerate(colors) if color == "#00ff00"))
-            self.assertLess(max(i for i, color in enumerate(colors) if color == "#00ff00"),
-                            min(i for i, color in enumerate(colors) if color == "#0000ff"))
-            entrance_states = [
-                state for state in captured_states
-                if state.get("animation_phase") == "in"
-            ]
-            exit_states = [
-                state for state in captured_states
-                if state.get("animation_phase") == "out"
-            ]
-            self.assertEqual(entrance_states[0]["animation_progress"], 0.0)
-            self.assertEqual(entrance_states[0]["elapsed_seconds"], 0.0)
-            self.assertEqual(exit_states[0]["animation_progress"], 0.0)
-            self.assertAlmostEqual(float(exit_states[0]["elapsed_seconds"]), 1.8)
-            stable_elapsed = [
-                float(state["elapsed_seconds"])
-                for state in captured_states
-                if state.get("animation_phase") is None
-                and "elapsed_seconds" in state
-            ]
-            self.assertTrue(any(0.99 < elapsed < 1.01 for elapsed in stable_elapsed))
-        finally:
-            if self.window._export_dialog is not None:
-                self.window._export_dialog.complete(False)
-                self.window._export_dialog = None
-            self.window._export_finished()
-            self.application.processEvents()
-
-    def test_static_export_streams_without_staging_png_frames(self) -> None:
-        track = PlaylistTrack(
-            file_path="streamed-static.mp3",
-            title="Streamed static",
-            duration_seconds=1.0,
-        )
-        self.window.playlist_service.replace([track])
-        self.window.store.add(Source(SourceType.TEXT, "Static title"))
-        captured_worker_arguments: list[tuple[object, ...]] = []
-        submitted_durations: list[float] = []
-        direct_profiles: list[object] = []
-
-        class SignalStub:
-            def connect(self, _callback: object) -> None:
-                pass
-
-        class WorkerStub:
-            def __init__(self, *arguments: object, **keywords: object) -> None:
-                captured_worker_arguments.append(arguments)
-                self.progress = SignalStub()
-                self.succeeded = SignalStub()
-                self.failed = SignalStub()
-                self.cancelled = SignalStub()
-                self.finished = SignalStub()
-
-            def start(self) -> None:
-                pass
-
-            def cancel(self) -> None:
-                pass
-
-            def isRunning(self) -> bool:
-                return False
-
-            def deleteLater(self) -> None:
-                pass
-
-        class EncoderStub:
-            def __init__(
-                self, _executable: object, output_path: Path, fps: int,
-                **kwargs: object,
-            ) -> None:
-                self.output_path = output_path
-                self.fps = fps
-                self.width = 4
-                self.height = 4
-                direct_profiles.append(kwargs.get("direct_profile"))
-
-            def submit(self, image: QImage, duration: float) -> None:
-                self.width = image.width()
-                self.height = image.height()
-                submitted_durations.append(duration)
-
-            def finish(self) -> StaticVideoStreamResult:
-                self.output_path.touch()
-                return StaticVideoStreamResult(
-                    self.output_path,
-                    sum(submitted_durations),
-                    self.width,
-                    self.height,
-                    self.fps,
-                    False,
-                    30,
-                    1,
-                )
-
-            def cancel(self) -> None:
-                pass
-
-        def capture_static(*_arguments: object, **_state: object) -> QImage:
-            image = QImage(4, 4, QImage.Format.Format_RGB32)
-            image.fill(QColor("#336699"))
-            return image
-
-        try:
-            with (
-                patch("app.controllers.export_controller.FFmpegRenderer") as renderer_type,
-                patch("app.controllers.export_controller.RenderWorker", WorkerStub),
-                patch("app.preview.export_session.StaticVideoStreamEncoder", EncoderStub),
-                # This test covers the intermediate-file path.
-                patch("app.preview.export_plan.piped_export_supported",
-                      return_value=False),
-                patch.object(ExportSettingsDialog, "exec", self._accept_legacy_export),
-                patch.object(CanvasSnapshot, "z_bands", return_value=[(None, None)]),
-                patch.object(CanvasSnapshot, "capture_track", side_effect=capture_static),
-                patch.object(self.window, "_stage_export_frame") as png_stage,
-                patch.object(self.window, "_export_visualizers", return_value=[]),
-                patch.object(QMessageBox, "critical") as critical_message,
-            ):
-                renderer_type.return_value.ensure_encoder_available.return_value = None
-                renderer_type.return_value.direct_encoding_profile.side_effect = (
-                    lambda settings: DirectVideoEncodingProfile(
-                        settings.output_width, settings.output_height,
-                        settings.video_codec, (),
-                    )
-                )
-                self.window._export_video()
-
-            critical_message.assert_not_called()
-            png_stage.assert_not_called()
-            self.assertTrue(submitted_durations)
-            self.assertAlmostEqual(sum(submitted_durations), track.duration_seconds)
-            self.assertEqual(len(captured_worker_arguments), 1)
-            prepared = captured_worker_arguments[0][1]
-            self.assertIsInstance(prepared, PreparedVideoInput)
-            self.assertTrue(prepared.ready_for_mux)
-            self.assertEqual(len(direct_profiles), 1)
-            self.assertIsNotNone(direct_profiles[0])
-            self.assertEqual(prepared.encoded_codec, direct_profiles[0].codec)
-            self.assertEqual(captured_worker_arguments[0][6], [])
-            self.assertEqual(self.window.export_orchestrator.frames.index, 0)
-        finally:
-            if self.window._export_dialog is not None:
-                self.window._export_dialog.complete(False)
-                self.window._export_dialog = None
-            self.window._export_finished()
-            self.application.processEvents()
-
-    def _run_live_export(self, render_side_effect, *, image_size=(4, 4)):
-        """Drive ``_export_video`` down the live (piped) path with a mocked FFmpeg."""
-        track = PlaylistTrack(
-            file_path="live-capture.mp3", title="Live capture", duration_seconds=1.0,
-        )
-        self.window.playlist_service.replace([track])
-        self.window.store.add(Source(SourceType.TEXT, "Moving title"))
-        render_inputs: list[object] = []
-        encoder_submissions: list[float] = []
-
-        class EncoderStub:
-            def __init__(self, _executable, output_path, fps, **_kwargs) -> None:
-                self.output_path = Path(output_path)
-                self.fps = fps
-                self.frame_count = 0
-
-            def submit(self, _image, duration) -> None:
-                encoder_submissions.append(duration)
-
-            def finish(self) -> StaticVideoStreamResult:
-                self.output_path.touch()
-                return StaticVideoStreamResult(
-                    self.output_path, sum(encoder_submissions), 4, 4, self.fps,
-                    False, 30, 1,
-                )
-
-            def cancel(self) -> None:
-                pass
-
-        def capture(*_arguments: object, **_state: object) -> QImage:
-            image = QImage(*image_size, QImage.Format.Format_RGB32)
-            image.fill(QColor("#224466"))
-            return image
-
-        def render(image, *arguments, **keywords):
-            render_inputs.append(image)
-            return render_side_effect(len(render_inputs), image, keywords)
-
-        with (
-            patch("app.controllers.export_controller.FFmpegRenderer") as renderer_type,
-            patch("app.preview.export_session.StaticVideoStreamEncoder", EncoderStub),
-            patch.object(ExportSettingsDialog, "exec", self._accept_legacy_export),
-            patch.object(CanvasSnapshot, "z_bands", return_value=[(None, None)]),
-            patch.object(CanvasSnapshot, "invariant_stream_keys", return_value=set()),
-            patch.object(CanvasSnapshot, "split_mixed_capture_bands", return_value=[(None, None)]),
-            patch(
-                "app.preview.export_canvas_capture.ExportCanvasCapturer.iter_coalesced_samples",
-                lambda _self, samples, _key, _wait=None: iter(samples),
-            ),
-            patch.object(CanvasSnapshot, "capture_track", side_effect=capture),
-            patch.object(self.window, "_export_visualizers", return_value=[]),
-            patch.object(
-                QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes,
-            ),
-            patch.object(
-                type(self.window.export_orchestrator), "show_complete_dialog",
-            ) as complete_dialog,
-            patch.object(QMessageBox, "critical") as critical_message,
-        ):
-            renderer_type.return_value.ensure_encoder_available.return_value = None
-            renderer_type.return_value.direct_encoding_profile.return_value = None
-            renderer_type.return_value.render.side_effect = render
-            self.window._export_video()
-            deadline = monotonic() + 20.0
-            while (
-                self.window._render_worker is not None
-                or self.window._export_dialog is not None
-            ) and monotonic() < deadline:
-                self.application.processEvents()
-                QTest.qWait(10)
-            self.application.processEvents()
-            QTest.qWait(20)
-        return render_inputs, encoder_submissions, critical_message, complete_dialog
-
-    @unittest.skipUnless(hasattr(os, "mkfifo") or os.name == "nt", "named pipes")
-    def test_live_export_hands_capture_to_the_running_final_encoder(self) -> None:
-        received = bytearray()
-
-        def render(_call, image, _keywords):
-            self.assertIsInstance(image, PipedVideoInput)
-            with open(image.input_arguments[-1], "rb") as reader:
-                while chunk := reader.read(65536):
-                    received.extend(chunk)
-            return RenderResult(Path("live-capture.mp4"), 1)
-
-        render_inputs, submissions, critical, complete_dialog = self._run_live_export(render)
-
-        critical.assert_not_called()
-        self.assertEqual(len(render_inputs), 1)
-        self.assertEqual(submissions, [])  # no intermediate video at all
-        self.assertEqual(len(received), 30 * 4 * 4 * 4)
-        complete_dialog.assert_called_once()
-        self.assertIsNone(self.window._render_worker)
-
-    @unittest.skipUnless(hasattr(os, "mkfifo") or os.name == "nt", "named pipes")
-    def test_live_export_falls_back_to_intermediate_files_when_ffmpeg_dies(self) -> None:
-        def render(call, image, _keywords):
-            if call == 1:
-                with open(image.input_arguments[-1], "rb") as reader:
-                    reader.read(1)
-                raise RenderError("Error while decoding stream #0:0: broken pipe")
-            self.assertIsInstance(image, PreparedVideoInput)
-            return RenderResult(Path("live-capture.mp4"), 1)
-
-        render_inputs, submissions, critical, complete_dialog = self._run_live_export(
-            render, image_size=(640, 360),
-        )
-
-        critical.assert_not_called()
-        self.assertEqual(len(render_inputs), 2)
-        self.assertAlmostEqual(sum(submissions), 1.0)
-        complete_dialog.assert_called_once()
-
-    @unittest.skipUnless(hasattr(os, "mkfifo") or os.name == "nt", "named pipes")
-    def test_live_export_does_not_retry_when_ffmpeg_fails_before_reading(self) -> None:
-        def render(_call, _image, _keywords):
-            raise RenderError("The prepared playlist audio is missing.")
-
-        render_inputs, _submissions, critical, complete_dialog = self._run_live_export(
-            render, image_size=(640, 360),
-        )
-
-        self.assertEqual(len(render_inputs), 1)
-        critical.assert_called_once()
-        self.assertIn("audio is missing", critical.call_args.args[2])
-        complete_dialog.assert_not_called()
-        self.assertIsNone(self.window._export_dialog)
 
     def test_export_probes_independent_video_files_concurrently(self) -> None:
         with TemporaryDirectory(prefix="parallel-video-probe-") as raw_directory:
@@ -1657,6 +1281,63 @@ class MainWindowExportTests(MainWindowTestCase):
             self.assertFalse(dialog.cancel_button.isEnabled())
         finally:
             dialog.complete(False)
+
+    def test_cancelling_export_replaces_eta_and_reports_delay_once(self):
+        for korean in (False, True):
+            with self.subTest(korean=korean):
+                dialog = ExportProgressDialog(self.window)
+                dialog.set_korean(korean)
+                try:
+                    with patch.object(QMessageBox, "question",
+                                      return_value=QMessageBox.StandardButton.Yes), patch(
+                        "app.dialogs.export_progress_dialog.monotonic", return_value=100.0,
+                    ):
+                        self.assertTrue(dialog.request_cancel())
+                    initial = dialog.stage_label.text()
+                    self.assertIn("00:00", dialog.time_label.text())
+                    with patch("app.dialogs.export_progress_dialog.monotonic", return_value=109.0):
+                        dialog._refresh_remaining_time()
+                    self.assertEqual(dialog.stage_label.text(), initial)
+                    self.assertIn("00:09", dialog.time_label.text())
+                    with patch("app.dialogs.export_progress_dialog.monotonic", return_value=110.0):
+                        dialog._refresh_remaining_time()
+                    self.assertEqual(dialog.stage_label.text(),
+                                     "내보내기 종료 확인 지연" if korean else "Export shutdown delayed")
+                    self.assertIn("00:10", dialog.time_label.text())
+                    self.assertIn("예측 불가" if korean else "ETA unavailable", dialog.time_label.text())
+                    log = dialog.log_output.toPlainText()
+                    with patch("app.dialogs.export_progress_dialog.monotonic", return_value=125.0):
+                        dialog._refresh_remaining_time()
+                    self.assertEqual(dialog.log_output.toPlainText(), log)
+                    self.assertIn("00:25", dialog.time_label.text())
+                    self.assertFalse(dialog.cancel_button.isEnabled())
+                    dialog.update_progress("Encoding video", .9, "late progress")
+                    self.assertNotIn("late progress", dialog.detail_label.text())
+                finally:
+                    dialog.complete(False)
+
+    def test_cleanup_retry_message_is_not_overwritten_by_delay_timer(self):
+        dialog = ExportProgressDialog(self.window)
+        retry = MagicMock()
+        try:
+            with patch("app.dialogs.export_progress_dialog.monotonic", return_value=100.0):
+                dialog.show_cleanup_retry("Inputs retained; retry cleanup", "worker alive", retry)
+            with patch("app.dialogs.export_progress_dialog.monotonic", return_value=150.0):
+                dialog._refresh_remaining_time()
+            self.assertEqual(dialog.stage_label.text(), "Export cleanup failed")
+            self.assertEqual(dialog.detail_label.text(), "Inputs retained; retry cleanup")
+            self.assertIn("00:50", dialog.time_label.text())
+            self.assertTrue(dialog.cancel_button.isEnabled())
+            self.assertTrue(dialog.request_cancel())
+            retry.assert_called_once()
+            self.assertFalse(dialog.cancel_button.isEnabled())
+            with patch("app.dialogs.export_progress_dialog.monotonic", return_value=160.0):
+                dialog._refresh_remaining_time()
+            self.assertEqual(dialog.stage_label.text(), "Export cleanup failed")
+            self.assertFalse(dialog.request_cancel())
+        finally:
+            dialog.complete(False)
+        self.assertFalse(dialog._time_refresh_timer.isActive())
 
     def test_export_progress_translates_renderer_and_installer_messages(self) -> None:
         dialog = ExportProgressDialog(self.window)
@@ -1897,16 +1578,16 @@ class MainWindowExportTests(MainWindowTestCase):
         try:
             dialog._started_at = 0.0
             with patch("app.dialogs.export_progress_dialog.monotonic", return_value=10.0):
-                dialog.update_progress("Encoding video", .115, "Rust GPU: 20/1000 frames")
+                dialog.update_progress("Encoding video", .115, "MotionCore: 20/1000 frames")
             with patch("app.dialogs.export_progress_dialog.monotonic", return_value=30.0):
-                dialog.update_progress("Encoding video", .265, "Rust GPU: 220/1000 frames")
+                dialog.update_progress("Encoding video", .265, "MotionCore: 220/1000 frames")
             self.assertIn("영상 처리 약", dialog.time_label.text())
             self.assertIn("마무리 별도", dialog.time_label.text())
             self.assertIn("프레임 진행 22.0%", dialog.detail_label.text())
             self.assertIn("10.0 FPS", dialog.detail_label.text())
             self.assertEqual(dialog.progress_bar.value(), 26)
             self.assertEqual(dialog.task_progress_bar.value(), 22)
-            dialog.update_progress("Encoding video", .85, "Rust GPU: 1000/1000 frames")
+            dialog.update_progress("Encoding video", .85, "MotionCore: 1000/1000 frames")
             self.assertIn("영상 처리 완료", dialog.time_label.text())
             self.assertEqual(dialog.progress_bar.value(), 85)
             self.assertEqual(dialog.task_progress_bar.value(), 100)

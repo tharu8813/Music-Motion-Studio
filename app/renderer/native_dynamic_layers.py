@@ -18,8 +18,8 @@ from app.preview.native_canvas_layer_packets import (
     DeferredNativeCanvasLayer, DeferredNativeCanvasFrame, NativeCanvasParticleLayer, straight_bgra_bytes,
     NativeCanvasVideoLayer, NativeCanvasRadialLayer, NativeCanvasRoundedRectLayer,
 )
-from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderSettings
-from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, PythonVisualizerRenderer
+from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderSettings, RenderCancelledError
+from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, CANVAS_REACTION_FPS, PythonVisualizerRenderer
 from app.timeline.render_plan import reactive_layer_windows
 from app.utils.visualizer_geometry import visualizer_export_rect
 from app.renderer.native_dynamic_motion import dynamic_layer_frame, dynamic_gpu_layer
@@ -64,7 +64,7 @@ def prepare_project_frame_audio(project, plan, *, fps, scale, prepared_audio, ff
             Path(prepared_audio), overlays, fps, cancel_event, None,
         )
     envelopes = analyze_reactive_canvas_tracks(
-        project, tracks, fps=fps, ffmpeg=ffmpeg, cancel_event=cancel_event,
+        project, tracks, fps=CANVAS_REACTION_FPS, ffmpeg=ffmpeg, cancel_event=cancel_event,
     )
     return PreparedProjectFrameAudio(overlays, levels, waveform, stereo, envelopes)
 
@@ -78,8 +78,8 @@ def build_dynamic_stack(project, scale: float, *, gpu_video: bool = False) -> Dy
     geometry = {source.id: visualizer_export_rect(source, scale) for source in dynamic}
     for source in dynamic:
         _x, _y, width, height = geometry[source.id]
-        if width > 3840 or height > 2160:
-            raise ValueError(f"{source.name or source.id}: GPU dynamic source texture exceeds 3840x2160; use existing FFmpeg export")
+        if width > 3840 or height > 3840 or width * height > 3840 * 2160:
+            raise ValueError(f"{source.name or source.id}: GPU dynamic source texture exceeds 4K pixel budget (3840x2160 / 2160x3840)")
     dynamic.sort(key=lambda s: (
         s.z_index, geometry[s.id][1], geometry[s.id][0],
     ))
@@ -204,13 +204,20 @@ def analyze_reactive_canvas_tracks(
     analyzer = PythonVisualizerRenderer(FFmpegRenderer(ffmpeg).executable)
     cancel = cancel_event or Event()
     envelopes: dict[object, object] = {}
+    from app.preview.audio_reaction_cache import REACTION_CACHE
     by_path: dict[Path, tuple[object, dict[tuple, object]]] = {}
     for track in tracks:
+        if cancel.is_set():
+            raise RenderCancelledError("Rendering was cancelled.")
         path = Path(track.file_path).resolve()
         if not path.is_file():
             raise ValueError(
                 f"Missing original track audio for music-reactive Canvas: {path}"
             )
+        if path not in by_path:
+            cached = REACTION_CACHE.get_export(track, analyzer.ffmpeg_executable, fps, profiles)
+            if cached is not None:
+                by_path[path] = cached
         if path not in by_path:
             samples = analyzer._decode_mono_audio(path, cancel)
             levels = analyzer._analyze_levels(samples, fps, CANVAS_REACTION_BANDS, cancel)

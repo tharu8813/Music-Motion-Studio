@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import threading
+from time import sleep
 from uuid import uuid4
 
 from app.models.project import ProjectDocument
@@ -116,18 +117,38 @@ class AutosaveService:
                 # ensure the new snapshot is synced before it can replace the
                 # previous recoverable version.
                 os.fsync(temporary.fileno())
-            with self._write_lock:
-                if expected_generation is not None and expected_generation != self.generation:
-                    # Do not claim that a stale backup was persisted.  Let the
-                    # worker quietly discard it without flashing "Autosaved".
-                    raise AutosaveSuperseded("Recovery write superseded by a newer project state.")
-                temporary_path.replace(target)
+            self._publish_snapshot(temporary_path, target, expected_generation)
             return target
         except (OSError, TypeError, ValueError, RecursionError, OverflowError) as error:
             raise ProjectError(f"Could not save recovery snapshot: {error}") from error
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
+
+    def _publish_snapshot(self, temporary_path: Path, target: Path,
+                          expected_generation: int | None) -> None:
+        """Retry short Windows file-sharing conflicts without losing atomicity.
+
+        Recovery readers (including other sessions) may briefly hold the old
+        destination open without delete sharing. Never unlink it first.
+        Release the lock while waiting, and recheck generation before each
+        attempt so a clear can still supersede this write.
+        """
+        delays = (.025, .05, .1, .2, .4)
+        for attempt in range(len(delays) + 1):
+            try:
+                with self._write_lock:
+                    if expected_generation is not None and expected_generation != self.generation:
+                        raise AutosaveSuperseded("Recovery write superseded by a newer project state.")
+                    temporary_path.replace(target)
+                return
+            except PermissionError as error:
+                # Win32 access denied can also be returned by MoveFileExW
+                # when the destination is open. Bound retries even for a
+                # permanent permission error; propagate the original failure.
+                if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == len(delays):
+                    raise
+            sleep(delays[attempt])
 
     def latest_recovery(self) -> RecoverySnapshot | None:
         """Return the newest valid recovery snapshot, leaving it intact for retry."""

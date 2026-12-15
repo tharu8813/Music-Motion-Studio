@@ -41,10 +41,11 @@ use crate::d3d11_frame_pool::NativeNv12FramePool;
 pub fn validate_opaque_bgra(
     width: u32, height: u32, bytes: &[u8],
 ) -> Result<(), String> {
-    if width < 2 || height < 2 || width > 3840 || height > 2160 ||
-        width % 2 != 0 || height % 2 != 0
+    if width < 2 || height < 2 || width > 3840 || height > 3840
+        || u64::from(width) * u64::from(height) > 3840 * 2160
+        || width % 2 != 0 || height % 2 != 0
     {
-        return Err("GPU BGRA dimensions must be even and within 2..3840x2..2160".into());
+        return Err("GPU BGRA dimensions must be even, <=3840 per side, and within 4K pixel budget".into());
     }
     let expected = (width as usize).checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -76,10 +77,11 @@ pub const MAX_CANVAS_VIDEO_STREAMS: usize = 8;
 pub fn validate_canvas_bgra_layer(
     width: u32, height: u32, pixels: &[u8],
 ) -> Result<(), String> {
-    if width < 2 || height < 2 || width > 3840 || height > 2160
+    if width < 2 || height < 2 || width > 3840 || height > 3840
+        || u64::from(width) * u64::from(height) > 3840 * 2160
         || width % 2 != 0 || height % 2 != 0
     {
-        return Err("Canvas BGRA dimensions must be even and <=3840x2160".into());
+        return Err("Canvas BGRA dimensions must be even, <=3840 per side, and within 4K pixel budget".into());
     }
     let expected = (width as usize).checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))

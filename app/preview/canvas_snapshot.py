@@ -20,8 +20,10 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QTransform
 
 from app.canvas.live_canvas import CanvasScene
 from app.animation.lyrics import lyric_progress
-from app.animation.keyframes import evaluate as evaluate_keyframes
-from app.animation.custom_motion import source_motion, has_custom_motion
+from app.animation.keyframes import (
+    evaluate as evaluate_keyframes, active_track_keyframe_seconds, resolve_keyframe_transform,
+)
+from app.animation.custom_motion import compose_source_edge_pose, has_custom_motion
 from app.animation.canvas_keyframes import keyframe_source
 from app.canvas.source_item import SourceItem
 from app.canvas.renderers.lyrics_renderer import lyric_cue_extent, lyric_display_lines, lyric_wrapped_rows
@@ -39,10 +41,10 @@ from app.preview.album_art import (
     extract_track_personal_color,
 )
 from app.preview.frame_state import (
-    MixJunction, album_disc_angle, album_disc_label, resolve_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state,
+    MixJunction, album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state,
     resolve_lyrics_word_reveal, resolve_lyrics_overlapping_word_ranges, resolve_lyrics_timed_words,
     lyrics_display_groups, resolve_lyrics_prefetch_progress,
-    resolve_now_playing_exit_state, resolve_timeline_window_phase,
+    resolve_now_playing_exit_state,
 )
 from app.preview.text_template import (
     TEXT_TEMPLATE_TOKEN_NAMES,
@@ -1046,8 +1048,11 @@ class CanvasSnapshot:
                 graphics_item.setPos(source.x, source.y)
                 graphics_item.setScale(source.scale)
                 graphics_item.setRotation(source.rotation)
-            key_values = evaluate_keyframes(source, global_seconds, track.id,
-                elapsed_seconds if keyframe_active and global_seconds >= start_seconds and 0 <= elapsed_seconds < track.duration_seconds else None)
+            key_values = evaluate_keyframes(
+                source, global_seconds, track.id,
+                active_track_keyframe_seconds(global_seconds, start_seconds, elapsed_seconds,
+                                              track.duration_seconds, active=keyframe_active),
+            )
             # Most sources have no active numeric keyframes. Their scope
             # would only enter/leave an inert context manager every frame.
             # Preserve it for animated sources and editor blur restoration.
@@ -1612,22 +1617,11 @@ class CanvasSnapshot:
                     strength=shadow.personal_color_strength,
                 )
                 graphics_item.update()
-            window_phase, window_progress = resolve_timeline_window_phase(
-                source, global_seconds,
+            edge = resolve_source_edge_animation(
+                source, global_seconds, animation_phase, elapsed_seconds=elapsed_seconds,
+                track_duration=track.duration_seconds, phase_progress=animation_progress,
+                phase_duration=animation_phase_duration, junction=junction,
             )
-            source_has_window = source.timeline_start > 0.0 or source.timeline_duration > 0.0
-            if source_has_window:
-                edge = (
-                    (window_phase, source.animation_in if window_phase == "in" else source.animation_out,
-                     max(0.0, min(1.0, window_progress)))
-                    if window_phase is not None else None
-                )
-            else:
-                edge = resolve_edge_animation(
-                    source, animation_phase, elapsed_seconds=elapsed_seconds,
-                    track_duration=track.duration_seconds, phase_progress=animation_progress,
-                    phase_duration=animation_phase_duration, junction=junction,
-                )
             pose = source_loop_pose(source, global_seconds, elapsed_seconds, track_tempo)
             if (source.source_type is SourceType.BACKGROUND
                     and source.background_bass_reactive):
@@ -1650,20 +1644,17 @@ class CanvasSnapshot:
                     source.music_reactive_strength, source.font_size,
                 ))
             overridden = motion_pose_overrides is not None and source.id in motion_pose_overrides
-            if overridden:
-                pose = motion_pose_overrides[source.id].combined(pose)
-            elif has_custom_motion(source) and compiled_plan is not None:
+            compiled_pose = None
+            if not overridden and has_custom_motion(source) and compiled_plan is not None:
                 from app.animation.custom_motion_render import CustomMotionRenderBinding, motion_windows
                 project_sources = [item.source for item in scene.items() if isinstance(item, SourceItem) and item.source.visible]
                 motion_binding = CustomMotionRenderBinding(source, motion_windows(source, compiled_plan, project_sources))
-                pose = motion_binding.pose(global_seconds).combined(pose)
-            elif source.animation_in == "custom" and (edge is None or (edge[0] == "out" and edge[1] != "custom")):
-                # Isolated captures follow the same hold/composition policy as
-                # the compiled plan and the main Canvas animation preview.
-                pose = source_motion(source, 1, True).combined(pose)
-            if not overridden and edge is not None and edge[1] != "none" and not (edge[1] == "custom" and compiled_plan is not None):
-                phase, style, local_progress = edge
-                pose = source_motion(source, local_progress, phase == "in").combined(pose)
+                compiled_pose = motion_binding.pose(global_seconds)
+            pose = compose_source_edge_pose(
+                source, edge, pose, compiled=compiled_plan is not None,
+                compiled_pose=compiled_pose,
+                override=motion_pose_overrides[source.id] if overridden else None,
+            )
             if not pose.is_identity or key_values:
                 original_transforms.append((
                     graphics_item, graphics_item.pos(), graphics_item.scale(),
@@ -1680,15 +1671,16 @@ class CanvasSnapshot:
                     graphics_item.pos().x() + pose.dx, graphics_item.pos().y() + pose.dy,
                 )
                 if key_values:
-                    graphics_item.setPos(graphics_item.x() + key_values.get("x", source.x) - source.x,
-                                         graphics_item.y() + key_values.get("y", source.y) - source.y)
+                    transform = resolve_keyframe_transform(source, key_values)
+                    graphics_item.setPos(graphics_item.x() + transform.x - source.x,
+                                         graphics_item.y() + transform.y - source.y)
                     if "scale" in key_values:
-                        graphics_item.setScale(graphics_item.scale() * key_values["scale"] / source.scale
-                                               if source.scale else key_values["scale"] * pose.scale)
-                    graphics_item.setRotation(graphics_item.rotation() + key_values.get("rotation", source.rotation) - source.rotation)
+                        graphics_item.setScale(graphics_item.scale() * transform.scale / source.scale
+                                               if source.scale else transform.scale * pose.scale)
+                    graphics_item.setRotation(graphics_item.rotation() + transform.rotation - source.rotation)
                     if "opacity" in key_values:
                         original_keyframe_opacity.append((source, source.opacity))
-                        source.opacity = key_values["opacity"]
+                        source.opacity = transform.opacity
                 if pose.scale_x != 1.0:
                     center_x = source.width / 2.0
                     graphics_item.setTransform(

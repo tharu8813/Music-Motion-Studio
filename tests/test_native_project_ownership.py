@@ -42,8 +42,11 @@ class NativeProjectOwnershipTests(TestCase):
         self.assertIs(state["track"], project.playlist[0])
         self.assertAlmostEqual(state["track_elapsed_seconds"], 12 - 1e-6)
         for time in (10, 11, 12 - 1e-6):
-            with self.subTest(gap=time), self.assertRaisesRegex(TimelineValidationError, "gap"):
-                resolve_project_frame(project, time, plan=plan)
+            with self.subTest(gap=time):
+                gap_state = resolve_project_frame(project, time, plan=plan)
+                self.assertIs(gap_state["track"], project.playlist[0])
+                self.assertAlmostEqual(gap_state["track_elapsed_seconds"], 12.0)
+                self.assertIsNone(gap_state["junction"])
         for time, elapsed in ((12, 4), (12 + 1e-6, 4 + 2e-6)):
             state = resolve_project_frame(project, time, plan=plan)
             self.assertIs(state["track"], project.playlist[1])

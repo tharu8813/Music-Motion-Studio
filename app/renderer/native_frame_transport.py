@@ -153,7 +153,8 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
     version = 3 if (v3_wire or compress_planes) else 2 if reuse_state is not None else 1
     sizes = [getattr(layer, "payload_bytes", layer.width * layer.height * 4) for layer in frame.layers]
     total_size = sum(sizes)
-    if (not 2 <= frame.width <= 3840 or not 2 <= frame.height <= 2160
+    if (not 2 <= frame.width <= 3840 or not 2 <= frame.height <= 3840
+            or frame.width * frame.height > 3840 * 2160
             or frame.width % 2 or frame.height % 2
             or not 1 <= len(frame.layers) <= 8 or total_size > MAX_PAYLOAD):
         raise ValueError("Invalid binary frame geometry or memory limit")
@@ -365,7 +366,14 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
                             border_radius=layer.border_radius, saturation=layer.saturation,
                             brightness=layer.brightness, contrast=layer.contrast, rotation=layer.rotation,
                             origin_x=layer.origin_x, origin_y=layer.origin_y,
-                            content_width=layer.content_width, content_height=layer.content_height)
+                            content_width=layer.content_width, content_height=layer.content_height,
+                            decode_width=layer.decode_width, decode_height=layer.decode_height,
+                            mask_shape=layer.mask_shape,
+                            frame_width=layer.frame_width, frame_inset=layer.frame_inset,
+                            frame_rgba=layer.frame_rgba,
+                            frame_draw_opacity=layer.frame_draw_opacity, frame_fill_rgba=layer.frame_fill_rgba,
+                            blur_radius=layer.blur_radius,
+                            shadow_geometry=layer.shadow_geometry, shadow_rgba=layer.shadow_rgba, scale_x=layer.scale_x)
             if layer.inverse_transform is not None:
                 info["inverse_transform"] = layer.inverse_transform
             if layer.clip is not None:

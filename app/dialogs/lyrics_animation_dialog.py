@@ -577,13 +577,12 @@ class LyricsAnimationDialog(QDialog):
         cue_height = self._item._lyric_line_height() * (2 if self.preview_multiline.isChecked() else 1)
         cue_height += self._preview_source.subtitle_cue_spacing - self._preview_source.subtitle_line_spacing
         self._normal_preview_height = max(300, (2 * max(previous, upcoming) + 1) * cue_height + 24) if not horizontal else 300
-        # Auto context is geometry-dependent. In staggered flow, the sample's
-        # invented 680x300 viewport could imply a different number of delayed
-        # cue groups than the actual source, even with identical settings.
-        # Respect the real source geometry in Auto; an explicit sample count
-        # remains a freely sized demonstration.
-        if (not count and effective.subtitle_animation == "cascade"
-                and (effective.subtitle_context_lines < 0 or effective.subtitle_next_lines < 0)):
+        # In the video's own context (sample count Auto), cascade must use
+        # the real viewport even with explicit previous/next counts: width
+        # changes wrapped cue extent and horizontal travel, and height
+        # changes the anchor. A manually selected sample count remains a
+        # freely sized demonstration, not a reproduction of the video.
+        if not count and effective.subtitle_animation == "cascade":
             self._preview_source.width = effective.width
             self._normal_preview_height = effective.height
         self._preview_source.height = self._normal_preview_height

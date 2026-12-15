@@ -68,6 +68,9 @@ def _definition_from_payload(identifier: str, payload: dict) -> PresetDefinition
         for entry in entries:
             data = deepcopy(entry)
             data.pop("id", None)  # fresh ids so repeated applies do not collide
+            # v1 presets store sources, not project-level group definitions.
+            # A source must not retain a reference to an absent project group.
+            data["group_id"] = None
             sources.append(Source.from_dict(data))
         return sources
 
@@ -125,7 +128,7 @@ class UserPresetService:
             "source_width": float(source_width) or 1280.0,
             "source_height": float(source_height) or 720.0,
             "created": datetime.now(timezone.utc).isoformat(),
-            "sources": [source.to_dict() for source in source_list],
+            "sources": [{**source.to_dict(), "group_id": None} for source in source_list],
         }
         definition = _definition_from_payload(_ID_PREFIX + stem, payload)
         (directory / f"{stem}{PRESET_SUFFIX}").write_text(

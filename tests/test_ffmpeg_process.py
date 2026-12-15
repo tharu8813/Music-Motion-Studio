@@ -10,10 +10,11 @@ import json
 from app.utils.native_staging_owner import (
     native_child_scope, record_native_staging_process, observe_native_staging_children,
 )
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.ffmpeg.process import (
     FFmpegProcessCancelled, FFmpegProcessError, parse_progress_seconds, run_ffmpeg,
+    _reap_ffmpeg, _join_readers,
 )
 
 
@@ -84,6 +85,55 @@ class FFmpegProcessTests(unittest.TestCase):
                 "import time; print('ready'); time.sleep(30)",
                 progress_parser=lambda _line: cancel.set(), cancel_event=cancel,
             )
+
+    def test_reap_escalates_after_terminate_wait_os_error(self):
+        process = Mock(pid=123)
+        process.poll.return_value = None
+
+        def wait(*, timeout):
+            self.assertEqual(timeout, 3.0)
+            if process.kill.call_count == 0:
+                raise OSError("wait failed")
+            process.poll.return_value = -9
+            return -9
+
+        process.wait.side_effect = wait
+        _reap_ffmpeg(process)
+        process.terminate.assert_called_once()
+        process.kill.assert_called_once()
+        self.assertEqual(process.poll(), -9)
+
+    def test_reap_retries_denied_kill_and_timeout_until_exit(self):
+        process = Mock(pid=123)
+        process.poll.return_value = None
+        process.terminate.side_effect = OSError("terminate denied")
+        process.kill.side_effect = [OSError("kill denied"), None, None]
+
+        def wait(*, timeout):
+            if process.kill.call_count == 2:
+                raise subprocess.TimeoutExpired("ffmpeg", timeout)
+            process.poll.return_value = -9
+            return -9
+
+        process.wait.side_effect = wait
+        with patch("app.ffmpeg.process.sleep") as retry_delay, self.assertLogs(
+            "app.ffmpeg.process", level="ERROR"
+        ) as logs:
+            _reap_ffmpeg(process)
+        self.assertEqual(process.kill.call_count, 3)
+        self.assertEqual(retry_delay.call_count, 2)
+        self.assertEqual(process.poll(), -9)
+        self.assertIn("shutdown unconfirmed", logs.output[0])
+
+    def test_join_readers_waits_for_confirmed_exit(self):
+        slow = Mock()
+        slow.is_alive.side_effect = [True, True, False]
+        fast = Mock()
+        fast.is_alive.return_value = False
+        with self.assertLogs("app.ffmpeg.process", level="WARNING"):
+            _join_readers([slow, fast])
+        self.assertEqual(slow.join.call_count, 3)
+        fast.join.assert_called_once_with(timeout=1.0)
 
     def test_pre_cancelled_work_does_not_spawn(self):
         cancel = threading.Event()

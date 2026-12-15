@@ -7,29 +7,78 @@ Windows Rust CI separately compiles the actual D3D11 NVENC worker.
 from __future__ import annotations
 
 from pathlib import Path
-from concurrent.futures import CancelledError, Future
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 import os
 import json
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Timer, enumerate as active_threads
+from types import SimpleNamespace
+from threading import Event, Thread, Timer, enumerate as active_threads
 import unittest
 from unittest.mock import MagicMock, patch
 
 from app.preview.native_canvas_layer_packets import (
     DeferredNativeCanvasFrame, DeferredNativeCanvasLayer,
-    NativeCanvasBgraLayer, NativeCanvasFrame,
+    NativeCanvasBgraLayer, NativeCanvasFrame, NativeCanvasVideoLayer,
 )
 from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderCancelledError, RenderError, RenderSettings, RenderResult
 from app.renderer.native_gpu_stream import (
     NativeGpuPreflightError, probe_native_gpu, render_native_gpu_playlist, stream_native_canvas_h264,
-    _publish_enriched_report,
+    _publish_enriched_report, _abort_worker, _join_native_thread,
 )
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_frame_transport import supports_lz4_transport
 from app.timeline.compiler import compile_playlist
 from app.models.playlist import PlaylistTrack
+
+
+class NativeShutdownTests(unittest.TestCase):
+    def test_abort_retries_os_errors_and_wait_timeout_until_confirmed_exit(self):
+        worker = MagicMock(pid=123)
+        # Exit state depends on successful reaping, not the number of
+        # diagnostic poll() calls. Preserve all three kill-attempt checks.
+        worker.poll.return_value = None
+        worker.terminate.side_effect = ProcessLookupError('exit race')
+        worker.kill.side_effect = [OSError('kill denied'), None, None]
+
+        def wait_for_exit(*, timeout):
+            self.assertEqual(timeout, 4)
+            if worker.wait.call_count == 1:
+                raise subprocess.TimeoutExpired('native', timeout)
+            worker.poll.return_value = 0
+            return 0
+
+        worker.wait.side_effect = wait_for_exit
+        with patch('app.renderer.native_gpu_stream.sleep') as pause:
+            with self.assertLogs('app.renderer.native_gpu_stream', level='ERROR') as logs:
+                _abort_worker(worker)
+        worker.terminate.assert_called_once()
+        self.assertEqual(worker.kill.call_count, 3)
+        self.assertEqual(worker.wait.call_count, 2)
+        self.assertEqual(pause.call_count, 2)
+        self.assertEqual(len(logs.records), 1)
+
+    def test_abort_does_not_stop_already_exited_worker(self):
+        worker = MagicMock()
+        worker.poll.return_value = 0
+        _abort_worker(worker)
+        worker.terminate.assert_not_called()
+        worker.kill.assert_not_called()
+        worker.wait.assert_not_called()
+
+    def test_native_thread_join_waits_for_exit_and_skips_unstarted_thread(self):
+        thread = MagicMock(ident=123, name='native test sender')
+        thread.is_alive.side_effect = [True, True, False]
+        with self.assertLogs('app.renderer.native_gpu_stream', level='WARNING') as logs:
+            _join_native_thread(thread)
+        self.assertEqual(thread.join.call_count, 3)
+        self.assertTrue(all(call.kwargs == {'timeout': 1.0} for call in thread.join.call_args_list))
+        self.assertEqual(len(logs.records), 1)
+        unstarted = MagicMock(ident=None)
+        _join_native_thread(unstarted)
+        unstarted.join.assert_not_called()
+        _join_native_thread(None)
 
 
 class NativeEnrichedReportPublicationTests(unittest.TestCase):
@@ -400,6 +449,128 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
                 )
                 return result
 
+    def test_partial_native_startup_failure_reaps_child_and_closes_pipes(self):
+        if os.name != "nt":
+            self.skipTest("The native export transport is Windows-only")
+        for failure in ("mms-native-gpu-output", "mms-native-gpu-errors", "executor"):
+            with self.subTest(failure=failure), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                children = []
+                readers = []
+                original_popen = subprocess.Popen
+
+                def launch(arguments, **kwargs):
+                    child = original_popen(
+                        [sys.executable, "-c", "import time; time.sleep(30)"], **kwargs,
+                    )
+                    children.append(child)
+                    return child
+
+                def make_reader(*args, **kwargs):
+                    reader = Thread(*args, **kwargs)
+                    readers.append(reader)
+                    if reader.name == failure:
+                        def fail_start():
+                            raise RuntimeError("injected startup failure")
+                        reader.start = fail_start
+                    return reader
+
+                def make_executor(*args, **kwargs):
+                    if failure == "executor":
+                        raise RuntimeError("injected startup failure")
+                    return ThreadPoolExecutor(*args, **kwargs)
+
+                with (patch("app.renderer.native_gpu_stream.subprocess.Popen", side_effect=launch),
+                      patch("app.renderer.native_gpu_stream.Thread", side_effect=make_reader),
+                      patch("app.renderer.native_gpu_stream.ThreadPoolExecutor", side_effect=make_executor)):
+                    with self.assertRaisesRegex(RuntimeError, "injected startup failure"):
+                        stream_native_canvas_h264(
+                            generated_frames(1, 64, 64), executable=Path(sys.executable),
+                            video_path=root / "video.h264", report_path=root / "report.json",
+                            width=64, height=64, fps=30, duration_seconds=1 / 30,
+                            expected_frames=1, optimizations=NativeGpuOptimizations(),
+                        )
+                self.assertEqual(len(children), 1)
+                child = children[0]
+                self.assertIsNotNone(child.poll())
+                self.assertTrue(all(pipe.closed for pipe in (child.stdin, child.stdout, child.stderr)))
+                self.assertTrue(all(not reader.is_alive() for reader in readers))
+                self.assertFalse((root / "video.h264").exists())
+                self.assertFalse((root / "report.json").exists())
+
+    def test_large_stdout_report_does_not_block_worker_exit_after_last_ack(self):
+        worker = MOCK_NATIVE_SOURCE + '\nprint(json.dumps(dict(payload, diagnostics="x"*262144), indent=2))\n'
+        profiles = {
+            "serial": NativeGpuOptimizations(),
+            "pipeline": NativeGpuOptimizations(pipelined=True),
+            "shared_early_ack": NativeGpuOptimizations(
+                pipelined=True, reuse_layers=True, shared_packet_transport=True,
+                early_packet_ack=True,
+            ),
+        }
+        for name, profile in profiles.items():
+            for count in (1, 6):
+                with self.subTest(profile=name, count=count):
+                    accepted, flushed = [], []
+                    flag = Event()
+                    watchdog = Timer(30, flag.set)
+                    try:
+                        def flush():
+                            flushed.append(list(accepted))
+                            watchdog.start()
+
+                        result = self._run_mock(
+                            count=count, worker_source=worker, cancel=flag,
+                            optimizations=profile, timeout=30,
+                            progress_callback=lambda done, total: accepted.append(done),
+                            encoder_flush_callback=flush,
+                        )
+                    finally:
+                        watchdog.cancel()
+                        if watchdog.ident is not None:
+                            watchdog.join()
+                    self.assertFalse(flag.is_set(), "Worker blocked while draining final stdout")
+                    self.assertEqual(result["frames_encoded"], count)
+                    self.assertEqual(accepted, list(range(1, count+1)))
+                    self.assertEqual(flushed, [accepted])
+                    self.assertEqual(result["frame_pipeline_enabled"], profile.pipelined)
+                    if profile.shared_packet_transport:
+                        self.assertTrue(result["frame_shared_packet_enabled"])
+
+    def test_large_final_stdout_does_not_override_invalid_file_report(self):
+        # A valid-looking stdout report must never replace the authoritative
+        # report file or turn an unsuccessful worker exit into success.
+        diagnostic = '\nprint(json.dumps(dict(payload, diagnostics="x"*262144), indent=2))\n'
+        cases = (
+            ('report.write_text("{broken", encoding="utf8")', "unreadable final report"),
+            ('report.write_text(json.dumps(dict(payload, frames_encoded=count-1)), encoding="utf8")',
+             "did not complete the entire timeline"),
+            ('report.unlink()', "without both final outputs"),
+            ('sys.stderr.write("final encoder failed\\n"); raise SystemExit(7)', "final encoder failed"),
+        )
+        for tail, message in cases:
+            with self.subTest(tail=tail):
+                flag = Event()
+                watchdog = Timer(30, flag.set)
+                accepted = []
+                with patch("app.renderer.native_gpu_stream._publish_enriched_report") as publish:
+                    try:
+                        with self.assertRaisesRegex(RenderError, message):
+                            self._run_mock(
+                                count=3, worker_source=MOCK_NATIVE_SOURCE+diagnostic+tail+"\n",
+                                cancel=flag, timeout=30,
+                                optimizations=NativeGpuOptimizations(pipelined=True),
+                                progress_callback=lambda done, total: accepted.append(done),
+                                encoder_flush_callback=watchdog.start,
+                            )
+                    finally:
+                        watchdog.cancel()
+                        if watchdog.ident is not None:
+                            watchdog.join()
+                    self.assertFalse(flag.is_set(), "Worker blocked while draining final stdout")
+                    self.assertEqual(accepted, [1, 2, 3])
+                    publish.assert_not_called()
+
     def test_named_mapping_keeps_frame_order_reuse_and_worker_acknowledgements(self):
         result = self._run_mock(count=8, optimizations=NativeGpuOptimizations(
             pipelined=True, reuse_layers=True, shared_packet_transport=True,
@@ -492,6 +663,24 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
         self.assertTrue(accelerated["frame_reuse_enabled"])
         self.assertEqual(accelerated["frame_reused_planes"], 5)
         self.assertEqual(accelerated["native_optimization_profile"], "accelerated")
+
+    def test_experimental_video_blur_cache_flag_is_explicit_and_per_export(self):
+        for name in ("standard", "accelerated", "cpu_parallel", "automatic"):
+            self.assertFalse(NativeGpuOptimizations.for_profile(name).experimental_video_blur_cache)
+
+        marker = 'count = int(flags["--expected-frames"])'
+        for enabled in (False, True, False):
+            expected = "1" if enabled else None
+            worker = MOCK_NATIVE_SOURCE.replace(
+                marker,
+                'assert flags.get("--experimental-video-blur-cache") == '
+                + repr(expected) + '\n' + marker,
+                1,
+            )
+            with self.subTest(enabled=enabled):
+                result = self._run_mock(count=2, worker_source=worker,
+                    optimizations=NativeGpuOptimizations(experimental_video_blur_cache=enabled))
+                self.assertEqual(result["frames_encoded"], 2)
 
     def test_automatic_profile_keeps_bounded_pipeline_and_adaptive_wire(self):
         automatic = NativeGpuOptimizations.for_profile("automatic")
@@ -945,6 +1134,95 @@ class NativeGpuStreamTransportTests(unittest.TestCase):
                     self.assertFalse(owned[0].exists())
                     self.assertFalse((root / "result.mp4").exists())
                     finalizer.assert_not_called()
+
+    def test_video_packet_cancel_and_worker_failure_release_owned_resources(self):
+        if os.name != "nt":
+            self.skipTest("The native export transport is Windows-only")
+        original_popen = subprocess.Popen
+        for pipelined in (False, True):
+            for cancel_instead in (False, True):
+                with self.subTest(pipelined=pipelined, cancel=cancel_instead), TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    media = root / "input.mp4"
+                    media.write_bytes(b"mock video; not decoded by the test double")
+                    output = root / "existing.mp4"
+                    output.write_bytes(b"existing user output")
+                    track = PlaylistTrack(str(root / "song.wav"), "Sine", duration_seconds=1)
+                    plan = compile_playlist([track])
+                    renderer = MagicMock(spec=FFmpegRenderer)
+                    renderer.executable = root / "ffmpeg.exe"
+                    cancel = Event()
+                    workers, closed, staging, accepted = [], [], [], []
+                    source = SimpleNamespace(assets=(SimpleNamespace(index=0, path=media),))
+                    base = NativeCanvasBgraLayer("base", 64, 64, bytes(64 * 64 * 4))
+
+                    def frames():
+                        try:
+                            for index in range(30):
+                                video = NativeCanvasVideoLayer(
+                                    "layer:0", 1, 1, b"", clip=(0, 0, 64, 64),
+                                    asset=0, media_time=round(index * 10_000_000 / 30),
+                                    blur_radius=4, mask_shape="circle",
+                                )
+                                yield NativeCanvasFrame(64, 64, (base, video), 5)
+                        finally:
+                            closed.append(True)
+
+                    script = MOCK_NATIVE_SOURCE.replace(
+                        '    print(f"MMS_FRAME_ACCEPTED {index}", flush=True)',
+                        '    assert data["layers"][1]["kind"] == "video_source"\n'
+                        '    assert data["layers"][1]["bytes"] == 0\n'
+                        '    assert data["layers"][1]["asset"] == 0\n'
+                        '    assert data["layers"][1]["blur_radius"] == 4\n'
+                        '    if index == 0:\n'
+                        '        output.with_name(output.name + ".part").write_bytes(b"owned video")\n'
+                        '        report.with_suffix(".json.part").write_bytes(b"owned report")\n'
+                        + ('    if index == 1:\n        raise SystemExit(7)\n' if not cancel_instead else '')
+                        + '    print(f"MMS_FRAME_ACCEPTED {index}", flush=True)',
+                    )
+                    self.assertNotEqual(script, MOCK_NATIVE_SOURCE)
+                    worker_path = root / "worker.py"
+                    worker_path.write_text(script, encoding="utf-8")
+
+                    def launch(arguments, **kwargs):
+                        self.assertIn(str(media), arguments)
+                        process = original_popen(
+                            [sys.executable, "-u", str(worker_path), *arguments[1:]], **kwargs,
+                        )
+                        workers.append(process)
+                        return process
+
+                    def progress(done, total):
+                        accepted.append(done)
+                        if cancel_instead and done == 1:
+                            cancel.set()
+
+                    expected_error = RenderCancelledError if cancel_instead else RenderError
+                    with patch("app.renderer.native_gpu_stream.subprocess.Popen", side_effect=launch), patch(
+                        "app.renderer.native_gpu_stream.finalize_native_gpu_mp4"
+                    ) as finalizer:
+                        with self.assertRaises(expected_error):
+                            render_native_gpu_playlist(
+                                renderer, frames(), executable=Path(sys.executable),
+                                tracks=[track], compiled_plan=plan,
+                                prepared_audio_path=root / "prepared.m4a", output_path=output,
+                                settings=RenderSettings(fps=30, output_width=64, output_height=64),
+                                cancel_event=cancel, progress_callback=progress,
+                                storage_path_callback=lambda stage, directory: staging.append(directory),
+                                optimizations=NativeGpuOptimizations(pipelined=pipelined, reuse_layers=True),
+                                video_sources=(source,),
+                            )
+                        finalizer.assert_not_called()
+                    self.assertEqual(accepted, [1])
+                    self.assertEqual(closed, [True])
+                    self.assertEqual(len(workers), 1)
+                    self.assertIsNotNone(workers[0].poll())
+                    self.assertTrue(all(pipe.closed for pipe in
+                                        (workers[0].stdin, workers[0].stdout, workers[0].stderr)))
+                    self.assertEqual(len(staging), 1)
+                    self.assertFalse(staging[0].exists())
+                    self.assertEqual(output.read_bytes(), b"existing user output")
+                    self.assertEqual(media.read_bytes(), b"mock video; not decoded by the test double")
 
     def test_cancelled_request_fails_without_starting_native_process(self):
         flag = Event()

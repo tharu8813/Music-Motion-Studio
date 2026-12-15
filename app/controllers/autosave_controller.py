@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, Slot
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from app.dialogs.recovery_selection_dialog import RecoverySelectionDialog, recovery_snapshot_description
@@ -25,14 +25,16 @@ if TYPE_CHECKING:
     from app.ui.main_window import MainWindow
 
 
-class AutosaveController:
+class AutosaveController(QObject):
     """Own periodic autosave and startup recovery on behalf of a MainWindow."""
 
     def __init__(self, window: "MainWindow", session: ProjectSession) -> None:
+        super().__init__(window if isinstance(window, QObject) else None)
         self.window = window
         self.session = session
         self.worker: AutosaveWorker | None = None
         self._waiting_for_pending = False
+        self._worker_change_serial: int | None = None
 
     def autosave(self) -> None:
         """Periodically write a recovery document without changing the active project.
@@ -49,6 +51,7 @@ class AutosaveController:
                 or self.worker is not None):
             return
         korean = window.translator.is_korean
+        captured_serial = self.session.change_serial
         try:
             document_data = window._project_document().to_dict()
         except (TypeError, ValueError) as error:
@@ -64,8 +67,10 @@ class AutosaveController:
         )
         worker.succeeded.connect(window._autosave_succeeded)
         worker.failed.connect(window._autosave_failed)
-        worker.finished.connect(lambda: self.thread_finished(worker))
+        # A QObject slot with queued delivery owns timer and UI operations.
+        worker.finished.connect(self._worker_finished, Qt.ConnectionType.QueuedConnection)
         self.worker = worker
+        self._worker_change_serial = captured_serial
         worker.start()
 
     def wait_for_pending(self) -> None:
@@ -82,6 +87,7 @@ class AutosaveController:
         finally:
             if self.worker is worker:
                 self.worker = None
+                self._worker_change_serial = None
             self._waiting_for_pending = False
             self.window.activity_progress.finish("autosave")
 
@@ -96,6 +102,12 @@ class AutosaveController:
     def failed(self, message: str) -> None:
         self.window.statusBar().showMessage(message, 5000)
 
+    @Slot()
+    def _worker_finished(self) -> None:
+        worker = self.sender()
+        if worker is not None and worker is self.worker:
+            self.thread_finished(worker)
+
     def thread_finished(self, worker: AutosaveWorker) -> None:
         # A queued finished callback can outlive disconnect() during an explicit drain.
         if self._waiting_for_pending or self.worker is not worker:
@@ -103,7 +115,18 @@ class AutosaveController:
         window = self.window
         window.activity_progress.finish("autosave")
         self.worker = None
+        captured_serial = self._worker_change_serial
+        self._worker_change_serial = None
         worker.deleteLater()
+        # A single-shot debounce can expire while this worker owns the slot.
+        # If a newer edit is still unsaved, restore that lost reservation.
+        # Explicit drains (close/project switch) never enter this branch.
+        if (captured_serial is not None and self.session.change_serial != captured_serial
+                and self.session.dirty and self.session.tracking_changes
+                and getattr(window, "_project_open", True)
+                and not window.project_controller.saving and not window.project_controller.loading
+                and not window._autosave_debounce_timer.isActive()):
+            window._autosave_debounce_timer.start()
 
     def show_recovery_problems(self, problems: list[RecoveryProblem]) -> None:
         """Explain unreadable backups without asking the user to delete them."""

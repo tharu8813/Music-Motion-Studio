@@ -88,5 +88,14 @@ class RenderOutcomeGate(QObject):
             return
         if kind in {"succeeded", "failed"}:
             handler(payload)
+        elif kind == "finished":
+            # The parent window outlives each export. Do not leave a gate
+            # retaining the result and bound completion handlers until exit.
+            try:
+                handler()
+            finally:
+                self.discard()
+                self._outcome = None
+                self.deleteLater()
         else:
             handler()

@@ -72,15 +72,18 @@ class NativeCrossfadeTests(unittest.TestCase):
         with self.assertRaisesRegex(RenderError, "matching plan"):
             bridge.prepare(self.root / "mix.m4a", "unused")
 
-    def test_sequential_plan_and_presentation_gap_are_rejected(self):
+    def test_sequential_plan_is_rejected_and_presentation_gap_is_resolved(self):
         with self.assertRaisesRegex(ValueError, "matching plan"):
             next(produce_complete_project_frames(
                 self.project, fps=24, scale=1, prepared_audio=self.root / "mix.m4a", ffmpeg="unused",
                 compiled_plan=compile_playlist(self.project.playlist),
             ))
         self.project.playlist[1].start_time_seconds = 4
-        with self.assertRaisesRegex(ValueError, "presentation gaps"):
-            validate_project_for_gpu_capture(self.project, scale=1, source_policy="dynamic-audio")
+        validate_project_for_gpu_capture(self.project, scale=1, source_policy="dynamic-audio")
+        from app.renderer.native_project_support import resolve_project_frame
+        gap_frame = resolve_project_frame(self.project, 3.5)
+        self.assertEqual(gap_frame["track"].id, self.project.playlist[0].id)
+        self.assertIsNone(gap_frame["junction"])
 
     def test_automix_ramp_and_trim_preserve_source_time(self):
         self.project.settings.transition_mode = "automix"

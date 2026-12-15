@@ -30,11 +30,13 @@ from app.utils.visualizer_paint import draw_visualizer_content
 from app.utils.waveform_paint import paint_waveform
 from app.utils.subprocess_utils import hidden_process_kwargs
 from app.utils.native_staging_owner import record_scoped_process
-from app.renderer.canvas_pipe import CanvasPipeError, PipedCanvasStream, piped_export_supported
 from app.renderer.native_export import analyze_pcm_windows, reduce_frequency_bands
 
 
 CANVAS_REACTION_BANDS = 24
+# Canvas reactions use a fixed source-audio analysis clock. Output FPS only
+# determines when those envelopes are sampled, not how they are constructed.
+CANVAS_REACTION_FPS = 60
 
 
 class PythonVisualizerError(RuntimeError):
@@ -206,96 +208,11 @@ class PythonVisualizerRenderer:
         progress_callback: Callable[[float, str], None] | None = None,
         track_windows: Sequence[tuple[float, ...]] = (),
     ) -> Iterator[list[list[str]]]:
-        """Draw bounded RGBA streams while the final encoder consumes them."""
-        if not piped_export_supported():
-            yield [["-i", str(path)] for path in self.render_layers(
-                audio_path, overlays, fps, directory, cancel_event,
-                progress_callback, track_windows,
-            )]
-            return
-        if not overlays:
-            yield []
-            return
-        levels, waveform, stereo = self._audio_levels(
-            audio_path, overlays, fps, cancel_event, progress_callback,
-        )
-        pipes: list[PipedCanvasStream] = []
-        workers: list[threading.Thread] = []
-        errors: list[Exception] = []
-        failure_lock = threading.Lock()
-        stream_stop = threading.Event()
-
-        class StreamCancellation:
-            def is_set(self) -> bool:
-                return cancel_event.is_set() or stream_stop.is_set()
-
-        stream_cancel = StreamCancellation()
-
-        def check_streams() -> None:
-            if cancel_event.is_set():
-                raise PythonVisualizerError("Rendering was cancelled.")
-            with failure_lock:
-                failure = errors[0] if errors else None
-            if failure is not None:
-                raise PythonVisualizerError(str(failure)) from failure
-
-        def produce(pipe: PipedCanvasStream, frames: Iterator[QImage]) -> None:
-            try:
-                for image in frames:
-                    if stream_cancel.is_set():
-                        return
-                    pipe.submit(image, 1.0 / fps)
-                if not stream_cancel.is_set():
-                    pipe.finish()
-            except Exception as error:
-                with failure_lock:
-                    if not stream_cancel.is_set():
-                        errors.append(error)
-                        stream_stop.set()
-            finally:
-                if stream_cancel.is_set():
-                    pipe.cancel()
-
-        try:
-            for index, overlay in enumerate(overlays):
-                check_streams()
-                source_levels = waveform if getattr(overlay, "kind", "") == "waveform" else levels
-                frames = self._layer_frames(
-                    overlay, source_levels if source_levels is not None else levels,
-                    fps, stream_cancel, None, stereo, track_windows,
-                )
-                pipe = PipedCanvasStream(
-                    directory, f"visualizer:{index}", fps, preserve_alpha=True,
-                    queue_capacity=2, producer_cancel_event=stream_cancel,
-                )
-                pipes.append(pipe)
-                pipe.submit(next(frames), 1.0 / fps)
-                # Every input needs its own producer: a pool smaller than the
-                # input count can deadlock while FFmpeg opens the remaining pipes.
-                worker = threading.Thread(
-                    target=produce, args=(pipe, frames),
-                    name=f"visualizer-stream-{index}",
-                )
-                worker.start()
-                workers.append(worker)
-            check_streams()
-            yield [pipe.input_arguments() for pipe in pipes]
-            for worker in workers:
-                worker.join()
-            check_streams()
-        except (CanvasPipeError, PythonVisualizerError) as error:
-            check_streams()
-            if isinstance(error, PythonVisualizerError):
-                raise
-            raise PythonVisualizerError(str(error)) from error
-        finally:
-            # Signal first, so writers blocked on connect, queue or write can
-            # release without racing a second cancel from the owning thread.
-            stream_stop.set()
-            for worker in workers:
-                worker.join()
-            for pipe in pipes:
-                pipe.cancel()
+        """Render visualizer overlay inputs using the file-backed fallback path."""
+        yield [["-i", str(path)] for path in self.render_layers(
+            audio_path, overlays, fps, directory, cancel_event,
+            progress_callback, track_windows,
+        )]
 
     @staticmethod
     def _report(

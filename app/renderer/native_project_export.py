@@ -4,6 +4,7 @@ On a render worker pass a GuiProjectFrameSource created by the GUI, sharing
 cancel_event. On the GUI/CLI thread the default lazy producer can be used
 directly. No editor scenes or source models are mutated or passed to workers.
 """
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
 import logging
@@ -22,6 +23,7 @@ from app.renderer.ffmpeg_renderer import (
     FFmpegRenderer, ExportMetadata, RenderSettings, RenderError, RenderCancelledError,
     uses_gapless_playlist,
 )
+from app.renderer.motioncore_capabilities import parse_adapter_list
 from app.renderer.native_bar_layers import GPU_BAR_STYLES
 from app.renderer.native_gpu_stream import NativeGpuPreflightError, probe_native_gpu, render_native_gpu_playlist
 from app.renderer.native_project_frames import produce_complete_project_frames, _check_cancel
@@ -129,7 +131,8 @@ def export_project_document(
     project, output_path, *, native_exe=None, fps=60, scale=0.5,
     ffmpeg=None, cancel_event=None, progress_callback=None, frame_source=None,
     mux_progress_callback=None, audio_bitrate="192k", storage_path_callback=None,
-    preparation_progress_callback=None, optimizations=None,
+    preparation_progress_callback=None, optimizations=None, encoder_resolved_callback=None,
+    runtime_info_callback=None, compositor_backend: str | None = None,
     native_nvenc_preset=DEFAULT_NATIVE_NVENC_PRESET, native_nvenc_cq=0,
     video_codec="h264_nvenc", encoder_selection="auto", crf=18, preset="medium",
 ):
@@ -142,6 +145,9 @@ def export_project_document(
             mux_progress_callback=mux_progress_callback, audio_bitrate=audio_bitrate,
             storage_path_callback=storage_path_callback,
             preparation_progress_callback=preparation_progress_callback,
+            encoder_resolved_callback=encoder_resolved_callback,
+            runtime_info_callback=runtime_info_callback,
+            compositor_backend=compositor_backend,
             optimizations=optimizations,
             native_nvenc_preset=native_nvenc_preset, native_nvenc_cq=native_nvenc_cq,
             video_codec=video_codec, encoder_selection=encoder_selection,
@@ -156,7 +162,8 @@ def _export_project_document(
     project, output_path, *, native_exe=None, fps=60, scale=0.5,
     ffmpeg=None, cancel_event=None, progress_callback=None, frame_source=None,
     mux_progress_callback=None, audio_bitrate="192k", storage_path_callback=None,
-    preparation_progress_callback=None, optimizations=None,
+    preparation_progress_callback=None, optimizations=None, encoder_resolved_callback=None,
+    runtime_info_callback=None, compositor_backend: str | None = None,
     native_nvenc_preset=DEFAULT_NATIVE_NVENC_PRESET, native_nvenc_cq=0,
     video_codec="h264_nvenc", encoder_selection="auto", crf=18, preset="medium",
 ):
@@ -206,12 +213,51 @@ def _export_project_document(
     crossfade = project.settings.transition_mode == "crossfade"
     plan = (native_crossfade_plan(project) if crossfade
             else compile_playlist(project.playlist, enabled_only=True))
+    video_staging_stack = ExitStack()
     try:
-        video_sources = prepare_native_video_sources(project, plan, scale, renderer.executable, cancel) if has_video else {}
-    except RenderCancelledError:
-        raise
-    except RenderError as error:
-        raise NativeGpuPreflightError(str(error)) from error
+        video_staging = (
+            Path(video_staging_stack.enter_context(TemporaryDirectory(prefix="mms-native-video-")))
+            if has_video else None
+        )
+        try:
+            video_sources = (
+                prepare_native_video_sources(
+                    project, plan, scale, renderer.executable, cancel,
+                    staging_dir=video_staging, target_fps=fps,
+                ) if has_video else {}
+            )
+        except RenderCancelledError:
+            raise
+        except RenderError as error:
+            raise NativeGpuPreflightError(str(error)) from error
+        return _export_prepared_project_document(
+            project, output, started=started, fps=fps, scale=scale, ffmpeg=ffmpeg, native_exe=native_exe,
+            cancel=cancel, frame_source=frame_source, renderer=renderer, executable=executable,
+            tracks=tracks, automix=automix, crossfade=crossfade, plan=plan, stack=stack,
+            video_sources=video_sources, audio_bitrate=audio_bitrate,
+            native_nvenc_preset=native_nvenc_preset, native_nvenc_cq=native_nvenc_cq,
+            video_codec=video_codec, encoder_selection=encoder_selection, crf=crf, preset=preset,
+            optimizations=optimizations, progress_callback=progress_callback,
+            mux_progress_callback=mux_progress_callback,
+            preparation_progress_callback=preparation_progress_callback,
+            storage_path_callback=storage_path_callback,
+            encoder_resolved_callback=encoder_resolved_callback,
+            runtime_info_callback=runtime_info_callback,
+            video_staging_dir=video_staging,
+            compositor_backend=compositor_backend,
+        )
+    finally:
+        video_staging_stack.close()
+
+
+def _export_prepared_project_document(
+    project, output, *, started, fps, scale, ffmpeg, native_exe, cancel, frame_source, renderer,
+    executable, tracks, automix, crossfade, plan, stack, video_sources, audio_bitrate,
+    native_nvenc_preset, native_nvenc_cq, video_codec, encoder_selection, crf, preset,
+    optimizations, progress_callback, mux_progress_callback, preparation_progress_callback,
+    storage_path_callback, encoder_resolved_callback, runtime_info_callback=None,
+    video_staging_dir=None, compositor_backend=None,
+):
     settings = RenderSettings(
         fps=fps, video_codec=video_codec, crf=crf, preset=preset,
         audio_bitrate=audio_bitrate,
@@ -260,6 +306,7 @@ def _export_project_document(
         **({"query_bars": True} if query_bars else {}),
         **({"query_unpremultiply": True} if query_unpremultiply else {}),
         **({"query_fast_digest": True} if query_fast_digest else {}),
+        **({"compositor_backend": compositor_backend} if compositor_backend is not None else {}),
     )
     chosen = str(encoder.get("name") or "nvenc")
     if chosen == "nvenc":
@@ -278,6 +325,20 @@ def _export_project_document(
             f"The selected encoder '{settings.video_codec}' was not used. "
             f"The worker reported '{actual_codec}'."
         )
+    if encoder_resolved_callback is not None:
+        encoder_resolved_callback(actual_codec, tuple(encoder.get("arguments", ())))
+    if runtime_info_callback is not None:
+        adapters = parse_adapter_list(encoder.get("available_adapters", ()))
+        runtime_info_callback({
+            "compositor_backend": str(encoder.get("compositor_backend") or "gpu"),
+            "adapter_name": str(encoder.get("adapter_name") or ""),
+            "video_encoder": actual_codec,
+            "encoder_selection": encoder_selection,
+            "hardware_adapters": [
+                {"name": a.name, "vendor": a.vendor_name, "vram_mb": a.dedicated_video_memory_mb}
+                for a in adapters
+            ],
+        })
     if capabilities is not None:
         layer_limit = (capabilities["canvas_layer_limit"] if required_schema >= 4
                        else optimizations.canvas_layer_limit)
@@ -351,7 +412,10 @@ def _export_project_document(
             if (gapless or automix) and video_sources:
                 # The preflight probes file paths only; rebuild occurrences
                 # against the actual duration without changing the GPU inputs.
-                video_sources = prepare_native_video_sources(project, plan, scale, renderer.executable, cancel)
+                video_sources = prepare_native_video_sources(
+                    project, plan, scale, renderer.executable, cancel,
+                    staging_dir=video_staging_dir, target_fps=fps,
+                )
                 if frame_source is not None:
                     frame_source.video_sources = video_sources
             if preparation_progress_callback is not None:

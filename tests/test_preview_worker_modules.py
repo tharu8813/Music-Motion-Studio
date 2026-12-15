@@ -125,6 +125,39 @@ class PreviewWorkerModuleTests(TestCase):
         levels, _peaks = result["meters"][0]
         self.assertGreater(float(np.max(levels[:, 0])), float(np.max(levels[:, 1])))
 
+    def test_reactive_preview_uses_export_mono_even_with_stereo_meter(self):
+        renderer = PythonVisualizerRenderer(Path("ffmpeg"))
+        profile = ("bass", .1, .3, 1.0, .05, "linear")
+        mono = np.zeros(8000, dtype=np.float32)
+        mono[2000:4000] = .5 * np.sin(2 * np.pi * 90 * np.arange(2000) / 8000)
+        stereo = np.column_stack((np.ones(8000) * .25, np.ones(8000) * .125)).astype(np.float32)
+        overlay = VisualizerOverlay(
+            kind="level_meter", width=100, height=100, x=0, y=0, style="bars", color="#ffffff",
+        )
+        for needs_meter in (False, True):
+            with self.subTest(stereo=needs_meter):
+                track = PlaylistTrack("track.wav", "Track")
+                worker = AudioAnalysisWorker(renderer, track, 24, 60,
+                    music_profiles=(profile,), overlays=(overlay,) if needs_meter else ())
+                results = []
+                worker.ready.connect(lambda _id, _fps, data: results.append(data))
+                with patch.object(renderer, "_decode_mono_audio", return_value=mono.copy()) as decode, \
+                     patch("app.preview.audio_analysis_worker.read_pcm", return_value=stereo.copy()) as local:
+                    worker.run()
+                decode.assert_called_once_with(Path(track.file_path), worker.cancel_event)
+                self.assertEqual(local.call_count, int(needs_meter))
+                data, = results
+                self.assertTrue(data["reaction_ffmpeg_mono"])
+                expected = renderer._analyze_levels(mono, 60, 24, worker.cancel_event)
+                np.testing.assert_array_equal(data["reaction_levels"], expected)
+                np.testing.assert_array_equal(data["bass"], renderer.bass_envelope(expected, 60))
+                np.testing.assert_array_equal(data["music_envelopes"][profile],
+                    renderer.music_envelope(expected, 60, profile))
+                if needs_meter:
+                    self.assertEqual(len(data["meters"]), 1)
+                    self.assertIsNotNone(data["meters"][0])
+                    self.assertFalse(np.array_equal(data["levels"], expected))
+
     def test_preview_falls_back_to_ffmpeg_for_audio_the_local_decoder_rejects(self):
         renderer = PythonVisualizerRenderer(Path("ffmpeg"))
         source = Path("track.m4a")

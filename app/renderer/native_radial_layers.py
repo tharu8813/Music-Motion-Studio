@@ -23,7 +23,8 @@ def supports_native_radial(overlay: VisualizerOverlay, width: int, height: int) 
         and overlay.animation_in in {"none", "fade"} and overlay.animation_out in {"none", "fade"}
         and overlay.loop_motion == overlay.mask_shape == "none"
         and not (overlay.keyframe_binding or overlay.frame_width or overlay.rotation)
-        and 8 <= overlay.width <= 3840 and 8 <= overlay.height <= 2160
+        and 8 <= overlay.width <= 3840 and 8 <= overlay.height <= 3840
+        and overlay.width * overlay.height <= 3840 * 2160
         and -overlay.width < overlay.x < width
         and -overlay.height < overlay.y < height
         and isfinite(overlay.line_width)

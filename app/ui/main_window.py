@@ -139,7 +139,6 @@ from app.services.update_service import (
 from app.presets.preset_service import PresetDefinition
 from app.presets.user_preset_service import UserPresetError, UserPresetService
 from app.preview.canvas_snapshot import CanvasSnapshot
-from app.preview.export_session import ExportSession
 from app.preview.gpu_texture_surface import (
     GPU_TEXTURE_SURFACE_AVAILABLE, GpuTexturePreviewSurface,
 )
@@ -320,7 +319,6 @@ class MainWindow(QMainWindow):
         self._sidebar_transition = False
         self._panel_transition_serial = {"left": 0, "right": 0, "bottom": 0}
         self._render_worker: RenderWorker | None = None
-        self._active_export_session: ExportSession | None = None
         self._export_dialog: ExportProgressDialog | None = None
         self._export_storage_monitor: ExportStorageMonitor | None = None
         self._export_ui_lock_state: tuple[bool, bool, bool, bool, bool] | None = None
@@ -3670,13 +3668,23 @@ class MainWindow(QMainWindow):
     def _apply_preset(self, preset: PresetDefinition) -> None:
         """Replace canvas sources with a preset while preserving the playlist."""
         artboard = self.canvas.scene_model.artboard_rect
-        self.store.replace(self._preset_sources_for_canvas(
+        sources = self._preset_sources_for_canvas(
             preset, artboard.width(), artboard.height(),
-        ))
+        )
+        self.store.replace(sources)
+        from app.animation.keyframes import missing_active_track_ids
+        track_ids = {track.id for track in self.playlist_service.tracks}
+        missing = set().union(*(missing_active_track_ids(source, track_ids) for source in sources))
         message = "프리셋을 적용했습니다. Ctrl+Z로 되돌릴 수 있습니다."
         if self.translator.language is not Language.KOREAN:
             message = "Preset applied. Press Ctrl+Z to undo."
-        self.statusBar().showMessage(message, 4000)
+        if missing:
+            message += (
+                f" 현재 재생목록에 없는 트랙 {len(missing)}개의 키프레임은 보존되지만 적용되지 않습니다."
+                if self.translator.language is Language.KOREAN else
+                f" Keyframes for {len(missing)} missing playlist tracks are retained but inactive."
+            )
+        self.statusBar().showMessage(message, 8000 if missing else 4000)
 
     def _save_current_as_preset(self) -> None:
         """Save every current canvas source as a reusable user preset."""
@@ -3767,6 +3775,9 @@ class MainWindow(QMainWindow):
             source.keyframes = transform_positions(source.keyframes, x_ratio, y_ratio,
                 old_width * x_ratio / 2 - source.width / 2,
                 old_height * y_ratio / 2 - source.height / 2, size_scale=factor)
+            from app.animation.custom_motion import scale_motion_translation
+            source.custom_intro_keyframes = scale_motion_translation(source.custom_intro_keyframes, factor)
+            source.custom_outro_keyframes = scale_motion_translation(source.custom_outro_keyframes, factor)
             for field in scalable_fields:
                 setattr(source, field, getattr(source, field) * factor)
             for line_style in source.subtitle_line_styles:

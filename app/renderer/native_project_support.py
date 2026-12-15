@@ -10,8 +10,14 @@ from app.timeline.compiler import compile_playlist
 from app.timeline.crossfade import compile_crossfade
 from app.services.native_gpu_limits import supports_native_gpu_dimensions
 from app.renderer.native_dynamic_layers import DYNAMIC_TYPES
-from app.renderer.native_project_transitions import frame_window, transition_preflight_reason
-from app.renderer.native_project_video import supports_native_video, video_placement, video_preflight_reason
+from app.renderer.native_project_transitions import (
+    frame_window_and_segment, is_presentation_gap, transition_preflight_reason,
+)
+from app.preview.frame_state import segment_junction
+from app.renderer.native_project_video import (
+    supports_native_video, video_content_fits, video_placement, video_preflight_reason,
+    video_scale_keyframe_reason,
+)
 
 class TimelineValidationError(ValueError):
     """Project cannot be represented faithfully by native GPU capture."""
@@ -61,11 +67,11 @@ def check_mix_windows(tracks, plan):
     windows = plan.presentation.windows
     if [w.track_id for w in windows] != [t.id for t in tracks]:
         raise TimelineValidationError("Mixed presentation does not match playlist order")
-    end = 0.0
+    prev_start = -1.0
     for window in windows:
-        if window.timeline_start > end + 1e-9:
-            raise TimelineValidationError("Native mix cannot represent presentation gaps")
-        end = window.timeline_end
+        if window.timeline_start < -1e-9 or window.timeline_start < prev_start - 1e-9:
+            raise TimelineValidationError("Mixed presentation windows must be non-negative and ordered")
+        prev_start = window.timeline_start
 
 
 def validate_mix_plan(project, plan):
@@ -190,14 +196,19 @@ def validate_project_for_gpu_capture(
     if gpu_video and source_policy == "dynamic-audio":
         for source in visible:
             if source.source_type is SourceType.VIDEO:
-                placement = video_placement(source, scale, (width, height))
-                # FFmpeg's YUV 4:2:0 overlay aligns positions to a two-pixel grid.
-                # A rotated box that leaves the canvas is refused, not cropped.
-                if placement is None:
+                reason = video_scale_keyframe_reason(source, scale)
+                if reason:
+                    raise TimelineValidationError(reason)
+                rect, clip = video_placement(source, scale, (width, height))
+                # The content box may leave the canvas. The draw clip is the
+                # even intersection, and a fully hidden source draws nothing.
+                if not video_content_fits(rect):
                     raise TimelineValidationError(video_preflight_reason(source))
-                (x, y, w, h), clip = placement
-                if not (0 <= x <= width - w and 0 <= y <= height - h
-                        and all(value % 2 == 0 for value in (x, y, w, h, *clip))):
+                if clip is not None and not (
+                    0 <= clip[0] <= clip[2] <= width and 0 <= clip[1] <= clip[3] <= height
+                    and clip[2] - clip[0] >= 2 and clip[3] - clip[1] >= 2
+                    and all(value % 2 == 0 for value in clip)
+                ):
                     raise TimelineValidationError(video_preflight_reason(source))
     if not any(track.enabled and track.duration_seconds > 0 for track in project.playlist):
         raise TimelineValidationError("Project has no enabled tracks with positive duration")
@@ -245,7 +256,7 @@ def resolve_project_frame(
     if not windows:
         raise TimelineValidationError("Compiled project has no presentation windows")
     try:
-        window = frame_window(plan, global_seconds)
+        window, segment = frame_window_and_segment(plan, global_seconds)
     except ValueError as exc:
         raise TimelineValidationError(str(exc)) from exc
     if frame_lookup is None:
@@ -266,20 +277,37 @@ def resolve_project_frame(
         if entry is None:
             raise TimelineValidationError("Compiled presentation references missing playlist track")
         track, number, intro, outro = entry
-    elapsed = window.source_at(global_seconds)
-    if elapsed < -1e-9 or elapsed >= track.duration_seconds + 1e-9:
-        raise TimelineValidationError("Compiled track elapsed time outside source duration")
-    phase = None
-    progress = 1.0
-    phase_duration = 0.0
-    if intro > 0 and elapsed < intro:
-        phase = "in"
-        progress = min(1.0, elapsed / intro)
-        phase_duration = intro
-    elif outro > 0 and elapsed >= track.duration_seconds - outro:
-        phase = "out"
-        progress = min(1.0, (elapsed - (track.duration_seconds - outro)) / outro)
-        phase_duration = outro
+    in_gap = is_presentation_gap(window, global_seconds)
+    if in_gap:
+        # Match ExportTimelinePlanner gap handling: hold the outgoing track at
+        # its end ("out", progress 1.0) or incoming track at 0.0 ("in", 0.0).
+        if global_seconds >= window.timeline_end - 1e-9:
+            elapsed = max(0.0, window.source_at(window.timeline_end))
+            phase = "out" if outro > 0 else None
+            progress = 1.0
+            phase_duration = outro
+        else:
+            elapsed = max(0.0, window.source_at(window.timeline_start))
+            phase = "in" if intro > 0 else None
+            progress = 0.0
+            phase_duration = intro
+        junction = None
+    else:
+        elapsed = window.source_at(global_seconds)
+        if elapsed < -1e-9 or elapsed >= track.duration_seconds + 1e-9:
+            raise TimelineValidationError("Compiled track elapsed time outside source duration")
+        phase = None
+        progress = 1.0
+        phase_duration = 0.0
+        if intro > 0 and elapsed < intro:
+            phase = "in"
+            progress = min(1.0, elapsed / intro)
+            phase_duration = intro
+        elif outro > 0 and elapsed >= track.duration_seconds - outro:
+            phase = "out"
+            progress = min(1.0, (elapsed - (track.duration_seconds - outro)) / outro)
+            phase_duration = outro
+        junction = segment_junction(segment, global_seconds)
     return {
         "track": track,
         "track_number": number,
@@ -292,4 +320,5 @@ def resolve_project_frame(
         "animation_progress": progress,
         "animation_phase_duration": phase_duration,
         "compiled_plan": plan,
+        "junction": junction,
     }

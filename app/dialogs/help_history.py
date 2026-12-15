@@ -36,8 +36,8 @@ _HISTORY = (
     ("2026-09-29", "2026-11-15", "2026-11-16", "1.4.1.0",
      """properties lyrics track_audio ffmpeg"""),
     ("2026-09-29", "2026-11-16", "2026-11-16", "1.4.1.0",
-     """start text_tokens video_source animation playlist project_content full_preview preview_controls
-      preview_quality lyrics_files track_details track_lyrics projects project_settings export export_process
+     """start text_tokens animation playlist project_content full_preview preview_controls
+      preview_quality lyrics_files track_details track_lyrics projects project_settings
       performance settings updates shortcuts"""),
     ("2026-10-06", "2026-10-06", "2026-11-16", "1.4.1.0",
      """music_reaction"""),
@@ -55,7 +55,9 @@ _HISTORY = (
      """legacy_keyframes background_effects"""),
     ("2026-11-03", "2026-11-04", "2026-11-16", "1.4.1.0",
      """custom_motion motion_shortcuts"""),
-    ("2026-11-14", "2026-11-14", "2026-11-16", "1.4.1.0",
+    ("2026-09-29", "2026-12-14", "2026-12-14", "1.4.3.0",
+     """video_source export export_process"""),
+    ("2026-11-14", "2026-12-14", "2026-12-14", "1.4.3.0",
      """export_engines"""),
 )
 

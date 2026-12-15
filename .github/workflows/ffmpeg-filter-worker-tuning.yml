@@ -32,27 +32,31 @@ jobs:
       - name: Verify tuned FFmpeg filter worker policy and regression safeguards
         run: python -m unittest -v tests.test_ffmpeg_filter_worker_tuning
       - name: Benchmark 720p actual multilayer FFmpeg filter and x264 encode
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance')
         shell: pwsh
         run: |
           python tools/benchmark_ffmpeg_filter_workers.py --ffmpeg "$env:PLAYLIST_CANVAS_TEST_FFMPEG" --width 1280 --height 720 --fps 30 --frames 90 --repeats 3 --output ffmpeg-worker-720p.json
           if ($LASTEXITCODE -ne 0) { throw '720p pixel parity or benchmark failed' }
       - name: Benchmark 1080p multilayer FFmpeg filter and x264 encode
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance')
         shell: pwsh
         run: |
           python tools/benchmark_ffmpeg_filter_workers.py --ffmpeg "$env:PLAYLIST_CANVAS_TEST_FFMPEG" --width 1920 --height 1080 --fps 30 --frames 60 --repeats 2 --output ffmpeg-worker-1080p.json
           if ($LASTEXITCODE -ne 0) { throw '1080p pixel parity or benchmark failed' }
       - name: Benchmark 1080p 60 FPS multilayer FFmpeg encode
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance')
         shell: pwsh
         run: |
           python tools/benchmark_ffmpeg_filter_workers.py --ffmpeg "$env:PLAYLIST_CANVAS_TEST_FFMPEG" --width 1920 --height 1080 --fps 60 --frames 90 --repeats 2 --output ffmpeg-worker-1080p60.json
           if ($LASTEXITCODE -ne 0) { throw '1080p60 pixel parity or benchmark failed' }
       - name: Benchmark 1080p60 medium-preset export path
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance')
         shell: pwsh
         run: |
           python tools/benchmark_ffmpeg_filter_workers.py --ffmpeg "$env:PLAYLIST_CANVAS_TEST_FFMPEG" --width 1920 --height 1080 --fps 60 --frames 60 --preset medium --repeats 2 --output ffmpeg-worker-1080p60-medium.json
           if ($LASTEXITCODE -ne 0) { throw '1080p60 medium-preset benchmark failed' }
       - name: Upload comparisons
-        if: always()
+        if: always() && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance'))
         uses: actions/upload-artifact@v6
         with:
           name: ffmpeg-overlay-worker-timings

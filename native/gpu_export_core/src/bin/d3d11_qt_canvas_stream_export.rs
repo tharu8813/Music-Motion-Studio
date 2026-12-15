@@ -117,7 +117,7 @@ mod windows_export {
     use music_motion_gpu_core::d3d11_ffmpeg_encoder::FfmpegPipeEncoder;
     use music_motion_gpu_core::d3d11_flatten::CanvasLayerFlattener;
     use music_motion_gpu_core::qt_canvas_packet::{
-        idle_video_decoders_to_release, load_qt_canvas_packet, CanvasPacketFrame, VideoRequest,
+        idle_video_decoders_to_release, load_qt_canvas_packet, CanvasPacketFrame, VideoRequest, VideoDecodeTotals,
         CANVAS_PACKET_SCHEMAS, MAX_RESIDENT_VIDEO_DECODERS, MAX_VIDEO_ASSETS,
     };
     use music_motion_gpu_core::canvas_stream::{
@@ -129,6 +129,7 @@ mod windows_export {
     use music_motion_gpu_core::resident_layer_cache::ResidentLayerCache;
     use music_motion_gpu_core::d3d11_affine::AffineLayerRenderer;
     use music_motion_gpu_core::d3d11_video_source::{GpuVideoSource, VideoDecodeRuntime};
+    use music_motion_gpu_core::d3d11_sw_video_source::SwVideoSource;
     use std::collections::{HashMap, HashSet};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -194,6 +195,16 @@ mod windows_export {
         Shader,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum CompositorBackend {
+        /// Hardware D3D11 GPU first; fall back to WARP only when allowed.
+        Auto,
+        /// Hardware D3D11 GPU only (default for strict hardware verification).
+        Gpu,
+        /// Explicit Direct3D 11 WARP software compositing (CPU fallback).
+        Warp,
+    }
+
     #[derive(Clone, Copy)]
     struct EncoderOptions {
         width: u32,
@@ -205,6 +216,7 @@ mod windows_export {
         adapter_luid: Option<u64>,
         encoder: EncoderMode,
         compositor: CompositorMode,
+        compositor_backend: CompositorBackend,
     }
 
     /// FFmpeg executable plus the output options selecting its H.264 encoder.
@@ -225,6 +237,7 @@ mod windows_export {
         binary_v3: bool,
         shared_packet_map: Option<String>,
         parallel_packet_validation: bool,
+        experimental_video_blur_cache: bool,
         /// Shared-map only: acknowledge a packet once its planes are owned,
         /// so the producer writes the next packet during upload and encode.
         early_packet_ack: bool,
@@ -255,6 +268,7 @@ mod windows_export {
         let mut binary_v3 = false;
         let mut shared_packet_map = None;
         let mut parallel_packet_validation = false;
+        let mut experimental_video_blur_cache = false;
         let mut early_packet_ack = false;
         let mut shared_packet_slots = 1usize;
         let mut shared_packet_capacity = SHARED_PACKET_CAPACITY;
@@ -265,6 +279,7 @@ mod windows_export {
         let mut video_sources = Vec::new();
         let mut encoder = EncoderMode::Auto;
         let mut compositor = CompositorMode::Auto;
+        let mut compositor_backend = CompositorBackend::Gpu;
         let mut ffmpeg_path = None;
         let mut ffmpeg_arguments: Option<Vec<String>> = None;
         while let Some(option) = arguments.next() {
@@ -298,6 +313,7 @@ mod windows_export {
                 "--output" => report = Some(PathBuf::from(value)),
                 "--shared-packet-map" => shared_packet_map = Some(value),
                 "--parallel-packet-validation" if value == "1" => parallel_packet_validation = true,
+                "--experimental-video-blur-cache" if value == "1" => experimental_video_blur_cache = true,
                 "--early-packet-ack" if value == "1" => early_packet_ack = true,
                 "--shared-packet-slots" => shared_packet_slots = value.parse::<usize>().ok()
                     .filter(|n| (1..=MAX_SHARED_PACKET_SLOTS).contains(n))
@@ -324,6 +340,12 @@ mod windows_export {
                     "shader" => CompositorMode::Shader,
                     _ => return Err("Compositor must be auto or shader".into()),
                 },
+                "--compositor-backend" => compositor_backend = match value.as_str() {
+                    "auto" => CompositorBackend::Auto,
+                    "gpu" => CompositorBackend::Gpu,
+                    "warp" => CompositorBackend::Warp,
+                    _ => return Err("Compositor backend must be auto, gpu or warp".into()),
+                },
                 "--ffmpeg" => ffmpeg_path = Some(PathBuf::from(value)),
                 "--ffmpeg-encoder-args" => ffmpeg_arguments = Some(
                     serde_json::from_str::<Vec<String>>(&value)
@@ -349,6 +371,7 @@ mod windows_export {
             adapter_luid,
             encoder,
             compositor,
+            compositor_backend,
         };
         let ffmpeg = match (ffmpeg_path, ffmpeg_arguments) {
             (Some(executable), Some(arguments)) => Some(FfmpegEncoderConfig { executable, arguments }),
@@ -359,11 +382,12 @@ mod windows_export {
             return Err("The FFmpeg encoder needs --ffmpeg and --ffmpeg-encoder-args".into());
         }
         if encoding.width < 64 || encoding.width > 3840
-            || encoding.height < 64 || encoding.height > 2160
+            || encoding.height < 64 || encoding.height > 3840
+            || u64::from(encoding.width) * u64::from(encoding.height) > 3840 * 2160
             || encoding.width % 2 != 0 || encoding.height % 2 != 0
             || !(2..=8).contains(&encoding.slots)
         {
-            return Err("Production D3D11 needs even 64..3840x64..2160 dimensions and 2..8 slots".into());
+            return Err("Production D3D11 needs even dimensions up to 4K (3840x2160 or 2160x3840) and 2..8 slots".into());
         }
         if !(1..=MAX_EXPORT_FPS).contains(&encoding.fps) {
             return Err("Invalid native export FPS".into());
@@ -382,6 +406,7 @@ mod windows_export {
             binary_v3,
             shared_packet_map,
             parallel_packet_validation,
+            experimental_video_blur_cache,
             early_packet_ack,
             shared_packet_slots,
             shared_packet_capacity,
@@ -435,13 +460,54 @@ mod windows_export {
         encoder: VideoEncoder,
         affine: AffineLayerRenderer,
         flattener: CanvasLayerFlattener,
-        processor: NativeBgraNv12VideoProcessor,
+        processor: Option<NativeBgraNv12VideoProcessor>,
         pool: NativeNv12FramePool,
         adapter_luid: u64,
+        compositor_backend: &'static str,
+    }
+
+    enum VideoSourceDecoder<'runtime> {
+        Gpu(GpuVideoSource<'runtime>),
+        Sw(SwVideoSource),
+    }
+
+    impl<'runtime> VideoSourceDecoder<'runtime> {
+        fn luma(&self) -> [f32; 3] {
+            match self {
+                Self::Gpu(d) => d.luma,
+                Self::Sw(d) => d.luma,
+            }
+        }
+        fn decoded_frames(&self) -> u64 {
+            match self {
+                Self::Gpu(d) => d.decoded_frames,
+                Self::Sw(d) => d.decoded_frames,
+            }
+        }
+        fn converted_frames(&self) -> u64 {
+            match self {
+                Self::Gpu(d) => d.converted_frames,
+                Self::Sw(d) => d.converted_frames,
+            }
+        }
+        fn seeks(&self) -> u64 {
+            match self {
+                Self::Gpu(d) => d.seeks,
+                Self::Sw(d) => d.seeks,
+            }
+        }
+        fn frame_with_limit(
+            &mut self, time_100ns: i64, limit_100ns: Option<i64>,
+        ) -> Result<Option<(&ID3D11Texture2D, i64)>, String> {
+            match self {
+                Self::Gpu(d) => d.frame_with_limit(time_100ns, limit_100ns),
+                Self::Sw(d) => d.frame_with_limit(time_100ns, limit_100ns),
+            }
+        }
     }
 
     struct VideoLayer<'runtime> {
-        decoder: GpuVideoSource<'runtime>,
+        decoder: VideoSourceDecoder<'runtime>,
         texture: ID3D11Texture2D,
         view: ID3D11RenderTargetView,
         clip: [u32; 4],
@@ -480,7 +546,59 @@ mod windows_export {
 
     const NVIDIA_VENDOR_ID: u32 = 0x10de;
 
+    fn available_hardware_adapters_json() -> Vec<Value> {
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        for index in 0.. {
+            let adapter = match unsafe { factory.EnumAdapters1(index) } {
+                Ok(adapter) => adapter,
+                Err(_) => break,
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || desc.VendorId == 0x1414 {
+                continue;
+            }
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            let luid = (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
+                | u64::from(desc.AdapterLuid.LowPart);
+            result.push(json!({
+                "name": name,
+                "vendor_id": desc.VendorId,
+                "device_id": desc.DeviceId,
+                "luid": luid,
+                "dedicated_video_memory_mb": desc.DedicatedVideoMemory / (1024 * 1024),
+            }));
+        }
+        result
+    }
+
+    fn open_warp_encoder(options: EncoderOptions, ffmpeg: Option<&FfmpegEncoderConfig>) -> Result<EncoderResources, String> {
+        if options.encoder == EncoderMode::Nvenc {
+            return Err("NVENC hardware encoding cannot be used with WARP software compositing".into());
+        }
+        let config = ffmpeg.ok_or("WARP software compositing requires an FFmpeg encoder configuration")?;
+        let pool = NativeNv12FramePool::new_warp(options.width, options.height, options.slots)?;
+        let encoder = VideoEncoder::Ffmpeg(FfmpegPipeEncoder::new_bgra(
+            &pool, options.fps, &config.executable, &config.arguments,
+        )?);
+        let affine = AffineLayerRenderer::new(&pool)?;
+        let flattener = CanvasLayerFlattener::new(&pool)?;
+        Ok(EncoderResources {
+            encoder, affine, flattener, processor: None, pool,
+            adapter_luid: 0,
+            compositor_backend: "warp",
+        })
+    }
+
     fn open_encoder(options: EncoderOptions, ffmpeg: Option<&FfmpegEncoderConfig>) -> Result<EncoderResources, String> {
+        if options.compositor_backend == CompositorBackend::Warp {
+            return open_warp_encoder(options, ffmpeg);
+        }
         let adapters = hardware_adapters(options.adapter_luid)?;
         let mut errors = Vec::new();
         for (adapter, vendor, luid) in adapters {
@@ -508,14 +626,26 @@ mod windows_export {
                     ),
                     (None, _) => return Err("This GPU has no NVENC and no FFmpeg encoder was configured".into()),
                 };
-                let processor = NativeBgraNv12VideoProcessor::new_for_pool(&pool)?;
+                let processor = Some(NativeBgraNv12VideoProcessor::new_for_pool(&pool)?);
                 let affine = AffineLayerRenderer::new(&pool)?;
                 let flattener = CanvasLayerFlattener::new(&pool)?;
-                Ok(EncoderResources { encoder, affine, flattener, processor, pool, adapter_luid: luid })
+                Ok(EncoderResources {
+                    encoder, affine, flattener, processor, pool, adapter_luid: luid,
+                    compositor_backend: "gpu",
+                })
             })();
             match opened {
                 Ok(resources) => return Ok(resources),
                 Err(error) => errors.push(format!("GPU adapter {luid} (vendor {vendor:04x}) could not start: {error}")),
+            }
+        }
+        if options.compositor_backend == CompositorBackend::Auto
+            && options.encoder != EncoderMode::Nvenc
+            && ffmpeg.is_some()
+        {
+            match open_warp_encoder(options, ffmpeg) {
+                Ok(resources) => return Ok(resources),
+                Err(warp_err) => errors.push(format!("WARP software fallback could not start: {warp_err}")),
             }
         }
         Err(if errors.is_empty() {
@@ -955,8 +1085,13 @@ mod windows_export {
         let started = Instant::now();
         let EncoderOptions { width, height, fps, slots, nvenc_preset, nvenc_cq, .. } = options.encoding;
         let mut clock = FrameClock::new(options.frames, fps, options.seconds)?;
-        let EncoderResources { mut pool, processor, mut affine, mut flattener, mut encoder, adapter_luid } =
-            open_encoder(options.encoding, options.ffmpeg.as_ref())?;
+        let EncoderResources {
+            mut pool, processor, mut affine, mut flattener, mut encoder, adapter_luid,
+            compositor_backend,
+        } = open_encoder(options.encoding, options.ffmpeg.as_ref())?;
+        if options.experimental_video_blur_cache {
+            affine.enable_experimental_blur_cache()?;
+        }
         let mut processor_composited_frames = 0u64;
         let stdin = io::stdin();
         let mut writer = StagedVideo::open(&options.video)?;
@@ -982,11 +1117,21 @@ mod windows_export {
             return Err("First Canvas packet dimensions differ from export settings".into());
         }
         let mut resident = ResidentLayerCache::new(width, height);
-        let runtime = if options.video_sources.is_empty() { None } else { Some(VideoDecodeRuntime::new(&pool)?) };
+        let runtime = if options.video_sources.is_empty() || processor.is_none() {
+            None
+        } else {
+            Some(VideoDecodeRuntime::new(&pool)?)
+        };
         let mut videos: HashMap<usize, VideoLayer> = HashMap::new();
         let mut video_frames = 0u64;
         let mut video_peak_decoders = 0usize;
         let mut video_decoder_releases = 0u64;
+        let mut video_decoder_opens = 0u64;
+        let mut video_decoder_resets = 0u64;
+        let mut video_placement_draws = 0u64;
+        let mut video_placement_reuse_hits = 0u64;
+        let mut video_peak_retained_decoders = 0usize;
+        let mut retired_video_totals = VideoDecodeTotals::default();
         let mut video_decode_seconds = 0.0;
         let adapter = pool.adapter_name().to_string();
         let mut pending: VecDeque<(usize, i64)> = VecDeque::with_capacity(slots);
@@ -1019,40 +1164,61 @@ mod windows_export {
                 if !seen_video.insert(request.asset) {
                     return Err("A native video asset was used more than once in one frame".into());
                 }
+                let clip = layer.geometry.clip;
+                let size_changed = videos.get(&request.asset).is_some_and(|existing| {
+                    existing.placement.decode_width != request.decode_width
+                        || existing.placement.decode_height != request.decode_height
+                        || existing.placement.decoder_crop() != request.decoder_crop()
+                });
+                if size_changed {
+                    if let Some(retired) = videos.remove(&request.asset) {
+                        retired_video_totals.add_instance(retired.decoder.decoded_frames(),
+                            retired.decoder.converted_frames(), retired.decoder.seeks());
+                        video_decoder_resets += 1;
+                    }
+                }
                 let entry = match videos.entry(request.asset) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        let runtime = runtime.as_ref().ok_or("Missing native video runtime")?;
-                        let decoder = GpuVideoSource::open(
-                            runtime, &pool, path,
-                            (request.content_width, request.content_height), request.crop,
-                        )?;
+                        let decoder = if let Some(runtime) = runtime.as_ref() {
+                            VideoSourceDecoder::Gpu(GpuVideoSource::open(
+                                runtime, &pool, path,
+                                (request.decode_width, request.decode_height), request.decoder_crop(),
+                            )?)
+                        } else {
+                            let ffmpeg_exe = options.ffmpeg.as_ref()
+                                .ok_or("WARP software video decoding requires --ffmpeg")?
+                                .executable.as_path();
+                            VideoSourceDecoder::Sw(SwVideoSource::open(
+                                &pool, ffmpeg_exe, path,
+                                (request.decode_width, request.decode_height), request.decoder_crop(),
+                            )?)
+                        };
                         let (texture, view) = affine.create_output()?;
                         affine.clear_output(&view);
-                        entry.insert(VideoLayer { decoder, texture, view, clip: layer.geometry.clip,
+                        video_decoder_opens += 1;
+                        entry.insert(VideoLayer { decoder, texture, view, clip,
                             placement: request, last_pts: None, last_used: 0 })
                     }
                 };
-                if entry.clip != layer.geometry.clip || entry.placement.crop != request.crop
-                    || entry.placement.flip_horizontal != request.flip_horizontal
-                    || entry.placement.flip_vertical != request.flip_vertical
-                    || entry.placement.border_radius != request.border_radius
-                    || entry.placement.saturation != request.saturation
-                    || entry.placement.brightness != request.brightness
-                    || entry.placement.contrast != request.contrast
-                    || entry.placement.rotation != request.rotation
-                    || entry.placement.origin_x != request.origin_x
-                    || entry.placement.origin_y != request.origin_y
-                    || entry.placement.content_width != request.content_width
-                    || entry.placement.content_height != request.content_height {
-                    return Err("Native video layer geometry changed mid-export".into());
+                // Static frames keep the same placement, so the copy path still
+                // runs only when the decoded picture changes. A keyframe updates
+                // the placed rectangle without reopening that decoder.
+                let moved = entry.clip != clip || !entry.placement.same_placement(request);
+                if moved {
+                    affine.clear_output(&entry.view);
                 }
-                let luma = entry.decoder.luma;
+                let luma = entry.decoder.luma();
                 let Some((decoded, actual)) = entry.decoder.frame_with_limit(time, request.media_limit)?
                     else { continue; };
-                if entry.last_pts != Some(actual) {
-                    affine.place_video(&entry.texture, &entry.view, decoded, entry.clip, request, luma)?;
+                if moved || entry.last_pts != Some(actual) {
+                    affine.place_video(&entry.texture, &entry.view, decoded, clip, request, luma)?;
                     entry.last_pts = Some(actual);
+                    entry.clip = clip;
+                    entry.placement = request;
+                    video_placement_draws += 1;
+                } else {
+                    video_placement_reuse_hits += 1;
                 }
                 entry.last_used = clock.submitted;
                 active_video.insert(request.asset);
@@ -1062,16 +1228,20 @@ mod windows_export {
             let open_decoders: Vec<(usize, u64)> = videos.iter().map(|(asset, layer)| (*asset, layer.last_used)).collect();
             let active: Vec<usize> = active_video.iter().copied().collect();
             for asset in idle_video_decoders_to_release(&open_decoders, &active, MAX_RESIDENT_VIDEO_DECODERS) {
-                videos.remove(&asset);
-                video_decoder_releases += 1;
+                if let Some(retired) = videos.remove(&asset) {
+                    retired_video_totals.add_instance(retired.decoder.decoded_frames(),
+                        retired.decoder.converted_frames(), retired.decoder.seeks());
+                    video_decoder_releases += 1;
+                }
             }
+            video_peak_retained_decoders = video_peak_retained_decoders.max(videos.len());
             if !options.video_sources.is_empty() {
                 video_decode_seconds += video_started.elapsed().as_secs_f64();
             }
             let mut layers = Vec::with_capacity(current.layers.len());
             for source in &current.layers {
                 let texture = if let Some(request) = source.video {
-                    if !active_video.contains(&request.asset) { continue; }
+                    if request.media_time.is_none() || !active_video.contains(&request.asset) { continue; }
                     &videos.get(&request.asset).ok_or("Native video output was not prepared")?.texture
                 } else if source.uses_resident_texture(width, height) {
                     resident.resource(&source.stream_key)?
@@ -1080,21 +1250,36 @@ mod windows_export {
                 };
                 layers.push(NativeCanvasBgraLayer { texture, opacity: source.composition_opacity() });
             }
-            let slot = if options.encoding.compositor == CompositorMode::Auto
-                && processor.can_blend_streams(layers.len())
-            {
-                processor_composited_frames += 1;
-                pool.queue_gpu_canvas_layers(&processor, &layers, pts)?
+            if let Some(ref processor) = processor {
+                let slot = if options.encoding.compositor == CompositorMode::Auto
+                    && processor.can_blend_streams(layers.len())
+                {
+                    processor_composited_frames += 1;
+                    pool.queue_gpu_canvas_layers(processor, &layers, pts)?
+                } else {
+                    let ordered: Vec<(&ID3D11Texture2D, f32)> = layers.iter()
+                        .map(|layer| (layer.texture, layer.opacity)).collect();
+                    let flat = flattener.flatten(&ordered)?;
+                    pool.queue_gpu_canvas_layers(
+                        processor, &[NativeCanvasBgraLayer { texture: flat, opacity: 1.0 }], pts,
+                    )?
+                };
+                timings.gpu_submit += submit_started.elapsed().as_secs_f64();
+                pending.push_back((slot, pts));
             } else {
+                // WARP software compositing: flatten via HLSL shaders to BGRA8
+                // and pipe directly to FFmpeg without ID3D11VideoProcessor.
                 let ordered: Vec<(&ID3D11Texture2D, f32)> = layers.iter()
                     .map(|layer| (layer.texture, layer.opacity)).collect();
                 let flat = flattener.flatten(&ordered)?;
-                pool.queue_gpu_canvas_layers(
-                    &processor, &[NativeCanvasBgraLayer { texture: flat, opacity: 1.0 }], pts,
-                )?
-            };
-            timings.gpu_submit += submit_started.elapsed().as_secs_f64();
-            pending.push_back((slot, pts));
+                timings.gpu_submit += submit_started.elapsed().as_secs_f64();
+                let VideoEncoder::Ffmpeg(pipe) = &mut encoder else {
+                    return Err("WARP software compositing requires the FFmpeg pipe encoder".into());
+                };
+                pipe.encode(flat)?;
+                pipe.drain(&mut |chunk| writer.write_packet(chunk))?;
+                clock.completed += 1;
+            }
             // Keep an actual maximum of ONE decoded CPU packet in memory.
             // Resident input textures are reused on the same immediate context;
             // prior composition commands precede the next dirty upload.
@@ -1156,7 +1341,8 @@ mod windows_export {
         clock.finish()?;
         resident.clear();
         affine.clear();
-        if pool.completed_count() != options.frames || encoded_frames != options.frames {
+        let expected_pool_completions = if processor.is_some() { options.frames } else { 0 };
+        if pool.completed_count() != expected_pool_completions || encoded_frames != options.frames {
             return Err("Native D3D11/NVENC completion counters did not match".into());
         }
         let bytes = writer.bytes_written;
@@ -1239,6 +1425,7 @@ mod windows_export {
             },
         });
         result["h264_sha256"] = json!(h264_sha256);
+        result["compositor_backend"] = json!(compositor_backend);
         result["d3d11_particle_layers_drawn"] = json!(affine.particle_layers_drawn);
         result["d3d11_particle_sprites_drawn"] = json!(affine.particle_sprites_drawn);
         result["d3d11_radial_layers_drawn"] = json!(affine.radial_layers_drawn);
@@ -1250,16 +1437,49 @@ mod windows_export {
             "patch_copies": affine.atlas_patch_copies, "patch_bytes": affine.atlas_patch_bytes,
             "peak_resident_bytes": affine.peak_atlas_bytes,
         });
+        let blur_stats = affine.video_blur_stats.get();
+        result["d3d11_video_blur_scratch"] = json!({
+            "cache_mode": if options.experimental_video_blur_cache { "bounded_lru" } else { "single" },
+            "peak_reserved_bytes_estimate": blur_stats.peak_reserved_bytes,
+            "peak_cached_layouts": blur_stats.peak_layouts,
+            "filter_calls": blur_stats.filter_calls,
+            "shader_passes": blur_stats.shader_passes,
+            "layout_allocations": blur_stats.layout_allocations,
+            "layout_reuses": blur_stats.layout_reuses,
+            "layout_replacements": blur_stats.layout_replacements,
+            "grade_allocations": blur_stats.grade_allocations,
+            "texture_allocations": blur_stats.texture_allocations,
+            "texture_releases": blur_stats.texture_releases,
+            "retained_textures_at_finish": blur_stats.retained_textures,
+            "retained_bytes_at_finish_estimate": blur_stats.retained_bytes,
+            "peak_retained_bytes_estimate": blur_stats.peak_retained_bytes,
+        });
+        let mut video_totals = retired_video_totals;
+        for video in videos.values() {
+            video_totals.add_instance(video.decoder.decoded_frames(),
+                video.decoder.converted_frames(), video.decoder.seeks());
+        }
         result["d3d11_video_sources"] = json!({
             "composited_frames": video_frames,
-            "decoded_samples": videos.values().map(|v| v.decoder.decoded_frames).sum::<u64>(),
-            "converted_samples": videos.values().map(|v| v.decoder.converted_frames).sum::<u64>(),
-            "seeks": videos.values().map(|v| v.decoder.seeks).sum::<u64>(),
+            "decoded_samples": video_totals.decoded_samples,
+            "converted_samples": video_totals.converted_samples,
+            "seeks": video_totals.seeks,
+            "retired_decoded_samples": retired_video_totals.decoded_samples,
+            "retired_converted_samples": retired_video_totals.converted_samples,
+            "retired_seeks": retired_video_totals.seeks,
             "cpu_pixel_bytes": 0,
             "cpu_readbacks": 0,
             "decode_and_submit_seconds": video_decode_seconds,
             "peak_open_decoders": video_peak_decoders,
             "decoder_releases": video_decoder_releases,
+            "decoder_opens": video_decoder_opens,
+            "decoder_configuration_resets": video_decoder_resets,
+            "retained_decoders_at_finish": videos.len(),
+            "peak_retained_decoders": video_peak_retained_decoders,
+            "placement_draws": video_placement_draws,
+            "placement_reuse_hits": video_placement_reuse_hits,
+            // This is a logical BGRA payload estimate, not device VRAM usage.
+            "peak_video_output_bgra_bytes_estimate": video_peak_decoders as u64 * width as u64 * height as u64 * 4,
         });
         if let VideoEncoder::Ffmpeg(pipe) = &encoder {
             result["ffmpeg_encoder_diagnostics"] = json!({
@@ -1486,29 +1706,43 @@ mod windows_export {
             Command::Probe(options, paths, ffmpeg) => {
                 let resources = open_encoder(options, ffmpeg.as_ref())?;
                 if !paths.is_empty() {
-                    let runtime = VideoDecodeRuntime::new(&resources.pool)?;
                     let mut opened = HashSet::new();
-                    for path in &paths {
-                        // The same file may be listed twice when two sources
-                        // play it independently. Validate the file once, and
-                        // drop each decoder before opening the next.
-                        if !opened.insert(path.clone()) {
-                            continue;
+                    if resources.processor.is_some() {
+                        let runtime = VideoDecodeRuntime::new(&resources.pool)?;
+                        for path in &paths {
+                            if !opened.insert(path.clone()) {
+                                continue;
+                            }
+                            GpuVideoSource::open(&runtime, &resources.pool, path, (64, 64), false)?;
                         }
-                        GpuVideoSource::open(&runtime, &resources.pool, path, (64, 64), false)?;
+                    } else {
+                        let ffmpeg_exe = ffmpeg.as_ref()
+                            .ok_or("WARP software video probing requires --ffmpeg")?
+                            .executable.as_path();
+                        for path in &paths {
+                            if !opened.insert(path.clone()) {
+                                continue;
+                            }
+                            SwVideoSource::open(&resources.pool, ffmpeg_exe, path, (64, 64), false)?;
+                        }
                     }
                 }
                 json!({
                     "status": "ready",
                     "adapter_luid": resources.adapter_luid,
                     "adapter_name": resources.pool.adapter_name(),
+                    "compositor_backend": resources.compositor_backend,
+                    "available_adapters": available_hardware_adapters_json(),
                     "canvas_packet_schemas": CANVAS_PACKET_SCHEMAS,
                     // The shader compositor blends any number of layers, so the
                     // packet format's eight layers are always available.
                     "canvas_layer_limit": 8,
                     "gpu_unpremultiply": true,
                     "fast_shared_digest": true,
-                    "video_processor_layer_limit": resources.processor.canvas_layer_limit()?,
+                    "video_processor_layer_limit": match &resources.processor {
+                        Some(p) => p.canvas_layer_limit()?,
+                        None => 0,
+                    },
                     "video_encoder": resources.encoder.name(),
                     "adapter_vendor_id": resources.pool.adapter_vendor_id(),
                 })

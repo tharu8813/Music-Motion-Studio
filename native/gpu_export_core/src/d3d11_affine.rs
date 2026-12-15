@@ -6,10 +6,10 @@ use windows::core::{s, PCSTR};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_ENABLE_STRICTNESS};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC};
 use crate::d3d11_frame_pool::NativeNv12FramePool;
 use crate::d3d11_sprites::SpriteRenderer;
-use crate::qt_canvas_packet::{AtlasPatch, CanvasPacketFrame, LayerGeometry, MAX_TEXT_ATLASES};
+use crate::qt_canvas_packet::{AtlasPatch, CanvasPacketFrame, LayerGeometry, VideoBlurScratchStats, MAX_TEXT_ATLASES};
 use crate::resident_layer_cache::ResidentLayerCache;
 
 /// For an integer-positioned ROI, a D3D11 GPU copy is pixel-exact (no
@@ -23,10 +23,14 @@ pub(crate) fn video_inverse_transform(request: crate::qt_canvas_packet::VideoReq
     let h = request.content_height as f32;
     let cx = request.origin_x as f32 + w * 0.5;
     let cy = request.origin_y as f32 + h * 0.5;
+    // Undo the centred screen-horizontal base transform before undoing
+    // the QGraphicsItem rotation. Content size remains in uncompressed
+    // local units, so masks, frame and cover keep their original geometry.
+    let (c,s) = (cos / request.scale_x, sin / request.scale_x);
     let mut m = [
-        cos, -sin, sin, cos,
-        -cx * cos - cy * sin + w * 0.5,
-        cx * sin - cy * cos + h * 0.5,
+        c, -s, sin, cos,
+        -cx * c - cy * sin + w * 0.5,
+        cx * s - cy * cos + h * 0.5,
     ];
     if request.flip_horizontal {
         m[0] = -m[0];
@@ -53,29 +57,182 @@ fn compact_copy_origin(g: &LayerGeometry, width: u32, height: u32) -> Option<(u3
 }
 
 const SHADER: &str = r#"
-cbuffer Geometry : register(b0) { float4 row0; float4 row1; float4 clipBounds; float4 sourceSize; float4 color; float4 grade; };
+cbuffer Geometry : register(b0) { float4 row0; float4 row1; float4 clipBounds; float4 sourceSize; float4 color; float4 grade; float4 frameGeometry; float4 frameColor; float4 frameFillColor; float4 shadowGeometry; float4 shadowColor; float4 gradientStart; float4 gradientEnd; float4 outlineColor; float4 extraParams; };
 Texture2D<float4> source : register(t0);
 float4 vertex(uint id : SV_VertexID) : SV_Position {
     return float4(id == 2 ? 3.0 : -1.0, id == 1 ? 3.0 : -1.0, 0.0, 1.0);
 }
 float4 fetch(int2 p) {
-    if (any(p < 0) || any(p >= int2(sourceSize.xy))) return 0;
+    if (any(p < 0) || any(p >= int2(grade.zw))) return 0;
     float4 c = source.Load(int3(p, 0));
     return float4(c.rgb * c.a, c.a);
+}
+// Normalized star vertices from mask_shapes._regular(5, inner=0.45).
+// The center is (0,0); the first outer vertex points up.
+static const float2 STAR_VERTICES[10] = {
+    float2(0.000000000, -1.000000000),
+    float2(0.264503364, -0.364057647),
+    float2(0.951056516, -0.309016994),
+    float2(0.427975432, 0.139057647),
+    float2(0.587785252, 0.809016994),
+    float2(0.000000000, 0.450000000),
+    float2(-0.587785252, 0.809016994),
+    float2(-0.427975432, 0.139057647),
+    float2(-0.951056516, -0.309016994),
+    float2(-0.264503364, -0.364057647)
+};
+bool inside_star(float2 p) {
+    bool inside = false;
+    [unroll] for (int i = 0; i < 10; ++i) {
+        float2 a = STAR_VERTICES[i];
+        float2 b = STAR_VERTICES[(i + 1) % 10];
+        if ((a.y > p.y) != (b.y > p.y)) {
+            float crossing = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if (p.x < crossing) inside = !inside;
+        }
+    }
+    return inside;
+}
+float cubic_y(float t, float a, float b, float c, float d) {
+    float u = 1.0 - t;
+    return u*u*u*a + 3.0*u*u*t*b + 3.0*u*t*t*c + t*t*t*d;
+}
+bool inside_heart(float2 uv) {
+    // Both halves of Qt mask_path's heart are symmetric. Reverse the upper
+    // left cubic so both left curves start at (0,0.3) and end at x=0.5.
+    // Their common monotonic x(t) is 0.5*(3*t*t-2*t*t*t).
+    float x = min(uv.x, 1.0 - uv.x);
+    float lo = 0.0, hi = 1.0;
+    [loop] for (int i = 0; i < 16; ++i) {
+        float t = (lo + hi) * 0.5;
+        if (0.5 * t*t*(3.0 - 2.0*t) < x) lo = t;
+        else hi = t;
+    }
+    float t = (lo + hi) * 0.5;
+    float top = cubic_y(t, 0.3, 0.0, 0.0, 0.25);
+    float bottom = cubic_y(t, 0.3, 0.6, 0.8, 1.0);
+    return uv.y >= top && uv.y <= bottom;
+}
+// Match app/utils/mask_shapes.py in unrotated, mirrored content coordinates.
+bool inside_video_mask(float2 local, float2 extent, float shape) {
+    if (any(local < 0.0) || any(local >= extent)) return false;
+    float2 uv = local / extent;
+    float2 centered = uv * 2.0 - 1.0;
+    if (shape == 1.0) return dot(centered, centered) <= 1.0;
+    if (shape == 2.0) {
+        float radius = min(extent.x, extent.y) * 0.5;
+        float2 delta = max(abs(local - extent * 0.5) - (extent * 0.5 - radius), 0.0);
+        return dot(delta, delta) <= radius * radius;
+    }
+    if (shape == 3.0) return abs(centered.x) + abs(centered.y) <= 1.0;
+    if (shape == 4.0) return abs(centered.x) <= uv.y;
+    if (shape == 5.0) {
+        float radius = min(extent.x * 0.5, extent.y);
+        if (local.y >= radius) return true;
+        float2 arch = float2(centered.x, local.y / radius - 1.0);
+        return dot(arch, arch) <= 1.0;
+    }
+    if (shape == 6.0) {
+        // Qt _regular(6, rotation=0): horizontal vertices, not point-up.
+        float2 a = abs(centered);
+        return a.y <= 0.866025404 && a.x + a.y / 1.732050808 <= 1.0;
+    }
+    if (shape == 7.0) return inside_star(centered);
+    if (shape == 8.0) return inside_heart(uv);
+    return false;
+}
+float4 video_shadow(float2 local) {
+    float4 tint = shadowColor;
+    // Shadow-specific alpha is already encoded in shadowColor.a. Apply the
+    // item opacity once, before the shadow-only early return or source-over.
+    tint.a *= frameGeometry.z;
+    if (tint.a == 0.0) return 0.0;
+    float spread = shadowGeometry.z;
+    float2 extent = sourceSize.xy + 2.0*spread;
+    float2 q = local - shadowGeometry.xy + spread;
+    if (any(q < 0.0) || any(q >= extent)) return 0.0;
+    if (sourceSize.w != 0.0)
+        return inside_video_mask(q, extent, sourceSize.w) ? tint : float4(0,0,0,0);
+    float radius = min(sourceSize.z + spread, min(extent.x,extent.y)*0.5);
+    float2 corner = max(radius - min(q,extent-q), 0.0);
+    return dot(corner,corner) <= radius*radius ? tint : float4(0,0,0,0);
 }
 float4 pixel(float4 position : SV_Position) : SV_Target {
     float2 outp = position.xy;
     if (any(outp < clipBounds.xy) || any(outp >= clipBounds.zw)) return 0;
-    float radius = sourceSize.z;
-    if (radius >= 0.5) {
-        float2 fromEdge = min(outp - clipBounds.xy, clipBounds.zw - outp) - 0.5;
-        float2 corner = max(radius - fromEdge, 0.0);
-        if (dot(corner, corner) > radius * radius) return 0;
-    }
     float2 p = float2(dot(row0.xyz, float3(outp,1)), dot(row1.xyz,float3(outp,1))) - 0.5;
-    int2 lo = int2(floor(p)); float2 f = frac(p);
-    float4 c = lerp(lerp(fetch(lo),fetch(lo+int2(1,0)),f.x),
-                    lerp(fetch(lo+int2(0,1)),fetch(lo+int2(1,1)),f.x),f.y);
+    float2 local = p + 0.5;
+    float4 shadow = video_shadow(local);
+    // The shadow is drawn before the source mask, so it must remain visible
+    // outside the content silhouette.
+    if (sourceSize.w != 0.0 && !inside_video_mask(local, sourceSize.xy, sourceSize.w)) return shadow;
+    float outlineW = extraParams.w;
+    bool outsideBox = any(local < 0.0) || any(local >= sourceSize.xy);
+    if ((shadowColor.a > 0.0 || frameFillColor.a > 0.0 || extraParams.x > 0.5 || outlineW > 0.0 || frameGeometry.z != 1.0 || row0.w != 0.0)
+        && outsideBox && (outlineW <= 0.0 || any(local < -outlineW * 0.5) || any(local >= sourceSize.xy + outlineW * 0.5))) return shadow;
+    float edge = min(min(local.x, local.y), min(sourceSize.x-local.x, sourceSize.y-local.y));
+    // The Qt inside frame is a square-corner stroke drawn AFTER the rounded
+    // content clip is restored, but still INSIDE the source mask.
+    bool framePixel = !outsideBox && frameGeometry.x > 0.0 && edge >= frameGeometry.y
+        && edge < frameGeometry.y + frameGeometry.x;
+    bool contentPixel = !outsideBox;
+    float radius = sourceSize.z;
+    if (!outsideBox && radius >= 0.5) {
+        // Round the content rectangle, not the canvas clip, so a source that
+        // crosses the canvas keeps its own corner radius and texture mapping.
+        float2 fromEdge = min(local, sourceSize.xy - local) - 0.5;
+        float2 corner = max(radius - fromEdge, 0.0);
+        if (dot(corner, corner) > radius * radius) contentPixel = false;
+    }
+    bool outlinePixel = false;
+    if (outlineW > 0.0) {
+        float rClamp = min(radius, min(sourceSize.x, sourceSize.y) * 0.5);
+        float2 qBox = abs(local - sourceSize.xy * 0.5) - (sourceSize.xy * 0.5 - rClamp);
+        float sdf = length(max(qBox, 0.0)) + min(max(qBox.x, qBox.y), 0.0) - rClamp;
+        outlinePixel = abs(sdf) <= outlineW * 0.5;
+    }
+    if (!contentPixel && !framePixel && !outlinePixel) return shadow;
+    // For animated scale the decoded texture has a fixed even extent.
+    // Evaluate corners in display space, then map the visible pixel into it.
+    bool sampleVideo = contentPixel;
+    if (frameGeometry.w == 2.0) {
+        // Contain: aspect-preserving fit inside sourceSize.xy; letterbox/pillarbox
+        // pixels leave sampleVideo=false so box fill/gradient/outline/shadow show.
+        if (outsideBox) {
+            sampleVideo = false;
+        } else {
+            float ratio = max(grade.z / sourceSize.x, grade.w / sourceSize.y);
+            float2 sp = (local - sourceSize.xy * 0.5) * ratio + grade.zw * 0.5 - 0.5;
+            if (any(sp < -0.5) || any(sp >= grade.zw - 0.5)) {
+                sampleVideo = false;
+            } else {
+                p = clamp(sp, 0.0, grade.zw - 1.0);
+            }
+        }
+    } else if (frameGeometry.w == 1.0) {
+        // Cover after filtering: use one uniform scale, centred on the
+        // unrotated content box. The inverse transform already applies
+        // rotation and flips, so masks and the stroke stay in display space.
+        if (outsideBox) {
+            sampleVideo = false;
+        } else {
+            float ratio = min(grade.z / sourceSize.x, grade.w / sourceSize.y);
+            p = clamp((local - sourceSize.xy * 0.5) * ratio + grade.zw * 0.5 - 0.5,
+                      0.0, grade.zw - 1.0);
+        }
+    } else if (any(grade.zw != sourceSize.xy)) {
+        if (outsideBox) {
+            sampleVideo = false;
+        } else {
+            p = clamp(local * grade.zw / sourceSize.xy - 0.5, 0.0, grade.zw - 1.0);
+        }
+    }
+    float4 c = 0.0;
+    if (sampleVideo) {
+        int2 lo = int2(floor(p)); float2 f = frac(p);
+        c = lerp(lerp(fetch(lo),fetch(lo+int2(1,0)),f.x),
+                 lerp(fetch(lo+int2(0,1)),fetch(lo+int2(1,1)),f.x),f.y);
+    }
     float3 rgb = c.a > 0 ? c.rgb/c.a : float3(0,0,0);
     // Same order as the preview video shader: contrast about 128, then brightness.
     // Identity grades skip the extra math so existing layers keep their bytes.
@@ -86,7 +243,39 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         float gray = dot(rgb, color.xyz);
         rgb = lerp(float3(gray, gray, gray), rgb, color.w);
     }
-    return float4(rgb, c.a);
+    float drawOpacity = frameGeometry.z;
+    bool hasGradient = extraParams.x > 0.5;
+    if (!framePixel && !outlinePixel && !hasGradient && frameFillColor.a == 0.0 && drawOpacity == 1.0 && shadow.a == 0.0 && frameGeometry.w != 2.0)
+        return float4(rgb, c.a);
+    // Resolve box fill (solid fill_color or linear gradient matching base.py::linear_gradient).
+    float4 boxFill = frameFillColor;
+    if (hasGradient) {
+        float2 halfSize = sourceSize.xy * 0.5;
+        float2 rotHalf = float2(
+            halfSize.x * extraParams.y - halfSize.y * extraParams.z,
+            halfSize.x * extraParams.z + halfSize.y * extraParams.y
+        );
+        float denom = max(dot(rotHalf, rotHalf), 1e-6);
+        float t = saturate(dot(local - halfSize, rotHalf) / denom * 0.5 + 0.5);
+        boxFill = lerp(gradientStart, gradientEnd, t);
+    }
+    // Match QPainter's separate source-over operations: shadow, box fill, outline,
+    // video (clipped to rounded box), and inside frame stroke.
+    float fillAlpha = contentPixel ? boxFill.a * drawOpacity : 0.0;
+    float outAlpha = outlinePixel ? outlineColor.a * drawOpacity : 0.0;
+    float videoAlpha = c.a * drawOpacity;
+    float frameAlpha = framePixel ? frameColor.a * drawOpacity : 0.0;
+    float a = fillAlpha;
+    float3 premultiplied = boxFill.rgb * fillAlpha;
+    premultiplied = outlineColor.rgb * outAlpha + premultiplied * (1.0 - outAlpha);
+    a = outAlpha + a * (1.0 - outAlpha);
+    premultiplied = rgb * videoAlpha + premultiplied * (1.0 - videoAlpha);
+    a = videoAlpha + a * (1.0 - videoAlpha);
+    premultiplied = frameColor.rgb * frameAlpha + premultiplied * (1.0 - frameAlpha);
+    a = frameAlpha + a * (1.0 - frameAlpha);
+    premultiplied += shadow.rgb * shadow.a * (1.0 - a);
+    a += shadow.a * (1.0 - a);
+    return a > 0.0 ? float4(premultiplied / a, a) : float4(0,0,0,0);
 }
 "#;
 
@@ -118,6 +307,112 @@ pub(crate) fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<Vec<
     Ok(unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }.to_vec())
 }
 
+// Mirror Qt box_blur_work_layout including Python's ties-to-even rounding.
+// The original filter is capped at 1920x1080; the box passes run at <=540.
+fn blur_work_layout(w: u32, h: u32, radius: u32) -> (u32, u32, u32) {
+    let factor = f64::from(w.max(h)) / 540.0;
+    if factor <= 1.0 { return (w, h, radius); }
+    let scaled = |v: u32| (f64::from(v) / factor).round_ties_even().max(1.0) as u32;
+    (scaled(w), scaled(h), scaled(radius))
+}
+
+// Bounded scratch surfaces reused across sources. Downsample by area,
+// perform the separable blur in float, then restore with bilinear sampling.
+// Quantize the reduced image and the completed blur to BGRA8 as Qt does.
+const VIDEO_BOX_BLUR: &str = r#"
+cbuffer Params : register(b0) { float4 params; float4 destination; float4 pregrade; };
+Texture2D<float4> source : register(t0);
+float4 pixel(float4 position : SV_Position) : SV_Target {
+    int2 p = int2(position.xy);
+    int2 extent = int2(params.xy);
+    int radius = int(params.z);
+    int mode = int(params.w);
+    if (mode == 4) {
+        // Qt's CPU filter uses RGB byte units and BT.709 luminance,
+        // independent of the decoded video's YUV conversion matrix.
+        // Do not clip the affine grade before saturation: that changes
+        // saturated highlights. Quantize before resizing or blurring.
+        precise float3 rgb = round(source.Load(int3(p,0)).rgb * 255.0);
+        rgb -= 128.0;
+        rgb *= pregrade.y;
+        rgb += 128.0;
+        rgb += pregrade.x;
+        if (pregrade.z != 1.0) {
+            precise float gray = rgb.r * 0.2126 + rgb.g * 0.7152 + rgb.b * 0.0722;
+            rgb -= gray;
+            rgb *= pregrade.z;
+            rgb += gray;
+        }
+        return float4(floor(clamp(rgb,0.0,255.0))/255.0,1.0);
+    }
+    if (mode == 2) {
+        // Area coverage of the source footprint. For <=1920x1080 inputs
+        // the work extent is at most 540, so this loop is tightly bounded.
+        float2 ratio = params.xy / destination.xy;
+        float2 lo = float2(p) * ratio;
+        float2 hi = float2(p + 1) * ratio;
+        int2 first = int2(floor(lo));
+        int2 last = int2(ceil(hi));
+        float3 weighted = float3(0,0,0);
+        [loop] for (int y = first.y; y < last.y; ++y) {
+            [loop] for (int x = first.x; x < last.x; ++x) {
+                float2 q = float2(x,y);
+                float2 weight = max(0.0, min(hi,q+1.0)-max(lo,q));
+                weighted += source.Load(int3(clamp(int2(x,y),int2(0,0),extent-1),0)).rgb
+                    * weight.x * weight.y;
+            }
+        }
+        return float4(saturate(weighted / (ratio.x*ratio.y)),1.0);
+    }
+    if (mode == 3) {
+        // Pixel-center bilinear restore with edge replication.
+        float2 q = clamp((float2(p)+0.5)*params.xy/destination.xy-0.5,
+                         0.0,params.xy-1.0);
+        int2 lo = int2(floor(q));
+        int2 hi = min(lo+1,extent-1);
+        float2 f = frac(q);
+        float3 rgb = lerp(lerp(source.Load(int3(lo,0)).rgb,source.Load(int3(hi.x,lo.y,0)).rgb,f.x),
+                          lerp(source.Load(int3(lo.x,hi.y,0)).rgb,source.Load(int3(hi,0)).rgb,f.x),f.y);
+        return float4(rgb,1.0);
+    }
+    bool vertical = mode == 1;
+    int2 axis = vertical ? int2(0,1) : int2(1,0);
+    float3 sum = float3(0,0,0);
+    [loop] for (int i = -radius; i <= radius; ++i) {
+        int2 q = clamp(p + i * axis, int2(0,0), extent - 1);
+        sum += source.Load(int3(q,0)).rgb * 255.0;
+    }
+    float3 rgb = sum / float(2*radius+1);
+    if (vertical) rgb = floor(clamp(rgb, 0.0, 255.0) + 0.0001);
+    return float4(rgb / 255.0, 1.0);
+}
+"#;
+
+struct VideoBlurScratch {
+    size: (u32, u32),
+    work_size: (u32, u32),
+    graded: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    reduced: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    restored: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    horizontal: ID3D11Texture2D,
+    horizontal_view: ID3D11RenderTargetView,
+    vertical: ID3D11Texture2D,
+    vertical_view: ID3D11RenderTargetView,
+}
+
+impl VideoBlurScratch {
+    fn payload(&self) -> (u64, u64) {
+        let full = u64::from(self.size.0) * u64::from(self.size.1);
+        let work = u64::from(self.work_size.0) * u64::from(self.work_size.1);
+        let resized = self.size != self.work_size;
+        let grade = u64::from(self.graded.is_some());
+        (2 + if resized { 2 } else { 0 } + grade,
+         work * 20 + if resized { (work + full) * 4 } else { 0 } + full * 4 * grade)
+    }
+}
+
+use crate::video_blur_cache::{BlurLayout, BlurScratchCache, EXPERIMENTAL_MAX_LAYOUTS, EXPERIMENTAL_BUDGET_BYTES};
+
 pub struct AffineLayerRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -129,6 +424,10 @@ pub struct AffineLayerRenderer {
     premultiplied_scratch: RefCell<HashMap<(u32, u32), (ID3D11Texture2D, ID3D11ShaderResourceView)>>,
     pub unpremultiplied_uploads: Cell<u64>,
     constants: ID3D11Buffer,
+    blur_pixel: RefCell<Option<ID3D11PixelShader>>,
+    blur_scratch: RefCell<Option<VideoBlurScratch>>,
+    experimental_blur_cache: RefCell<Option<BlurScratchCache<VideoBlurScratch>>>,
+    pub video_blur_stats: Cell<VideoBlurScratchStats>,
     rasterizer: ID3D11RasterizerState,
     sprites: SpriteRenderer,
     outputs: HashMap<String, (ID3D11Texture2D, ID3D11RenderTargetView)>,
@@ -168,7 +467,7 @@ impl AffineLayerRenderer {
                 .map_err(|e| format!("Unpremultiply vertex shader: {e}"))?;
             device.CreatePixelShader(&compile(UNPREMULTIPLY_SHADER,s!("pixel"),s!("ps_5_0"))?, None, Some(&mut unpremultiply_pixel))
                 .map_err(|e| format!("Unpremultiply pixel shader: {e}"))?;
-            device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth:96, Usage:D3D11_USAGE_DEFAULT,
+            device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth:240, Usage:D3D11_USAGE_DEFAULT,
                 BindFlags:D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut constants))
                 .map_err(|e| format!("Affine constant buffer: {e}"))?;
             device.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode:D3D11_FILL_SOLID,
@@ -180,14 +479,27 @@ impl AffineLayerRenderer {
             unpremultiply_vertex:unpremultiply_vertex.ok_or("Missing unpremultiply vertex shader")?,
             unpremultiply_pixel:unpremultiply_pixel.ok_or("Missing unpremultiply pixel shader")?,
             premultiplied_scratch:RefCell::new(HashMap::new()), unpremultiplied_uploads:Cell::new(0),
+            blur_pixel:RefCell::new(None), blur_scratch:RefCell::new(None),
+            experimental_blur_cache:RefCell::new(None),
+            video_blur_stats:Cell::new(VideoBlurScratchStats::default()),
             constants:constants.ok_or("Missing constants")?,rasterizer:rasterizer.ok_or("Missing rasterizer")?,
             sprites: SpriteRenderer::new(pool)?, particle_layers_drawn:0, particle_sprites_drawn:0, radial_layers_drawn:0, bar_layers_drawn:0,
             text_layers_drawn:0, text_quads_drawn:0,
             atlases:HashMap::new(), atlas_resets:0, atlas_resizes:0, atlas_patch_copies:0, atlas_patch_bytes:0, peak_atlas_bytes:0,
             outputs:HashMap::new(),width,height,draws:0,exact_roi_copies:0,allocations:0,releases:0,peak_output_bytes:0 })
     }
+    /// Opt-in before the first frame. Existing production profiles stay single-layout.
+    pub fn enable_experimental_blur_cache(&mut self) -> Result<(), String> {
+        if self.video_blur_stats.get().filter_calls != 0 {
+            return Err("Cannot switch video blur cache during an export".into());
+        }
+        *self.experimental_blur_cache.get_mut() = Some(BlurScratchCache::new(
+            EXPERIMENTAL_MAX_LAYOUTS, EXPERIMENTAL_BUDGET_BYTES)?);
+        Ok(())
+    }
+
     pub fn create_input(&self, width:u32, height:u32) -> Result<ID3D11Texture2D,String> {
-        if width == 0 || height == 0 || width > 3840 || height > 2160 { return Err("Affine input size out of bounds".into()); }
+        if width == 0 || height == 0 || width > 3840 || height > 3840 || u64::from(width) * u64::from(height) > 3840 * 2160 { return Err("Affine input size out of bounds".into()); }
         let desc = D3D11_TEXTURE2D_DESC { Width:width,Height:height,MipLevels:1,ArraySize:1,
             Format:DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc:DXGI_SAMPLE_DESC {Count:1,Quality:0},
             Usage:D3D11_USAGE_DEFAULT,BindFlags:(D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE).0 as u32,
@@ -250,21 +562,173 @@ impl AffineLayerRenderer {
     pub fn copy_input(&self, target: &ID3D11Texture2D, source: &ID3D11Texture2D, x: u32, y: u32) {
         unsafe { self.context.CopySubresourceRegion(target, 0, x, y, 0, source, 0, None) };
     }
+    fn blur_video(&self, source: &ID3D11Texture2D, size: (u32,u32), radius: u32,
+        grade: [f32;3]) -> Result<ID3D11Texture2D, String> {
+        let (w,h) = size;
+        if !(1..=40).contains(&radius) || w == 0 || h == 0 || w > 1920 || h > 1080 {
+            return Err("Native video blur bounds exceeded".into());
+        }
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut desc) };
+        if (desc.Width, desc.Height) != size {
+            return Err("Native video blur input dimensions changed".into());
+        }
+        let mut shader = self.blur_pixel.borrow_mut();
+        if shader.is_none() {
+            let code = compile(VIDEO_BOX_BLUR, s!("pixel"), s!("ps_5_0"))?;
+            unsafe { self.device.CreatePixelShader(&code, None, Some(&mut *shader)) }
+                .map_err(|e| format!("Video blur pixel shader: {e}"))?;
+        }
+        let shader = shader.as_ref().ok_or("Missing video blur pixel shader")?;
+        let (work_w,work_h,work_radius) = blur_work_layout(w,h,radius);
+        let work_size = (work_w,work_h);
+        let needs_grade = grade != [0.0,1.0,1.0];
+        let mut single = self.blur_scratch.borrow_mut();
+        let mut multi = self.experimental_blur_cache.borrow_mut();
+        let make = |format, (tw,th): (u32,u32)| -> Result<(ID3D11Texture2D,ID3D11RenderTargetView),String> {
+                let desc = D3D11_TEXTURE2D_DESC { Width:tw, Height:th, MipLevels:1, ArraySize:1,
+                    Format:format, SampleDesc:DXGI_SAMPLE_DESC { Count:1,Quality:0 },
+                    Usage:D3D11_USAGE_DEFAULT,
+                    BindFlags:(D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                    ..Default::default() };
+                let mut texture = None;
+                unsafe { self.device.CreateTexture2D(&desc,None,Some(&mut texture)) }
+                    .map_err(|e| format!("Video blur texture: {e}"))?;
+                let texture = texture.ok_or("Missing video blur texture")?;
+                let mut view = None;
+                unsafe { self.device.CreateRenderTargetView(&texture,None,Some(&mut view)) }
+                    .map_err(|e| format!("Video blur target view: {e}"))?;
+                Ok((texture,view.ok_or("Missing video blur target view")?))
+        };
+        let allocate = || -> Result<VideoBlurScratch, String> {
+            let (horizontal,horizontal_view) = make(DXGI_FORMAT_R32G32B32A32_FLOAT,work_size)?;
+            let (vertical,vertical_view) = make(DXGI_FORMAT_B8G8R8A8_UNORM,work_size)?;
+            let (reduced,restored) = if work_size != size {
+                (Some(make(DXGI_FORMAT_B8G8R8A8_UNORM,work_size)?),
+                 Some(make(DXGI_FORMAT_B8G8R8A8_UNORM,size)?))
+            } else { (None,None) };
+            Ok(VideoBlurScratch { size, work_size, graded: None, reduced, restored,
+                horizontal, horizontal_view, vertical, vertical_view })
+        };
+        let (scratch, reused, evicted) = if let Some(cache) = multi.as_mut() {
+            cache.get_or_try_insert(BlurLayout::new(size, work_size)?, allocate)?
+        } else {
+            let reused = single.as_ref().map(|v| (v.size,v.work_size)) == Some((size,work_size));
+            if !reused {
+                *single = Some(allocate()?);
+            }
+            (single.as_mut().ok_or("Missing video blur scratch")?, reused, 0)
+        };
+        let new_grade = needs_grade && scratch.graded.is_none();
+        if new_grade {
+            scratch.graded = Some(make(DXGI_FORMAT_B8G8R8A8_UNORM,size)?);
+        }
+        let mut passes = Vec::with_capacity(5);
+        let input = if needs_grade {
+            let (tex,view) = scratch.graded.as_ref().ok_or("Missing video grade scratch")?;
+            passes.push((source,view,size,size,4.0f32));
+            tex
+        } else { source };
+        let blur_input = if let Some((tex,view)) = &scratch.reduced {
+            passes.push((input,view,size,work_size,2.0f32));
+            tex
+        } else { input };
+        passes.push((blur_input,&scratch.horizontal_view,work_size,work_size,0.0));
+        passes.push((&scratch.horizontal,&scratch.vertical_view,work_size,work_size,1.0));
+        if let Some((_,view)) = &scratch.restored {
+            passes.push((&scratch.vertical,view,work_size,size,3.0));
+        }
+        for (input,view,(sw,sh),(dw,dh),mode) in passes {
+            let mut srv = None;
+            unsafe { self.device.CreateShaderResourceView(input,None,Some(&mut srv)) }
+                .map_err(|e| format!("Video blur input view: {e}"))?;
+            // Initialize the entire shared constant buffer.
+            let mut data = [0.0f32;60];
+            data[..8].copy_from_slice(&[sw as f32,sh as f32,work_radius as f32,mode,
+                dw as f32,dh as f32,0.0,0.0]);
+            data[8..12].copy_from_slice(&[grade[0],grade[1],grade[2],0.0]);
+            unsafe {
+                self.context.UpdateSubresource(&self.constants,0,None,data.as_ptr().cast(),0,0);
+                self.context.IASetInputLayout(None);
+                self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.context.VSSetShader(&self.vertex,None);
+                self.context.PSSetShader(shader,None);
+                self.context.PSSetConstantBuffers(0,Some(&[Some(self.constants.clone())]));
+                self.context.PSSetShaderResources(0,Some(&[srv]));
+                self.context.RSSetState(&self.rasterizer);
+                self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {TopLeftX:0.,TopLeftY:0.,
+                    Width:dw as f32,Height:dh as f32,MinDepth:0.,MaxDepth:1.}]));
+                self.context.OMSetRenderTargets(Some(&[Some(view.clone())]),None);
+                self.context.OMSetBlendState(None,None,u32::MAX);
+                self.context.Draw(3,0);
+                self.context.PSSetShaderResources(0,Some(&[None]));
+                self.context.OMSetRenderTargets(None,None);
+            }
+        }
+        let output = scratch.restored.as_ref().map_or_else(|| scratch.vertical.clone(), |(tex,_)| tex.clone());
+        let has_grade = scratch.graded.is_some();
+        let mut stats = self.video_blur_stats.get();
+        if let Some(cache) = multi.as_ref() {
+            let retained = cache.values().map(VideoBlurScratch::payload)
+                .fold((0, 0), |(count, bytes), (n, b)| (count + n, bytes + b));
+            stats.record_cached_filter(size != work_size, reused, evicted, new_grade,
+                needs_grade, retained, cache.len(), cache.reserved_bytes());
+        } else {
+            stats.record_filter(size, work_size, reused, has_grade, new_grade, needs_grade);
+        }
+        self.video_blur_stats.set(stats);
+        Ok(output)
+    }
+
     pub fn place_video(
         &self, target: &ID3D11Texture2D, view: &ID3D11RenderTargetView, source: &ID3D11Texture2D,
         clip: [u32; 4], request: crate::qt_canvas_packet::VideoRequest, luma: [f32; 3],
     ) -> Result<(), String> {
-        if request.is_axis_aligned_copy() {
-            self.copy_input(target, source, request.origin_x, request.origin_y);
+        if request.is_exact_copy(clip) {
+            self.copy_input(target, source, request.origin_x as u32, request.origin_y as u32);
             return Ok(());
         }
+        let blurred = if request.blur_radius > 0 {
+            // Qt CPU path applies all grading before the box blur, even
+            // when the source video uses a different YUV color matrix.
+            Some(self.blur_video(source, (request.decode_width,request.decode_height), request.blur_radius,
+                [request.brightness * 2.55, 1.0 + request.contrast / 100.0, request.saturation])?)
+        } else { None };
+        let source = blurred.as_ref().unwrap_or(source);
+        // Do not grade the already filtered texture a second time.
+        let (brightness, contrast, saturation) = if blurred.is_some() {
+            (0.0, 1.0, 1.0)
+        } else {
+            (request.brightness / 100.0, 1.0 + request.contrast / 100.0, request.saturation)
+        };
+        let fit_mode_flag = if request.contain {
+            2.0
+        } else if request.filtered_cover() {
+            1.0
+        } else {
+            0.0
+        };
+        let (grad_sin, grad_cos) = request.gradient_angle.to_radians().sin_cos();
+        let has_grad = if request.gradient_start_rgba[3] > 0.0 || request.gradient_end_rgba[3] > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
         self.draw(source, view, &LayerGeometry {
             width: request.content_width,
             height: request.content_height,
             inverse: video_inverse_transform(request),
             clip,
-        }, request.border_radius, [luma[0], luma[1], luma[2], request.saturation],
-        [request.brightness / 100.0, 1.0 + request.contrast / 100.0])
+        }, request.border_radius, request.mask_shape as f32,
+        [luma[0], luma[1], luma[2], saturation],
+        [brightness, contrast,
+         request.decode_width as f32, request.decode_height as f32],
+        [request.frame_width, request.frame_inset, request.frame_draw_opacity,
+         fit_mode_flag],
+        request.frame_rgba, request.frame_fill_rgba, request.shadow_geometry, request.shadow_rgba,
+        request.gradient_start_rgba, request.gradient_end_rgba, request.outline_rgba,
+        [has_grad, grad_cos, grad_sin, request.outline_width],
+        request.scale_x != 1.0)
     }
     pub fn prepare(&mut self, frame:&CanvasPacketFrame, resident:&ResidentLayerCache<ID3D11Texture2D>) -> Result<(),String> {
         let keys:HashSet<_> = frame.layers.iter().filter(|l|l.video.is_none() && !l.uses_resident_texture(self.width,self.height))
@@ -309,7 +773,10 @@ impl AffineLayerRenderer {
                 self.copy_input(output, source, x, y);
                 self.exact_roi_copies += 1;
             } else {
-                self.draw(source,view,&layer.geometry, 0.0, [0.0, 0.0, 0.0, 1.0], [0.0, 1.0])?;
+                self.draw(source,view,&layer.geometry, 0.0, 0.0, [0.0, 0.0, 0.0, 1.0],
+                    [0.0, 1.0, layer.geometry.width as f32, layer.geometry.height as f32],
+                    [0.0, 0.0, 1.0, 0.0], [0.0;4], [0.0;4], [0.0;3], [0.0;4],
+                    [0.0;4], [0.0;4], [0.0;4], [0.0;4], false)?;
                 self.draws+=1;
             }
         }
@@ -380,15 +847,28 @@ impl AffineLayerRenderer {
     pub fn clear(&mut self) {
         self.releases+=self.outputs.len() as u64; self.outputs.clear();
         self.atlases.clear();
+        self.blur_scratch.get_mut().take();
+        if let Some(cache) = self.experimental_blur_cache.get_mut().as_mut() { cache.clear(); }
+        let mut stats = self.video_blur_stats.get();
+        stats.release();
+        self.video_blur_stats.set(stats);
     }
     pub fn output(&self,key:&str) -> Result<&ID3D11Texture2D,String> {
         self.outputs.get(key).map(|(t,_)|t).ok_or("Missing transformed resident output".into())
     }
-    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, color:[f32;4], grade:[f32;2]) -> Result<(),String> {
+    fn draw(&self,source:&ID3D11Texture2D,target:&ID3D11RenderTargetView,g:&LayerGeometry, radius:f32, mask_shape:f32, color:[f32;4], grade:[f32;4], frame:[f32;4], frame_color:[f32;4], frame_fill:[f32;4], shadow_geometry:[f32;3], shadow_color:[f32;4], grad_start:[f32;4], grad_end:[f32;4], outline_color:[f32;4], extra_params:[f32;4], squeezed:bool) -> Result<(),String> {
         let mut srv=None;
         unsafe { self.device.CreateShaderResourceView(source,None,Some(&mut srv)) }.map_err(|e|format!("Affine input view: {e}"))?;
         let m=g.inverse; let c=g.clip;
-        let data:[f32;24]=[m[0],m[2],m[4],0.,m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,0.,color[0],color[1],color[2],color[3],grade[0],grade[1],0.,0.];
+        let data:[f32;60]=[m[0],m[2],m[4],if squeezed {1.0} else {0.0},m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3],frame[0],frame[1],frame[2],frame[3],
+            frame_color[0],frame_color[1],frame_color[2],frame_color[3],
+            frame_fill[0],frame_fill[1],frame_fill[2],frame_fill[3],
+            shadow_geometry[0],shadow_geometry[1],shadow_geometry[2],0.0,
+            shadow_color[0],shadow_color[1],shadow_color[2],shadow_color[3],
+            grad_start[0],grad_start[1],grad_start[2],grad_start[3],
+            grad_end[0],grad_end[1],grad_end[2],grad_end[3],
+            outline_color[0],outline_color[1],outline_color[2],outline_color[3],
+            extra_params[0],extra_params[1],extra_params[2],extra_params[3]];
         unsafe {
             self.context.UpdateSubresource(&self.constants,0,None,data.as_ptr().cast(),0,0);
             self.context.IASetInputLayout(None); self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -404,6 +884,21 @@ impl AffineLayerRenderer {
             self.context.OMSetRenderTargets(None,None);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod blur_layout_tests {
+    use super::blur_work_layout;
+
+    #[test]
+    fn matches_qt_work_layout_and_ties_to_even() {
+        assert_eq!(blur_work_layout(160,80,12),(160,80,12));
+        assert_eq!(blur_work_layout(1920,1080,40),(540,304,11));
+        assert_eq!(blur_work_layout(1920,1080,1),(540,304,1));
+        assert_eq!(blur_work_layout(1080,720,5),(540,360,2));
+        assert_eq!(blur_work_layout(1080,720,7),(540,360,4));
+        assert_eq!(blur_work_layout(720,1080,12),(360,540,6));
     }
 }
 
@@ -444,8 +939,69 @@ mod compact_roi_tests {
             flip_horizontal: false, flip_vertical: false, border_radius: 0.0, saturation: 1.0,
             brightness: 0.0, contrast: 0.0, rotation: 0.0,
             origin_x: 40, origin_y: 60, content_width: 160, content_height: 80,
+            decode_width: 160, decode_height: 80, mask_shape: 0,
+            frame_width: 0.0, frame_inset: 0.0, frame_rgba: [0.0;4],
+            frame_draw_opacity: 1.0, frame_fill_rgba: [0.0;4], blur_radius: 0,
+            shadow_geometry: [0.0;3], shadow_rgba: [0.0;4], scale_x: 1.0,
+            contain: false, gradient_start_rgba: [0.0;4], gradient_end_rgba: [0.0;4],
+            gradient_angle: 0.0, outline_width: 0.0, outline_rgba: [0.0;4],
         };
         assert_eq!(super::video_inverse_transform(request), [1.0, 0.0, 0.0, 1.0, -40.0, -60.0]);
+        assert!(request.is_exact_copy([40, 60, 200, 140]));
+        let mut squeezed = request;
+        squeezed.scale_x = 0.5;
+        assert_eq!(super::video_inverse_transform(squeezed), [2.0,0.0,0.0,1.0,-160.0,-60.0]);
+        assert!(!squeezed.same_placement(request));
+        assert!(!squeezed.is_exact_copy([40,60,200,140]));
+        squeezed.rotation = 90.0;
+        let m = super::video_inverse_transform(squeezed);
+        // Screen x=140,y=100 maps to local x=80,y=0.
+        assert!((m[0]*140.0+m[2]*100.0+m[4]-80.0).abs() < 0.001);
+        assert!((m[1]*140.0+m[3]*100.0+m[5]).abs() < 0.001);
+        let mut shadowed = request;
+        shadowed.shadow_rgba = [0.0,0.0,0.0,0.5];
+        assert!(!shadowed.is_exact_copy([40,60,200,140]));
+        assert!(!shadowed.same_placement(request));
+        let mut faded_shadow = shadowed;
+        faded_shadow.frame_draw_opacity = 0.5;
+        assert!(!faded_shadow.same_placement(shadowed));
+        assert!(!faded_shadow.is_exact_copy([40,60,200,140]));
+        let mut masked = request;
+        masked.mask_shape = 1;
+        assert!(!masked.is_exact_copy([40, 60, 200, 140]));
+        assert!(!masked.same_placement(request));
+        let mut framed = request;
+        framed.frame_width = 8.0;
+        assert!(!framed.is_exact_copy([40, 60, 200, 140]));
+        assert!(!framed.same_placement(request));
+        let mut faded = framed;
+        faded.frame_draw_opacity = 0.5;
+        assert!(!faded.same_placement(framed));
+        let mut blurred = request;
+        blurred.blur_radius = 4;
+        assert!(!blurred.is_exact_copy([40, 60, 200, 140]));
+        assert!(!blurred.same_placement(request));
+        let mut graded_blur = blurred;
+        graded_blur.brightness = 40.0;
+        graded_blur.saturation = 0.5;
+        assert!(!graded_blur.same_placement(blurred));
+        assert!(!graded_blur.is_exact_copy([40,60,200,140]));
+        let mut covered = request;
+        covered.crop = true;
+        assert!(covered.decoder_crop());
+        assert!(!covered.filtered_cover());
+        covered.blur_radius = 12;
+        assert!(!covered.decoder_crop());
+        assert!(covered.filtered_cover());
+        assert!(!covered.same_placement(blurred));
+        assert!(!covered.is_exact_copy([40,60,200,140]));
+        assert!(!faded.is_exact_copy([40, 60, 200, 140]));
+        let mut later = request;
+        later.media_time = Some(100);
+        assert!(request.same_placement(later));
+        later.content_width = 159;
+        assert!(!request.same_placement(later));
+        assert!(!later.is_exact_copy([40, 60, 199, 140]));
         request.rotation = 90.0;
         let inverse = super::video_inverse_transform(request);
         let sample = |x: f32, y: f32| (
@@ -456,6 +1012,11 @@ mod compact_roi_tests {
         let (u, v) = sample(120.5, 40.5);
         assert!((u - 20.0).abs() < 1e-3 && (v - 39.0).abs() < 1e-3, "{u},{v}");
         request.rotation = 0.0;
+        request.origin_x = -20;
+        request.origin_y = 10;
+        assert_eq!(super::video_inverse_transform(request), [1.0, 0.0, 0.0, 1.0, 20.0, -10.0]);
+        request.origin_x = 40;
+        request.origin_y = 60;
         request.flip_horizontal = true;
         let flipped = super::video_inverse_transform(request);
         let (u, v) = (

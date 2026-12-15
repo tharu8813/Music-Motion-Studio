@@ -14,6 +14,7 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Variant::VT_I8;
 
 use crate::d3d11_frame_pool::NativeNv12FramePool;
+use crate::video_sample_clock::{advance_to_sample, request_visible, sample_at_or_before};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 // Documented by Media Foundation but absent from the Windows SDK headers.
@@ -153,17 +154,18 @@ impl<'runtime> GpuVideoSource<'runtime> {
             || !path
                 .extension()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
+                .is_some_and(|s| ["mp4", "mov", "m4v"].iter().any(|ext| s.eq_ignore_ascii_case(ext)))
         {
-            return Err("Native video requires an existing local MP4 file".into());
+            return Err("Native video requires an existing local MP4, MOV or M4V file".into());
         }
         if !(8..=3840).contains(&target_size.0)
-            || !(8..=2160).contains(&target_size.1)
+            || !(8..=3840).contains(&target_size.1)
+            || u64::from(target_size.0) * u64::from(target_size.1) > 3840 * 2160
             || target_size.0 % 2 != 0
             || target_size.1 % 2 != 0
         {
             return Err(
-                "Native video requires even output dimensions between 8 and 3840×2160".into(),
+                "Native video requires even output dimensions up to 4K (3840×2160 or 2160×3840)".into(),
             );
         }
         let mut attributes = None;
@@ -200,7 +202,7 @@ impl<'runtime> GpuVideoSource<'runtime> {
         }
         .map_err(|e| format!("Cannot select the first video stream: {e}"))?;
         if unsafe { media.GetGUID(&MF_MT_SUBTYPE) }.ok() != Some(MFVideoFormat_H264) {
-            return Err("Native video supports H.264 MP4 sources".into());
+            return Err("Native video supports H.264 MP4, MOV and M4V sources".into());
         }
         let mut wanted = None;
         unsafe { create_media_type(&mut wanted).ok() }
@@ -221,11 +223,12 @@ impl<'runtime> GpuVideoSource<'runtime> {
         if media_size.0 == 0
             || media_size.1 == 0
             || media_size.0 > 3840
-            || media_size.1 > 2160
+            || media_size.1 > 3840
+            || u64::from(media_size.0) * u64::from(media_size.1) > 3840 * 2160
             || media_size.0 % 2 != 0
             || media_size.1 % 2 != 0
         {
-            return Err("Native video requires even source dimensions up to 3840×2160".into());
+            return Err("Native video requires even source dimensions up to 4K".into());
         }
         let (color_space, luma) = video_colors(&media)?;
         let device = pool.native_device().clone();
@@ -407,6 +410,11 @@ impl<'runtime> GpuVideoSource<'runtime> {
         if local_100ns < 0 {
             return Err("Native video timestamp cannot be negative".into());
         }
+        // A sample's PTS marks its start. Keep the last decoded surface
+        // visible until the exclusive clip end, including CFR upsampling.
+        if !request_visible(local_100ns, media_limit) {
+            return Ok(None);
+        }
         let target = self
             .first_pts
             .checked_add(local_100ns)
@@ -417,35 +425,21 @@ impl<'runtime> GpuVideoSource<'runtime> {
         if seek {
             self.seek(target)?;
         }
-        // FFmpeg's export filter graph uses a microsecond time base.
         let first_pts = self.first_pts;
-        let same_or_before = |pts: i64| (pts - first_pts + 5) / 10 <= (local_100ns + 5) / 10;
         for _ in 0..16_384 {
             if self.next.is_none() && !self.end {
                 self.next = self.read()?;
             }
             if !self.next.as_ref().is_some_and(|frame| {
-                same_or_before(frame.0)
-                    && media_limit.is_none_or(|limit| frame.0 - self.first_pts < limit)
+                advance_to_sample(frame.0, first_pts, local_100ns, media_limit)
             }) {
                 let current = self
                     .current
                     .as_ref()
                     .ok_or("No decoded sample at video position")?
                     .0;
-                if !same_or_before(current) {
+                if !sample_at_or_before(current, first_pts, local_100ns) {
                     return Err("DXVA seek skipped the required video frame".into());
-                }
-                // FFmpeg overlay eof_action=pass ends just past the final
-                // presented timestamp, including the last frame of a trim.
-                if media_limit.is_some_and(|limit| {
-                    self.next
-                        .as_ref()
-                        .is_none_or(|next| next.0 - self.first_pts >= limit)
-                        && local_100ns - (current - self.first_pts) > 10
-                }) {
-                    self.last_request = Some(target);
-                    return Ok(None);
                 }
                 if seek || previous != Some(current) {
                     self.convert()?;

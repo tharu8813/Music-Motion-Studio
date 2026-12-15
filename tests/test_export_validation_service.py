@@ -16,6 +16,51 @@ from app.services.export_validation_service import (
 
 
 class ExportValidationServiceTests(unittest.TestCase):
+    def test_video_and_audio_codec_expectations_are_advisory(self):
+        from app.services.export_policy import ExportPolicy
+        for encoder, expected, actual, audio, passed in (
+            ("libx264", "h264", "h264", "aac", True),
+            ("h264_nvenc", "h264", "h264", "aac", True),
+            ("h264_qsv", "h264", "h264", "aac", True),
+            ("h264_amf", "h264", "h264", "aac", True),
+            ("h264_mf", "h264", "h264", "aac", True),
+            ("libx265", "hevc", "hevc", "aac", True),
+            ("hevc_nvenc", "hevc", "hevc", "aac", True),
+            ("hevc_qsv", "hevc", "hevc", "aac", True),
+            ("hevc_amf", "hevc", "hevc", "aac", True),
+            ("libx265", "hevc", "h264", "aac", False),
+            ("h264_nvenc", "h264", "hevc", "aac", False),
+            ("libx264", "h264", "", "aac", False),
+            ("libx264", "h264", "h264", "opus", False),
+            ("libx264", "h264", "h264", "", False),
+            ("libx264", "h264", "h264", None, False),
+        ):
+            with self.subTest(encoder=encoder, video=actual, audio=audio):
+                streams = [{"codec_type": "video", "codec_name": actual,
+                            "width": 64, "height": 64, "avg_frame_rate": "30/1",
+                            "duration": "1.0", "nb_frames": "30"}]
+                if audio is not None:
+                    streams.append({"codec_type": "audio", "codec_name": audio, "duration": "1.0"})
+                payload = {"streams": streams, "format": {"duration": "1.0"}}
+                completed = CompletedProcess([], 0, json.dumps(payload), "")
+                with (
+                    patch("app.services.export_validation_service._find_ffprobe", return_value=Path("ffprobe")),
+                    patch("app.services.export_validation_service.subprocess.run", return_value=completed),
+                ):
+                    result = ExportPolicy.validate_output(
+                        "video.mp4", width=64, height=64, fps=30,
+                        duration_seconds=1, ffmpeg_executable=None, video_encoder=encoder,
+                    )
+                self.assertTrue(result.available)
+                self.assertEqual(result.passed, passed)
+                self.assertEqual(result.codec, actual)
+                if expected != actual:
+                    self.assertTrue(any(f"expected {expected}" in msg for msg in result.warnings))
+                if audio is not None and audio != "aac":
+                    self.assertTrue(any("expected aac" in msg for msg in result.warnings))
+                if audio is None:
+                    self.assertIn("No audio stream was found.", result.warnings)
+
     def test_cancellation_is_not_reported_as_unavailable_metadata(self):
         with patch("app.services.export_validation_service._find_ffprobe", return_value=Path("ffprobe")), \
              patch("app.services.export_validation_service.run_probe", side_effect=CancelledError()):

@@ -39,6 +39,8 @@ class NativeGpuOptimizations:
     gpu_paint_recorder: bool = False
     canvas_layer_limit: int = 8
     gpu_video: bool = False
+    # Developer-only A/B; never enabled by the automatic profile.
+    experimental_video_blur_cache: bool = False
     # Developer diagnostics until trimming improves total export time.
     trim_transparent_bands: bool = False
     # Exact bytes equality before SHA-256; developer P1 A/B only until timed.

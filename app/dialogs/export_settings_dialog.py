@@ -42,6 +42,7 @@ from app.services.app_settings_service import (
 from app.utils.i18n import Language, Translator
 from app.services.video_encoder_service import (
     AUTO_VIDEO_ENCODER, DEFAULT_NATIVE_NVENC_PRESET, NATIVE_NVENC_PRESETS,
+    NVIDIA_H264_ENCODER,
 )
 from app.services.export_validation_service import EXPORT_FPS_OPTIONS
 from app.utils.time_format import format_clock
@@ -108,9 +109,6 @@ class ExportSettingsDialog(AdaptiveDialog):
         self.preset_combo = QComboBox()
         self.preset_combo.addItems(ENCODING_PRESETS)
         self.preset_combo.setCurrentText(settings.preset)
-        self.native_codec_combo = QComboBox()
-        self.native_codec_combo.addItem("H.264 (NVENC)")
-        self.native_codec_combo.setEnabled(False)
         self.native_cq_spin = QSpinBox()
         self.native_cq_spin.setRange(0, 51)
         self.native_cq_spin.setValue(settings.native_nvenc_cq)
@@ -197,13 +195,11 @@ class ExportSettingsDialog(AdaptiveDialog):
         render_group = QGroupBox()
         render_form = QFormLayout(render_group)
         self.engine_label = QLabel()
+        self.engine_value_label = QLabel("MotionCore")
         self.engine_combo = QComboBox()
-        self.engine_combo.addItem("", "native_gpu")
-        self.engine_combo.addItem("", "ffmpeg")
-        selected_engine = self.engine_combo.findData(
-            self._initial_export.get("engine", "native_gpu")
-        )
-        self.engine_combo.setCurrentIndex(max(0, selected_engine))
+        self.engine_combo.addItem("MotionCore", "native_gpu")
+        self.engine_combo.setCurrentIndex(0)
+        self.engine_combo.hide()
         self.engine_help_button = QToolButton(self)
         self.engine_help_button.setIcon(
             self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxQuestion)
@@ -212,9 +208,19 @@ class ExportSettingsDialog(AdaptiveDialog):
             lambda: open_help(self, self.translator, "other", "export_engines")
         )
         engine_row = QHBoxLayout()
-        engine_row.addWidget(self.engine_combo, 1)
+        engine_row.addWidget(self.engine_value_label, 1)
         engine_row.addWidget(self.engine_help_button)
         render_form.addRow(self.engine_label, engine_row)
+        self.compositor_backend_label = QLabel()
+        self.compositor_backend_combo = QComboBox()
+        self.compositor_backend_combo.addItem("", "auto")
+        self.compositor_backend_combo.addItem("", "gpu")
+        self.compositor_backend_combo.addItem("", "warp")
+        selected_backend = self.compositor_backend_combo.findData(
+            self._initial_export.get("compositor_backend", "auto")
+        )
+        self.compositor_backend_combo.setCurrentIndex(max(0, selected_backend))
+        render_form.addRow(self.compositor_backend_label, self.compositor_backend_combo)
         self.resolution_label = QLabel()
         self.fps_label = QLabel()
         self.codec_label = QLabel()
@@ -233,7 +239,6 @@ class ExportSettingsDialog(AdaptiveDialog):
         advanced_grid = QGridLayout(advanced_group)
         advanced_grid.addWidget(self.codec_label, 0, 0)
         advanced_grid.addWidget(self.codec_combo, 0, 1)
-        advanced_grid.addWidget(self.native_codec_combo, 0, 1)
         advanced_grid.addWidget(self.crf_label, 0, 2)
         advanced_grid.addWidget(self.crf_spin, 0, 3)
         advanced_grid.addWidget(self.native_cq_spin, 0, 3)
@@ -343,7 +348,7 @@ class ExportSettingsDialog(AdaptiveDialog):
             self._quality_mode_changed
         )
         self.advanced_check.toggled.connect(self._advanced_visibility_changed)
-        self.codec_combo.currentIndexChanged.connect(self._advanced_value_changed)
+        self.codec_combo.currentIndexChanged.connect(self._encoder_changed)
         self.crf_spin.valueChanged.connect(self._advanced_value_changed)
         self.preset_combo.currentIndexChanged.connect(self._advanced_value_changed)
         self.native_cq_spin.valueChanged.connect(self._advanced_value_changed)
@@ -450,12 +455,11 @@ class ExportSettingsDialog(AdaptiveDialog):
         crf, preset, audio_bitrate = self.QUALITY_PROFILES[profile_name]
         self._applying_quality_profile = True
         try:
-            if self._uses_native_encoder:
+            if self._uses_native_quality_controls:
                 cq, native_preset = self.NATIVE_QUALITY_PROFILES[profile_name]
                 self.native_cq_spin.setValue(cq)
                 self.native_preset_combo.setCurrentIndex(self.native_preset_combo.findData(native_preset))
             else:
-                self.codec_combo.setCurrentIndex(self.codec_combo.findData(AUTO_VIDEO_ENCODER))
                 self.crf_spin.setValue(crf)
                 self.preset_combo.setCurrentText(preset)
             self.audio_bitrate_combo.setCurrentText(audio_bitrate)
@@ -465,7 +469,7 @@ class ExportSettingsDialog(AdaptiveDialog):
 
     def _current_quality_profile(self) -> str:
         audio_bitrate = self.audio_bitrate_combo.currentText()
-        if self._uses_native_encoder:
+        if self._uses_native_quality_controls:
             values = (self.native_cq_spin.value(), self.native_preset_combo.currentData())
             return next((
                 name for name, profile in self.NATIVE_QUALITY_PROFILES.items()
@@ -480,8 +484,6 @@ class ExportSettingsDialog(AdaptiveDialog):
         if self._applying_quality_profile:
             return
         matching = self._current_quality_profile()
-        if not self._uses_native_encoder and self.sender() is self.codec_combo:
-            matching = "custom"
         index = self.quality_mode_combo.findData(matching)
         if index >= 0 and index != self.quality_mode_combo.currentIndex():
             blocked = self.quality_mode_combo.blockSignals(True)
@@ -494,8 +496,8 @@ class ExportSettingsDialog(AdaptiveDialog):
         profile = str(self.quality_mode_combo.currentData() or "balanced")
         descriptions = {
             "balanced": (
-                "권장 설정입니다. 화질, 인코딩 시간, 파일 크기의 균형이 좋습니다. 사용 가능한 NVIDIA GPU가 있으면 자동으로 사용합니다.",
-                "Recommended default. A good balance of quality, export time, and file size. An available NVIDIA GPU is used automatically.",
+                "권장 설정입니다. 화질, 인코딩 시간, 파일 크기의 균형이 좋습니다.",
+                "Recommended default. A good balance of quality, export time, and file size.",
             ),
             "fast": (
                 "화질과 용량을 조금 양보하고 더 빠르게 내보냅니다.",
@@ -514,14 +516,14 @@ class ExportSettingsDialog(AdaptiveDialog):
                 "Advanced values are customized. An unsupported GPU encoder can cause export to fail.",
             ),
         }
-        if self._uses_native_encoder:
+        if self._uses_native_quality_controls:
             descriptions["balanced"] = (
-                "권장 설정입니다. 화질은 NVENC에 맡기고 균형 잡힌 인코딩 속도를 사용합니다.",
-                "Recommended default. Uses automatic NVENC quality and a balanced encoding speed.",
+                "권장 설정입니다. NVENC 화질 자동 및 균형 속도를 사용합니다. 인코더가 자동 선택이면 다른 인코더가 사용될 수 있습니다.",
+                "Recommended default. Uses automatic NVENC quality and balanced speed. Automatic encoder selection may use another encoder.",
             )
             descriptions["custom"] = (
-                "고급 인코딩 설정에서 Rust GPU의 화질, 속도, 오디오 비트레이트를 조절할 수 있습니다.",
-                "Adjust Rust GPU quality, encoding speed, and audio bitrate in advanced settings.",
+                "고급 인코딩 설정에서 MotionCore의 화질, 속도, 오디오 비트레이트를 조절할 수 있습니다.",
+                "Adjust MotionCore quality, encoding speed, and audio bitrate in advanced settings.",
             )
         ko_text, en_text = descriptions.get(profile, descriptions["custom"])
         self.quality_description_label.setText(ko_text if korean else en_text)
@@ -573,13 +575,11 @@ class ExportSettingsDialog(AdaptiveDialog):
         korean = self.translator.is_korean
         self.native_dimensions_warning.setText(
             (
-                f"Rust GPU는 선택한 {width} × {height} 해상도를 지원하지 않습니다. "
-                "가로 64~3840, 세로 64~2160의 짝수 해상도가 필요합니다. "
-                "지원되는 해상도를 선택하거나 FFmpeg 엔진으로 변경하세요."
+                f"MotionCore는 선택한 {width} × {height} 해상도를 지원하지 않습니다. "
+                "최대 4K(3840×2160 또는 2160×3840) 범위의 짝수 해상도를 선택해 주세요."
             ) if korean else (
-                f"Rust GPU does not support the selected {width} × {height} resolution. "
-                "Even dimensions (width 64–3840, height 64–2160) are required. "
-                "Choose a supported resolution or switch to FFmpeg."
+                f"MotionCore does not support the selected {width} × {height} resolution. "
+                "Choose even dimensions up to 4K (3840×2160 or 2160×3840)."
             )
         )
         self.native_dimensions_warning.setVisible(warning)
@@ -691,6 +691,11 @@ class ExportSettingsDialog(AdaptiveDialog):
         return (not self.audio_only and not self.subtitle_only
                 and self.engine_combo.currentData() == "native_gpu")
 
+    @property
+    def _uses_native_quality_controls(self) -> bool:
+        return (self._uses_native_encoder and self.codec_combo.currentData()
+                in {AUTO_VIDEO_ENCODER, NVIDIA_H264_ENCODER})
+
     def _export_type_changed(self, _index: int = -1) -> None:
         formats = SUBTITLE_FORMATS if self.subtitle_only else AUDIO_FORMATS if self.audio_only else VIDEO_FORMATS
         self.format_combo.blockSignals(True)
@@ -720,30 +725,56 @@ class ExportSettingsDialog(AdaptiveDialog):
         self._update_encoding_controls()
         self._advanced_value_changed()
 
+    def _encoder_changed(self, _index: int = -1) -> None:
+        self._update_encoding_controls()
+        self._advanced_value_changed()
+
     def _update_encoding_controls(self) -> None:
         video = not (self.audio_only or self.subtitle_only)
-        native = self._uses_native_encoder
-        self.format_combo.setEnabled(not native)
-        if native:
-            self.format_combo.setCurrentIndex(self.format_combo.findData("mp4"))
+        native_quality = self._uses_native_quality_controls
+        # Both engines can mux MP4, MOV and MKV. Neither engine nor codec
+        # changes should rewrite the selected output format.
+        self.format_combo.setEnabled(True)
         for label in (self.codec_label, self.crf_label, self.preset_label):
             label.setVisible(video)
-        for widget in (self.codec_combo, self.crf_spin, self.preset_combo):
-            widget.setVisible(video and not native)
-            widget.setEnabled(video and not native)
-        self.native_codec_combo.setVisible(native)
+        self.codec_combo.setVisible(video)
+        self.codec_combo.setEnabled(video)
+        for widget in (self.crf_spin, self.preset_combo):
+            widget.setVisible(video and not native_quality)
+            widget.setEnabled(video and not native_quality)
         for widget in (self.native_cq_spin, self.native_preset_combo):
-            widget.setVisible(native)
-            widget.setEnabled(native)
+            widget.setVisible(native_quality)
+            widget.setEnabled(native_quality)
         korean = self.translator.is_korean
+        codec = self.codec_combo.currentData()
+        if native_quality or codec in {"h264_nvenc", "hevc_nvenc"}:
+            metric = "CQ"
+        elif codec in {"h264_qsv", "hevc_qsv"}:
+            metric = "ICQ"
+        elif codec in {"h264_amf", "hevc_amf"}:
+            metric = "QP"
+        elif codec in {"libx264", "libx265"}:
+            metric = "CRF"
+        else:
+            metric = ""
         self.crf_label.setText(
-            ("영상 화질 (CQ)" if native else "영상 화질")
-            if korean else ("Video quality (CQ)" if native else "Video quality")
+            ("영상 화질" if korean else "Video quality") + (f" ({metric})" if metric else "")
+        )
+        self.codec_combo.setToolTip(
+            ("MotionCore는 화면 합성을 GPU에서 처리합니다. 선택한 인코더를 사용할 수 있는지는 시작 시 검사합니다."
+             if korean else "MotionCore composites frames on the GPU. The chosen encoder is checked at export startup.")
+            if self._uses_native_encoder else
+            ("선택한 인코더를 사용할 수 있는지는 시작 시 검사합니다."
+             if korean else "The chosen encoder is checked at export startup.")
+        )
+        self.native_preset_combo.setToolTip(
+            "NVENC 전용 속도입니다. 자동 선택에서 다른 인코더가 사용되면 해당 인코더의 속도 설정이 적용됩니다."
+            if korean else "NVENC-only speed. If automatic selection uses another encoder, its own speed settings apply."
         )
         for label, field in (
-            (self.codec_label, self.native_codec_combo if native else self.codec_combo),
-            (self.crf_label, self.native_cq_spin if native else self.crf_spin),
-            (self.preset_label, self.native_preset_combo if native else self.preset_combo),
+            (self.codec_label, self.codec_combo),
+            (self.crf_label, self.native_cq_spin if native_quality else self.crf_spin),
+            (self.preset_label, self.native_preset_combo if native_quality else self.preset_combo),
         ):
             label.setBuddy(field)
             field.setAccessibleName(label.text())
@@ -918,19 +949,31 @@ class ExportSettingsDialog(AdaptiveDialog):
             )
         )
         self.engine_help_button.setToolTip(
-            "Rust GPU와 FFmpeg 엔진의 차이점 보기" if korean else "Compare Rust GPU and FFmpeg engines"
+            "MotionCore 렌더링 엔진 안내 보기" if korean else "View MotionCore Rendering Engine guide"
         )
         self.format_label.setText("파일 형식" if korean else "File format")
         self.filename_label.setText("파일 이름" if korean else "File name")
         self.output_directory_label.setText("저장 폴더" if korean else "Save folder")
-        self.engine_label.setText("엔진" if korean else "Engine")
-        self.engine_combo.setItemText(
-            self.engine_combo.findData("native_gpu"),
-            "Rust GPU (베타)" if korean else "Rust GPU (Beta)",
+        self.engine_label.setText("렌더링 엔진" if korean else "Rendering engine")
+        self.engine_value_label.setText("MotionCore")
+        self.engine_combo.setItemText(0, "MotionCore")
+        self.compositor_backend_label.setText("합성 방식" if korean else "Compositing")
+        self.compositor_backend_combo.setItemText(
+            self.compositor_backend_combo.findData("auto"),
+            "자동 (권장)" if korean else "Automatic (Recommended)",
         )
-        self.engine_combo.setItemText(
-            self.engine_combo.findData("ffmpeg"),
-            "FFmpeg (레거시)" if korean else "FFmpeg (Legacy)",
+        self.compositor_backend_combo.setItemText(
+            self.compositor_backend_combo.findData("gpu"),
+            "GPU",
+        )
+        self.compositor_backend_combo.setItemText(
+            self.compositor_backend_combo.findData("warp"),
+            "CPU (WARP)",
+        )
+        self.compositor_backend_combo.setToolTip(
+            "자동은 사용 가능한 GPU를 우선 사용하고, GPU 합성이 불가능하면 CPU(WARP)로 전환합니다."
+            if korean else
+            "Automatic prefers a hardware GPU and falls back to CPU (WARP) when GPU compositing is unavailable."
         )
         self.advanced_group.setTitle(
             ("오디오 설정" if korean else "Audio settings") if self.audio_only else

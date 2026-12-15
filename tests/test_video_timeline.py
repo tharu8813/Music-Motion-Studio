@@ -3,10 +3,44 @@ from __future__ import annotations
 import unittest
 
 from app.models.source import Source, SourceType
-from app.video.timeline import build_video_occurrences, resolve_video_position
+from app.video.timeline import (
+    build_video_occurrences, resolve_video_position, video_source_elapsed, video_source_window,
+)
 
 
 class VideoTimelineTests(unittest.TestCase):
+    def test_shared_source_window_uses_half_open_bounds_and_preserves_empty_spans(self):
+        source = Source(SourceType.VIDEO, "Window", timeline_start=1.5, timeline_duration=3)
+        self.assertEqual(video_source_window(source), (1.5, 4.5))
+        self.assertEqual(video_source_window(source, 0, 2), (1.5, 2))
+        self.assertEqual(video_source_window(source, 3, 6), (3, 4.5))
+        for start, end in ((0, 1.5), (4.5, 6), (5, 8)):
+            first, last = video_source_window(source, start, end)
+            self.assertGreaterEqual(first, last)
+        source.timeline_duration = 0
+        self.assertEqual(video_source_window(source, 0, 8), (1.5, 8))
+        self.assertEqual(video_source_window(source), (1.5, float("inf")))
+
+    def test_shared_media_clock_matches_occurrences_at_visual_handover(self):
+        source = Source(SourceType.VIDEO, "Clock", timeline_start=1.5, timeline_duration=5,
+                        video_timing_mode="track", video_repeat_mode="loop_one", video_speed=1.25)
+        paths, durations = ["clip"], {"clip": 2.0}
+        for visual_start, visual_end in ((0, 3), (3, 6.5)):
+            start, end = video_source_window(source, visual_start, visual_end)
+            occurrence, = build_video_occurrences(source, paths, durations, start, end-start)
+            for seconds in (start, (start+end)/2, end-1/120):
+                elapsed = video_source_elapsed(source, seconds, visual_start)
+                self.assertAlmostEqual(elapsed, seconds-occurrence.timeline_start)
+                position = resolve_video_position(source, paths, durations, elapsed)
+                self.assertEqual(position.path, occurrence.path)
+                self.assertAlmostEqual(position.seconds,
+                                       ((seconds-occurrence.timeline_start)*source.video_speed) % 2)
+        self.assertEqual(video_source_elapsed(source, 3, 3), 0)
+        self.assertLess(video_source_elapsed(source, 3-1/120, 3), 0)
+        source.video_timing_mode = "timeline"
+        self.assertEqual(video_source_elapsed(source, 3, 3), 1.5)
+        self.assertEqual(video_source_elapsed(source, 3, 0), 1.5)
+
     def test_three_decimal_cycles_start_at_frame_zero(self):
         for mode in ("sequence", "random", "loop_one"):
             source = Source(SourceType.VIDEO, "Clip", video_repeat_mode=mode, video_cycle_count=4)

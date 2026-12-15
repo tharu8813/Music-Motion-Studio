@@ -37,17 +37,19 @@ jobs:
           python -m unittest -v tests.test_canvas_pipe.WindowsPipeWriteRegressionTests tests.test_canvas_pipe.PipedCanvasStreamTests
           if ($LASTEXITCODE -ne 0) { throw 'Pipe regression tests failed' }
       - name: Benchmark 1080p60 producer with H.264 FFmpeg reader
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance')
         shell: pwsh
         run: |
           python tools/benchmark_windows_pipe_chunks.py --ffmpeg "$env:PLAYLIST_CANVAS_TEST_FFMPEG" --width 1920 --height 1080 --fps 60 --frames 36 --repeats 3 --chunks 2,4,8 --output pipe-chunks-1080p.json
           if ($LASTEXITCODE -ne 0) { throw '1080p benchmark or frame parity failed' }
       - name: Benchmark 4K producer with H.264 FFmpeg reader
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance')
         shell: pwsh
         run: |
           python tools/benchmark_windows_pipe_chunks.py --ffmpeg "$env:PLAYLIST_CANVAS_TEST_FFMPEG" --width 3840 --height 2160 --fps 30 --frames 12 --repeats 2 --chunks 4,8 --output pipe-chunks-4k.json
           if ($LASTEXITCODE -ne 0) { throw '4K benchmark or frame parity failed' }
       - name: Upload pipe throughput evidence
-        if: always()
+        if: always() && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance'))
         uses: actions/upload-artifact@v6
         with:
           name: windows-pipe-throughput

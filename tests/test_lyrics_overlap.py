@@ -128,6 +128,70 @@ class LyricsOverlapTests(unittest.TestCase):
                 self.assertEqual(state.transition_progress, 1)
                 self.assertFalse(state.transitioning)
 
+    def test_short_isolated_ttml_cascade_keeps_previous_blur_restoring_after_cue_end(self):
+        for next_start in (2.25, 3.0):
+            with self.subTest(next_start=next_start):
+                scene, item, track = self.scene()
+                source = item.source
+                source.subtitle_animation = "cascade"
+                source.subtitle_animation_duration = .8
+                source.subtitle_motion_easing = "linear"
+                source.subtitle_stagger = .6
+                source.subtitle_context_lines = 1
+                source.subtitle_next_lines = 2
+                source.subtitle_previous_blur = 8
+                source.subtitle_previous_distance_fade = 0
+                track.lyrics = [timed("Previous", .5, 1.0), timed("Short", 2.0, 2.1),
+                                timed("Next", next_start, 4), timed("Tail", 5, 6)]
+                # Offsets must affect both clocks in exactly the same way.
+                track.lyrics_timing_offset_seconds = .125
+                source.subtitle_timing_offset = -.025
+                offset = track.lyrics_timing_offset_seconds + source.subtitle_timing_offset
+                original = deepcopy(track.lyrics)
+                duration = min(.8, next_start - 2.0 - .0005)
+                ages = (0.0, .05, .099, .101, .15, duration * .9)
+                ages = sorted(set(ages))
+                capturer = ExportCanvasCapturer(scene, [track], 18, set(), [(None, None)],
+                    lambda *_: None, lambda: None, lambda *_: None)
+                capturer.stage_frame = lambda image, duration, key: RenderFrame(image, duration)
+                frames = {}
+                progress = []
+                for age in (*ages, .05):
+                    time = 2.0 + age - offset
+                    state = resolve_lyrics_cue_state(track, time,
+                        track.lyrics_timing_offset_seconds, source.subtitle_timing_offset,
+                        "cascade", .8, whole_lines=True)
+                    self.assertEqual(state.cue_index, 1)
+                    self.assertTrue(state.transitioning)
+                    self.assertEqual(state.blur_restore_cue_indices, (0,))
+                    self.assertAlmostEqual(state.blur_restore_progress, age / duration)
+                    self.assertAlmostEqual(state.transition_progress, age / duration)
+                    if age >= .101:
+                        self.assertEqual(state.active_cue_indices, ())
+                        self.assertEqual(state.held_cue_indices, (1,))
+                    preview = CanvasSnapshot.capture_track(scene, track, 1, 1, 0,
+                        elapsed_seconds=time, playlist_duration_seconds=18,
+                        playlist_tracks=[track], timeline_seconds=time)
+                    sample = ExportFrameSample(track, 1, 0, .01, time, time)
+                    self.assertEqual(preview, capturer.capture(sample).image)
+                    if age in frames:
+                        self.assertEqual(preview, frames[age])
+                    frames[age] = preview
+                    progress.append(state.blur_restore_progress)
+                self.assertEqual(progress[:-1], sorted(progress[:-1]))
+                self.assertEqual(track.lyrics, original)
+                near_end = resolve_lyrics_cue_state(track, 2.0 + duration - .000001 - offset,
+                    track.lyrics_timing_offset_seconds, source.subtitle_timing_offset,
+                    "cascade", .8, whole_lines=True)
+                self.assertEqual(near_end.cue_index, 1)
+                self.assertGreater(near_end.blur_restore_progress, .9999)
+                if next_start > 2.8:
+                    settled = resolve_lyrics_cue_state(track, 2.800001 - offset,
+                        track.lyrics_timing_offset_seconds, source.subtitle_timing_offset,
+                        "cascade", .8, whole_lines=True)
+                    self.assertEqual(settled.blur_restore_progress, 1.0)
+                    self.assertEqual(settled.blur_restore_cue_indices, ())
+
     def test_horizontal_prefetch_keeps_moving_export_frames_but_coalesces_static_ones(self):
         for direction, next_lines in (("left", 1), ("right", -1), ("left", 0), ("up", 1)):
             with self.subTest(direction=direction, next_lines=next_lines):

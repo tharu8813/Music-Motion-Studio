@@ -10,7 +10,9 @@ import shiboken6  # noqa: E402
 from PySide6.QtCore import QThread, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from app.utils.qt_worker_lifecycle import stop_qthread_now, wait_for_qthread  # noqa: E402
+from app.utils.qt_worker_lifecycle import (  # noqa: E402
+    stop_qthread_now, wait_for_qthread, wait_for_qthread_bounded,
+)
 
 
 class _Worker(QThread):
@@ -83,6 +85,37 @@ class StopQThreadNowTests(unittest.TestCase):
         finally:
             release.set()
             timer.stop()
+            stop_qthread_now(worker)
+
+    def test_bounded_wait_services_gui_timer_and_keeps_worker_owned(self):
+        release = threading.Event()
+        worker = _Worker(release)
+        pulses = []
+        timer = QTimer()
+        timer.timeout.connect(lambda: pulses.append(True))
+        timer.start(10)
+        QTimer.singleShot(80, release.set)
+        worker.start()
+        try:
+            self.assertTrue(wait_for_qthread_bounded(worker, 2000))
+            self.assertTrue(pulses)
+            self.assertTrue(shiboken6.isValid(worker))
+            self.assertFalse(worker.isRunning())
+        finally:
+            release.set()
+            timer.stop()
+            stop_qthread_now(worker)
+
+    def test_bounded_wait_timeout_does_not_delete_running_worker(self):
+        release = threading.Event()
+        worker = _Worker(release)
+        worker.start()
+        try:
+            self.assertFalse(wait_for_qthread_bounded(worker, 100))
+            self.assertTrue(shiboken6.isValid(worker))
+            self.assertTrue(worker.isRunning())
+        finally:
+            release.set()
             stop_qthread_now(worker)
 
     def test_fast_owner_deleted_workers_can_be_waited_repeatedly(self) -> None:

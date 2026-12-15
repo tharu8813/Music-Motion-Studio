@@ -11,7 +11,7 @@ import os
 
 from app.animation.curves import source_loop_pose
 from app.animation.custom_motion import source_motion
-from app.animation.keyframes import evaluate as evaluate_keyframes
+from app.animation.keyframes import evaluate as evaluate_keyframes, active_track_keyframe_seconds
 from app.canvas.source_item import SourceItem
 from app.models.source import SourceType
 from app.preview.album_art import create_cached_ambient_field
@@ -381,10 +381,9 @@ class NativeRasterCache:
             return None
         source = item.source
         seconds = max(0.0, sample.timeline_seconds)
-        local = (
-            sample.elapsed_seconds if sample.keyframe_active
-            and seconds >= sample.track_start_seconds
-            and 0 <= sample.elapsed_seconds < sample.track.duration_seconds else None
+        local = active_track_keyframe_seconds(
+            seconds, sample.track_start_seconds, sample.elapsed_seconds,
+            sample.track.duration_seconds, active=sample.keyframe_active,
         )
         values = evaluate_keyframes(source, seconds, sample.track.id, local)
         artboard = scene.artboard_rect
@@ -562,7 +561,7 @@ class NativeRasterCache:
         """Qt-painted cover region at _COVER_DETAIL x the output resolution."""
         left, top, right, bottom = bounds
         width, height = (right - left) * _COVER_DETAIL, (bottom - top) * _COVER_DETAIL
-        if width > 3840 or height > 2160 or width * height * 4 > _COVER_DETAIL_BYTES:
+        if width > 3840 or height > 3840 or width * height * 4 > _COVER_DETAIL_BYTES:
             return None
         artboard = scene.artboard_rect
         region = QRectF(artboard.left() + left / sx, artboard.top() + top / sy,

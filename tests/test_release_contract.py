@@ -32,8 +32,8 @@ class ReleaseContractTests(unittest.TestCase):
         paths = (
             "app/ffmpeg/managed_installer.py",
             "app/renderer/ffmpeg_renderer.py",
+            "app/renderer/native_ffmpeg_encoder.py",
             "app/renderer/python_visualizer.py",
-            "app/renderer/static_video_stream.py",
             "app/services/playlist_service.py",
             "app/dialogs/settings_dialog.py",
         )

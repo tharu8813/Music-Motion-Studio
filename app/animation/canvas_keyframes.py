@@ -1,7 +1,7 @@
 """Read-only keyed poses while scrubbing the editing canvas."""
 from PySide6.QtCore import QObject
 from contextlib import contextmanager
-from app.animation.keyframes import resolved_source
+from app.animation.keyframes import resolved_source, resolve_keyframe_transform
 
 
 @contextmanager
@@ -55,11 +55,12 @@ class CanvasKeyframeBinding(QObject):
                 item._editor_keyframe_base = source
                 item.source = resolved_source(source, values)
                 item._sync_transform_origin()
-                item.setPos(values.get("x", source.x), values.get("y", source.y))
-                item.setScale(values.get("scale", source.scale))
-                item.setRotation(values.get("rotation", source.rotation))
+                transform = resolve_keyframe_transform(source, values)
+                item.setPos(transform.x, transform.y)
+                item.setScale(transform.scale)
+                item.setRotation(transform.rotation)
                 if values:
-                    item._editor_keyframe_opacity = values.get("opacity", source.opacity)
+                    item._editor_keyframe_opacity = transform.opacity
                 elif hasattr(item, "_editor_keyframe_opacity"):
                     del item._editor_keyframe_opacity
                 item._editor_keyframe_pose = bool(values)

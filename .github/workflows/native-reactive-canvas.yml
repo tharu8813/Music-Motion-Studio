@@ -72,4 +72,4 @@ jobs:
       - name: Test original audio FFT, lyric/background reaction, Z packets and source inventory
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m unittest -v tests.test_native_canvas_dynamic_overlays tests.test_native_canvas_layer_packets tests.test_native_canvas_project_probe tests.test_native_gpu_production_finalizer tests.test_native_gpu_stream tests.test_native_gpu_full_export tests.test_native_affine_contract tests.test_native_frame_transport tests.test_native_layer_cache tests.test_native_dynamic_motion tests.test_native_project_runtime tests.test_native_project_ownership tests.test_gpu_export_ui
+        run: python -m unittest -v tests.test_native_video_layers tests.test_native_canvas_dynamic_overlays tests.test_native_canvas_layer_packets tests.test_native_canvas_project_probe tests.test_native_gpu_production_finalizer tests.test_native_gpu_stream tests.test_native_gpu_full_export tests.test_native_affine_contract tests.test_native_frame_transport tests.test_native_layer_cache tests.test_native_dynamic_motion tests.test_native_project_runtime tests.test_native_project_ownership tests.test_gpu_export_ui

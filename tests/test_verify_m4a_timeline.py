@@ -58,6 +58,8 @@ class M4ATimelineVerifierTests(unittest.TestCase):
                 self.assertEqual(report["status"], "startup-reference-mismatch")
                 self.assertTrue(report["timeline_passed"])
                 self.assertFalse(report["reference_passed"])
+                self.assertFalse(report["strict_localized_passed"])
+                self.assertIn("passed", report["strict_localized_failed_checks"])
                 self.assertEqual(report["timeline_failed_windows"], [])
                 self.assertEqual(report["reference_failed_windows"], [0, 1, 2])
                 self.assertTrue(report["source_unchanged"])
@@ -73,6 +75,8 @@ class M4ATimelineVerifierTests(unittest.TestCase):
                 self.assertEqual(good["status"], "passed")
                 self.assertTrue(good["timeline_passed"])
                 self.assertTrue(good["reference_passed"])
+                self.assertTrue(good["strict_localized_passed"])
+                self.assertEqual(good["strict_localized_failed_checks"], [])
 
     def test_source_change_aborts_comparison_without_partial_metrics(self):
         rate, channels, count = 48000, 2, 3072
@@ -196,6 +200,10 @@ class M4ATimelineVerifierTests(unittest.TestCase):
 
                 # The existing aggregate pass gate deliberately stays stable.
                 self.assertTrue(report["passed"])
+                self.assertFalse(report["strict_localized_passed"])
+                self.assertIn("localized_reference_passed", report["strict_localized_failed_checks"])
+                self.assertEqual("localized_timeline_passed" in report["strict_localized_failed_checks"],
+                                 phase == "window-only")
                 self.assertFalse(report["localized_reference_passed"])
                 self.assertEqual(report["full_reference_failed_regions"],
                                  {"unsampled-block": ["interior"],
@@ -405,6 +413,27 @@ class M4ATimelineVerifierTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "24/32 kHz stereo"):
                         verifier.verify(source, "ffmpeg", experimental_stereo=True)
                     run.assert_not_called()
+
+    def test_strict_localized_cli_rejects_incomplete_or_localized_failure(self):
+        for report, expected in (
+            ({"passed": True, "strict_localized_passed": True}, 0),
+            ({"passed": True, "strict_localized_passed": False}, 1),
+            ({"passed": True}, 1),
+            ({"passed": False, "status": "source-changed"}, 1),
+        ):
+            with self.subTest(report=report), patch.object(verifier, "verify", return_value=report) as verify:
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(verifier.main(["private.m4a", "--strict-localized"]), expected)
+                self.assertEqual(json.loads(output.getvalue()), report)
+                verify.assert_called_once_with(Path("private.m4a"), "ffmpeg")
+
+    def test_combined_strict_and_experimental_flags_do_not_bypass_qualification(self):
+        report = {"passed": True, "strict_localized_passed": True, "qualification_passed": False}
+        with patch.object(verifier, "verify", return_value=report) as verify:
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(verifier.main(["private.m4a", "--strict-localized", "--experimental-stereo"]), 1)
+            self.assertEqual(json.loads(output.getvalue()), report)
+            verify.assert_called_once_with(Path("private.m4a"), "ffmpeg", experimental_stereo=True)
 
     def test_experimental_cli_uses_strict_qualification_not_aggregate_pass(self):
         for report, expected in (

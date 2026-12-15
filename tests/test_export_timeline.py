@@ -33,6 +33,52 @@ class ExportTimelinePlannerTests(unittest.TestCase):
                     self.assertAlmostEqual(sample.elapsed_seconds, frame / fps - first.duration_seconds)
         self.assertEqual(second.to_dict(), before)
 
+    def test_fractional_continuous_lyric_ranges_use_global_frame_grid(self):
+        from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
+
+        first = PlaylistTrack("first.wav", "First", duration_seconds=1.013)
+        cases = (
+            ("karaoke", {"subtitle_animation": "none", "subtitle_karaoke_enabled": True,
+                          "subtitle_karaoke_offset": .011},
+             [{"start": 1.137, "end": 2.814, "text": "Timed", "format": "ttml",
+               "words": [{"start": 1.137, "end": 2.814, "text": "Timed", "offset": 0}]}],
+             2.3, 3.6),
+            ("opening", {"subtitle_animation": "cascade", "subtitle_intro_enabled": True},
+             [{"start": 2.537, "end": 4, "text": "Incoming"}], 1.3, 3.1),
+            ("prefetch", {"subtitle_animation": "cascade", "subtitle_flow_direction": "left",
+                          "subtitle_next_lines": 1},
+             [{"start": .137, "end": 2.537, "text": "First"},
+              {"start": 2.537, "end": 4, "text": "Next"},
+              {"start": 4, "end": 5, "text": "Staged"}], 3.02, 3.43),
+            ("interlude", {"subtitle_animation": "cascade", "subtitle_intro_midtrack": True,
+                           "subtitle_intro_gap": 1, "subtitle_karaoke_enabled": True},
+             [{"start": .137, "end": .814, "text": "Held", "format": "ttml"},
+              {"start": 3.537, "end": 5, "text": "Incoming", "format": "ttml"}],
+             2.1, 4.3),
+        )
+        for name, options, lyrics, lo, hi in cases:
+            track = PlaylistTrack("lyrics.wav", name, duration_seconds=5,
+                                  lyrics_timing_offset_seconds=.017, lyrics=lyrics)
+            settings = dict(subtitle_animation_duration=.71, subtitle_intro_enabled=False,
+                            subtitle_intro_midtrack=False, subtitle_timing_offset=.025)
+            settings.update(options)
+            source = Source(SourceType.LYRICS, "Lyrics", **settings)
+            before = track.to_dict()
+            for fps in (30, 60, 120):
+                with self.subTest(case=name, fps=fps):
+                    samples = ExportTimelinePlanner.build([first, track], [source], fps)
+                    self.assertTrue(all(sample.duration_seconds > 0 for sample in samples))
+                    self.assertAlmostEqual(sum(sample.duration_seconds for sample in samples), 6.013)
+                    emitted = {s.cfr_target_frame_count - 1: s
+                               for s in iter_cfr_emitting_samples(samples, fps)}
+                    # Interior frames only: exact event boundaries retain the
+                    # existing half-frame rounding policy.
+                    for frame in range(int(lo * fps) + 1, int(hi * fps)):
+                        sample = emitted[frame]
+                        self.assertAlmostEqual(sample.timeline_seconds, frame / fps)
+                        self.assertAlmostEqual(sample.elapsed_seconds, frame / fps - first.duration_seconds)
+            self.assertEqual(track.to_dict(), before)
+
     def test_progress_motion_uses_every_selected_output_frame(self) -> None:
         track = PlaylistTrack(
             file_path="progress.mp3", title="Progress", duration_seconds=1.0,

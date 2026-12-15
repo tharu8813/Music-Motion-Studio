@@ -30,7 +30,7 @@ from app.renderer.export_timeline import ExportTimelinePlanner
 from app.renderer.cfr_sample_pruning import iter_cfr_emitting_samples
 from app.renderer.ffmpeg_renderer import FFmpegRenderer, RenderFrame, RenderResult, RenderSettings
 from app.renderer.native_dynamic_layers import prepare_project_frame_audio
-from app.renderer.python_visualizer import PythonVisualizerRenderer
+from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, CANVAS_REACTION_FPS, PythonVisualizerRenderer
 from app.renderer.native_gpu_optimizations import NativeGpuOptimizations
 from app.renderer.native_project_frames import _ProfiledNativeSourceItem
 from app.timeline.compiler import compile_playlist
@@ -172,8 +172,26 @@ class NativeGpuFullProjectTests(unittest.TestCase):
             plan = compile_playlist(project.playlist)
             analysis = prepare_project_frame_audio(project, plan, fps=15, scale=1,
                 prepared_audio=audio, ffmpeg=str(ffmpeg), cancel_event=Event())
-            self.assertGreater(max(analysis.envelopes[track.id]), 0)
-            self.assertGreater(max(analysis.envelopes[(track.id, project.sources[1].music_reaction_profile)]), 0)
+            # The output runs at 15 FPS but Canvas reaction data must be
+            # built and read at the shared 60 Hz source-audio clock. Derive
+            # the reference separately rather than reusing native arrays.
+            import numpy as np
+            renderer = PythonVisualizerRenderer(ffmpeg)
+            pcm = renderer._decode_mono_audio(audio, Event())
+            levels = renderer._analyze_levels(
+                pcm, CANVAS_REACTION_FPS, CANVAS_REACTION_BANDS, Event(),
+            )
+            profile = project.sources[1].music_reaction_profile
+            expected_bass = renderer.bass_envelope(levels, CANVAS_REACTION_FPS)
+            expected_music = renderer.music_envelope(levels, CANVAS_REACTION_FPS, profile, Event())
+            self.assertEqual(len(expected_bass), 60)
+            self.assertEqual(len(expected_music), 60)
+            self.assertEqual(len(analysis.levels), 15)
+            np.testing.assert_array_equal(analysis.envelopes[track.id], expected_bass)
+            np.testing.assert_array_equal(analysis.envelopes[(track.id, profile)], expected_music)
+            self.assertGreater(max(expected_bass), 0)
+            self.assertGreater(max(expected_music), 0)
+            reference_envelopes = {track.id: expected_bass, (track.id, profile): expected_music}
             scene = CanvasScene()
             scene.set_artboard_size(320, 180)
             self.addCleanup(scene.clear)
@@ -181,8 +199,8 @@ class NativeGpuFullProjectTests(unittest.TestCase):
                 scene.addItem(SourceItem(source))
             reference = ExportCanvasCapturer(scene, [track], 1, {project.sources[-1].id},
                 [(None, 1.5)], lambda image, duration, _key: RenderFrame(image, duration),
-                lambda: None, lambda *_: None, bass_envelopes=analysis.envelopes,
-                bass_fps=15, compiled_plan=plan)
+                lambda: None, lambda *_: None, bass_envelopes=reference_envelopes,
+                bass_fps=CANVAS_REACTION_FPS, compiled_plan=plan)
             # Automatic exports paint effect layers premultiplied and let the
             # GPU unpremultiply; compare against Qt's own premultiplied paint.
             particles = PythonVisualizerRenderer(ffmpeg)._layer_frames(

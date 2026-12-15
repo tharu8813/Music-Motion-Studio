@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 from heapq import merge
 from itertools import pairwise
-from math import ceil
+from math import ceil, floor
 from typing import Sequence
 
 from app.animation.track_edges import bound_edge_durations, maximum_edge_durations
@@ -110,8 +110,12 @@ class ExportTimelinePlanner:
         if compiled_plan is not None and compiled_plan != compile_playlist(tracks):
             yield from ExportTimelinePlanner._iter_compiled(tracks, sources, animation_fps, compiled_plan)
             return
-        animated_lyrics = any(s.source_type is SourceType.LYRICS and s.subtitle_animation != "none"
-                              for s in sources)
+        animated_lyrics = any(
+            s.source_type is SourceType.LYRICS and (
+                s.subtitle_animation != "none" or s.subtitle_karaoke_enabled
+                or s.subtitle_intro_enabled or s.subtitle_intro_midtrack
+            ) for s in sources
+        )
         previous_track: PlaylistTrack | None = None
         previous_start = 0.0
         previous_number = 1
@@ -241,6 +245,22 @@ class ExportTimelinePlanner:
         windows = plan.presentation.windows
         previous = None
         cursor = 0.0
+        # Deterministic Canvas companions (including numeric keyframes and
+        # loop poses) can share the lyric PTS. Keep timed visibility,
+        # whole-source endpoints and background crossfades out of this path.
+        lyric_pts = ExportTimelinePlanner._can_retime_lyric_band(sources)
+        emitted_seconds = 0.0
+        emitted_count = 0
+
+        def advance_output_clock(sample):
+            nonlocal emitted_seconds, emitted_count
+            first_frame = emitted_count
+            emitted_seconds += sample.duration_seconds
+            # Mirror iter_cfr_emitting_samples and the pipe writer, including
+            # the minimum first picture and the order of floating-point sums.
+            emitted_count = max(1, floor(emitted_seconds * animation_fps + 0.5))
+            return first_frame, emitted_count
+
         for segment in visual_segments(plan):
             number = segment.window_index + 1
             window = windows[segment.window_index]
@@ -262,6 +282,8 @@ class ExportTimelinePlanner:
                         duration_seconds=next_point - point,
                         keyframe_active=False,
                     )
+                    if lyric_pts:
+                        advance_output_clock(previous)
                     yield previous
 
             clip = window.tempo_clip
@@ -346,13 +368,19 @@ class ExportTimelinePlanner:
                                       max(lo + (nudge if piece_a > a else 0.0),
                                           sample.elapsed_seconds))
                         timeline = global_time(elapsed)
+                        # The preview resolves this published timeline timestamp
+                        # with window.source_at(). The inverse of a tempo map is
+                        # not bit-exact: keeping the original source timestamp
+                        # can change subpixel lyric rasterization after a seek.
+                        # Evaluate both paths using the same canonical clock.
+                        elapsed = window.source_at(timeline)
                         yield piece_a, replace(
                             sample, track=track, track_number=number,
                             track_start_seconds=window_start,
                             duration_seconds=piece_b - piece_a, elapsed_seconds=elapsed,
                             timeline_seconds=timeline,
                             junction=segment_junction(segment, timeline),
-                        )
+                        ), True
 
             def dense_samples():
                 covered = start
@@ -370,11 +398,57 @@ class ExportTimelinePlanner:
                             track, number, window_start, (hi - lo) / steps,
                             min(source_end, source_time(point)), point,
                             junction=segment_junction(segment, point),
-                        )
-            for _time, sample in merge(sparse_samples(), dense_samples(), key=lambda item: item[0]):
+                        ), False
+            for _time, sample, sparse in merge(sparse_samples(), dense_samples(), key=lambda item: item[0]):
+                if lyric_pts:
+                    first_frame, target = advance_output_clock(sample)
+                    pts = first_frame / animation_fps
+                    # A sparse state may represent zero or many repeated
+                    # pictures. Preserve those states and all duration/owner
+                    # boundaries. A single-picture state can instead evaluate
+                    # the exact output PTS if it still belongs to this segment.
+                    if (sparse and target == first_frame + 1
+                            and sample.animation_phase is None and start <= pts < end):
+                        sample = replace(sample, timeline_seconds=pts,
+                                         elapsed_seconds=window.source_at(pts),
+                                         junction=segment_junction(segment, pts))
                 previous = sample
                 yield sample
             cursor = end
+
+    @staticmethod
+    def _can_retime_lyric_band(sources: Sequence[Source]) -> bool:
+        if not any(source.source_type is SourceType.LYRICS and (
+                source.subtitle_animation != "none" or source.subtitle_karaoke_enabled
+                or source.subtitle_intro_enabled or source.subtitle_intro_midtrack)
+                for source in sources):
+            return False
+        for source in sources:
+            if source.animation_in != "none" or source.animation_out != "none":
+                return False
+            if source.source_type is SourceType.LYRICS:
+                continue  # Preserve the existing lyric-only policy.
+            if source.timeline_start != 0 or source.timeline_duration != 0:
+                return False
+            if source.source_type is SourceType.SHAPE:
+                continue
+            # Plain text with a track-clock reaction is evaluated from the
+            # same source-time envelope as lyrics. Template clocks retain
+            # their independent sparse boundary policy.
+            if (source.source_type is SourceType.TEXT
+                    and source.uses_bass_reaction and "%" not in source.text):
+                continue
+            # Disc rotation uses the canonical source clock; ambient artwork
+            # uses global timeline seconds. Both are deterministic functions
+            # of the same PTS, including after a backwards seek.
+            if source.source_type is SourceType.ALBUM_COVER:
+                continue
+            if (source.source_type is SourceType.BACKGROUND
+                    and source.background_mode in {"color", "album_art"}
+                    and not source.background_track_transition):
+                continue
+            return False
+        return True
 
     @staticmethod
     def _screen_clock_ranges(
@@ -606,16 +680,18 @@ class ExportTimelinePlanner:
                         a = max(intro, edge - source.subtitle_animation_duration)
                         b = min(intro + stable, edge)
                         if b > a:
-                            steps = max(1, ceil((b - a) * animation_fps))
-                            ranges.append(ExportTimelinePlanner._sample_range(a, b - a, steps))
+                            ranges.append(ExportTimelinePlanner._lyric_frame_range(
+                                a, b, start, animation_fps,
+                            ))
                 for a, b in intervals:
                     if source.subtitle_animation != "none":
                         b += source.subtitle_animation_duration
                     a, b = max(intro, a), min(intro + stable, b)
                     if b <= a:
                         continue
-                    steps = max(1, ceil((b - a) * animation_fps))
-                    ranges.append(ExportTimelinePlanner._sample_range(a, b - a, steps))
+                    ranges.append(ExportTimelinePlanner._lyric_frame_range(
+                        a, b, start, animation_fps,
+                    ))
             for cue in track.lyrics:
                 for point in (
                     float(cue.get("start", 0.0)),
@@ -674,6 +750,24 @@ class ExportTimelinePlanner:
             if point != previous:
                 yield point
             previous = point
+
+    @staticmethod
+    def _lyric_frame_range(a: float, b: float, track_start: float,
+                           fps: int) -> Iterator[float]:
+        """Keep event boundaries, but sample continuous lyrics on global PTS.
+
+        A per-interval subdivision drifts off the output frame clock whenever
+        a cue, timing offset or track start is fractional. Preserve sparse
+        interval endpoints and emit only the interior CFR grid in between.
+        """
+        yield a
+        first = ceil((track_start + a) * fps - 1e-9)
+        stop = ceil((track_start + b) * fps - 1e-9)
+        for frame in range(first, stop):
+            point = frame / fps - track_start
+            if a + 1e-12 < point < b - 1e-12:
+                yield point
+        yield b
 
     @staticmethod
     def _sample_range(start: float, duration: float, steps: int) -> Iterator[float]:

@@ -199,7 +199,7 @@ class NativeTextCache:
                 row_height = max(row_height, th)
                 used_width = max(used_width, x)
             w, h = used_width, y + row_height
-            if h > 2160 or w * h * 4 > _CACHE_BYTES:
+            if h > 3840 or w * h * 4 > _CACHE_BYTES:
                 return None
             atlas = QImage(w, h, _FORMAT)
             if atlas.isNull():
@@ -244,7 +244,7 @@ class _TextQuads:
         w, h = ceil((width + 2 * pad) * self.sx), ceil((height + 2 * pad) * self.sy)
         if w <= 0 or h <= 0:
             return None
-        if w > 3840 or h > 2160 or w * h * 4 > _CACHE_BYTES:
+        if w > 3840 or h > 3840 or w * h * 4 > _CACHE_BYTES:
             self.unsupported = True
             return None
         image = QImage(w, h, _FORMAT)
@@ -309,7 +309,7 @@ class _TextQuads:
             h = ceil(height * sy) + 2 * pad_y + 1
             if w <= 0 or h <= 0:
                 return None
-            if w > 3840 or h > 2160 or w * h * 4 > _CACHE_BYTES:
+            if w > 3840 or h > 3840 or w * h * 4 > _CACHE_BYTES:
                 self.unsupported = True
                 return None
             image = QImage(w, h, _FORMAT)

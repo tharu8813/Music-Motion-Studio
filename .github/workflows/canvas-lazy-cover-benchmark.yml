@@ -30,9 +30,10 @@ jobs:
       - name: Verify on-demand album art and exact Canvas pixels
         run: python -m unittest -v tests.test_lazy_track_cover_capture
       - name: Measure Canvas QPixmap conversion savings
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance')
         run: python tools/benchmark_lazy_track_cover.py --frames 120 --repeats 3 --output lazy-cover-benchmark.json
       - name: Upload measurement and parity evidence
-        if: always()
+        if: always() && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-performance'))
         uses: actions/upload-artifact@v6
         with:
           name: canvas-lazy-cover-benchmark

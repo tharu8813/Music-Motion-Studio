@@ -23,7 +23,7 @@ from queue import Empty, Full, Queue
 import subprocess
 import tempfile
 from threading import Event, Thread, Lock
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 from app.preview.native_canvas_layer_packets import DeferredNativeCanvasFrame, NativeCanvasFrame
@@ -69,6 +69,14 @@ def _encoding_arguments(width, height, fps, slots, preset, cq) -> list[str]:
 
 _FORCE_ENCODER_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_ENCODER"
 _COMPOSITOR_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_COMPOSITOR"
+_COMPOSITOR_BACKEND_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_COMPOSITOR_BACKEND"
+
+
+def _resolve_compositor_backend(compositor_backend: str | None) -> str:
+    value = (compositor_backend or os.environ.get(_COMPOSITOR_BACKEND_ENVIRONMENT, "") or "gpu").strip().lower()
+    if value not in {"auto", "gpu", "warp"}:
+        raise NativeGpuPreflightError(f"Unknown MotionCore compositor backend: {value}")
+    return value
 
 
 def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event: Event,
@@ -78,7 +86,8 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
                      query_unpremultiply: bool = False,
                      query_fast_digest: bool = False,
                      ffmpeg: str | Path | None = None, encoder: dict | None = None,
-                     selection: str = "auto") -> int:
+                     selection: str = "auto",
+                     compositor_backend: str | None = None) -> int:
     """Open the requested GPU pipeline and return its Windows adapter identity.
 
     ``selection="auto"`` tries in-process NVENC H.264 first, then the defined
@@ -89,6 +98,8 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
     """
     if selection not in {"auto", "nvenc", "explicit"}:
         raise NativeGpuPreflightError(f"Unknown native encoder selection: {selection}")
+    backend = _resolve_compositor_backend(compositor_backend)
+    backend_args = ("--compositor-backend", backend) if backend != "gpu" else ()
     probe_kwargs = dict(
         required_canvas_schema=required_canvas_schema, capabilities=capabilities,
         video_sources=video_sources, query_radial=query_radial, query_bars=query_bars,
@@ -107,19 +118,20 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
             raise NativeGpuPreflightError(str(error)) from error
         adapter = _probe_native_gpu(
             executable, settings, cancel_event=cancel_event,
-            extra=(*extra, "--encoder", "ffmpeg"), **probe_kwargs,
+            extra=(*extra, "--encoder", "ffmpeg", *backend_args), **probe_kwargs,
         )
         if encoder is not None:
-            encoder["arguments"] = (*extra, "--encoder", "ffmpeg")
+            encoder["arguments"] = (*extra, "--encoder", "ffmpeg", *backend_args)
         return adapter
     try:
         # Developer diagnostic: exercise the non-NVENC path on an NVIDIA PC.
         # A directly selected NVENC encoder is not replaced by this override.
         if (selection == "auto" and ffmpeg is not None
-                and os.environ.get(_FORCE_ENCODER_ENVIRONMENT, "").strip().lower() == "ffmpeg"):
-            raise NativeGpuPreflightError("NVENC skipped by developer override.")
+                and (backend == "warp"
+                     or os.environ.get(_FORCE_ENCODER_ENVIRONMENT, "").strip().lower() == "ffmpeg")):
+            raise NativeGpuPreflightError("NVENC skipped for software/FFmpeg path.")
         return _probe_native_gpu(
-            executable, settings, cancel_event=cancel_event, extra=(), **probe_kwargs,
+            executable, settings, cancel_event=cancel_event, extra=backend_args, **probe_kwargs,
         )
     except NativeGpuPreflightError as nvenc_error:
         if selection == "nvenc" or ffmpeg is None:
@@ -141,12 +153,12 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
         try:
             adapter = _probe_native_gpu(
                 executable, settings, cancel_event=cancel_event,
-                extra=(*extra, "--encoder", "ffmpeg"), **probe_kwargs,
+                extra=(*extra, "--encoder", "ffmpeg", *backend_args), **probe_kwargs,
             )
         except NativeGpuPreflightError as error:
             raise NativeGpuPreflightError(f"{nvenc_error}\n{error}") from error
         if encoder is not None:
-            encoder["arguments"] = (*extra, "--encoder", "ffmpeg")
+            encoder["arguments"] = (*extra, "--encoder", "ffmpeg", *backend_args)
         return adapter
 
 
@@ -180,6 +192,8 @@ def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_even
         if encoder is not None:
             encoder["name"] = report.get("video_encoder", "nvenc")
             encoder["adapter_name"] = report.get("adapter_name", "")
+            encoder["compositor_backend"] = report.get("compositor_backend", "gpu")
+            encoder["available_adapters"] = report.get("available_adapters", [])
         if report["status"] == "ready" and type(adapter) is int and 0 <= adapter < 2**64:
             if required_canvas_schema not in report.get("canvas_packet_schemas", (1, 2)):
                 if required_canvas_schema == 5:
@@ -210,17 +224,45 @@ def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_even
 
 
 def _abort_worker(worker: subprocess.Popen) -> None:
+    """Keep native staging and shared mappings owned until actual exit."""
+    def attempt(action):
+        try:
+            action()
+            worker.wait(timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            # Termination can race with ordinary exit. Verify via poll.
+            pass
+
     if worker.poll() is not None:
         return
-    try:
-        worker.terminate()
-    except ProcessLookupError:
-        return
-    try:
-        worker.wait(timeout=4)
-    except subprocess.TimeoutExpired:
-        worker.kill()
-        worker.wait(timeout=4)
+    attempt(worker.terminate)
+    warned = False
+    while worker.poll() is None:
+        attempt(worker.kill)
+        if worker.poll() is not None:
+            break
+        if not warned:
+            logging.getLogger(__name__).error(
+                "Native GPU PID %s shutdown unconfirmed; retaining resources and retrying", worker.pid,
+            )
+            warned = True
+        sleep(0.25)
+
+
+def _join_native_thread(thread: Thread | None) -> None:
+    """Never release a pipe or shared mapping while its thread is active."""
+    if thread is None or thread.ident is None:
+        return  # Thread.start() may have failed before spawning.
+    warned = False
+    while True:
+        thread.join(timeout=1.0)
+        if not thread.is_alive():
+            return
+        if not warned:
+            logging.getLogger(__name__).warning(
+                "Native GPU thread %s still active; retaining resources", thread.name,
+            )
+            warned = True
 
 
 def _frame_acknowledgement(
@@ -302,7 +344,8 @@ def stream_native_canvas_h264(
     if os.name != "nt":
         raise RenderError("Native D3D11 GPU export requires Windows.")
     encoding_args = _encoding_arguments(width, height, fps, slots, native_nvenc_preset, native_nvenc_cq)
-    if not (1 <= fps <= 240 and 64 <= width <= 3840 and 64 <= height <= 2160
+    if not (1 <= fps <= 240 and 64 <= width <= 3840 and 64 <= height <= 3840
+            and width * height <= 3840 * 2160
             and width % 2 == 0 and height % 2 == 0 and 2 <= slots <= 8
             and isinstance(expected_frames, int)
             and isinstance(duration_seconds, (int, float))
@@ -347,6 +390,8 @@ def stream_native_canvas_h264(
             args.extend(("--compositor", "shader"))
         for path in native_video_asset_paths(video_sources):
             args.extend(("--video-source", str(path)))
+        if optimizations is not None and optimizations.experimental_video_blur_cache:
+            args.extend(("--experimental-video-blur-cache", "1"))
         shared_packets: list[mmap.mmap] = []
         if reuse_enabled and optimizations is not None and optimizations.parallel_packet_validation:
             args.extend(("--parallel-packet-validation", "1"))
@@ -377,6 +422,35 @@ def stream_native_canvas_h264(
                                  "--shared-packet-capacity", str(capacity)))
         # Frames that may be written before the oldest is acknowledged.
         outstanding_limit = max(1, len(shared_packets))
+        reader_stop = Event()
+        output_reader = error_reader = sender = None
+        packet_executor = source = None
+        def cleanup_worker() -> None:
+            reader_stop.set()
+            _abort_worker(worker)
+            _join_native_thread(sender)
+            if packet_executor is not None:
+                packet_executor.shutdown(wait=True, cancel_futures=True)
+            # Join every started reader before closing any owned pipe or
+            # allowing the surrounding ExitStack to release shared mappings.
+            _join_native_thread(output_reader)
+            _join_native_thread(error_reader)
+            for stream in (worker.stdin, worker.stdout, worker.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        logging.getLogger(__name__).exception("Cannot close native worker pipe")
+            if source is not None:
+                close = getattr(source, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        logging.getLogger(__name__).exception("Cannot close native frame producer")
+            # Output paths may belong to a competing owner. Only the
+            # surrounding private staging owner may remove abandoned files.
+
         try:
             worker = subprocess.Popen(
                 args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -385,9 +459,11 @@ def stream_native_canvas_h264(
             )
         except OSError as exc:
             raise RenderError(f"Could not launch native GPU exporter: {exc}") from exc
+        # Register immediately after spawn, before recording ownership or
+        # creating readers/executor. LIFO cleanup precedes mapping release.
+        resources.callback(cleanup_worker)
         record_native_staging_process(stream_root, worker_pid=worker.pid, job_id=job_id)
         events: Queue[str | None] = Queue(maxsize=2)
-        reader_stop = Event()
         error_tail = ""
         error_lock = Lock()
 
@@ -409,11 +485,18 @@ def stream_native_canvas_h264(
         def collect_stdout() -> None:
             try:
                 assert worker.stdout is not None
-                while not reader_stop.is_set():
+                for _ in range(expected_frames):
+                    if reader_stop.is_set():
+                        return
                     line = worker.stdout.readline(256)
                     if not line:
-                        break
+                        return
                     enqueue(line.decode("utf-8", "replace"))
+                # The worker also prints its JSON report. No ACK consumer
+                # remains after the last frame, so drain the pipe directly
+                # until EOF. The report file is validated after process exit.
+                while not reader_stop.is_set() and worker.stdout.read(65536):
+                    pass
             finally:
                 enqueue(None)
 
@@ -423,8 +506,6 @@ def stream_native_canvas_h264(
         error_reader = Thread(target=collect_stderr, daemon=True,
                               name="mms-native-gpu-errors")
         error_reader.start()
-        source = None
-        sender = None
         transport_bytes = 0
         transport_seconds = 0.0
         frame_production_seconds = 0.0
@@ -789,35 +870,6 @@ def stream_native_canvas_h264(
             if detail:
                 raise RenderError(f"{exc}\nNative worker: {detail}") from exc
             raise
-        finally:
-            reader_stop.set()
-            _abort_worker(worker)
-            if sender is not None:
-                sender.join(timeout=4)
-            packet_executor.shutdown(wait=True, cancel_futures=True)
-            if worker.stdin is not None and not worker.stdin.closed:
-                try:
-                    worker.stdin.close()
-                except OSError:
-                    pass
-            # The worker is no longer running; the output pump must see EOF
-            # before its pipe closes, avoiding Windows handle leaks.
-            output_reader.join(timeout=2)
-            error_reader.join(timeout=2)
-            if worker.stdout is not None and not worker.stdout.closed:
-                worker.stdout.close()
-            if worker.stderr is not None:
-                worker.stderr.close()
-            if source is not None:
-                close = getattr(source, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        logging.getLogger(__name__).exception("Cannot close native frame producer")
-            # A path appearing after preflight may belong to a competing
-            # worker. Only the native owner or the production caller owning
-            # the entire private directory may remove abandoned staging.
 
 
 def render_native_gpu_playlist(

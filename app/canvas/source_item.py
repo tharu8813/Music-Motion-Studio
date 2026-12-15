@@ -554,8 +554,10 @@ class SourceItem(QGraphicsObject):
             self._video_frame_mailbox.available.connect(
                 self._consume_video_frame, Qt.ConnectionType.QueuedConnection,
             )
+            # stop() may wait for the decoder while holding the Python GIL.
+            # Never run a Python slot synchronously on that decoder thread.
             self._video_sink.videoFrameChanged.connect(
-                self._video_frame_mailbox.offer, Qt.ConnectionType.DirectConnection,
+                self._video_frame_mailbox.offer, Qt.ConnectionType.QueuedConnection,
             )
             self._video_player.setVideoOutput(self._video_sink)
             self._video_player.mediaStatusChanged.connect(

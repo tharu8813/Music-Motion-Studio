@@ -41,6 +41,8 @@ class RenderWorker(QThread):
     succeeded = Signal(object)
     failed = Signal(str)
     native_preflight_failed = Signal(str)
+    native_encoder_resolved = Signal(str, object)
+    native_runtime_info = Signal(dict)
     cancelled = Signal()
     storage_path_changed = Signal(str, object)
 
@@ -95,6 +97,7 @@ class RenderWorker(QThread):
         self.native_scale = native_scale
         self.native_optimizations = native_optimizations
         self.native_encoder_selection = "auto"
+        self.native_compositor_backend: str | None = "auto"
 
     def cancel(self) -> None:
         """Request a cooperative FFmpeg stop at the next process polling interval."""
@@ -114,7 +117,7 @@ class RenderWorker(QThread):
         self._native_last_progress_at = now
         self.progress.emit(
             "Encoding video", 0.1 + 0.75 * done / max(1, total),
-            f"Rust GPU: {done}/{total} frames",
+            f"MotionCore: {done}/{total} frames",
         )
 
     def run(self) -> None:
@@ -134,6 +137,9 @@ class RenderWorker(QThread):
                     crf=self.settings.crf, preset=self.settings.preset,
                     optimizations=self.native_optimizations,
                     storage_path_callback=self.storage_path_changed.emit,
+                    encoder_resolved_callback=self.native_encoder_resolved.emit,
+                    runtime_info_callback=self.native_runtime_info.emit,
+                    compositor_backend=self.native_compositor_backend,
                     preparation_progress_callback=lambda stage, fraction, message: self.progress.emit(
                         stage, 0.07 * fraction, message,
                     ),

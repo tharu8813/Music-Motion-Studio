@@ -74,7 +74,7 @@ from app.controllers.preview_audio_controller import PreviewAudioController
 from app.widgets.audio_sync_warning import AudioSyncWarning
 from app.models.audio_effects import has_audio_effects
 from app.renderer.ffmpeg_renderer import FFmpegRenderer, VisualizerOverlay, uses_gapless_playlist
-from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, PythonVisualizerRenderer
+from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, CANVAS_REACTION_FPS, PythonVisualizerRenderer
 from app.services.source_store import SourceStore
 from app.services.preview_audio_settings import preview_volume, save_preview_volume
 from app.services.playlist_service import PlaylistService
@@ -98,7 +98,10 @@ from app.preview.overlay_frame_cache import OverlayFrameCache, OverlaySignature
 from app.preview.overlay_frame_worker import OverlayFrameWorker
 from app.preview.cover_worker import PreviewCoverWorker
 from app.preview.worker_lifecycle import finish_or_detach_worker
-from app.video.timeline import resolve_video_position, source_video_paths, visual_video_origin
+from app.video.timeline import (
+    resolve_video_position, source_video_paths, video_source_elapsed,
+    video_source_window, visual_video_origin,
+)
 from app.video.frame_filter import VideoFrameFilterSettings, filter_video_frame
 from app.video.decoder_backpressure import VideoDecoderBackpressure
 from app.video.preview_proxy import PreviewProxyCache, PreviewProxySpec, PreviewProxyWorker
@@ -113,7 +116,7 @@ from app.widgets.playlist_timeline import (
     PlaylistTimeline, TIMELINE_SCALE, _transition_display_regions,
 )
 
-PREVIEW_SAMPLE_FPS = 60
+PREVIEW_SAMPLE_FPS = CANVAS_REACTION_FPS
 PREVIEW_BASE_SCALE = 1.0
 VIDEO_PROXY_ACTIVITY = "preview_video_proxy"
 AUDIO_ANALYSIS_ACTIVITY = "preview_audio_analysis"
@@ -1578,10 +1581,8 @@ class ExportPreviewDialog(QDialog):
             if not source.visible or not item.isVisible():
                 item.set_video_preview_position(None)
                 continue
-            timing_end = source.timeline_start + source.timeline_duration
-            if (timeline_seconds < source.timeline_start
-                    or (source.timeline_duration > 0.0
-                        and timeline_seconds >= timing_end)):
+            timing_start, timing_end = video_source_window(source)
+            if not timing_start <= timeline_seconds < timing_end:
                 item.set_video_preview_position(None)
                 continue
             if source.video_timing_mode == "track" and not track_active:
@@ -1603,16 +1604,8 @@ class ExportPreviewDialog(QDialog):
                     else:
                         self._video_duration_cache[path] = 0.0
                 durations[path] = self._video_duration_cache.get(path, 0.0)
-            if source.video_timing_mode == "track":
-                actual_track_start = (
-                    track_start if track_start is not None
-                    else timeline_seconds - elapsed
-                )
-                source_elapsed = timeline_seconds - max(
-                    actual_track_start, source.timeline_start,
-                )
-            else:
-                source_elapsed = timeline_seconds - source.timeline_start
+            actual_track_start = track_start if track_start is not None else timeline_seconds - elapsed
+            source_elapsed = video_source_elapsed(source, timeline_seconds, actual_track_start)
             position = resolve_video_position(source, paths, durations, source_elapsed)
             item.set_video_preview_playback(
                 getattr(self, "_playing", False) and not getattr(self, "_scrubbing", False), source.video_speed,
@@ -3386,8 +3379,14 @@ class ExportPreviewDialog(QDialog):
         cached = self._track_levels.get(track.id)
         if self._bass_reactive and isinstance(cached, dict) and "levels" in cached:
             reaction = cached.get("reaction_levels", cached["levels"])
-            if reaction.shape[1] != CANVAS_REACTION_BANDS:
-                # A visualizer-only analysis can predate enabling a Canvas reaction.
+            needs_export_mono = (
+                bool(track.file_path)
+                and getattr(self.visualizer_renderer, "ffmpeg_executable", None) is not None
+                and not cached.get("reaction_ffmpeg_mono", False)
+            )
+            if reaction.shape[1] != CANVAS_REACTION_BANDS or needs_export_mono:
+                # A visualizer-only analysis can predate enabling a Canvas reaction
+                # even when its band count already matches the reaction layout.
                 self._track_levels.pop(track.id)
                 cached = None
         needs_levels = bool(self.overlays or self._bass_reactive)
@@ -3457,7 +3456,7 @@ class ExportPreviewDialog(QDialog):
 
     def _store_track_levels(self, track_id: str, fps: int, levels: object) -> None:
         """Receive full-track FFT levels and refresh the current preview image."""
-        if fps != self.preview_fps:
+        if getattr(self, "_closing", False) or fps != self.preview_fps:
             return
         from app.preview.audio_reaction_cache import REACTION_CACHE
         track = next((track for track in self.tracks if track.id == track_id), None)
@@ -4267,6 +4266,12 @@ class ExportPreviewDialog(QDialog):
         if self._overlay_worker is not None and self._overlay_worker.isRunning():
             self._overlay_worker.cancel()
             self._finish_or_detach_worker(self._overlay_worker)
+        # Workers retain their own inputs until they finish. Release only
+        # dialog-owned references now; the bounded shared reaction cache
+        # remains available for a subsequent export.
+        self._track_levels.clear()
+        self._mixed_overlay_analysis = None
+        self._idle_overlay_analyses.clear()
         self._video_probe_queue.clear()
         self._video_probe_queued.clear()
         if self._video_probe_worker is not None and self._video_probe_worker.isRunning():

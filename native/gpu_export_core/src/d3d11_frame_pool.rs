@@ -107,6 +107,18 @@ impl NativeNv12FramePool {
             return Err(format!("D3D11 pool capacity must be {MIN_SLOTS}..={MAX_SLOTS}"));
         }
         let source = NativeD3d11Nv12Surface::new_for_adapter(width, height, adapter)?;
+        Self::from_surface(source, slots)
+    }
+
+    pub fn new_warp(width: u32, height: u32, slots: usize) -> Result<Self, String> {
+        if !(MIN_SLOTS..=MAX_SLOTS).contains(&slots) {
+            return Err(format!("D3D11 pool capacity must be {MIN_SLOTS}..={MAX_SLOTS}"));
+        }
+        let source = NativeD3d11Nv12Surface::new_warp(width, height)?;
+        Self::from_surface(source, slots)
+    }
+
+    fn from_surface(source: NativeD3d11Nv12Surface, slots: usize) -> Result<Self, String> {
         let mut entries = Vec::with_capacity(slots);
         for _ in 0..slots {
             let query_desc = D3D11_QUERY_DESC {

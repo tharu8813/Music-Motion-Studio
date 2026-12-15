@@ -53,6 +53,14 @@ def partition_modules(modules: list[str], index: int, count: int) -> list[str]:
     return modules[index::count]
 
 
+def strict_unittest_success(output: str) -> bool:
+    """Require a positive test count and an unqualified unittest OK summary."""
+    lines = output.rstrip().splitlines()
+    counts = re.findall(r"(?m)^Ran (\d+) tests? in [^\n]+$", output)
+    return bool(lines and lines[-1].strip() == "OK" and len(counts) == 1
+                and int(counts[0]) > 0)
+
+
 def parse_unittest_slowest_tests(output: str) -> list[dict[str, object]]:
     """Read Python 3.12+ unittest --durations output without inventing timings."""
     marker = "Slowest test durations"
@@ -967,6 +975,8 @@ def main() -> int:
     parser.add_argument("--verbose", action="store_true",
                         help="include the active test name in captured timeout diagnostics")
     parser.add_argument("--report", type=Path, help="write per-run status and seconds as JSON")
+    parser.add_argument("--require-no-skips", action="store_true",
+                        help="fail on skips, expected failures or missing/empty unittest summaries")
     args = parser.parse_args()
     if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         parser.error("Shard index must be in [0, shard count).")
@@ -1027,7 +1037,8 @@ def main() -> int:
             continue
 
         seconds = perf_counter() - begin
-        status = "fail" if completed.returncode else "pass"
+        incomplete = args.require_no_skips and not strict_unittest_success(completed.stderr)
+        status = "fail" if completed.returncode or incomplete else "pass"
         summary = re.search(r"Ran (\d+) tests?", completed.stderr)
         skipped = re.search(r"\bskipped=(\d+)", completed.stderr)
         slow_tests = parse_unittest_slowest_tests(completed.stderr)
@@ -1035,6 +1046,8 @@ def main() -> int:
         runs.append({
             "module": module, "status": status, "seconds": round(seconds, 2),
             "returncode": completed.returncode,
+            **({"strict_no_skips": True, "strict_summary_passed": not incomplete}
+               if args.require_no_skips else {}),
             "tests": int(summary.group(1)) if summary else 0,
             "skipped": int(skipped.group(1)) if skipped else 0,
             "slowest_tests": slow_tests,
@@ -1042,8 +1055,10 @@ def main() -> int:
         })
         for diagnostic in diagnostics:
             print("TEST_DIAGNOSTIC " + json.dumps(diagnostic, sort_keys=True), flush=True)
-        if completed.returncode:
+        if status == "fail":
             print(f"FAIL    {module} ({seconds:.1f}s, exit {completed.returncode})", flush=True)
+            if incomplete and not completed.returncode:
+                print("Strict gate: skipped/expected-failure, zero tests or missing clean summary", flush=True)
             output = (completed.stdout + completed.stderr).strip()
             if output:
                 print(output, flush=True)

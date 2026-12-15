@@ -65,6 +65,62 @@ class KeyframeEngineTests(TestCase):
             values = evaluate(self.source, window.start + 1, window.track.id, 1)
             self.assertIn("x" if window.track.id == self.a.id else "opacity", values)
 
+    def test_shared_transform_defaults_and_native_packet_normalization(self):
+        from app.animation.keyframes import resolve_keyframe_transform
+        from app.renderer.native_project_video import resolved_video_pose
+
+        source = Source(SourceType.VIDEO, "Video", x=13, y=-2, scale=1.25,
+                        rotation=450, opacity=.7)
+        animation = source.keyframes
+        animation.mode = "per_track"
+        animation.per_track_curves[self.a.id] = {
+            "x": [Keyframe(0, 0, "linear"), Keyframe(2, 80)],
+            "scale": [Keyframe(0, 2)], "rotation": [Keyframe(0, -540)],
+            "opacity": [Keyframe(0, .3)],
+        }
+        saved = deepcopy(source.to_dict())
+        for track, local, expected, wrapped in (
+            (self.a.id, 1, (40, -2, 2, -540, .3), 180),
+            (self.b.id, 1, (13, -2, 1.25, 450, .7), 90),
+            (self.a.id, None, (13, -2, 1.25, 450, .7), 90),
+        ):
+            with self.subTest(track=track, local=local):
+                values = evaluate(source, 1, track, local)
+                state = resolve_keyframe_transform(source, values)
+                self.assertEqual((state.x, state.y, state.scale, state.rotation, state.opacity), expected)
+                native = resolved_video_pose(source, 1, track, local)
+                self.assertEqual((native.x, native.y, native.scale, native.rotation, native.opacity),
+                                 (*expected[:3], wrapped, expected[4]))
+        self.assertEqual(source.to_dict(), saved)
+        source.animation_in = "custom"
+        self.assertEqual(evaluate(source, 1, self.a.id, 1), {})
+        self.assertEqual(resolve_keyframe_transform(source, {}).x, 13)
+        self.assertEqual(source.keyframes, animation)
+
+    def test_shared_track_keyframe_clock_keeps_global_curves_active_in_gaps(self):
+        from app.animation.keyframes import active_track_keyframe_seconds
+
+        animation = self.source.keyframes
+        animation.mode = "per_track"
+        animation.per_track_curves[self.a.id] = {"x": [Keyframe(0, 99)]}
+        animation.global_curves = {"x": [Keyframe(0, 123)]}
+        for seconds, local, active, expected in (
+            (5, 0, True, 0),
+            (14.999, 9.999, True, 9.999),
+            (15, 10, True, None),
+            (4.999, 0, True, None),
+            (5, -.001, True, None),
+            (8, 3, False, None),
+        ):
+            with self.subTest(seconds=seconds, local=local, active=active):
+                selected = active_track_keyframe_seconds(seconds, 5, local, 10, active=active)
+                self.assertEqual(selected, expected)
+                animation.mode = "per_track"
+                self.assertEqual(evaluate(self.source, seconds, self.a.id, selected),
+                                 {"x": 99} if expected is not None else {})
+                animation.mode = "global"
+                self.assertEqual(evaluate(self.source, seconds, self.a.id, selected), {"x": 123})
+
     def test_modes_survive_json_roundtrip_without_aliasing(self):
         animation = self.source.keyframes
         animation.global_curves = {"x": [Keyframe(1, 20)]}

@@ -41,13 +41,172 @@ pub fn idle_video_decoders_to_release(
     }
     remove
 }
+/// Lifetime counters include decoder instances that have already been evicted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoDecodeTotals {
+    pub decoded_samples: u64,
+    pub converted_samples: u64,
+    pub seeks: u64,
+}
+
+impl VideoDecodeTotals {
+    pub fn add_instance(&mut self, decoded: u64, converted: u64, seeks: u64) {
+        self.decoded_samples += decoded;
+        self.converted_samples += converted;
+        self.seeks += seeks;
+    }
+}
+
+/// Logical texture payload only; excludes alignment, driver allocations and
+/// transient old/new overlap during replacement. One scratch layout at a time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VideoBlurScratchStats {
+    pub filter_calls: u64,
+    pub shader_passes: u64,
+    pub layout_allocations: u64,
+    pub layout_reuses: u64,
+    pub layout_replacements: u64,
+    pub grade_allocations: u64,
+    pub texture_allocations: u64,
+    pub texture_releases: u64,
+    pub retained_textures: u64,
+    pub retained_bytes: u64,
+    pub peak_retained_bytes: u64,
+    pub peak_reserved_bytes: u64,
+    pub peak_layouts: usize,
+}
+
+impl VideoBlurScratchStats {
+    pub fn record_filter(&mut self, size: (u32, u32), work: (u32, u32),
+                         reused: bool, has_grade: bool, new_grade: bool, needs_grade: bool) {
+        let resized = size != work;
+        self.filter_calls += 1;
+        self.shader_passes += 2 + if resized { 2 } else { 0 } + u64::from(needs_grade);
+        if reused {
+            self.layout_reuses += 1;
+        } else {
+            if self.retained_textures > 0 {
+                self.layout_replacements += 1;
+                self.release();
+            }
+            self.layout_allocations += 1;
+            self.texture_allocations += if resized { 4 } else { 2 };
+        }
+        if new_grade {
+            self.grade_allocations += 1;
+            self.texture_allocations += 1;
+        }
+        let full_pixels = u64::from(size.0) * u64::from(size.1);
+        let work_pixels = u64::from(work.0) * u64::from(work.1);
+        // Horizontal RGBA32F, vertical BGRA8; optional reduced/restored BGRA8
+        // and lazy full-resolution grade BGRA8.
+        self.retained_textures = 2 + if resized { 2 } else { 0 } + u64::from(has_grade);
+        self.retained_bytes = work_pixels * 20
+            + if resized { (work_pixels + full_pixels) * 4 } else { 0 }
+            + if has_grade { full_pixels * 4 } else { 0 };
+        self.peak_retained_bytes = self.peak_retained_bytes.max(self.retained_bytes);
+        self.peak_layouts = self.peak_layouts.max(1);
+    }
+
+    /// Successful multi-layout filter; retained payload is the sum of all
+    /// live scratch entries. No failed export is published as measured.
+    pub fn record_cached_filter(&mut self, resized: bool, reused: bool,
+        evicted: usize, new_grade: bool, needs_grade: bool,
+        retained: (u64, u64), layouts: usize, reserved: u64) {
+        self.filter_calls += 1;
+        self.shader_passes += 2 + if resized { 2 } else { 0 } + u64::from(needs_grade);
+        let allocated = if reused { 0 } else if resized { 4 } else { 2 };
+        if reused { self.layout_reuses += 1; } else { self.layout_allocations += 1; }
+        self.layout_replacements += evicted as u64;
+        self.grade_allocations += u64::from(new_grade);
+        let allocated = allocated + u64::from(new_grade);
+        self.texture_allocations += allocated;
+        self.texture_releases += self.retained_textures + allocated - retained.0;
+        self.retained_textures = retained.0;
+        self.retained_bytes = retained.1;
+        self.peak_retained_bytes = self.peak_retained_bytes.max(retained.1);
+        self.peak_reserved_bytes = self.peak_reserved_bytes.max(reserved);
+        self.peak_layouts = self.peak_layouts.max(layouts);
+    }
+
+    pub fn release(&mut self) {
+        self.texture_releases += self.retained_textures;
+        self.retained_textures = 0;
+        self.retained_bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod video_blur_scratch_stats_tests {
+    use super::VideoBlurScratchStats;
+
+    #[test]
+    fn scratch_reuse_grade_and_resize_account_for_actual_texture_formats() {
+        let mut stats = VideoBlurScratchStats::default();
+        stats.record_filter((160,80), (160,80), false, false, false, false);
+        assert_eq!((stats.texture_allocations, stats.retained_bytes), (2, 256000));
+        stats.record_filter((160,80), (160,80), true, true, true, true);
+        stats.record_filter((160,80), (160,80), true, true, false, false);
+        assert_eq!((stats.texture_allocations, stats.grade_allocations, stats.retained_bytes),
+                   (3, 1, 307200));
+        stats.record_filter((1920,1080), (540,304), false, true, true, true);
+        assert_eq!(stats.texture_releases, 3);
+        assert_eq!(stats.retained_textures, 5);
+        assert_eq!(stats.retained_bytes, 540 * 304 * 24 + 1920 * 1080 * 8);
+        assert_eq!((stats.layout_allocations, stats.layout_reuses, stats.layout_replacements),
+                   (2, 2, 1));
+        assert_eq!((stats.filter_calls, stats.shader_passes), (4, 12));
+        let peak = stats.peak_retained_bytes;
+        stats.release();
+        stats.release();
+        assert_eq!(stats.texture_allocations, stats.texture_releases);
+        assert_eq!(stats.retained_bytes, 0);
+        assert_eq!(stats.peak_retained_bytes, peak);
+    }
+
+    #[test]
+    fn cached_accounting_includes_grade_growth_eviction_and_clear() {
+        let mut stats = VideoBlurScratchStats::default();
+        stats.record_cached_filter(false, false, 0, false, false, (2,256000), 1,307200);
+        stats.record_cached_filter(false, false, 0, false, false, (4,512000), 2,614400);
+        stats.record_cached_filter(false, true, 0, true, true, (5,563200), 2,614400);
+        stats.record_cached_filter(false, false, 1, false, false, (5,563200), 2,614400);
+        stats.record_cached_filter(true, false, 2, true, true,
+            (5,20528640), 1,20528640);
+        assert_eq!((stats.layout_allocations, stats.layout_reuses, stats.layout_replacements),
+            (4,1,3));
+        assert_eq!((stats.filter_calls, stats.shader_passes), (5,14));
+        assert_eq!((stats.texture_allocations, stats.texture_releases), (12,7));
+        assert_eq!(stats.peak_layouts, 2);
+        assert_eq!(stats.peak_reserved_bytes, 20528640);
+        stats.release();
+        assert_eq!(stats.texture_allocations, stats.texture_releases);
+        assert_eq!((stats.retained_textures, stats.retained_bytes), (0,0));
+    }
+
+    #[test]
+    fn alternating_layouts_report_churn_without_unbounded_retained_payload() {
+        let mut stats = VideoBlurScratchStats::default();
+        for index in 0..7200 {
+            let size = if index % 2 == 0 { (160,80) } else { (80,160) };
+            stats.record_filter(size, size, false, false, false, false);
+            assert_eq!(stats.retained_textures, 2);
+            assert_eq!(stats.retained_bytes, 256000);
+        }
+        assert_eq!(stats.layout_replacements, 7199);
+        assert_eq!(stats.peak_retained_bytes, 256000);
+        stats.release();
+        assert_eq!(stats.texture_allocations, stats.texture_releases);
+    }
+}
+
 pub(crate) const MAX_TEXT_QUADS: usize = 64;
 pub const MAX_FRAME_BYTES: usize = 3840 * 2160 * 4;
 pub const CANVAS_PACKET_SCHEMAS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 /// Resident text atlases one export may hold (bands x Canvas workers).
 pub const MAX_TEXT_ATLASES: usize = 64;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoRequest {
     pub asset: usize,
     pub media_time: Option<i64>,
@@ -60,18 +219,73 @@ pub struct VideoRequest {
     pub brightness: f32,
     pub contrast: f32,
     pub rotation: f32,
-    pub origin_x: u32,
-    pub origin_y: u32,
+    pub origin_x: i32,
+    pub origin_y: i32,
     pub content_width: u32,
     pub content_height: u32,
+    pub decode_width: u32,
+    pub decode_height: u32,
+    // 0: none; 1: ellipse; 2: pill; 3: diamond; 4: triangle; 5: arch;
+    // 6: hexagon; 7: star; 8: heart.
+    pub mask_shape: u32,
+    pub frame_width: f32,
+    pub frame_inset: f32,
+    pub frame_rgba: [f32; 4],
+    pub frame_draw_opacity: f32,
+    pub frame_fill_rgba: [f32; 4],
+    pub blur_radius: u32,
+    pub shadow_geometry: [f32; 3],
+    pub shadow_rgba: [f32; 4],
+    pub scale_x: f32,
+    pub contain: bool,
+    pub gradient_start_rgba: [f32; 4],
+    pub gradient_end_rgba: [f32; 4],
+    pub gradient_angle: f32,
+    pub outline_width: f32,
+    pub outline_rgba: [f32; 4],
 }
 
 impl VideoRequest {
+    /// Blur must see the complete image. Cover is applied to filtered pixels
+    /// by the affine shader, not by the decoder, when a blur is active.
+    pub fn decoder_crop(self) -> bool {
+        self.crop && !self.contain && self.blur_radius == 0
+    }
+
+    pub fn filtered_cover(self) -> bool {
+        self.crop && !self.contain && self.blur_radius > 0
+    }
+
     /// GPU copy is exact only when the shader would not change a pixel.
     pub fn is_axis_aligned_copy(self) -> bool {
-        !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
+        self.mask_shape == 0 && self.frame_width == 0.0 && self.blur_radius == 0
+            && !self.contain
+            && self.gradient_start_rgba[3] == 0.0 && self.gradient_end_rgba[3] == 0.0
+            && self.outline_width == 0.0
+            && self.shadow_rgba[3] == 0.0
+            && self.frame_draw_opacity == 1.0 && self.frame_fill_rgba[3] == 0.0 && !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
             && self.saturation == 1.0 && self.brightness == 0.0 && self.contrast == 0.0
-            && self.rotation.abs() < 1e-3
+            && self.rotation.abs() < 1e-3 && self.scale_x == 1.0
+    }
+
+    /// Ignore the media clock when checking whether the cached placement changed.
+    pub fn same_placement(self, other: Self) -> bool {
+        Self { media_time: None, media_limit: None, ..self }
+            == Self { media_time: None, media_limit: None, ..other }
+    }
+
+    /// Copy the decoded texture only when it lands entirely inside the clip.
+    /// A partial or negative origin stays on the sampled shader path.
+    pub fn is_exact_copy(self, clip: [u32; 4]) -> bool {
+        self.is_axis_aligned_copy()
+            && self.decode_width == self.content_width
+            && self.decode_height == self.content_height
+            && self.origin_x >= 0
+            && self.origin_y >= 0
+            && clip[0] == self.origin_x as u32
+            && clip[1] == self.origin_y as u32
+            && clip[2] == self.origin_x as u32 + self.content_width
+            && clip[3] == self.origin_y as u32 + self.content_height
     }
 }
 
@@ -105,8 +319,11 @@ fn atlas_patch(value: &Value, strip: LayerGeometry) -> Result<AtlasPatch, String
         .ok_or("Invalid text atlas id")?.to_string();
     let width = value["width"].as_u64().filter(|w| (1..=3840).contains(w))
         .ok_or("Invalid text atlas width")? as u32;
-    let height = value["height"].as_u64().filter(|h| (1..=2160).contains(h))
+    let height = value["height"].as_u64().filter(|h| (1..=3840).contains(h))
         .ok_or("Invalid text atlas height")? as u32;
+    if u64::from(width) * u64::from(height) > 3840 * 2160 {
+        return Err("Text atlas pixel area exceeds 4K limit".into());
+    }
     const MAX_GENERATION: u64 = 1 << 53;
     let base = match &value["base"] {
         Value::Null => None,
@@ -258,7 +475,7 @@ impl LayerGeometry {
 
 fn geometry(entry: &Value, schema: u64, width: u32, height: u32, base: bool) -> Result<LayerGeometry, String> {
     let mut g = LayerGeometry::identity(width, height);
-    for (key, dimension, maximum) in [("width", &mut g.width, 3840), ("height", &mut g.height, 2160)] {
+    for (key, dimension, maximum) in [("width", &mut g.width, 3840), ("height", &mut g.height, 3840)] {
         if let Some(value) = entry.get(key) {
             let n = value.as_u64().ok_or("Source dimensions must be positive integers")?;
             if n == 0 || n > maximum { return Err("Source dimensions exceed bounds".into()); }
@@ -630,7 +847,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
         DigestMode::Crc32q => ("crc32q", 32),
     };
     let width = positive_dimension(&root, "width", 3840)?;
-    let height = positive_dimension(&root, "height", 2160)?;
+    let height = positive_dimension(&root, "height", 3840)?;
     let plane_bytes = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -709,7 +926,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 && geometry.width == 1 && geometry.height == 1
                 && entry.get("inverse_transform").is_none() && entry.get("clip").is_some() => {
                 let [l, t, r, b] = geometry.clip;
-                if r - l < 8 || b - t < 8 || [l, t, r, b].iter().any(|v| v % 2 != 0) {
+                if r <= l || b <= t || r - l < 2 || b - t < 2 || [l, t, r, b].iter().any(|v| v % 2 != 0) {
                     return Err("Native video requires even, nonempty placement".into());
                 }
                 let asset = entry["asset"].as_u64().filter(|i| *i < MAX_VIDEO_ASSETS as u64)
@@ -727,9 +944,6 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 };
                 let flip_horizontal = entry["flip_horizontal"].as_bool().ok_or("Missing video flip")?;
                 let flip_vertical = entry["flip_vertical"].as_bool().ok_or("Missing video flip")?;
-                let border_radius = entry["border_radius"].as_f64()
-                    .filter(|value| (0.0..=f64::from((r - l).min(b - t)) / 2.0).contains(value))
-                    .ok_or("Invalid native video corner radius")? as f32;
                 let saturation = entry["saturation"].as_f64().filter(|value| (0.0..=3.0).contains(value))
                     .ok_or("Invalid native video saturation")? as f32;
                 let brightness = entry["brightness"].as_f64().filter(|value| (-100.0..=100.0).contains(value))
@@ -738,25 +952,162 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     .ok_or("Invalid native video contrast")? as f32;
                 let rotation = entry["rotation"].as_f64().filter(|value| (-360.0..=360.0).contains(value))
                     .ok_or("Invalid native video rotation")? as f32;
-                let origin_x = entry["origin_x"].as_u64().filter(|value| *value <= 3840)
-                    .ok_or("Invalid native video origin")? as u32;
-                let origin_y = entry["origin_y"].as_u64().filter(|value| *value <= 2160)
-                    .ok_or("Invalid native video origin")? as u32;
+                let scale_x = match entry.get("scale_x") {
+                    None => 1.0,
+                    Some(value) => value.as_f64().filter(|v| (0.01..=1.0).contains(v))
+                        .ok_or("Invalid native video horizontal scale")? as f32,
+                };
+                let origin_x = entry["origin_x"].as_i64().filter(|value| (-100_000..=100_000).contains(value))
+                    .ok_or("Invalid native video origin")? as i32;
+                let origin_y = entry["origin_y"].as_i64().filter(|value| (-100_000..=100_000).contains(value))
+                    .ok_or("Invalid native video origin")? as i32;
                 let content_width = entry["content_width"].as_u64()
-                    .filter(|value| (8..=3840).contains(value) && value % 2 == 0)
+                    .filter(|value| (8..=3840).contains(value))
                     .ok_or("Invalid native video content size")? as u32;
                 let content_height = entry["content_height"].as_u64()
-                    .filter(|value| (8..=2160).contains(value) && value % 2 == 0)
+                    .filter(|value| (8..=3840).contains(value))
                     .ok_or("Invalid native video content size")? as u32;
-                if rotation.abs() < 1e-3 && (
-                    origin_x != l || origin_y != t || content_width != r - l || content_height != b - t
-                ) {
-                    return Err("Native video content does not match its placement".into());
+                if u64::from(content_width) * u64::from(content_height) > 3840 * 2160 {
+                    return Err("Native video content size exceeds 4K pixel budget".into());
                 }
+                let decode_extent = |key: &str, content: u32, maximum: u32| -> Result<u32, String> {
+                    match entry.get(key) {
+                        None => Ok(content + content % 2),
+                        Some(value) => value.as_u64()
+                            .filter(|v| (8..=u64::from(maximum)).contains(v) && v % 2 == 0)
+                            .map(|v| v as u32)
+                            .ok_or_else(|| "Invalid native video decoder size".into()),
+                    }
+                };
+                let decode_width = decode_extent("decode_width", content_width, 3840)?;
+                let decode_height = decode_extent("decode_height", content_height, 3840)?;
+                if u64::from(decode_width) * u64::from(decode_height) > 3840 * 2160 {
+                    return Err("Native video decoder size exceeds 4K pixel budget".into());
+                }
+                let mask_shape = match entry.get("mask_shape").map(Value::as_str) {
+                    None | Some(Some("none")) => 0,
+                    Some(Some("circle")) => 1,
+                    Some(Some("pill")) => 2,
+                    Some(Some("diamond")) => 3,
+                    Some(Some("triangle")) => 4,
+                    Some(Some("arch")) => 5,
+                    Some(Some("hexagon")) => 6,
+                    Some(Some("star")) => 7,
+                    Some(Some("heart")) => 8,
+                    _ => return Err("Unsupported native video mask shape".into()),
+                };
+                let frame_number = |key: &str| -> Result<f64, String> {
+                    match entry.get(key) {
+                        None => Ok(0.0),
+                        Some(value) => value.as_f64()
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .ok_or_else(|| format!("Invalid native video {key}")),
+                    }
+                };
+                let frame_width = frame_number("frame_width")?;
+                let frame_inset = frame_number("frame_inset")?;
+                if frame_width + frame_inset > f64::from(content_width.min(content_height)) / 2.0 + 1e-6
+                    || (frame_width > 0.0 && entry["opacity"].as_f64() != Some(1.0)) {
+                    return Err("Invalid native video frame geometry or opacity".into());
+                }
+                let frame_draw_opacity = match entry.get("frame_draw_opacity") {
+                    None => 1.0,
+                    Some(value) => value.as_f64().filter(|v| (0.0..=1.0).contains(v))
+                        .ok_or("Invalid native video frame draw opacity")? as f32,
+                };
+                let mut frame_fill_rgba = [0.0f32; 4];
+                if let Some(value) = entry.get("frame_fill_rgba") {
+                    let channels = value.as_array().filter(|a| a.len() == 4)
+                        .ok_or("Invalid native video frame fill color")?;
+                    for (output, channel) in frame_fill_rgba.iter_mut().zip(channels) {
+                        *output = channel.as_f64().filter(|v| (0.0..=1.0).contains(v))
+                            .ok_or("Invalid native video frame fill channel")? as f32;
+                    }
+                }
+                if (frame_draw_opacity != 1.0 || frame_fill_rgba[3] > 0.0)
+                    && entry["opacity"].as_f64() != Some(1.0) {
+                    return Err("Native video framed draws must not apply outer opacity twice".into());
+                }
+                let mut frame_rgba = [0.0f32; 4];
+                if let Some(value) = entry.get("frame_rgba") {
+                    let channels = value.as_array().filter(|a| a.len() == 4)
+                        .ok_or("Invalid native video frame color")?;
+                    for (output, channel) in frame_rgba.iter_mut().zip(channels) {
+                        *output = channel.as_f64().filter(|v| (0.0..=1.0).contains(v))
+                            .ok_or("Invalid native video frame color channel")? as f32;
+                    }
+                } else if frame_width > 0.0 {
+                    return Err("Missing native video frame color".into());
+                }
+                let blur_radius = match entry.get("blur_radius") {
+                    None => 0,
+                    Some(value) => value.as_u64().filter(|v| *v <= 40)
+                        .ok_or("Invalid native video blur radius")? as u32,
+                };
+                if blur_radius > 0 && (decode_width > 1920 || decode_height > 1920 || u64::from(decode_width) * u64::from(decode_height) > 1920 * 1080) {
+                    return Err("Unsupported native video blur dimensions".into());
+                }
+                let mut shadow_geometry = [0.0f32;3];
+                if let Some(value) = entry.get("shadow_geometry") {
+                    let values = value.as_array().filter(|a| a.len() == 3)
+                        .ok_or("Invalid native video shadow geometry")?;
+                    for (i, (out, value)) in shadow_geometry.iter_mut().zip(values).enumerate() {
+                        *out = value.as_f64().filter(|v| ((if i == 2 {0.0} else {-8192.0})..=8192.0).contains(v))
+                            .ok_or("Invalid native video shadow geometry value")? as f32;
+                    }
+                }
+                let mut shadow_rgba = [0.0f32;4];
+                if let Some(value) = entry.get("shadow_rgba") {
+                    let values = value.as_array().filter(|a| a.len() == 4)
+                        .ok_or("Invalid native video shadow color")?;
+                    for (out, value) in shadow_rgba.iter_mut().zip(values) {
+                        *out = value.as_f64().filter(|v| (0.0..=1.0).contains(v))
+                            .ok_or("Invalid native video shadow color channel")? as f32;
+                    }
+                }
+                if shadow_rgba[3] > 0.0 && opacity != 1.0 {
+                    return Err("Native video shadow must not apply outer opacity twice".into());
+                }
+                let contain = match entry.get("contain") {
+                    None => false,
+                    Some(value) => value.as_bool().ok_or("Invalid native video contain flag")?,
+                };
+                let parse_rgba = |key: &str| -> Result<[f32; 4], String> {
+                    let mut out = [0.0f32; 4];
+                    if let Some(value) = entry.get(key) {
+                        let values = value.as_array().filter(|a| a.len() == 4)
+                            .ok_or_else(|| format!("Invalid native video {key}"))?;
+                        for (dst, ch) in out.iter_mut().zip(values) {
+                            *dst = ch.as_f64().filter(|v| (0.0..=1.0).contains(v))
+                                .ok_or_else(|| format!("Invalid native video {key} channel"))? as f32;
+                        }
+                    }
+                    Ok(out)
+                };
+                let gradient_start_rgba = parse_rgba("gradient_start_rgba")?;
+                let gradient_end_rgba = parse_rgba("gradient_end_rgba")?;
+                let gradient_angle = match entry.get("gradient_angle") {
+                    None => 0.0,
+                    Some(value) => value.as_f64().filter(|v| v.is_finite() && (-360.0..=360.0).contains(v))
+                        .ok_or("Invalid native video gradient angle")? as f32,
+                };
+                let outline_width = frame_number("outline_width")? as f32;
+                let outline_rgba = parse_rgba("outline_rgba")?;
+                if (outline_width > 0.0 || gradient_start_rgba[3] > 0.0 || gradient_end_rgba[3] > 0.0)
+                    && opacity != 1.0 {
+                    return Err("Native video styled draws must not apply outer opacity twice".into());
+                }
+                let border_radius = entry["border_radius"].as_f64()
+                    .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))
+                    .ok_or("Invalid native video corner radius")? as f32;
                 (false, Vec::new(), Some(VideoRequest {
                     asset, media_time, media_limit, crop,
                     flip_horizontal, flip_vertical, border_radius, saturation,
                     brightness, contrast, rotation, origin_x, origin_y, content_width, content_height,
+                    decode_width, decode_height, mask_shape,
+                    frame_width: frame_width as f32, frame_inset: frame_inset as f32, frame_rgba,
+                    frame_draw_opacity, frame_fill_rgba, blur_radius, shadow_geometry, shadow_rgba, scale_x,
+                    contain, gradient_start_rgba, gradient_end_rgba, gradient_angle, outline_width, outline_rgba,
                 }))
             }
             _ => return Err("Unsupported Canvas layer kind".into()),
@@ -806,7 +1157,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
             for segment in pixels.chunks_exact(24) {
                 let word = |i: usize| f32::from_le_bytes(segment[i..i + 4].try_into().unwrap());
                 if ![word(0), word(8)].iter().all(|x| (left - 3840.0..=right + 3840.0).contains(x))
-                    || ![word(4), word(12)].iter().all(|y| (top - 2160.0..=bottom + 2160.0).contains(y))
+                    || ![word(4), word(12)].iter().all(|y| (top - 3840.0..=bottom + 3840.0).contains(y))
                     || !(0.5..=160.0).contains(&word(16)) {
                     return Err("Invalid radial segment position or radius".into());
                 }
@@ -1064,7 +1415,7 @@ mod tests {
         assert_eq!(atlas_patch(&reset, LayerGeometry::identity(1, 1)).unwrap().base, None);
         for (field, invalid) in [
             ("id", json!("")), ("id", json!("has space")), ("id", json!("x".repeat(65))),
-            ("width", json!(0)), ("width", json!(3841)), ("height", json!(2161)),
+            ("width", json!(0)), ("width", json!(3841)), ("height", json!(3841)),
             ("base", json!(-1)), ("generation", json!(1.5)),
             ("copies", json!([[0, 0, 9, 4, 0, 0]])),     // past the strip
             ("copies", json!([[0, 0, 8, 4, 57, 0]])),    // past the atlas
@@ -1233,7 +1584,49 @@ mod tests {
 
 #[cfg(test)]
 mod video_asset_tests {
-    use super::{idle_video_decoders_to_release, MAX_RESIDENT_VIDEO_DECODERS};
+    use super::{idle_video_decoders_to_release, VideoDecodeTotals, MAX_RESIDENT_VIDEO_DECODERS};
+
+    #[test]
+    fn decoder_totals_keep_evicted_and_reopened_instances() {
+        let mut retired = VideoDecodeTotals::default();
+        retired.add_instance(120, 90, 2);
+        retired.add_instance(75, 60, 1);
+        // The same asset can be reopened; its new counters start from zero.
+        let mut report = retired;
+        report.add_instance(30, 20, 3);
+        report.add_instance(12, 10, 0);
+        assert_eq!((report.decoded_samples, report.converted_samples, report.seeks),
+                   (237, 180, 6));
+        assert_eq!((retired.decoded_samples, retired.converted_samples, retired.seeks),
+                   (195, 150, 3));
+    }
+
+    #[test]
+    fn decoder_residency_stays_bounded_across_repeated_asset_cycles() {
+        use std::collections::BTreeMap;
+        let mut entries = BTreeMap::new();
+        let mut releases = 0;
+        for frame in 0..7200u64 {
+            // Two simultaneous assets, rotated through six pairs.
+            let first = ((frame / 60) % 6) as usize * 2;
+            let active = [first, first + 1];
+            for asset in active {
+                entries.insert(asset, frame);
+            }
+            let snapshot: Vec<_> = entries.iter().map(|(&a, &t)| (a, t)).collect();
+            let remove = idle_video_decoders_to_release(
+                &snapshot, &active, MAX_RESIDENT_VIDEO_DECODERS,
+            );
+            for asset in remove {
+                assert!(!active.contains(&asset));
+                assert!(entries.remove(&asset).is_some());
+                releases += 1;
+            }
+            assert!(active.iter().all(|asset| entries.contains_key(asset)));
+            assert!(entries.len() <= MAX_RESIDENT_VIDEO_DECODERS);
+        }
+        assert!(releases > 100);
+    }
 
     #[test]
     fn idle_decoders_close_oldest_first_and_keep_the_active_set() {

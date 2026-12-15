@@ -238,6 +238,33 @@ class CustomMotion:
         return result
 
 
+def scale_motion_translation(motion: CustomMotion | None, factor: float) -> CustomMotion | None:
+    """Scale relative pixel travel with the source's uniform geometry scale.
+
+    Preserve time, interpolation, handles, custom segments and disabled
+    curves (including their stored values). Scale both the legacy point
+    representation and explicit property curves without resampling.
+    """
+    if not isfinite(factor) or factor <= 0:
+        raise ValueError("Motion translation scale must be finite and positive.")
+    if motion is None or factor == 1:
+        return motion
+
+    def scaled(name, value):
+        low, high, _ = MOTION_FIELDS[name]
+        return min(high, max(low, value * factor))
+
+    points = tuple(replace(point, dx=scaled("dx", point.dx),
+                           dy=scaled("dy", point.dy)) for point in motion.points)
+    curves = tuple(
+        replace(curve, keys=tuple(replace(key, value=scaled(curve.field, key.value))
+                                  for key in curve.keys))
+        if curve.field in ("dx", "dy") else curve
+        for curve in motion.curves
+    )
+    return replace(motion, points=points, curves=curves)
+
+
 @lru_cache(maxsize=256)
 def motion_curves(motion):
     result = {name: tuple(Keyframe(p.progress, getattr(p, name), p.interpolation, p.bezier) for p in motion.points)
@@ -258,3 +285,29 @@ def source_motion(source, progress, entering):
         motion = source.custom_intro_keyframes if entering else source.custom_outro_keyframes
         return (motion or CustomMotion.default(entering)).at(progress)
     return animation_pose(style, progress, entering, source.width, source.height)
+
+
+def compose_source_edge_pose(source, edge, pose, *, compiled=False,
+                             compiled_pose=None, override=None):
+    """Apply edge motion to an already evaluated idle/reactive pose.
+
+    A compiled binding owns Custom phases and the held entrance. Isolated
+    capture instead evaluates the active Custom edge directly, holding the
+    entrance only between phases or beneath a preset exit. An explicit editor
+    override owns the entire edge, including identity overrides.
+
+    Preserve the order of additions/multiplications: custom hold first,
+    preset edge second, both relative to the supplied base pose.
+    """
+    if override is not None:
+        return override.combined(pose)
+    if compiled_pose is not None:
+        pose = compiled_pose.combined(pose)
+    elif not compiled and source.animation_in == "custom" and (
+        edge is None or (edge[0] == "out" and edge[1] != "custom")
+    ):
+        pose = source_motion(source, 1, True).combined(pose)
+    if edge is not None and edge[1] != "none" and not (edge[1] == "custom" and compiled):
+        phase, _style, progress = edge
+        pose = source_motion(source, progress, phase == "in").combined(pose)
+    return pose

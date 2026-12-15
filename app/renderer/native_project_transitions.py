@@ -2,15 +2,24 @@
 from app.timeline.render_plan import visual_segments, visual_segment_at
 
 
-def frame_window(plan, seconds):
+def is_presentation_gap(window, seconds: float) -> bool:
+    """True when ``seconds`` falls in a silent gap before or after ``window``."""
+    return seconds < window.timeline_start - 1e-9 or seconds >= window.timeline_end - 1e-9
+
+
+def frame_window_and_segment(plan, seconds):
     segments = visual_segments(plan)
+    if not segments or seconds < -1e-9 or seconds >= plan.duration_seconds - 1e-9:
+        raise ValueError("Selected frame is outside compiled visual timeline")
     segment = visual_segment_at(segments, seconds)
-    if segment is None or not segment.start <= seconds < segment.end:
+    if segment is None:
         raise ValueError("Selected frame is outside compiled visual timeline")
     window = plan.presentation.windows[segment.window_index]
-    if seconds >= window.timeline_end:
-        raise ValueError("Selected frame is in a playlist presentation gap")
-    return window
+    return window, segment
+
+
+def frame_window(plan, seconds):
+    return frame_window_and_segment(plan, seconds)[0]
 
 
 def transition_preflight_reason(mode, *, resolve_mix=False):

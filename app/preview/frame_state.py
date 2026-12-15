@@ -73,6 +73,33 @@ class LyricsIntroState:
     held_slot: int = -1
 
 
+def _interlude_exit_duration(track: PlaylistTrack, source: Source,
+                             exit_at: float, duration: float) -> float:
+    """Keep a departing temporary row within the next stable lyric layout."""
+    if duration <= 0:
+        return 0.0
+    offset = track.lyrics_timing_offset_seconds + source.subtitle_timing_offset
+    clock = exit_at + offset
+    active, index = LyricsService.cue_indices(track.lyrics, clock)
+    if index is None:
+        return duration
+    cue = track.lyrics[index]
+    start = float(cue["start"])
+    # Measured vocal activity can resume before the next timed lyric.
+    # Do not carry the old marker across that upcoming anchor change.
+    if clock + .0005 < start:
+        return min(duration, max(0.0, start - clock - .0005))
+    if index + 1 < len(track.lyrics):
+        next_start = float(track.lyrics[index + 1]["start"])
+        duration = min(duration, max(0.0, next_start - clock - .0005))
+    # For explicit TTML intervals the incoming cue can also stop singing
+    # before another cue starts. Respect that boundary like opening intros.
+    if (active == index and source.subtitle_karaoke_enabled
+            and cue.get("format") == "ttml" and abs(start - clock) <= .0005):
+        duration = min(duration, max(0.0, float(cue["end"]) - clock - .0005))
+    return duration
+
+
 def resolve_lyrics_intro_state(track: PlaylistTrack, source: Source, elapsed: float,
                               instrumental_spans=()) -> LyricsIntroState | None:
     """First-cue wait or a measured instrumental interlude, on the audio clock."""
@@ -103,8 +130,16 @@ def resolve_lyrics_intro_state(track: PlaylistTrack, source: Source, elapsed: fl
         return None  # Ordinary lyrics retain their existing midtrack behavior.
     window = (0.0, first) if before_first else None
     if window is None and source.subtitle_intro_midtrack:
-        window = next(((a, b) for a, b in instrumental_spans
-                       if b - a >= source.subtitle_intro_gap and a <= elapsed < b + duration), None)
+        for a, b in instrumental_spans:
+            if b - a < source.subtitle_intro_gap or not a <= elapsed < b + duration:
+                continue
+            if elapsed >= b:
+                exit_duration = _interlude_exit_duration(track, source, b, duration)
+                if elapsed >= b + exit_duration:
+                    continue
+                duration = exit_duration
+            window = (a, b)
+            break
     if window is None:
         return None
     age, remaining = elapsed - window[0], window[1] - elapsed
@@ -259,17 +294,29 @@ def resolve_lyrics_cue_state(
             release_progress = max(0.0, min(1.0, (lyric_elapsed - cue_end) / duration))
     blur_restore_indices = ()
     blur_restore_progress = 1.0
-    if realtime_ttml and active_indices and subtitle_animation != "none":
-        first_active = active_indices[0]
+    # A short isolated TTML cue may finish singing before its cascade
+    # scroll settles. The previous group's blur must follow that same
+    # visual clock through the held interval, not snap on at cue end.
+    # Complete the restoration before a newer cue takes over as well.
+    held_cascade = (
+        subtitle_animation == "cascade" and transitioning
+        and not active_indices and len(held_indices) == 1
+    )
+    if realtime_ttml and (active_indices or held_cascade) and subtitle_animation != "none":
+        first_active = active_indices[0] if active_indices else held_indices[0]
         entry = float(track.lyrics[first_active]["start"])
         age = lyric_elapsed - entry
-        if first_active > 0 and -.0005 <= age < duration:
+        restore_duration = (
+            motion_duration if subtitle_animation == "cascade" and transitioning
+            and len(active_indices) <= 1 else duration
+        )
+        if first_active > 0 and -.0005 <= age < restore_duration:
             previous_end, previous_indices = LyricsService.last_ending_group_before(
                 track.lyrics, first_active,
             )
             if previous_end is not None and previous_end < entry:
                 blur_restore_indices = previous_indices
-                blur_restore_progress = max(0.0, age / duration)
+                blur_restore_progress = max(0.0, min(1.0, age / restore_duration))
     return LyricsCueState(
         cue_index=cue_index,
         active_cue_index=active_cue_index,
@@ -675,6 +722,29 @@ def resolve_timeline_window_phase(
         if end - out_duration <= global_seconds < end:
             return "out", (global_seconds - (end - out_duration)) / out_duration
     return None, 1.0
+
+
+def resolve_source_edge_animation(
+    source: Source, global_seconds: float, phase: str | None, *,
+    elapsed_seconds: float, track_duration: float,
+    phase_progress: float = 1.0, phase_duration: float | None = None,
+    junction: MixJunction | None = None,
+) -> tuple[str, str, float] | None:
+    """One edge selector for Canvas painting, cache keys and native video.
+
+    An explicit source window takes precedence over track/mix edges, even
+    when the current time is outside its animation phases.
+    """
+    if source.timeline_start > 0.0 or source.timeline_duration > 0.0:
+        window_phase, progress = resolve_timeline_window_phase(source, global_seconds)
+        if window_phase is None:
+            return None
+        style = source.animation_in if window_phase == "in" else source.animation_out
+        return window_phase, style, max(0.0, min(1.0, progress))
+    return resolve_edge_animation(
+        source, phase, elapsed_seconds=elapsed_seconds, track_duration=track_duration,
+        phase_progress=phase_progress, phase_duration=phase_duration, junction=junction,
+    )
 
 
 def album_disc_angle(source: Source, elapsed_seconds: float) -> float:

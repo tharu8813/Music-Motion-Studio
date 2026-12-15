@@ -1063,6 +1063,7 @@ class FFmpegRenderer:
                         duration_seconds=total_duration,
                         ffmpeg_executable=self.executable,
                         cancel_event=cancel_event,
+                        video_encoder=selected_settings.video_codec,
                     )
                 except CancelledError as error:
                     raise RenderCancelledError("Rendering was cancelled.") from error
@@ -1485,23 +1486,6 @@ class FFmpegRenderer:
             f"The selected video encoder '{encoder}' is installed but could not "
             f"start on this computer. Check the GPU driver or choose CPU H.264."
             f"{suffix}"
-        )
-
-    def direct_encoding_profile(
-        self, settings: RenderSettings,
-    ) -> "DirectVideoEncodingProfile":
-        """Describe how to encode an opaque Canvas stream straight to the final codec.
-
-        Callers that stream Canvas frames use this instead of reaching into the
-        renderer's private encoding arguments.
-        """
-        from app.renderer.static_video_stream import DirectVideoEncodingProfile
-
-        return DirectVideoEncodingProfile(
-            settings.output_width,
-            settings.output_height,
-            settings.video_codec,
-            tuple(self._video_encoding_arguments(settings)),
         )
 
     @staticmethod

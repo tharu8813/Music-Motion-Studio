@@ -22,6 +22,47 @@ from tests import test_keyframe_rendering as render_tests
 
 
 class MotionModelTests(TestCase):
+    def test_translation_scaling_preserves_legacy_and_explicit_curve_metadata(self):
+        from app.animation.custom_motion import scale_motion_translation
+
+        motion = CustomMotion((
+            MotionPoint(0, dx=-100, dy=30, scale=.7, opacity=.2),
+            MotionPoint(1, dx=50, dy=-80, rotation=25),
+        )).with_key("dx", .4, value=65, interpolation="bezier",
+                    bezier=(.1, -.2, .8, 1.3), custom=True)
+        motion = motion.with_key("dy", .6, value=-30).set_field_enabled("dy", False)
+        motion = motion.with_key("rotation", .7, value=90)
+        original = deepcopy(motion)
+        self.assertIs(scale_motion_translation(motion, 1), motion)
+        self.assertIsNone(scale_motion_translation(None, .5))
+        for factor in (.5, 2):
+            with self.subTest(factor=factor):
+                scaled = scale_motion_translation(motion, factor)
+                for old, new in zip(motion.points, scaled.points):
+                    self.assertEqual(new, replace(old, dx=old.dx*factor, dy=old.dy*factor))
+                for old, new in zip(motion.curves, scaled.curves):
+                    if old.field in ("dx", "dy"):
+                        self.assertEqual(new, replace(old, keys=tuple(
+                            replace(key, value=key.value*factor) for key in old.keys)))
+                    else:
+                        self.assertEqual(new, old)
+                self.assertFalse(scaled.field_enabled("dy"))
+                for progress in (0, .25, .4, .6, .75, 1):
+                    before, after = motion.at(progress), scaled.at(progress)
+                    self.assertAlmostEqual(after.dx, before.dx*factor)
+                    self.assertAlmostEqual(after.dy, before.dy*factor)
+                    self.assertEqual((after.scale, after.rotation, after.opacity),
+                                     (before.scale, before.rotation, before.opacity))
+        self.assertEqual(motion, original)
+        saturated = scale_motion_translation(CustomMotion((
+            MotionPoint(0, dx=90000, dy=-90000), MotionPoint(1),
+        )).with_key("dx", 0, value=90000), 2)
+        self.assertEqual((saturated.points[0].dx, saturated.points[0].dy), (100000, -100000))
+        self.assertEqual(saturated.keys("dx")[0].value, 100000)
+        for invalid in (0, -1, float("nan"), float("inf")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                scale_motion_translation(motion, invalid)
+
     def test_continuity_uses_applied_tracks_tolerances_and_keeps_intentional_difference(self):
         from app.animation.custom_motion import exit_pose_differences, pose_differences
         from app.animation.curves import AnimationPose
@@ -53,6 +94,44 @@ class MotionModelTests(TestCase):
         self.assertEqual(linked.curves[0].custom_segments, (.6,))
         self.assertEqual(linked.keys("dy"), outro.keys("dy"))
         self.assertFalse(outro.field_enabled("dx"))
+
+    def test_shared_edge_composition_preserves_compiled_isolated_and_override_order(self):
+        from app.animation.curves import AnimationPose
+        from app.animation.custom_motion import compose_source_edge_pose
+        from app.animation.custom_motion_render import CustomMotionRenderBinding
+
+        intro = CustomMotion.default().with_key("dx", 1, value=50).with_key("scale", 1, value=1.2)
+        outro = CustomMotion.default(False).with_key("dx", 0, value=-40)
+        base = AnimationPose(dx=.13, dy=-2.3, scale=1.07, scale_x=.92, rotation=7, opacity=.61)
+        for entrance in ("custom", "fade", "none"):
+            for exit_style in ("custom", "flip", "none"):
+                source = Source(SourceType.VIDEO, "Composition", animation_in=entrance,
+                                animation_out=exit_style, animation_in_duration=1,
+                                animation_out_duration=1, custom_intro_keyframes=intro,
+                                custom_outro_keyframes=outro)
+                saved = deepcopy(source.to_dict())
+                binding = CustomMotionRenderBinding(source, ((0, 4, 1, 1),))
+                for seconds, phase, progress in ((.25, "in", .25), (2, None, 0),
+                                                  (3.75, "out", .75)):
+                    style = entrance if phase == "in" else exit_style
+                    edge = (phase, style, progress) if phase and style != "none" else None
+                    with self.subTest(entrance=entrance, exit=exit_style, seconds=seconds):
+                        custom = binding.pose(seconds) if "custom" in (entrance, exit_style) else None
+                        compiled = custom.combined(base) if custom is not None else base
+                        if edge and style != "custom":
+                            compiled = source_motion(source, progress, phase == "in").combined(compiled)
+                        isolated = base
+                        if entrance == "custom" and (edge is None or (phase == "out" and style != "custom")):
+                            isolated = intro.at(1).combined(isolated)
+                        if edge:
+                            isolated = source_motion(source, progress, phase == "in").combined(isolated)
+                        self.assertEqual(compose_source_edge_pose(source, edge, base, compiled=True,
+                                                                 compiled_pose=custom), compiled)
+                        self.assertEqual(compose_source_edge_pose(source, edge, base), isolated)
+                        for override in (AnimationPose(), AnimationPose(dx=9, opacity=.3)):
+                            self.assertEqual(compose_source_edge_pose(source, edge, base, compiled=True,
+                                compiled_pose=custom, override=override), override.combined(base))
+                self.assertEqual(source.to_dict(), saved)
 
     def test_resting_policy_for_custom_preset_and_missing_edges(self):
         from app.animation.custom_motion import exit_pose_differences, resting_pose

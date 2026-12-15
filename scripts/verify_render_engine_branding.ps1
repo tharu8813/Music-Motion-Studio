@@ -11,6 +11,7 @@ if ($version.FileDescription -cne 'Music Motion Render Engine' -or
     $version.InternalName -cne 'MusicMotionRenderEngine') {
     throw "Render engine version resource does not match its branding: $path"
 }
+if (-not ('RenderEngineResourceCheck' -as [type])) {
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -23,6 +24,7 @@ public static class RenderEngineResourceCheck {
     public static extern bool FreeLibrary(IntPtr module);
 }
 '@
+}
 $module = [RenderEngineResourceCheck]::LoadLibraryEx($path, [IntPtr]::Zero, 2)
 if ($module -eq [IntPtr]::Zero) { throw "Cannot inspect PE resources: $path" }
 try {

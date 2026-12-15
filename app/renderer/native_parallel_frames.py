@@ -23,16 +23,16 @@ from __future__ import annotations
 
 from collections import deque
 import ctypes
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 import hashlib
 import logging
 import multiprocessing
 from multiprocessing import shared_memory
 import os
 from pathlib import Path
-from queue import Empty
+from queue import Empty, Full, Queue
 import threading
-from time import monotonic
+from time import monotonic, sleep
 
 from app.preview.native_canvas_layer_packets import (
     DeferredNativeCanvasFrame, NativeCanvasBgraLayer, NativeCanvasFrame,
@@ -192,6 +192,12 @@ def _worker_main(jobs, results, releases, stop) -> None:
     slots: list[_WorkerSlot] = []
     iterator = None
     try:
+        # The child only reads jobs/releases and writes results. Drop
+        # duplicate endpoints so a dead peer can actually produce EOF/EPIPE.
+        jobs._writer.close()
+        releases._writer.close()
+        results._reader.close()
+        results._ignore_epipe = True
         # Large analysis arrays use the queue feeder thread, never the
         # synchronous spawn bootstrap pipe, which blocks the parent.
         while True:
@@ -350,12 +356,102 @@ def _worker_main(jobs, results, releases, stop) -> None:
 
 @dataclass
 class _ParentWorker:
-    process: multiprocessing.Process
+    process: multiprocessing.Process | None
     results: object
     releases: object
     attached: dict
     jobs: object = None
     done: bool = False
+    mailbox: Queue = field(default_factory=lambda: Queue(maxsize=_SLOTS_PER_WORKER + 1))
+    reader_stop: threading.Event = field(default_factory=threading.Event)
+    reader: threading.Thread | None = None
+
+
+def _read_parallel_results(worker: _ParentWorker) -> None:
+    """Keep a partial multiprocessing message off the render consumer."""
+    while not worker.reader_stop.is_set():
+        try:
+            message = worker.results.get(timeout=0.05)
+        except Empty:
+            continue
+        except Exception as error:
+            message = ("transport_error", f"{type(error).__name__}: {error}")
+        while not worker.reader_stop.is_set():
+            try:
+                worker.mailbox.put(message, timeout=0.05)
+                break
+            except Full:
+                continue
+        if message[0] in {"done", "error", "cancelled", "transport_error"}:
+            return
+
+
+def _join_parallel_reader(worker: _ParentWorker) -> None:
+    reader = worker.reader
+    if reader is None or reader.ident is None:
+        return
+    warned = False
+    while True:
+        reader.join(timeout=1.0)
+        if not reader.is_alive():
+            return
+        if not warned:
+            LOGGER.warning("Parallel Canvas result reader still active; retaining queue")
+            warned = True
+
+
+def _reap_parallel_worker(process) -> None:
+    """Do not release frame storage or permit fallback before child exit."""
+    if process is None or process.pid is None:
+        return  # Allocation or spawn may never have succeeded.
+
+    def attempt(action):
+        try:
+            if action is not None:
+                action()
+            process.join(timeout=5.0)
+        except OSError:
+            # Stop and join can race with a normal exit. Verify below.
+            pass
+
+    attempt(None)
+    if process.is_alive():
+        attempt(process.terminate)
+    warned = False
+    while process.is_alive():
+        attempt(process.kill)
+        if not process.is_alive():
+            break
+        if not warned:
+            LOGGER.error("Parallel Canvas PID %s shutdown unconfirmed; retaining frame storage",
+                         process.pid)
+            warned = True
+        sleep(0.25)
+
+
+def _close_parallel_channel(channel) -> None:
+    """Close a parent-owned queue only after its child has exited."""
+    if channel is None:
+        return
+    channel.cancel_join_thread()
+    channel.close()
+    feeder = channel._thread
+    if feeder is not None:
+        # The child is gone. The parent never receives on a feeder-owned
+        # jobs/releases channel; drop its unused read endpoint so a pending
+        # write cannot wait for a reader that will never consume it.
+        channel._reader.close()
+        warned = False
+        while True:
+            feeder.join(timeout=1.0)
+            if not feeder.is_alive():
+                break
+            if not warned:
+                LOGGER.warning("Parallel Canvas queue feeder still active; retaining ownership")
+                warned = True
+    # An unused queue or EPIPE-aborted feeder may not run its finalizer.
+    channel._reader.close()
+    channel._writer.close()
 
 
 class ParallelProjectFrameSource:
@@ -416,17 +512,32 @@ class ParallelProjectFrameSource:
         )
         try:
             for index in range(worker_count):
-                jobs = context.Queue()
-                results = context.Queue()
-                releases = context.Queue()
-                process = context.Process(
+                # Register each resource as soon as it is allocated, even
+                # before all three queues or the process object exist.
+                worker = _ParentWorker(None, None, None, {})
+                self._workers.append(worker)
+                worker.jobs = context.Queue()
+                worker.results = context.Queue()
+                worker.releases = context.Queue()
+                worker.jobs._ignore_epipe = True
+                worker.releases._ignore_epipe = True
+                worker.process = context.Process(
                     target=_worker_main,
-                    args=(jobs, results, releases, self._stop),
+                    args=(worker.jobs, worker.results, worker.releases, self._stop),
                     name=f"mms-native-canvas-{index}", daemon=True,
                 )
-                process.start()
-                self._workers.append(_ParentWorker(process, results, releases, {}, jobs))
-                jobs.put(dict(base, worker_index=index))
+                worker.process.start()
+                # Spawn has transferred the handles. The parent only sends
+                # jobs/releases and only receives results.
+                worker.jobs._reader.close()
+                worker.releases._reader.close()
+                worker.results._writer.close()
+                worker.reader = threading.Thread(
+                    target=_read_parallel_results, args=(worker,),
+                    name=f"mms-native-canvas-results-{index}", daemon=True,
+                )
+                worker.reader.start()
+                worker.jobs.put(dict(base, worker_index=index))
         except Exception as error:
             self.close()
             raise ParallelCanvasStartupError(f"Could not start Canvas workers: {error}") from error
@@ -444,23 +555,26 @@ class ParallelProjectFrameSource:
     def _receive(self, worker: _ParentWorker, frame_index: int):
         started = monotonic()
         timeout = self.startup_timeout if self._first_frame_at is None else self.frame_timeout
+        deadline = started + timeout
+        exit_deadline = None
         while True:
             if self._cancelled():
                 raise RenderCancelledError("Native GPU export was cancelled.")
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise self._failure(f"Timed out waiting for Canvas frame {frame_index}")
             try:
-                message = worker.results.get(timeout=0.05)
+                # This is an in-process Queue. Its timeout covers the whole
+                # wait even if the IPC reader is blocked on a partial packet.
+                message = worker.mailbox.get(timeout=min(0.05, remaining))
                 break
             except Empty:
                 if not worker.process.is_alive():
-                    # The process may have queued a final error before exit.
-                    try:
-                        message = worker.results.get(timeout=0.5)
-                        break
-                    except Empty:
-                        pass
-                    raise self._failure(f"Canvas worker exited with code {worker.process.exitcode}")
-                if monotonic() - started >= timeout:
-                    raise self._failure(f"Timed out waiting for Canvas frame {frame_index}")
+                    # Give the reader a bounded chance to deliver final data.
+                    if exit_deadline is None:
+                        exit_deadline = monotonic() + 0.5
+                    elif monotonic() >= exit_deadline:
+                        raise self._failure(f"Canvas worker exited with code {worker.process.exitcode}")
         self._wait_seconds += monotonic() - started
         kind = message[0]
         if kind == "frame":
@@ -471,6 +585,8 @@ class ParallelProjectFrameSource:
             raise self._failure(f"Canvas worker stopped: {message[1]}")
         if kind == "error":
             raise self._failure(f"Canvas worker failed: {message[1]}")
+        if kind == "transport_error":
+            raise self._failure(f"Canvas worker result transport failed: {message[1]}")
         raise self._failure(f"Canvas worker sent an unexpected {kind!r} message")
 
     def _failure(self, message: str) -> RenderError:
@@ -559,9 +675,9 @@ class ParallelProjectFrameSource:
             deadline = monotonic() + 5.0
             while monotonic() < deadline:
                 try:
-                    message = worker.results.get(timeout=0.05)
+                    message = worker.mailbox.get(timeout=0.05)
                 except Empty:
-                    if not worker.process.is_alive():
+                    if worker.reader is None or not worker.reader.is_alive():
                         break
                     continue
                 if message[0] == "done":
@@ -574,20 +690,30 @@ class ParallelProjectFrameSource:
                         else:
                             totals[key] = totals.get(key, 0) + value
                     break
-                if message[0] in {"error", "cancelled"}:
+                if message[0] in {"error", "cancelled", "transport_error"}:
                     break
         self.raster_counters.update(totals)
 
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
         completed = self._next_index >= self.total_frames and not self._cancelled()
         try:
             if completed:
                 self._collect_worker_counters()
         finally:
             self._stop.value = 1
+            for worker in self._workers:
+                worker.reader_stop.set()
+            # Signal every worker before waiting for any one of them. Never
+            # release attached slots or return to the fallback caller while
+            # an owned process can still write into them.
+            for worker in self._workers:
+                _reap_parallel_worker(worker.process)
+            # A dead child closes its result writer. Wait for any partial
+            # receive to unwind before releasing the queue's read endpoint.
+            for worker in self._workers:
+                _join_parallel_reader(worker)
             self._unreleased.clear()
             self._previous = []
             for worker in self._workers:
@@ -597,17 +723,8 @@ class ParallelProjectFrameSource:
                 _close_shared_view(memory)
             self._retired = []
             for worker in self._workers:
-                # Let workers unlink their own shared memory, then stop them.
-                worker.process.join(timeout=5.0)
-                if worker.process.is_alive():
-                    worker.process.terminate()
-                    worker.process.join(timeout=5.0)
                 for channel in (worker.jobs, worker.results, worker.releases):
-                    try:
-                        channel.cancel_join_thread()
-                        channel.close()
-                    except (OSError, ValueError, AttributeError):
-                        pass
+                    _close_parallel_channel(channel)
             self.raster_counters.update(
                 parallel_canvas_workers=self.worker_count,
                 parallel_canvas_frames=self._next_index,
@@ -620,3 +737,4 @@ class ParallelProjectFrameSource:
                 parallel_canvas_shared_view_bytes=self._shared_view_bytes,
                 parallel_canvas_digest_reused_bytes=self._digest_reused_bytes,
             )
+            self._closed = True

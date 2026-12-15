@@ -79,6 +79,37 @@ def properties_for(source):
     return {name: spec for name, spec in PROPERTIES.items() if source and supports_property(source, name)}
 
 
+@dataclass(frozen=True, slots=True)
+class KeyframeTransform:
+    """Absolute model properties before motion and renderer-specific transforms."""
+    x: float
+    y: float
+    scale: float
+    rotation: float
+    opacity: float
+
+
+def resolve_keyframe_transform(source, values) -> KeyframeTransform:
+    """Use the saved source for each property without an evaluated key.
+
+    No angle wrapping, scene offset, or opacity multiplication belongs here.
+    The renderer owns those operations; absent curves do not modify the model.
+    """
+    return KeyframeTransform(
+        values.get("x", source.x), values.get("y", source.y),
+        values.get("scale", source.scale), values.get("rotation", source.rotation),
+        values.get("opacity", source.opacity),
+    )
+
+
+def active_track_keyframe_seconds(global_seconds, track_start_seconds,
+                                  elapsed_seconds, track_duration, *, active=True):
+    """Exclude retained track metadata in gaps and half-open track endpoints."""
+    if active and global_seconds >= track_start_seconds and 0 <= elapsed_seconds < track_duration:
+        return elapsed_seconds
+    return None
+
+
 def resolved_source(source, values):
     """A transient rendering copy; the saved Source and its Shadow stay intact."""
     changes = {name: value for name, value in values.items()
@@ -222,6 +253,28 @@ class KeyframeAnimation:
         if self.mode == "per_track":
             return any(any(curves.values()) for curves in self.per_track_curves.values())
         return any(self.curves().values())
+
+
+def missing_active_track_ids(source, track_ids) -> frozenset[str]:
+    """Identify unresolved active track banks, without deleting saved drafts.
+
+    Only exact track IDs are meaningful. Global, disabled and Custom-hidden
+    ordinary curves are not active track dependencies.
+    """
+    animation = source.keyframes
+    if (not animation.enabled or animation.mode == "global"
+            or getattr(source, "animation_in", "none") == "custom"
+            or getattr(source, "animation_out", "none") == "custom"):
+        return frozenset()
+    available = set(track_ids)
+    if animation.mode == "single_track":
+        identifier = animation.target_track_id
+        curves = animation.single_track_curves.get(identifier, {})
+        return frozenset({identifier}) if identifier and identifier not in available and any(curves.values()) else frozenset()
+    if animation.mode == "per_track":
+        return frozenset(identifier for identifier, curves in animation.per_track_curves.items()
+                         if identifier and identifier not in available and any(curves.values()))
+    return frozenset()
 
 
 def evaluate_curve(points: list[Keyframe], seconds: float, default: float) -> float:

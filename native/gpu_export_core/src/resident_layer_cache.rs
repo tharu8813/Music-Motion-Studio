@@ -38,7 +38,8 @@ impl<T> ResidentLayerCache<T> {
     ) -> Result<(), String> {
         if (frame.width, frame.height) != self.dimensions
             || frame.width < 2 || frame.width > 3840 || frame.width % 2 != 0
-            || frame.height < 2 || frame.height > 2160 || frame.height % 2 != 0
+            || frame.height < 2 || frame.height > 3840 || frame.height % 2 != 0
+            || u64::from(frame.width) * u64::from(frame.height) > 3840 * 2160
             || frame.layers.is_empty()
             || frame.layers.len() > 8 {
             return Err("Resident layer dimensions/count changed or invalid".into());
@@ -70,7 +71,8 @@ impl<T> ResidentLayerCache<T> {
                 continue;
             }
             if !keys.insert(layer.stream_key.as_str()) || layer.geometry.width == 0 || layer.geometry.height == 0
-                || layer.geometry.width > 3840 || layer.geometry.height > 2160
+                || layer.geometry.width > 3840 || layer.geometry.height > 3840
+                || u64::from(layer.geometry.width) * u64::from(layer.geometry.height) > 3840 * 2160
                 || layer.pixels.len() != layer.geometry.width as usize * layer.geometry.height as usize * 4 {
                 return Err("Resident layer duplicate key or invalid pixel length".into());
             }

@@ -18,9 +18,7 @@ from PySide6.QtGui import QColor, QImage
 
 from app.models.playlist import PlaylistTrack
 from app.renderer.cfr_sample_pruning import CfrPruningStats, iter_cfr_emitting_samples
-from app.renderer.canvas_pipe import PipedCanvasStream, _QueuedCanvasFrame
 from app.renderer.export_timeline import ExportFrameSample
-from app.preview.canvas_process_stream import _pack_sample, _unpack_sample
 
 
 def _samples(durations: list[float]) -> list[ExportFrameSample]:
@@ -95,55 +93,6 @@ class CfrSamplePruningTests(unittest.TestCase):
             list(iter_cfr_emitting_samples(_samples([0.01]), 0))
         with self.assertRaises(ValueError):
             list(iter_cfr_emitting_samples(_samples([0.01, 0.0]), 60))
-
-    def test_worker_packets_preserve_target_frame_count(self) -> None:
-        track = PlaylistTrack("sample.wav", "Test", duration_seconds=1.0)
-        sample = replace(
-            ExportFrameSample(track, 1, 0.0, 0.02, 0.0, 0.0),
-            cfr_target_frame_count=2,
-        )
-        packet = _pack_sample(sample, {id(track): 0})
-        restored = _unpack_sample(packet, [track])
-        self.assertEqual(restored, sample)
-        self.assertEqual(restored.cfr_target_frame_count, 2)
-
-    def test_actual_pipe_raw_frame_bytes_are_identical(self) -> None:
-        # Use real QImages and the real pipe writer, mocking only the OS reader.
-        # The exact 10-FPS half-frame boundary is part of this regression.
-        rng = Random(73)
-        durations = [
-            rng.choice([1 / 120, 1 / 90, 1 / 60, .001, .003, .027, .05])
-            for _ in range(830)
-        ]
-        samples = _samples(durations)
-        pruned = list(iter_cfr_emitting_samples(samples, 10))
-
-        def pipe_bytes(sequence: list[ExportFrameSample]) -> tuple[bytes, int]:
-            emitted = bytearray()
-            with patch("app.renderer.canvas_pipe._create_endpoint") as endpoint_factory:
-                endpoint = endpoint_factory.return_value
-                endpoint.write.side_effect = (
-                    lambda data, _cancel: emitted.extend(bytes(data))
-                )
-                stream = PipedCanvasStream(
-                    Path("unused"), "layer:0", 10, preserve_alpha=True,
-                )
-                for index, sample in enumerate(sequence):
-                    # The image is identified by the original sample timestamp.
-                    # QImage is a 2×2 RGBA image, enough to distinguish states.
-                    image = QImage(2, 2, QImage.Format.Format_RGBA8888)
-                    value = round(sample.elapsed_seconds * 1000) % 256
-                    image.fill(QColor(value, value // 2, 255 - value, 255))
-                    stream._write_frame(_QueuedCanvasFrame(
-                        image, sample.duration_seconds, sample.cfr_target_frame_count,
-                    ))
-                return bytes(emitted), stream.frame_count
-
-        original, old_count = pipe_bytes(samples)
-        optimized, new_count = pipe_bytes(pruned)
-        self.assertEqual(original, optimized)
-        self.assertEqual(old_count, new_count)
-        self.assertEqual(old_count * 2 * 2 * 4, len(original))
 
 
 if __name__ == "__main__":

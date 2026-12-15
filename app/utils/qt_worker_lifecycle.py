@@ -7,6 +7,9 @@ fail-fast crashes; keeping a single copy means a fix here reaches all of them.
 
 from __future__ import annotations
 
+from math import ceil
+from time import monotonic
+
 from PySide6.QtCore import SIGNAL, QCoreApplication, QEvent, QEventLoop, QThread, QTimer
 
 
@@ -46,6 +49,23 @@ def wait_for_qthread(worker: QThread | None) -> None:
         worker.wait()
     except RuntimeError:
         pass
+
+
+def wait_for_qthread_bounded(worker: QThread, timeout_ms: int) -> bool:
+    """Confirm a join within the deadline while allowing GUI timers and paints.
+
+    Only use for a retained worker whose terminal outcome is gated/discarded.
+    Unlike the general shutdown helper, this never deletes the worker or
+    treats a timeout as success. User input is excluded during the wait.
+    """
+    deadline = monotonic() + max(0, timeout_ms) / 1000.0
+    while True:
+        remaining_ms = max(0, ceil((deadline - monotonic()) * 1000))
+        if worker.wait(min(50, remaining_ms)):
+            return True
+        if monotonic() >= deadline:
+            return False
+        QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
 
 def stop_qthread_now(worker: QThread | None) -> None:

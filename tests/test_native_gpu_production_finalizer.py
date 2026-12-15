@@ -679,19 +679,32 @@ class NativeGpuProductionFinalizerTests(unittest.TestCase):
             )
             hevc_report_path = root / "hevc-report.json"
             hevc_report_path.write_text(json.dumps(hevc_report), encoding="utf8")
-            hevc_output = root / "playlist-hevc.mp4"
-            finalize_native_gpu_mp4(
-                renderer, h264_path=hevc, gpu_report_path=hevc_report_path,
-                prepared_audio_path=prepared, tracks=[track], compiled_plan=plan,
-                output_path=hevc_output, settings=hevc_settings, ffprobe=ffprobe,
-            )
-            hevc_decoded = json.loads(subprocess.run([
-                str(ffprobe), "-v", "error", "-count_frames", "-select_streams", "v:0",
-                "-show_entries", "stream=nb_read_frames,codec_name",
-                "-of", "json", str(hevc_output),
-            ], capture_output=True, check=True, timeout=40).stdout)["streams"][0]
-            self.assertEqual(hevc_decoded["codec_name"], "hevc")
-            self.assertEqual(hevc_decoded["nb_read_frames"], "30")
+            for suffix, format_marker, brand in (
+                ("mp4", "mp4", "isom"), ("mov", "mov", "qt"), ("mkv", "matroska", None),
+            ):
+                with self.subTest(codec="hevc", container=suffix):
+                    hevc_output = root / f"playlist-hevc.{suffix}"
+                    result = finalize_native_gpu_mp4(
+                        renderer, h264_path=hevc, gpu_report_path=hevc_report_path,
+                        prepared_audio_path=prepared, tracks=[track], compiled_plan=plan,
+                        output_path=hevc_output, settings=hevc_settings, ffprobe=ffprobe,
+                    )
+                    self.assertEqual(result.output_path, hevc_output)
+                    described = json.loads(subprocess.run([
+                        str(ffprobe), "-v", "error", "-count_frames",
+                        "-show_entries", "stream=codec_type,nb_read_frames,codec_name,avg_frame_rate:"
+                        "format=format_name:format_tags=major_brand",
+                        "-of", "json", str(hevc_output),
+                    ], capture_output=True, check=True, timeout=40).stdout)
+                    self.assertIn(format_marker, described["format"]["format_name"])
+                    if brand is not None:
+                        self.assertEqual(str(described["format"]["tags"]["major_brand"]).strip().lower(), brand)
+                    video_stream, = [s for s in described["streams"] if s["codec_type"] == "video"]
+                    audio_stream, = [s for s in described["streams"] if s["codec_type"] == "audio"]
+                    self.assertEqual(video_stream["codec_name"], "hevc")
+                    self.assertEqual(video_stream["nb_read_frames"], "30")
+                    self.assertEqual(video_stream["avg_frame_rate"], "30/1")
+                    self.assertEqual(audio_stream["codec_name"], "aac")
 
 
 if __name__ == "__main__":
