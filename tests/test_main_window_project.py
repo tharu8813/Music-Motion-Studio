@@ -887,7 +887,7 @@ class MainWindowProjectTests(MainWindowTestCase):
                     self.assertEqual(finish_threads, [True, True])
                     recovery = window.autosave.latest_recovery()
                     self.assertEqual(recovery.document.settings.created_at, "")
-                    self.assertEqual(recovery.document.settings.export_preferences["engine"], "ffmpeg")
+                    self.assertEqual(recovery.document.settings.export_preferences["engine"], "native_gpu")
                     before = recovery.path.read_bytes()
                     event = QCloseEvent()
                     with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Cancel):
