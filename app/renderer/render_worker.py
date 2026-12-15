@@ -115,7 +115,7 @@ class RenderWorker(QThread):
         self._native_last_progress_at = now
         self.progress.emit(
             "Encoding video", 0.1 + 0.75 * done / max(1, total),
-            f"Rust GPU: {done}/{total} frames",
+            f"MotionCore: {done}/{total} frames",
         )
 
     def run(self) -> None:

@@ -820,7 +820,7 @@ class ExportProgressDialog(QDialog):
             self._last_log = display_message
         media = _MEDIA_PROGRESS.match(message.strip())
         task_fraction = 1.0 if stage == "Complete" else self._task_fraction(message)
-        matched = re.fullmatch(r"Rust GPU: (\d+)/(\d+) frames", message.strip())
+        matched = re.fullmatch(r"(?:MotionCore|Rust GPU): (\d+)/(\d+) frames", message.strip())
         if stage == "Encoding video" and matched:
             if self._gpu_frame_eta is None:
                 self._gpu_frame_eta = NativeGpuFrameEtaEstimator()

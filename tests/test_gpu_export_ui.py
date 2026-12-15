@@ -428,7 +428,7 @@ class GpuUiTests(unittest.TestCase):
                 _RetryExportOptions(self.options.app_settings, Path(self.output).resolve()),
                 _force_ffmpeg=True,
             )
-        self.assertIn("Rust GPU", question.call_args.args[2])
+        self.assertIn("MotionCore", question.call_args.args[2])
         self.assertIn("그래픽 드라이버(NVIDIA·AMD·Intel)", question.call_args.args[2])
         self.assertIn("FFmpeg", question.call_args.args[2])
         self.assertNotIn("driver rejected resolution", question.call_args.args[2])
@@ -938,9 +938,9 @@ class GpuUiTests(unittest.TestCase):
             for index in (1, 2, 3, 10, 100):
                 worker._report_native_frame(index, 100)
         self.assertEqual([row[2] for row in seen], [
-            "Rust GPU: 1/100 frames",
-            "Rust GPU: 10/100 frames",
-            "Rust GPU: 100/100 frames",
+            "MotionCore: 1/100 frames",
+            "MotionCore: 10/100 frames",
+            "MotionCore: 100/100 frames",
         ])
         self.assertAlmostEqual(seen[-1][1], .85)
         self.assertEqual({row[0] for row in seen}, {"Encoding video"})

@@ -1684,26 +1684,26 @@ class ExportOrchestrator:
             elif "missing" in reason.lower() and "executable" in reason.lower():
                 if getattr(sys, "frozen", False):
                     detail_ko = (
-                        "GPU 내보내기에 필요한 Rust 실행 파일이 없습니다.\n"
+                        "MotionCore 내보내기에 필요한 렌더링 엔진 실행 파일이 없습니다.\n"
                         "설정 → 유지 관리에서 무결성 검사를 실행하고, "
                         "누락 또는 손상이 확인되면 강제 재설치로 복구해 주세요."
                     )
                     detail_en = (
-                        "The native Rust GPU exporter executable is missing.\n"
+                        "The MotionCore rendering engine executable is missing.\n"
                         "Open Settings → Maintenance and run Integrity check. "
                         "If missing or damaged files are detected, use Force reinstall."
                     )
                 else:
                     detail_ko = (
-                        "GPU 내보내기에 필요한 Rust 실행 파일이 없습니다.\n"
+                        "MotionCore 내보내기에 필요한 렌더링 엔진 실행 파일이 없습니다.\n"
                         "개발 환경에서는 프로그램을 종료한 뒤 VS Code에서 main.py를 "
-                        "F5로 다시 실행하면 누락된 GPU 실행 파일을 자동으로 빌드합니다. "
+                        "F5로 다시 실행하면 누락된 실행 파일을 자동으로 빌드합니다. "
                         "빌드에 실패하면 디버그 터미널의 Cargo 오류를 확인해 주세요."
                     )
                     detail_en = (
-                        "The native Rust GPU exporter executable is missing.\n"
+                        "The MotionCore rendering engine executable is missing.\n"
                         "In a source checkout, close the app and start main.py again "
-                        "with F5 in VS Code to build the missing GPU worker automatically. "
+                        "with F5 in VS Code to build the missing worker automatically. "
                         "If the build fails, check the Cargo error in the debug terminal."
                     )
             else:
@@ -1810,10 +1810,10 @@ class ExportOrchestrator:
                     speed = option("-preset") or option("-quality") or ("자동" if korean else "Auto")
             gpu_label = (
                 f"해상도 {settings.output_width} × {settings.output_height} · {settings.fps} FPS\n"
-                f"엔진 Rust GPU · {name}\n화질 {quality} · 인코딩 속도 {speed} · 오디오 AAC {settings.audio_bitrate}"
+                f"엔진 MotionCore · {name}\n화질 {quality} · 인코딩 속도 {speed} · 오디오 AAC {settings.audio_bitrate}"
                 if korean else
                 f"Resolution {settings.output_width} × {settings.output_height} · {settings.fps} FPS\n"
-                f"Engine Rust GPU · {name}\nQuality {quality} · Encoding speed {speed} · AAC audio {settings.audio_bitrate}"
+                f"Engine MotionCore · {name}\nQuality {quality} · Encoding speed {speed} · AAC audio {settings.audio_bitrate}"
             )
             dialog.set_export_details(len(tracks), window._playlist_duration(tracks), gpu_label, output)
 
@@ -1856,20 +1856,20 @@ class ExportOrchestrator:
                 elif not Path(output).exists():
                     logging.warning("Native GPU export failed: %s", state["error"])
                     if state["gpu_unavailable"]:
-                        title = "GPU 내보내기를 사용할 수 없음" if korean else "GPU export unavailable"
+                        title = "MotionCore 내보내기를 사용할 수 없음" if korean else "MotionCore export unavailable"
                         message = (
-                            "선택한 설정이나 영상 소스로 Rust GPU 내보내기를 시작할 수 없습니다.\n"
+                            "선택한 설정이나 영상 소스로 MotionCore 내보내기를 시작할 수 없습니다.\n"
                             "그래픽 드라이버(NVIDIA·AMD·Intel), 다른 프로그램의 GPU 인코딩 사용 여부, "
                             "선택한 출력 설정 및 영상 소스를 확인해 주세요."
                             if korean else
-                            "Rust GPU export could not start with the selected settings or video sources.\n"
+                            "MotionCore export could not start with the selected settings or video sources.\n"
                             "Check the graphics driver (NVIDIA, AMD or Intel), other applications using GPU encoding, "
                             "the selected output settings, and video sources."
                         )
                     else:
-                        title = "GPU 내보내기 오류" if korean else "GPU export failed"
-                        message = ("Rust GPU 내보내기에 실패했습니다. 자세한 오류는 로그에서 확인할 수 있습니다."
-                                   if korean else "Rust GPU export failed. See the application log for technical details.")
+                        title = "MotionCore 렌더링 오류" if korean else "MotionCore rendering error"
+                        message = ("MotionCore 내보내기에 실패했습니다. 자세한 오류는 로그에서 확인할 수 있습니다."
+                                   if korean else "MotionCore export failed. See the application log for technical details.")
                     retry = QMessageBox.question(
                         window, title,
                         message + ("\n\n이번 내보내기만 기존 FFmpeg 방식으로 다시 시도할까요?"

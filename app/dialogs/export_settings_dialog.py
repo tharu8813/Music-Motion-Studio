@@ -514,8 +514,8 @@ class ExportSettingsDialog(AdaptiveDialog):
                 "Recommended default. Uses automatic NVENC quality and balanced speed. Automatic encoder selection may use another encoder.",
             )
             descriptions["custom"] = (
-                "고급 인코딩 설정에서 Rust GPU의 화질, 속도, 오디오 비트레이트를 조절할 수 있습니다.",
-                "Adjust Rust GPU quality, encoding speed, and audio bitrate in advanced settings.",
+                "고급 인코딩 설정에서 MotionCore의 화질, 속도, 오디오 비트레이트를 조절할 수 있습니다.",
+                "Adjust MotionCore quality, encoding speed, and audio bitrate in advanced settings.",
             )
         ko_text, en_text = descriptions.get(profile, descriptions["custom"])
         self.quality_description_label.setText(ko_text if korean else en_text)
@@ -567,11 +567,11 @@ class ExportSettingsDialog(AdaptiveDialog):
         korean = self.translator.is_korean
         self.native_dimensions_warning.setText(
             (
-                f"Rust GPU는 선택한 {width} × {height} 해상도를 지원하지 않습니다. "
+                f"MotionCore는 선택한 {width} × {height} 해상도를 지원하지 않습니다. "
                 "가로 64~3840, 세로 64~2160의 짝수 해상도가 필요합니다. "
                 "지원되는 해상도를 선택하거나 FFmpeg 엔진으로 변경하세요."
             ) if korean else (
-                f"Rust GPU does not support the selected {width} × {height} resolution. "
+                f"MotionCore does not support the selected {width} × {height} resolution. "
                 "Even dimensions (width 64–3840, height 64–2160) are required. "
                 "Choose a supported resolution or switch to FFmpeg."
             )
@@ -755,8 +755,8 @@ class ExportSettingsDialog(AdaptiveDialog):
             ("영상 화질" if korean else "Video quality") + (f" ({metric})" if metric else "")
         )
         self.codec_combo.setToolTip(
-            ("Rust GPU는 화면 합성을 GPU에서 처리합니다. 선택한 인코더를 사용할 수 있는지는 시작 시 검사합니다."
-             if korean else "Rust GPU composites frames on the GPU. The chosen encoder is checked at export startup.")
+            ("MotionCore는 화면 합성을 GPU에서 처리합니다. 선택한 인코더를 사용할 수 있는지는 시작 시 검사합니다."
+             if korean else "MotionCore composites frames on the GPU. The chosen encoder is checked at export startup.")
             if self._uses_native_encoder else
             ("선택한 인코더를 사용할 수 있는지는 시작 시 검사합니다."
              if korean else "The chosen encoder is checked at export startup.")
@@ -943,7 +943,7 @@ class ExportSettingsDialog(AdaptiveDialog):
             )
         )
         self.engine_help_button.setToolTip(
-            "Rust GPU와 FFmpeg 엔진의 차이점 보기" if korean else "Compare Rust GPU and FFmpeg engines"
+            "MotionCore와 FFmpeg 엔진의 차이점 보기" if korean else "Compare MotionCore and FFmpeg engines"
         )
         self.format_label.setText("파일 형식" if korean else "File format")
         self.filename_label.setText("파일 이름" if korean else "File name")
@@ -951,7 +951,7 @@ class ExportSettingsDialog(AdaptiveDialog):
         self.engine_label.setText("엔진" if korean else "Engine")
         self.engine_combo.setItemText(
             self.engine_combo.findData("native_gpu"),
-            "Rust GPU (베타)" if korean else "Rust GPU (Beta)",
+            "MotionCore (베타)" if korean else "MotionCore (Beta)",
         )
         self.engine_combo.setItemText(
             self.engine_combo.findData("ffmpeg"),

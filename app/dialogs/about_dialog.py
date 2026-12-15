@@ -76,6 +76,7 @@ class AboutDialog(QDialog):
         details_form.setContentsMargins(16, 14, 16, 14)
         details_form.setHorizontalSpacing(24)
         self.version_title = QLabel()
+        self.engine_title = QLabel()
         self.runtime_title = QLabel()
         self.qt_title = QLabel()
         self.os_title = QLabel()
@@ -83,6 +84,7 @@ class AboutDialog(QDialog):
         self.log_title = QLabel()
         self.repository_title = QLabel()
         details_form.addRow(self.version_title, QLabel(__version__))
+        details_form.addRow(self.engine_title, QLabel("MotionCore Rendering Engine"))
         details_form.addRow(
             self.runtime_title,
             QLabel(f"Python {platform.python_version()} ({platform.machine()})"),
@@ -146,6 +148,7 @@ class AboutDialog(QDialog):
         return "\n".join((
             "Music Motion Studio diagnostics",
             f"App version: {__version__}",
+            "Rendering engine: MotionCore Rendering Engine",
             f"Python: {platform.python_version()} ({platform.machine()})",
             f"Qt: {qVersion()}",
             f"PySide: {PySide6.__version__}",
@@ -197,12 +200,13 @@ class AboutDialog(QDialog):
         self.setWindowTitle("프로그램 정보" if korean else "About Music Motion Studio")
         self.description_label.setText(
             "음악 재생목록을 시각적인 영상으로 구성하고 MP4로 내보내는 데스크톱 스튜디오입니다.\n"
-            "ChatGPT Codex와 Claude Code를 활용해 제작했습니다."
+            "Music Motion Studio, powered by MotionCore."
             if korean else
             "A desktop studio for turning music playlists into visual compositions and MP4 videos.\n"
-            "Created with ChatGPT Codex and Claude Code."
+            "Music Motion Studio, powered by MotionCore."
         )
         self.version_title.setText("애플리케이션 버전" if korean else "Application version")
+        self.engine_title.setText("렌더링 엔진" if korean else "Rendering engine")
         self.runtime_title.setText("Python 런타임" if korean else "Python runtime")
         self.qt_title.setText("UI 프레임워크" if korean else "UI framework")
         self.os_title.setText("운영체제" if korean else "Operating system")

@@ -78,8 +78,8 @@ class ExportDestinationTests(unittest.TestCase):
         self.assertEqual(engine.currentData(), "native_gpu")
         self.assertEqual([engine.itemData(i) for i in range(2)], ["native_gpu", "ffmpeg"])
         for language, labels in (
-            (Language.KOREAN, ["Rust GPU (베타)", "FFmpeg (레거시)"]),
-            (Language.ENGLISH, ["Rust GPU (Beta)", "FFmpeg (Legacy)"]),
+            (Language.KOREAN, ["MotionCore (베타)", "FFmpeg (레거시)"]),
+            (Language.ENGLISH, ["MotionCore (Beta)", "FFmpeg (Legacy)"]),
         ):
             with patch.object(self.dialog.translator, "_language", language):
                 self.dialog.retranslate()

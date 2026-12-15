@@ -2250,16 +2250,16 @@ class MainWindowExportTests(MainWindowTestCase):
         try:
             dialog._started_at = 0.0
             with patch("app.dialogs.export_progress_dialog.monotonic", return_value=10.0):
-                dialog.update_progress("Encoding video", .115, "Rust GPU: 20/1000 frames")
+                dialog.update_progress("Encoding video", .115, "MotionCore: 20/1000 frames")
             with patch("app.dialogs.export_progress_dialog.monotonic", return_value=30.0):
-                dialog.update_progress("Encoding video", .265, "Rust GPU: 220/1000 frames")
+                dialog.update_progress("Encoding video", .265, "MotionCore: 220/1000 frames")
             self.assertIn("영상 처리 약", dialog.time_label.text())
             self.assertIn("마무리 별도", dialog.time_label.text())
             self.assertIn("프레임 진행 22.0%", dialog.detail_label.text())
             self.assertIn("10.0 FPS", dialog.detail_label.text())
             self.assertEqual(dialog.progress_bar.value(), 26)
             self.assertEqual(dialog.task_progress_bar.value(), 22)
-            dialog.update_progress("Encoding video", .85, "Rust GPU: 1000/1000 frames")
+            dialog.update_progress("Encoding video", .85, "MotionCore: 1000/1000 frames")
             self.assertIn("영상 처리 완료", dialog.time_label.text())
             self.assertEqual(dialog.progress_bar.value(), 85)
             self.assertEqual(dialog.task_progress_bar.value(), 100)
