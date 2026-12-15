@@ -735,11 +735,6 @@ def prepare_native_video_sources(
                 probed_cache[cache_key] = (path, duration, filter_size, None)
             else:
                 info = probe_video_stream(probe, path, cancel)
-                if info.is_hdr:
-                    raise RenderError(
-                        f"HDR video input is not yet supported in MotionCore ({path.name}: "
-                        f"transfer={info.color_transfer}, primaries={info.color_primaries})."
-                    )
                 effective_path = path
                 if not info.is_direct_dxva_compatible:
                     if staging_dir is None:

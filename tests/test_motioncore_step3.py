@@ -192,13 +192,14 @@ class MotionCoreStep3Tests(unittest.TestCase):
                 self.assertTrue(norm.is_direct_dxva_compatible)
                 self.assertEqual(norm.pix_fmt, "yuv420p")
 
-            # 2. Real HDR (PQ / BT.2020) -> explicitly rejected (fail-closed)
-            hdr = root / "hdr_pq.mkv"
+            # 2. PQ / BT.2020 HDR -> explicit Hable tone-mapping to BT.709 SDR 8-bit
+            hdr = root / "hdr_pq.mp4"
             hdr_gen = subprocess.run(
                 [
                     ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                     "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=0.25",
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p10le",
+                    "-c:v", "libx265", "-pix_fmt", "yuv420p10le",
+                    "-x265-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
                     "-colorspace", "bt2020nc", "-color_trc", "smpte2084", "-color_primaries", "bt2020",
                     str(hdr),
                 ],
@@ -207,9 +208,32 @@ class MotionCoreStep3Tests(unittest.TestCase):
             if hdr_gen.returncode == 0:
                 hdr_info = probe_video_stream(ffprobe, hdr, Event())
                 self.assertTrue(hdr_info.is_hdr)
-                with self.assertRaisesRegex(RenderError, "HDR video input"):
+                toned = normalize_video_to_sdr_cfr_h264(
+                    ffmpeg, hdr_info, staging, target_fps=30, cancel=Event(),
+                )
+                toned_info = probe_video_stream(ffprobe, toned, Event())
+                self.assertTrue(toned_info.is_direct_dxva_compatible)
+                self.assertEqual(toned_info.pix_fmt, "yuv420p")
+                self.assertEqual(toned_info.color_transfer, "bt709")
+
+            # 3. Unsupported HDR transfer (log / unknown BT.2020) -> explicitly rejected
+            bad_hdr = root / "bad_hdr.mkv"
+            bad_gen = subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=0.25",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p10le",
+                    "-colorspace", "bt2020nc", "-color_primaries", "bt2020",
+                    str(bad_hdr),
+                ],
+                capture_output=True,
+            )
+            if bad_gen.returncode == 0:
+                bad_info = probe_video_stream(ffprobe, bad_hdr, Event())
+                self.assertTrue(bad_info.is_hdr)
+                with self.assertRaisesRegex(RenderError, "Unsupported HDR video metadata"):
                     normalize_video_to_sdr_cfr_h264(
-                        ffmpeg, hdr_info, staging, target_fps=30, cancel=Event(),
+                        ffmpeg, bad_info, staging, target_fps=30, cancel=Event(),
                     )
 
 

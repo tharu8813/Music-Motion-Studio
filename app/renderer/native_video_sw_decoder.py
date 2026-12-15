@@ -231,6 +231,15 @@ def supports_sw_video_container(path: Path) -> bool:
     return path.suffix.lower() in _SUPPORTED_SW_VIDEO_SUFFIXES
 
 
+_SUPPORTED_HDR_TONEMAP_TRANSFERS = frozenset({"smpte2084", "arib-std-b67"})
+
+
+def _can_tonemap_hdr(info: VideoStreamInfo) -> bool:
+    """Only PQ (smpte2084) and HLG (arib-std-b67) have a defined SDR tone-map."""
+    transfer = (info.color_transfer or "").lower()
+    return transfer in _SUPPORTED_HDR_TONEMAP_TRANSFERS
+
+
 def normalize_video_to_sdr_cfr_h264(
     ffmpeg: Path | str,
     info: VideoStreamInfo,
@@ -239,36 +248,50 @@ def normalize_video_to_sdr_cfr_h264(
     target_fps: int,
     cancel,
 ) -> Path:
-    """Decode an SDR 8-bit video with FFmpeg software decode to CFR H.264 MP4.
+    """Decode a video with FFmpeg software decode to SDR 8-bit CFR H.264 MP4.
 
-    Normalizes non-H.264 codecs, non-MP4 containers, VFR timing, rotation side
-    data, non-zero start times, odd dimensions, and non-4:2:0 SDR pixel formats.
-    HDR and >8-bit inputs are rejected before launching FFmpeg.
+    - Normalizes non-H.264 codecs, non-MP4 containers, VFR timing, rotation side
+      data, non-zero start times, odd dimensions, SDR 10-bit, and non-4:2:0 SDR.
+    - For supported HDR transfers (PQ ``smpte2084`` and HLG ``arib-std-b67``),
+      applies explicit linear-light BT.709 Hable tone-mapping via ``zscale`` and
+      ``tonemap``. Unsupported/ambiguous HDR metadata fails closed.
     """
-    if info.is_hdr:
+    if info.is_hdr and not _can_tonemap_hdr(info):
         raise RenderError(
-            f"HDR video input is not yet supported in MotionCore ({info.path.name}: "
-            f"transfer={info.color_transfer}, primaries={info.color_primaries}, "
-            f"space={info.color_space}). Dedicated SDR tone-mapping is required."
+            f"Unsupported HDR video metadata in {info.path.name} "
+            f"(transfer={info.color_transfer}, primaries={info.color_primaries}, "
+            f"space={info.color_space}). Only PQ (smpte2084) and HLG (arib-std-b67) "
+            "can be tone-mapped to SDR."
         )
     if not supports_sw_video_container(info.path):
         raise RenderError(f"Unsupported video container for MotionCore: {info.path.name}")
     cfr_fps = max(1, min(60, int(target_fps)))
     stat = info.path.stat()
+    hdr_tag = "hdr-tonemap" if info.is_hdr else "sdr"
     digest = hashlib.sha256(
-        f"{info.path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{info.width}x{info.height}|{cfr_fps}".encode("utf-8")
+        f"{info.path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{info.width}x{info.height}|{cfr_fps}|{hdr_tag}".encode("utf-8")
     ).hexdigest()[:12]
     staged = staging_dir / f"sw-norm-{digest}.mp4"
     if staged.is_file():
         return staged
     staging_dir.mkdir(parents=True, exist_ok=True)
     # Keep even dimensions <= 3840x2160 and square pixels; FFmpeg auto-rotates by default.
-    vf = (
+    scale_chain = (
         "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2,"
         "scale='min(3840,iw)':'min(2160,ih)':force_original_aspect_ratio=decrease,"
         "scale=trunc(iw/2)*2:trunc(ih/2)*2,"
         "setsar=1"
     )
+    if info.is_hdr:
+        # Explicit linear-light Hable tone-mapping from PQ/HLG BT.2020 to BT.709 SDR.
+        vf = (
+            f"{scale_chain},"
+            "zscale=t=linear:npl=100,format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+            "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        )
+    else:
+        vf = scale_chain
     command = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-i", str(info.path),
@@ -276,7 +299,9 @@ def normalize_video_to_sdr_cfr_h264(
         "-vf", vf,
         "-fps_mode", "cfr", "-r", str(cfr_fps),
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-g", "15",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-movflags", "+faststart",
         str(staged),
     ]
     try:
