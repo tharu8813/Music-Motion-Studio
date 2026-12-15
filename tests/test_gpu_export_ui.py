@@ -383,8 +383,13 @@ class GpuUiTests(unittest.TestCase):
             shadowed_worker = self.start()
             self.assertTrue(shadowed_worker.native_optimizations.gpu_video)
             notice.assert_not_called()
-            # An actually unsupported effect must be rejected cleanly.
+            # Gradient/outline/contain effects are now supported natively.
             source.gradient.enabled = True
+            grad_worker = self.start()
+            self.assertTrue(grad_worker.native_optimizations.gpu_video)
+            notice.assert_not_called()
+            # An actually unsupported setting (unmuted video audio) is still rejected cleanly.
+            source.video_muted = False
             self.assertTrue(self.controller.start_gpu_export(MagicMock(), [], self.output, self.options))
             notice.assert_called_once()
 

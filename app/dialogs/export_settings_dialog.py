@@ -576,10 +576,10 @@ class ExportSettingsDialog(AdaptiveDialog):
         self.native_dimensions_warning.setText(
             (
                 f"MotionCore는 선택한 {width} × {height} 해상도를 지원하지 않습니다. "
-                "가로 64~3840, 세로 64~2160의 짝수 해상도를 선택해 주세요."
+                "최대 4K(3840×2160 또는 2160×3840) 범위의 짝수 해상도를 선택해 주세요."
             ) if korean else (
                 f"MotionCore does not support the selected {width} × {height} resolution. "
-                "Choose even dimensions between 64×64 and 3840×2160."
+                "Choose even dimensions up to 4K (3840×2160 or 2160×3840)."
             )
         )
         self.native_dimensions_warning.setVisible(warning)

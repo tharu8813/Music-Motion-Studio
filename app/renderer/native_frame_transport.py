@@ -153,7 +153,8 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
     version = 3 if (v3_wire or compress_planes) else 2 if reuse_state is not None else 1
     sizes = [getattr(layer, "payload_bytes", layer.width * layer.height * 4) for layer in frame.layers]
     total_size = sum(sizes)
-    if (not 2 <= frame.width <= 3840 or not 2 <= frame.height <= 2160
+    if (not 2 <= frame.width <= 3840 or not 2 <= frame.height <= 3840
+            or frame.width * frame.height > 3840 * 2160
             or frame.width % 2 or frame.height % 2
             or not 1 <= len(frame.layers) <= 8 or total_size > MAX_PAYLOAD):
         raise ValueError("Invalid binary frame geometry or memory limit")

@@ -35,10 +35,11 @@ use windows::core::Interface;
 /// rows. Both planes are width bytes across; real D3D11 staging memory
 /// may add padding to each row.
 pub fn nv12_size(width: u32, height: u32) -> Result<usize, String> {
-    if width < 2 || height < 2 || width > 3840 || height > 2160
+    if width < 2 || height < 2 || width > 3840 || height > 3840
+        || u64::from(width) * u64::from(height) > 3840 * 2160
         || width % 2 != 0 || height % 2 != 0
     {
-        return Err("NV12 dimensions must be even and within 2..3840x2..2160".into());
+        return Err("NV12 dimensions must be even, <=3840 per side, and within 4K pixel budget".into());
     }
     let count = usize::try_from(width).unwrap()
         .checked_mul(height as usize)
@@ -366,6 +367,8 @@ mod tests {
         assert!(nv12_size(1919, 1080).is_err());
         assert!(nv12_size(1920, 1079).is_err());
         assert!(nv12_size(3840, 2160).is_ok());
+        assert!(nv12_size(2160, 3840).is_ok());
+        assert!(nv12_size(3840, 3840).is_err());
         assert_eq!(nv12_size(1920, 1080).unwrap(), 3_110_400);
         assert!(validate_frame(4, 2, &[0; 11]).is_err());
         assert!(validate_frame(4, 2, &[0; 12]).is_ok());

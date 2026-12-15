@@ -164,7 +164,7 @@ def probe_video_stream(probe: Path | str, path: Path, cancel, *, check_packet_vf
         duration = float(Fraction(str(raw_duration)))
         if not (isfinite(duration) and 0 < duration <= 86400):
             raise ValueError("Video duration is out of range")
-        if not (0 < width <= 3840 and 0 < height <= 2160):
+        if not (0 < width <= 3840 and 0 < height <= 3840 and width * height <= 3840 * 2160):
             raise ValueError("Video dimensions are out of supported range")
         r_rate = _parse_rate(video.get("r_frame_rate"))
         avg_rate = _parse_rate(video.get("avg_frame_rate"))
@@ -275,10 +275,11 @@ def normalize_video_to_sdr_cfr_h264(
     if staged.is_file():
         return staged
     staging_dir.mkdir(parents=True, exist_ok=True)
-    # Keep even dimensions <= 3840x2160 and square pixels; FFmpeg auto-rotates by default.
+    # Keep even dimensions within 4K (3840x2160 or 2160x3840) and square pixels; FFmpeg auto-rotates by default.
+    max_w, max_h = (2160, 3840) if info.height > info.width else (3840, 2160)
     scale_chain = (
         "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2,"
-        "scale='min(3840,iw)':'min(2160,ih)':force_original_aspect_ratio=decrease,"
+        f"scale='min({max_w},iw)':'min({max_h},ih)':force_original_aspect_ratio=decrease,"
         "scale=trunc(iw/2)*2:trunc(ih/2)*2,"
         "setsar=1"
     )

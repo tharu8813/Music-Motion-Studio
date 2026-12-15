@@ -42,7 +42,8 @@ MAX_NATIVE_VIDEO_ASSETS = 64
 NATIVE_VIDEO_MASK_SHAPES = frozenset({"none", "circle", "pill", "diamond", "triangle", "arch",
                                      "hexagon", "star", "heart"})
 MAX_NATIVE_TEXT_QUADS = 64  # Keep all eight layers inside the 64 KiB wire header.
-_MAX_DIMENSION = (3840, 2160)
+_MAX_DIMENSION = (3840, 3840)
+_MAX_PIXELS = 3840 * 2160
 _SAFE_STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
 
 
@@ -63,7 +64,7 @@ class NativeCanvasBgraLayer:
     packet_kind: ClassVar[str | None] = None
 
     def __post_init__(self) -> None:
-        if not 0 < self.width <= 3840 or not 0 < self.height <= 2160:
+        if not 0 < self.width <= 3840 or not 0 < self.height <= 3840 or self.width * self.height > _MAX_PIXELS:
             raise ValueError("Native Canvas layer dimensions must be positive")
         if len(self.pixels) != self.payload_bytes:
             raise ValueError("Native Canvas layer BGRA bytes do not match dimensions")
@@ -139,7 +140,7 @@ class NativeCanvasTextLayer(NativeCanvasBgraLayer):
             atlas_id, width, height, base, generation, copies = self.atlas
             if (type(atlas_id) is not str or not 1 <= len(atlas_id) <= 64
                     or not atlas_id.isascii() or not atlas_id.isprintable() or " " in atlas_id
-                    or not 0 < width <= 3840 or not 0 < height <= 2160
+                    or not 0 < width <= 3840 or not 0 < height <= 3840 or width * height > _MAX_PIXELS
                     or (base is not None and not 0 <= base < 1 << 53)
                     or not 0 <= generation < 1 << 53 or len(copies) > MAX_NATIVE_TEXT_QUADS
                     or any(w <= 0 or h <= 0 or sx < 0 or sy < 0 or dx < 0 or dy < 0
@@ -185,6 +186,12 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
     shadow_geometry: tuple[float, float, float] = (0.0, 0.0, 0.0)
     shadow_rgba: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     scale_x: float = 1.0
+    contain: bool = False
+    gradient_start_rgba: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    gradient_end_rgba: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    gradient_angle: float = 0.0
+    outline_width: float = 0.0
+    outline_rgba: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
 
     @property
     def payload_bytes(self) -> int:
@@ -207,8 +214,10 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
                 or not -100.0 <= self.brightness <= 100.0 or not -100.0 <= self.contrast <= 100.0
                 or not -360.0 <= self.rotation <= 360.0
                 or not 0.01 <= self.scale_x <= 1.0
-                or not 8 <= self.content_width <= 3840 or not 8 <= self.content_height <= 2160
-                or not 8 <= self.decode_width <= 3840 or not 8 <= self.decode_height <= 2160
+                or not 8 <= self.content_width <= 3840 or not 8 <= self.content_height <= 3840
+                or self.content_width * self.content_height > _MAX_PIXELS
+                or not 8 <= self.decode_width <= 3840 or not 8 <= self.decode_height <= 3840
+                or self.decode_width * self.decode_height > _MAX_PIXELS
                 or self.decode_width % 2 or self.decode_height % 2
                 or self.mask_shape not in NATIVE_VIDEO_MASK_SHAPES
                 or not 0 <= self.frame_width <= min(self.content_width, self.content_height) / 2
@@ -220,10 +229,16 @@ class NativeCanvasVideoLayer(NativeCanvasBgraLayer):
                 or len(self.shadow_rgba) != 4 or not all(0 <= v <= 1 for v in self.shadow_rgba)
                 or (self.shadow_rgba[3] > 0 and self.opacity != 1.0)
                 or type(self.blur_radius) is not int or not 0 <= self.blur_radius <= 40
-                or (self.blur_radius and (self.decode_width > 1920 or self.decode_height > 1080))
+                or (self.blur_radius and (self.decode_width > 1920 or self.decode_height > 1920 or self.decode_width * self.decode_height > 1920 * 1080))
                 or not 0 <= self.frame_draw_opacity <= 1
                 or len(self.frame_fill_rgba) != 4 or not all(0 <= v <= 1 for v in self.frame_fill_rgba)
-                or ((self.frame_width > 0 or self.frame_draw_opacity != 1.0 or self.frame_fill_rgba[3] > 0)
+                or len(self.gradient_start_rgba) != 4 or not all(0 <= v <= 1 for v in self.gradient_start_rgba)
+                or len(self.gradient_end_rgba) != 4 or not all(0 <= v <= 1 for v in self.gradient_end_rgba)
+                or not math.isfinite(self.gradient_angle) or not -360.0 <= self.gradient_angle <= 360.0
+                or not math.isfinite(self.outline_width) or self.outline_width < 0
+                or len(self.outline_rgba) != 4 or not all(0 <= v <= 1 for v in self.outline_rgba)
+                or ((self.frame_width > 0 or self.frame_draw_opacity != 1.0 or self.frame_fill_rgba[3] > 0
+                     or self.gradient_start_rgba[3] > 0 or self.gradient_end_rgba[3] > 0 or self.outline_width > 0)
                     and self.opacity != 1.0)
                 or (self.media_limit is not None and not 0 < self.media_limit <= 86400 * 10_000_000)
                 or (self.media_time is not None and not 0 <= self.media_time <= 86400 * 10_000_000)):
@@ -254,8 +269,8 @@ class NativeCanvasFrame:
             raise ValueError("Native Canvas layer digests must match the layers")
         if self.width < 2 or self.height < 2 or self.width % 2 or self.height % 2:
             raise ValueError("Native Canvas export requires even dimensions >=2")
-        if self.width > _MAX_DIMENSION[0] or self.height > _MAX_DIMENSION[1]:
-            raise ValueError("Native Canvas export resolution exceeds 3840x2160")
+        if self.width > _MAX_DIMENSION[0] or self.height > _MAX_DIMENSION[1] or self.width * self.height > _MAX_PIXELS:
+            raise ValueError("Native Canvas export resolution exceeds 4K pixel budget (3840x2160 / 2160x3840)")
         if type(self.schema) is not int or self.schema not in (1, 2, 3, 4, 5, 6, 7, 8):
             raise ValueError("Native Canvas schema must be 1..8")
         full_clip = (0, 0, self.width, self.height)
@@ -533,7 +548,13 @@ def save_native_canvas_frame(
                                 frame_rgba=layer.frame_rgba,
                                 frame_draw_opacity=layer.frame_draw_opacity, frame_fill_rgba=layer.frame_fill_rgba,
                                 blur_radius=layer.blur_radius,
-                                shadow_geometry=layer.shadow_geometry, shadow_rgba=layer.shadow_rgba, scale_x=layer.scale_x)
+                                shadow_geometry=layer.shadow_geometry, shadow_rgba=layer.shadow_rgba, scale_x=layer.scale_x,
+                                contain=layer.contain,
+                                gradient_start_rgba=layer.gradient_start_rgba,
+                                gradient_end_rgba=layer.gradient_end_rgba,
+                                gradient_angle=layer.gradient_angle,
+                                outline_width=layer.outline_width,
+                                outline_rgba=layer.outline_rgba)
                 if layer.inverse_transform is not None:
                     info["inverse_transform"] = layer.inverse_transform
                 if layer.clip is not None:

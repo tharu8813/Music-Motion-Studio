@@ -344,7 +344,8 @@ def stream_native_canvas_h264(
     if os.name != "nt":
         raise RenderError("Native D3D11 GPU export requires Windows.")
     encoding_args = _encoding_arguments(width, height, fps, slots, native_nvenc_preset, native_nvenc_cq)
-    if not (1 <= fps <= 240 and 64 <= width <= 3840 and 64 <= height <= 2160
+    if not (1 <= fps <= 240 and 64 <= width <= 3840 and 64 <= height <= 3840
+            and width * height <= 3840 * 2160
             and width % 2 == 0 and height % 2 == 0 and 2 <= slots <= 8
             and isinstance(expected_frames, int)
             and isinstance(duration_seconds, (int, float))

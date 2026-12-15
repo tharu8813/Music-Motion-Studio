@@ -48,13 +48,17 @@ class MotionCoreStep3Tests(unittest.TestCase):
         # 9:16 inside 400x400 -> 225x400 centered horizontally
         self.assertEqual(_contain_inner_rect((0, 0, 400, 400), 1080, 1920), (88, 0, 225, 400))
 
-        # Contain + blur/mask/frame still fail-closed until full box composition is wired
+        # Contain + mask/frame/blur/shadow/gradient/outline/personal_color are now supported in HLSL.
         masked = Source(
             id="v2", name="Masked", source_type=SourceType.VIDEO,
             x=0, y=0, width=400, height=400, video_paths=["clip.mp4"],
             image_fit_mode="contain", mask_shape="circle",
+            frame_width=4.0, outline_width=4.0, blur=4.0,
+            personal_color_enabled=True,
         )
-        self.assertIn("fit mode", native_video_setting_issues(masked))
+        masked.gradient.enabled = True
+        masked.shadow.enabled = True
+        self.assertEqual(native_video_setting_issues(masked), ())
 
     def test_hdr_and_high_bit_depth_inputs_are_explicitly_rejected(self):
         self.assertTrue(_is_hdr_or_high_bit_depth("yuv420p10le", "bt709", "bt709", "bt709"))

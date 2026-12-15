@@ -237,22 +237,31 @@ pub struct VideoRequest {
     pub shadow_geometry: [f32; 3],
     pub shadow_rgba: [f32; 4],
     pub scale_x: f32,
+    pub contain: bool,
+    pub gradient_start_rgba: [f32; 4],
+    pub gradient_end_rgba: [f32; 4],
+    pub gradient_angle: f32,
+    pub outline_width: f32,
+    pub outline_rgba: [f32; 4],
 }
 
 impl VideoRequest {
     /// Blur must see the complete image. Cover is applied to filtered pixels
     /// by the affine shader, not by the decoder, when a blur is active.
     pub fn decoder_crop(self) -> bool {
-        self.crop && self.blur_radius == 0
+        self.crop && !self.contain && self.blur_radius == 0
     }
 
     pub fn filtered_cover(self) -> bool {
-        self.crop && self.blur_radius > 0
+        self.crop && !self.contain && self.blur_radius > 0
     }
 
     /// GPU copy is exact only when the shader would not change a pixel.
     pub fn is_axis_aligned_copy(self) -> bool {
         self.mask_shape == 0 && self.frame_width == 0.0 && self.blur_radius == 0
+            && !self.contain
+            && self.gradient_start_rgba[3] == 0.0 && self.gradient_end_rgba[3] == 0.0
+            && self.outline_width == 0.0
             && self.shadow_rgba[3] == 0.0
             && self.frame_draw_opacity == 1.0 && self.frame_fill_rgba[3] == 0.0 && !self.flip_horizontal && !self.flip_vertical && self.border_radius < 0.5
             && self.saturation == 1.0 && self.brightness == 0.0 && self.contrast == 0.0
@@ -310,8 +319,11 @@ fn atlas_patch(value: &Value, strip: LayerGeometry) -> Result<AtlasPatch, String
         .ok_or("Invalid text atlas id")?.to_string();
     let width = value["width"].as_u64().filter(|w| (1..=3840).contains(w))
         .ok_or("Invalid text atlas width")? as u32;
-    let height = value["height"].as_u64().filter(|h| (1..=2160).contains(h))
+    let height = value["height"].as_u64().filter(|h| (1..=3840).contains(h))
         .ok_or("Invalid text atlas height")? as u32;
+    if u64::from(width) * u64::from(height) > 3840 * 2160 {
+        return Err("Text atlas pixel area exceeds 4K limit".into());
+    }
     const MAX_GENERATION: u64 = 1 << 53;
     let base = match &value["base"] {
         Value::Null => None,
@@ -463,7 +475,7 @@ impl LayerGeometry {
 
 fn geometry(entry: &Value, schema: u64, width: u32, height: u32, base: bool) -> Result<LayerGeometry, String> {
     let mut g = LayerGeometry::identity(width, height);
-    for (key, dimension, maximum) in [("width", &mut g.width, 3840), ("height", &mut g.height, 2160)] {
+    for (key, dimension, maximum) in [("width", &mut g.width, 3840), ("height", &mut g.height, 3840)] {
         if let Some(value) = entry.get(key) {
             let n = value.as_u64().ok_or("Source dimensions must be positive integers")?;
             if n == 0 || n > maximum { return Err("Source dimensions exceed bounds".into()); }
@@ -835,7 +847,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
         DigestMode::Crc32q => ("crc32q", 32),
     };
     let width = positive_dimension(&root, "width", 3840)?;
-    let height = positive_dimension(&root, "height", 2160)?;
+    let height = positive_dimension(&root, "height", 3840)?;
     let plane_bytes = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -953,8 +965,11 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     .filter(|value| (8..=3840).contains(value))
                     .ok_or("Invalid native video content size")? as u32;
                 let content_height = entry["content_height"].as_u64()
-                    .filter(|value| (8..=2160).contains(value))
+                    .filter(|value| (8..=3840).contains(value))
                     .ok_or("Invalid native video content size")? as u32;
+                if u64::from(content_width) * u64::from(content_height) > 3840 * 2160 {
+                    return Err("Native video content size exceeds 4K pixel budget".into());
+                }
                 let decode_extent = |key: &str, content: u32, maximum: u32| -> Result<u32, String> {
                     match entry.get(key) {
                         None => Ok(content + content % 2),
@@ -965,7 +980,10 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     }
                 };
                 let decode_width = decode_extent("decode_width", content_width, 3840)?;
-                let decode_height = decode_extent("decode_height", content_height, 2160)?;
+                let decode_height = decode_extent("decode_height", content_height, 3840)?;
+                if u64::from(decode_width) * u64::from(decode_height) > 3840 * 2160 {
+                    return Err("Native video decoder size exceeds 4K pixel budget".into());
+                }
                 let mask_shape = match entry.get("mask_shape").map(Value::as_str) {
                     None | Some(Some("none")) => 0,
                     Some(Some("circle")) => 1,
@@ -1026,7 +1044,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     Some(value) => value.as_u64().filter(|v| *v <= 40)
                         .ok_or("Invalid native video blur radius")? as u32,
                 };
-                if blur_radius > 0 && (decode_width > 1920 || decode_height > 1080) {
+                if blur_radius > 0 && (decode_width > 1920 || decode_height > 1920 || u64::from(decode_width) * u64::from(decode_height) > 1920 * 1080) {
                     return Err("Unsupported native video blur dimensions".into());
                 }
                 let mut shadow_geometry = [0.0f32;3];
@@ -1050,6 +1068,35 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                 if shadow_rgba[3] > 0.0 && opacity != 1.0 {
                     return Err("Native video shadow must not apply outer opacity twice".into());
                 }
+                let contain = match entry.get("contain") {
+                    None => false,
+                    Some(value) => value.as_bool().ok_or("Invalid native video contain flag")?,
+                };
+                let parse_rgba = |key: &str| -> Result<[f32; 4], String> {
+                    let mut out = [0.0f32; 4];
+                    if let Some(value) = entry.get(key) {
+                        let values = value.as_array().filter(|a| a.len() == 4)
+                            .ok_or_else(|| format!("Invalid native video {key}"))?;
+                        for (dst, ch) in out.iter_mut().zip(values) {
+                            *dst = ch.as_f64().filter(|v| (0.0..=1.0).contains(v))
+                                .ok_or_else(|| format!("Invalid native video {key} channel"))? as f32;
+                        }
+                    }
+                    Ok(out)
+                };
+                let gradient_start_rgba = parse_rgba("gradient_start_rgba")?;
+                let gradient_end_rgba = parse_rgba("gradient_end_rgba")?;
+                let gradient_angle = match entry.get("gradient_angle") {
+                    None => 0.0,
+                    Some(value) => value.as_f64().filter(|v| v.is_finite() && (-360.0..=360.0).contains(v))
+                        .ok_or("Invalid native video gradient angle")? as f32,
+                };
+                let outline_width = frame_number("outline_width")? as f32;
+                let outline_rgba = parse_rgba("outline_rgba")?;
+                if (outline_width > 0.0 || gradient_start_rgba[3] > 0.0 || gradient_end_rgba[3] > 0.0)
+                    && opacity != 1.0 {
+                    return Err("Native video styled draws must not apply outer opacity twice".into());
+                }
                 let border_radius = entry["border_radius"].as_f64()
                     .filter(|value| (0.0..=f64::from(content_width.min(content_height)) / 2.0).contains(value))
                     .ok_or("Invalid native video corner radius")? as f32;
@@ -1060,6 +1107,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
                     decode_width, decode_height, mask_shape,
                     frame_width: frame_width as f32, frame_inset: frame_inset as f32, frame_rgba,
                     frame_draw_opacity, frame_fill_rgba, blur_radius, shadow_geometry, shadow_rgba, scale_x,
+                    contain, gradient_start_rgba, gradient_end_rgba, gradient_angle, outline_width, outline_rgba,
                 }))
             }
             _ => return Err("Unsupported Canvas layer kind".into()),
@@ -1109,7 +1157,7 @@ pub(crate) fn parse_qt_canvas_packet_with_refs(
             for segment in pixels.chunks_exact(24) {
                 let word = |i: usize| f32::from_le_bytes(segment[i..i + 4].try_into().unwrap());
                 if ![word(0), word(8)].iter().all(|x| (left - 3840.0..=right + 3840.0).contains(x))
-                    || ![word(4), word(12)].iter().all(|y| (top - 2160.0..=bottom + 2160.0).contains(y))
+                    || ![word(4), word(12)].iter().all(|y| (top - 3840.0..=bottom + 3840.0).contains(y))
                     || !(0.5..=160.0).contains(&word(16)) {
                     return Err("Invalid radial segment position or radius".into());
                 }
@@ -1367,7 +1415,7 @@ mod tests {
         assert_eq!(atlas_patch(&reset, LayerGeometry::identity(1, 1)).unwrap().base, None);
         for (field, invalid) in [
             ("id", json!("")), ("id", json!("has space")), ("id", json!("x".repeat(65))),
-            ("width", json!(0)), ("width", json!(3841)), ("height", json!(2161)),
+            ("width", json!(0)), ("width", json!(3841)), ("height", json!(3841)),
             ("base", json!(-1)), ("generation", json!(1.5)),
             ("copies", json!([[0, 0, 9, 4, 0, 0]])),     // past the strip
             ("copies", json!([[0, 0, 8, 4, 57, 0]])),    // past the atlas

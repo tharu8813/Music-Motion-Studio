@@ -382,11 +382,12 @@ mod windows_export {
             return Err("The FFmpeg encoder needs --ffmpeg and --ffmpeg-encoder-args".into());
         }
         if encoding.width < 64 || encoding.width > 3840
-            || encoding.height < 64 || encoding.height > 2160
+            || encoding.height < 64 || encoding.height > 3840
+            || u64::from(encoding.width) * u64::from(encoding.height) > 3840 * 2160
             || encoding.width % 2 != 0 || encoding.height % 2 != 0
             || !(2..=8).contains(&encoding.slots)
         {
-            return Err("Production D3D11 needs even 64..3840x64..2160 dimensions and 2..8 slots".into());
+            return Err("Production D3D11 needs even dimensions up to 4K (3840x2160 or 2160x3840) and 2..8 slots".into());
         }
         if !(1..=MAX_EXPORT_FPS).contains(&encoding.fps) {
             return Err("Invalid native export FPS".into());

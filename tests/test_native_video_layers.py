@@ -330,6 +330,8 @@ class NativeVideoLayerTests(unittest.TestCase):
             source.keyframes = KeyframeAnimation()
             source.opacity = .5
             source.gradient.enabled = True
+            validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+            source.video_muted = False
             with self.assertRaises(TimelineValidationError):
                 validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
 
@@ -491,12 +493,10 @@ class NativeVideoLayerTests(unittest.TestCase):
             self.assertEqual(animated.layer_at(0.15).opacity, 1.0)
             self.assertAlmostEqual(animated.layer_at(0.3).frame_draw_opacity, .5)
             source.gradient.enabled = True
-            with self.assertRaises(TimelineValidationError):
-                validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+            validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
             source.gradient.enabled = False
             source.outline_width = 2
-            with self.assertRaises(TimelineValidationError):
-                validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
+            validate_project_for_gpu_capture(project, scale=1, source_policy="dynamic-audio", gpu_video=True)
 
     def test_native_blur_radius_and_bounded_filter_contract(self):
         from app.video.frame_filter import box_blur_radius, box_blur_work_layout, video_filter_extent
@@ -1667,12 +1667,10 @@ class NativeVideoLayerTests(unittest.TestCase):
                     self.assertEqual(pose.clip,layer.clip)
                     self.assertEqual((pose.decode_width,pose.decode_height),(240,120))
             source.gradient.enabled = True
-            with self.assertRaises(TimelineValidationError):
-                validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
+            validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
             source.gradient.enabled = False
             source.shadow.personal_color_enabled = True
-            with self.assertRaises(TimelineValidationError):
-                validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
+            validate_project_for_gpu_capture(project,scale=1,source_policy="dynamic-audio",gpu_video=True)
 
     def test_blurred_scale_keyframes_keep_base_filter_extent_and_media_clock(self):
         from app.animation.keyframes import evaluate, resolved_source

@@ -733,7 +733,7 @@ class NativePaintRecorder:
         right = max(p.region[2] for p in unit)
         bottom = max(p.region[3] for p in unit)
         w, h = right - left, bottom - top
-        if w > 3840 or h > 2160 or w * h * 4 > _CACHE_BYTES:
+        if w > 3840 or h > 3840 or w * h * 4 > _CACHE_BYTES:
             return False
         if merged:
             key = ("merged", w, h, tuple(

@@ -561,7 +561,7 @@ class NativeRasterCache:
         """Qt-painted cover region at _COVER_DETAIL x the output resolution."""
         left, top, right, bottom = bounds
         width, height = (right - left) * _COVER_DETAIL, (bottom - top) * _COVER_DETAIL
-        if width > 3840 or height > 2160 or width * height * 4 > _COVER_DETAIL_BYTES:
+        if width > 3840 or height > 3840 or width * height * 4 > _COVER_DETAIL_BYTES:
             return None
         artboard = scene.artboard_rect
         region = QRectF(artboard.left() + left / sx, artboard.top() + top / sy,

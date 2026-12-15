@@ -78,8 +78,8 @@ def build_dynamic_stack(project, scale: float, *, gpu_video: bool = False) -> Dy
     geometry = {source.id: visualizer_export_rect(source, scale) for source in dynamic}
     for source in dynamic:
         _x, _y, width, height = geometry[source.id]
-        if width > 3840 or height > 2160:
-            raise ValueError(f"{source.name or source.id}: GPU dynamic source texture exceeds 3840x2160; use existing FFmpeg export")
+        if width > 3840 or height > 3840 or width * height > 3840 * 2160:
+            raise ValueError(f"{source.name or source.id}: GPU dynamic source texture exceeds 4K pixel budget (3840x2160 / 2160x3840)")
     dynamic.sort(key=lambda s: (
         s.z_index, geometry[s.id][1], geometry[s.id][0],
     ))

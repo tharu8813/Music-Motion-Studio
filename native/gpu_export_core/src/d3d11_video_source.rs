@@ -159,12 +159,13 @@ impl<'runtime> GpuVideoSource<'runtime> {
             return Err("Native video requires an existing local MP4, MOV or M4V file".into());
         }
         if !(8..=3840).contains(&target_size.0)
-            || !(8..=2160).contains(&target_size.1)
+            || !(8..=3840).contains(&target_size.1)
+            || u64::from(target_size.0) * u64::from(target_size.1) > 3840 * 2160
             || target_size.0 % 2 != 0
             || target_size.1 % 2 != 0
         {
             return Err(
-                "Native video requires even output dimensions between 8 and 3840×2160".into(),
+                "Native video requires even output dimensions up to 4K (3840×2160 or 2160×3840)".into(),
             );
         }
         let mut attributes = None;
@@ -222,11 +223,12 @@ impl<'runtime> GpuVideoSource<'runtime> {
         if media_size.0 == 0
             || media_size.1 == 0
             || media_size.0 > 3840
-            || media_size.1 > 2160
+            || media_size.1 > 3840
+            || u64::from(media_size.0) * u64::from(media_size.1) > 3840 * 2160
             || media_size.0 % 2 != 0
             || media_size.1 % 2 != 0
         {
-            return Err("Native video requires even source dimensions up to 3840×2160".into());
+            return Err("Native video requires even source dimensions up to 4K".into());
         }
         let (color_space, luma) = video_colors(&media)?;
         let device = pool.native_device().clone();

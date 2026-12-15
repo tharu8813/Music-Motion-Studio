@@ -217,18 +217,20 @@ class MainWindowExportTests(MainWindowTestCase):
             select_height(1920)
             self.assertTrue(dialog.native_dimensions_warning.isHidden())
             select_height(3840)
+            # Portrait 4K (2160x3840) is now supported by MotionCore.
+            self.assertTrue(dialog.native_dimensions_warning.isHidden())
+            dialog._update_native_dimensions_warning(3842, 2160)
             self.assertFalse(dialog.native_dimensions_warning.isHidden())
-            self.assertIn("3840", dialog.native_dimensions_warning.text())
+            self.assertIn("3842", dialog.native_dimensions_warning.text())
             self.assertIn("MotionCore", dialog.native_dimensions_warning.text())
             self.assertEqual(dialog.engine_combo.currentData(), "native_gpu")
             with patch.object(type(dialog.translator), "is_korean", False):
-                dialog._update_workload_hint()
-                self.assertIn("Choose even dimensions", dialog.native_dimensions_warning.text())
+                dialog._update_native_dimensions_warning(3842, 2160)
+                self.assertIn("Choose even dimensions up to 4K", dialog.native_dimensions_warning.text())
 
             dialog.export_type_combo.setCurrentIndex(dialog.export_type_combo.findData("audio"))
             self.assertTrue(dialog.native_dimensions_warning.isHidden())
             dialog.export_type_combo.setCurrentIndex(dialog.export_type_combo.findData("video"))
-            self.assertFalse(dialog.native_dimensions_warning.isHidden())
             select_height(1920)
             self.assertTrue(dialog.native_dimensions_warning.isHidden())
         finally:
@@ -239,7 +241,8 @@ class MainWindowExportTests(MainWindowTestCase):
 
         for width, height, expected in (
             (64, 64, True), (3840, 2160, True), (1080, 1920, True),
-            (2160, 3840, False), (3842, 2160, False), (1920, 2162, False),
+            (2160, 3840, True), (1080, 1080, True), (1440, 1080, True),
+            (3840, 3840, False), (3842, 2160, False), (1920, 2162, True),
             (62, 64, False), (65, 64, False), (64, 65, False),
         ):
             with self.subTest(width=width, height=height):

@@ -20,6 +20,7 @@ from app.animation.keyframes import curve_maximum, evaluate as evaluate_keyframe
 from app.animation.curves import AnimationPose, source_loop_pose
 from app.animation.custom_motion import CustomMotion, compose_source_edge_pose, has_custom_motion, motion_curves
 from app.animation.custom_motion_render import CustomMotionRenderBinding
+from app.preview.album_art import adjust_personal_color, extract_track_personal_color
 from app.preview.frame_state import resolve_source_edge_animation
 from app.models.source import LOOP_MOTIONS, SourceType
 from app.preview.native_canvas_layer_packets import (
@@ -112,12 +113,11 @@ def resolved_video_opacity(source, seconds, track_id="", local_seconds=None):
 
 
 def _frame_supported(source):
-    """The framed path implements solid fill, video and stroke as separate draws."""
+    """The framed path implements solid fill/gradient, outline, video and stroke."""
     if not source.frame_width:
         return True
     return (
-        not source.gradient.enabled and not source.outline_width
-        and QColor(source.fill_color).isValid()
+        QColor(source.fill_color).isValid()
         and QColor(source.frame_color).isValid()
     )
 
@@ -141,31 +141,26 @@ def _blur_supported(source):
     # unchanged: the animated scale is applied to the graphics item, not
     # to its video filter request. Keep the per-asset decode/filter extent
     # at base scale and animate only the destination geometry.
-    return 0 < source.blur <= 40 and source.image_fit_mode in {"stretch", "cover"}
+    return 0 < source.blur <= 40 and source.image_fit_mode in {"stretch", "cover", "contain"}
 
 
 def _shadow_supported(source):
     if not source.shadow.enabled:
         return True
     shadow = source.shadow
-    # Qt draws the shadow, solid fill, video and inside stroke separately,
-    # each with the evaluated item opacity. Artwork colors and outlines
-    # still require their own complete composition path.
     return (
-        not source.gradient.enabled and not source.outline_width
-        and not source.uses_personal_color
-        and QColor(source.fill_color).isValid()
+        QColor(source.fill_color).isValid()
         and QColor(shadow.color).isValid()
         and 0 <= shadow.opacity <= 1 and 0 <= shadow.blur_radius <= 50
         and -100 <= shadow.offset_x <= 100 and -100 <= shadow.offset_y <= 100
     )
 
 
-def _shadow_parameters(source, scale):
+def _shadow_parameters(source, scale, *, shadow_color_override=None):
     if source is None or not source.shadow.enabled:
         return (0.0, 0.0, 0.0), (0.0,) * 4
     shadow = source.shadow
-    r, g, b, a = QColor(shadow.color).getRgbF()
+    r, g, b, a = QColor(shadow_color_override or shadow.color).getRgbF()
     return (shadow.offset_x * scale, shadow.offset_y * scale,
             max(0.0, shadow.blur_radius * 0.18 * scale)), (r, g, b, a * shadow.opacity)
 
@@ -192,8 +187,7 @@ def _edge_supported(source):
         return True
     # A fading video needs the same per-draw fill/texture alpha as Qt.
     return (
-        not source.gradient.enabled and not source.outline_width
-        and not source.uses_personal_color and QColor(source.fill_color).isValid()
+        QColor(source.fill_color).isValid()
         and 0 <= source.animation_in_duration <= 86400
         and 0 <= source.animation_out_duration <= 86400
     )
@@ -245,8 +239,7 @@ def _loop_supported(source):
     # Like edge motion, use separate Qt-style draws rather than applying
     # the animated opacity to a flattened fill/texture.
     return (
-        not source.uses_tempo_sync and not source.gradient.enabled
-        and not source.outline_width and not source.uses_personal_color
+        not source.uses_tempo_sync
         and QColor(source.fill_color).isValid()
     )
 
@@ -278,17 +271,28 @@ def supports_native_video(source):
 
 
 def _fit_mode_supported(source):
-    if source.image_fit_mode in {"stretch", "cover"}:
-        return True
-    if source.image_fit_mode == "contain":
-        # Letterboxed/pillarboxed placement matches Qt when drawn without
-        # outer box mask/frame/shadow/blur geometry that expects the full box.
-        return (
-            not source.blur and source.mask_shape == "none"
-            and not source.frame_width and not source.shadow.enabled
-            and source.border_radius == 0
-        )
-    return False
+    return source.image_fit_mode in {"stretch", "cover", "contain"}
+
+
+def _contain_decode_size(source_size, max_box):
+    """Aspect-preserving even decoder dimensions fitting inside ``max_box``."""
+    src_w, src_h = source_size
+    max_w, max_h = max_box
+    if src_w <= 0 or src_h <= 0 or max_w <= 0 or max_h <= 0:
+        return (max(8, max_w - max_w % 2), max(8, max_h - max_h % 2))
+    ratio = src_w / src_h
+    if ratio > max_w / max_h:
+        w = max_w
+        h = max(8, round(w / ratio))
+    else:
+        h = max_h
+        w = max(8, round(h * ratio))
+    w = max(8, min(3840, w + w % 2))
+    h = max(8, min(3840, h + h % 2))
+    while w * h > 3840 * 2160 and (w > 8 or h > 8):
+        w = max(8, (w - 2))
+        h = max(8, (h - 2))
+    return (w, h)
 
 
 def _contain_inner_rect(rect, src_w, src_h):
@@ -403,8 +407,9 @@ class NativeVideoSource:
         rect, clip, rotation, radius, opacity = (
             self.rect, self.clip, self.rotation, self.border_radius, self.opacity,
         )
-        if self.source.image_fit_mode == "contain" and selected is not None and selected.source_size is not None:
-            rect = _contain_inner_rect(rect, *selected.source_size)
+        is_contain = self.source.image_fit_mode == "contain"
+        if is_contain and selected is not None and selected.source_size is not None and selected.filter_size is None:
+            decode_size = _contain_decode_size(selected.source_size, decode_size)
         drawable = self.drawable
         frame_scale = self.source.scale * self.output_scale
         motion = video_motion_pose(self.source, seconds, frame_state, custom_binding=self.custom_binding)
@@ -437,14 +442,65 @@ class NativeVideoSource:
             # Hidden geometry need not fit the signed packet coordinate bound.
             x, y = 0, 0
         stroke, inset, rgba = _frame_parameters(self.source, w, h, frame_scale)
-        # Qt paints shadow, fill, video and stroke with the evaluated item
-        # opacity separately. Precompose these draws, then use outer opacity
-        # 1 so the compositor does not attenuate them a second time.
-        separate_draws = bool(self.source.frame_width or self.source.shadow.enabled
-                              or has_video_edge_motion(self.source) or has_video_loop_motion(self.source))
+        # Resolve track personal color when enabled (matches canvas_snapshot.py).
+        fill_color_str = self.source.fill_color
+        grad_enabled = bool(self.source.gradient.enabled)
+        grad_start_str = self.source.gradient.start_color
+        grad_end_str = self.source.gradient.end_color
+        shadow_color_str = self.source.shadow.color
+        if self.source.uses_personal_color and frame_state is not None:
+            track = frame_state.get("track")
+            if track is not None:
+                pcolor = extract_track_personal_color(track.file_path, track.cover_path)
+                if pcolor.isValid():
+                    if self.source.personal_color_enabled:
+                        fill_color_str = adjust_personal_color(
+                            pcolor, fill_color_str,
+                            brightness=self.source.personal_color_brightness,
+                            saturation=self.source.personal_color_saturation,
+                            hue_shift=self.source.personal_color_hue_shift,
+                            strength=self.source.personal_color_strength,
+                        )
+                        if grad_enabled:
+                            grad_start_str = adjust_personal_color(
+                                pcolor, grad_start_str,
+                                brightness=self.source.personal_color_brightness,
+                                saturation=self.source.personal_color_saturation,
+                                hue_shift=self.source.personal_color_hue_shift,
+                                strength=self.source.personal_color_strength,
+                            )
+                            grad_end_str = adjust_personal_color(
+                                pcolor, grad_end_str,
+                                brightness=self.source.personal_color_brightness,
+                                saturation=self.source.personal_color_saturation,
+                                hue_shift=self.source.personal_color_hue_shift,
+                                strength=self.source.personal_color_strength,
+                            )
+                    if self.source.shadow.enabled and self.source.shadow.personal_color_enabled:
+                        shadow_color_str = adjust_personal_color(
+                            pcolor, shadow_color_str,
+                            brightness=self.source.shadow.personal_color_brightness,
+                            saturation=self.source.shadow.personal_color_saturation,
+                            hue_shift=self.source.shadow.personal_color_hue_shift,
+                            strength=self.source.shadow.personal_color_strength,
+                        )
+        outline_width = float(self.source.outline_width * frame_scale) if self.source.outline_width > 0 else 0.0
+        outline_rgba = tuple(QColor(self.source.outline_color).getRgbF()) if outline_width > 0 else (0.0,) * 4
+        # Qt paints shadow, fill/gradient, outline, video and stroke with the evaluated
+        # item opacity separately. Precompose these draws, then use outer opacity 1.
+        separate_draws = bool(
+            self.source.frame_width or self.source.shadow.enabled
+            or grad_enabled or outline_width > 0.0 or is_contain
+            or has_video_edge_motion(self.source) or has_video_loop_motion(self.source)
+        )
         draw_opacity = opacity if separate_draws else 1.0
-        fill_rgba = tuple(QColor(self.source.fill_color).getRgbF()) if separate_draws else (0.0,) * 4
-        shadow_geometry, shadow_rgba = _shadow_parameters(self.source, frame_scale)
+        fill_rgba = tuple(QColor(fill_color_str).getRgbF()) if separate_draws else (0.0,) * 4
+        grad_start_rgba = tuple(QColor(grad_start_str).getRgbF()) if grad_enabled else (0.0,) * 4
+        grad_end_rgba = tuple(QColor(grad_end_str).getRgbF()) if grad_enabled else (0.0,) * 4
+        grad_angle = float(self.source.gradient.angle) if grad_enabled else 0.0
+        shadow_geometry, shadow_rgba = _shadow_parameters(
+            self.source, frame_scale, shadow_color_override=shadow_color_str,
+        )
         return NativeCanvasVideoLayer(
             "pending", 1, 1, b"", 1.0 if separate_draws else opacity, clip=clip,
             asset=asset, media_time=media_time, media_limit=media_limit, crop=self.crop,
@@ -459,6 +515,12 @@ class NativeVideoSource:
             frame_draw_opacity=draw_opacity, frame_fill_rgba=fill_rgba,
             blur_radius=box_blur_radius(self.source.blur),
             shadow_geometry=shadow_geometry, shadow_rgba=shadow_rgba, scale_x=motion.scale_x,
+            contain=is_contain,
+            gradient_start_rgba=grad_start_rgba,
+            gradient_end_rgba=grad_end_rgba,
+            gradient_angle=grad_angle,
+            outline_width=outline_width,
+            outline_rgba=outline_rgba,
         )
 
 
@@ -545,9 +607,21 @@ def _snap_pixel(value):
 
 
 def placement_for(x, y, item_width, item_height, item_scale, rotation, output_scale, canvas, *, source=None, scale_x=1.0):
-    """Content box plus the canvas clip, including the transformed shadow."""
+    """Content box plus the canvas clip, including the transformed shadow and outline."""
     rect = content_rect(x, y, item_width, item_height, item_scale, output_scale)
-    left, top, right, bottom = _rotated_bounds(rect, rotation)
+    outline_pad = (
+        ceil(source.outline_width * item_scale * output_scale / 2.0)
+        if source is not None and getattr(source, "outline_width", 0.0) > 0.0
+        else 0
+    )
+    if outline_pad > 0:
+        rx, ry, rw, rh = rect
+        left, top, right, bottom = _rotated_bounds(
+            (rx - outline_pad, ry - outline_pad, rw + 2 * outline_pad, rh + 2 * outline_pad),
+            rotation,
+        )
+    else:
+        left, top, right, bottom = _rotated_bounds(rect, rotation)
     (dx, dy, spread), rgba = _shadow_parameters(source, item_scale * output_scale)
     if rgba[3] > 0:
         # Mirror the shadow offset in source space, then rotate around the
@@ -589,7 +663,7 @@ def video_placement(source, scale, canvas):
 
 def video_content_fits(rect):
     _x, _y, width, height = rect
-    return 8 <= width <= 3840 and 8 <= height <= 2160
+    return 8 <= width <= 3840 and 8 <= height <= 3840 and width * height <= 3840 * 2160
 
 
 def video_decode_size(source, output_scale):
@@ -628,10 +702,10 @@ def video_scale_keyframe_reason(source, output_scale):
     peak = custom_peak * preset_peak * _loop_scale_peak(source)
     if peak > 1.0:
         width, height = ceil(width * peak) + 2, ceil(height * peak) + 2
-    if not (8 <= width <= 3840 and 8 <= height <= 2160):
+    if not (8 <= width <= 3840 and 8 <= height <= 3840 and width * height <= 3840 * 2160):
         return (
             f"{source.name or source.id} [video; {source.id}]: "
-            "video scale exceeds the native 8..3840×2160 decoder placement"
+            "video scale exceeds the native 4K (3840×2160 / 2160×3840) decoder placement"
         )
     return None
 
@@ -749,7 +823,7 @@ def prepare_native_video_sources(
                 filter_size = None
                 if filter_box is not None:
                     fw, fh = video_filter_extent(info.width, info.height, *filter_box)
-                    if not (8 <= fw <= 1920 and 8 <= fh <= 1080 and fw % 2 == fh % 2 == 0):
+                    if not (8 <= fw <= 1920 and 8 <= fh <= 1920 and fw * fh <= 1920 * 1080 and fw % 2 == fh % 2 == 0):
                         raise RenderError(
                             f"Native video requires one progressive SDR H.264 stream in {path.name}: "
                             "Native blur requires even aspect-preserving filter dimensions of at least 8 pixels"
@@ -839,7 +913,7 @@ def _probe_video(probe, path, cancel, *, filter_box=None):
         duration = float(Fraction(video["duration"]))
         if not (
             video["codec_name"] == "h264" and video["pix_fmt"] in {"yuv420p", "yuvj420p"}
-            and 0 < width <= 3840 and 0 < height <= 2160 and width % 2 == height % 2 == 0
+            and 0 < width <= 3840 and 0 < height <= 3840 and width * height <= 3840 * 2160 and width % 2 == height % 2 == 0
             and video.get("field_order") in (None, "unknown", "progressive")
             and video.get("sample_aspect_ratio") in (None, "N/A", "1:1")
             and video.get("color_space") in (None, "unknown", "bt709", "smpte170m", "bt470bg")
@@ -852,7 +926,7 @@ def _probe_video(probe, path, cancel, *, filter_box=None):
             raise ValueError("Unsupported video format or timing")
         if filter_box is not None:
             fw, fh = video_filter_extent(width, height, *filter_box)
-            if not (8 <= fw <= 1920 and 8 <= fh <= 1080 and fw % 2 == fh % 2 == 0):
+            if not (8 <= fw <= 1920 and 8 <= fh <= 1920 and fw * fh <= 1920 * 1080 and fw % 2 == fh % 2 == 0):
                 raise ValueError("Native blur requires even aspect-preserving filter dimensions of at least 8 pixels")
             return duration, (fw, fh)
         return duration
