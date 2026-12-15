@@ -1133,9 +1133,12 @@ class ExportOrchestrator:
         output = str(export_options.output_path)
         # Persist each confirmed project's choices immediately without
         # changing defaults for a different project.
+        backend_combo = getattr(export_options, "compositor_backend_combo", None)
+        compositor_backend = str(backend_combo.currentData() or "auto") if backend_combo is not None else "auto"
         needs_document_save = not _force_ffmpeg and remember_export_preferences(
             window.project_settings, requested_app_settings,
-            engine=str(export_options.engine_combo.currentData() or "ffmpeg"),
+            engine="native_gpu",
+            compositor_backend=compositor_backend,
             kind=str(export_options.export_type_combo.currentData() or "video"),
             file_format=export_options.output_format,
         )
@@ -1194,8 +1197,7 @@ class ExportOrchestrator:
                 window.settings_service.save(requested_app_settings)
             self.start_audio_export(renderer, active_tracks, output, render_settings)
             return
-        if (not _force_ffmpeg and getattr(export_options, "engine_combo", None) is not None
-                and export_options.engine_combo.currentData() == "native_gpu"):
+        if not _force_ffmpeg:
             renderer.prevent_output_overwrite = True
             if self.start_gpu_export(renderer, active_tracks, output, export_options):
                 return
@@ -1771,6 +1773,10 @@ class ExportOrchestrator:
             )
             window._render_worker = worker
             worker.native_encoder_selection = encoder_selection
+            backend_combo = getattr(options, "compositor_backend_combo", None)
+            worker.native_compositor_backend = (
+                str(backend_combo.currentData() or "auto") if backend_combo is not None else "auto"
+            )
             dialog = ExportProgressDialog(window)
             window._export_dialog = dialog
             dialog.cancel_requested.connect(cancel.set)

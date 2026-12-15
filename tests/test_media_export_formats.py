@@ -72,33 +72,30 @@ class ExportDestinationTests(unittest.TestCase):
         self.assertFalse(self.dialog.render_group.isHidden())
         self.assertTrue(self.dialog.audio_bitrate_combo.isEnabled())
 
-    def test_video_export_keeps_exactly_two_render_engines_and_no_speed_chooser(self):
+    def test_video_export_uses_single_motioncore_engine_and_compositing_selector(self):
         engine = self.dialog.engine_combo
-        self.assertEqual(engine.count(), 2)
+        self.assertEqual(engine.count(), 1)
         self.assertEqual(engine.currentData(), "native_gpu")
-        self.assertEqual([engine.itemData(i) for i in range(2)], ["native_gpu", "ffmpeg"])
+        self.assertEqual(self.dialog.engine_value_label.text(), "MotionCore")
+        backend = self.dialog.compositor_backend_combo
+        self.assertEqual([backend.itemData(i) for i in range(backend.count())], ["auto", "gpu", "warp"])
         for language, labels in (
-            (Language.KOREAN, ["MotionCore (베타)", "FFmpeg (레거시)"]),
-            (Language.ENGLISH, ["MotionCore (Beta)", "FFmpeg (Legacy)"]),
+            (Language.KOREAN, ["자동 (권장)", "GPU", "CPU (WARP)"]),
+            (Language.ENGLISH, ["Automatic (Recommended)", "GPU", "CPU (WARP)"]),
         ):
             with patch.object(self.dialog.translator, "_language", language):
                 self.dialog.retranslate()
-                self.assertEqual([engine.itemText(i) for i in range(2)], labels)
+                self.assertEqual(self.dialog.engine_value_label.text(), "MotionCore")
+                self.assertEqual([backend.itemText(i) for i in range(backend.count())], labels)
         self.dialog.retranslate()
         self.assertFalse(hasattr(self.dialog, "gpu_speed_combo"))
         self.assertFalse(hasattr(self.dialog, "gpu_speed_label"))
         self.assertFalse(hasattr(self.dialog, "gpu_speed_hint"))
-        self.dialog.engine_combo.setCurrentIndex(
-            self.dialog.engine_combo.findData("native_gpu"),
-        )
-        self.assertEqual(self.dialog.engine_combo.currentData(), "native_gpu")
         self.dialog.export_type_combo.setCurrentIndex(1)
         self.assertTrue(self.dialog.audio_only)
         self.dialog.export_type_combo.setCurrentIndex(0)
-        self.dialog.engine_combo.setCurrentIndex(
-            self.dialog.engine_combo.findData("ffmpeg"),
-        )
-        self.assertEqual(self.dialog.engine_combo.currentData(), "ffmpeg")
+        backend.setCurrentIndex(backend.findData("warp"))
+        self.assertEqual(backend.currentData(), "warp")
 
     def test_rust_gpu_enables_supported_encoding_controls(self):
         dialog = self.dialog

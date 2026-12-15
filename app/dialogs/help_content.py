@@ -380,8 +380,8 @@ _CANVAS = (
 <li><b>어떻게 재생할까요?</b> 한 번만 재생 · 첫 번째 영상 계속 반복 · 여러 영상을 순서대로 반복 · 여러 영상을 무작위로 반복, 그리고 <b>끝날 때까지 반복</b> 또는 <b>반복 횟수</b></li>
 <li><b>속도와 화면 효과</b>: 재생 속도, 채도, 흑백으로 표시</li>
 </ol>
-<p>MotionCore 영상 요소는 기본 등장·퇴장 프리셋, <a href='topic:custom_motion'>사용자 지정 키프레임</a>, 일반 반복 모션을 처리하도록 구현되어 있습니다. 지원하지 않는 효과 조합은 내보내기 전에 확인되며, 필요한 경우 FFmpeg (레거시)를 선택할 수 있습니다. 사용자 지정 편집 창의 <b>영상 동기화</b>는 재생 위치에 맞춰 영상을 갱신합니다. 끄면 정지 화면을 유지합니다.</p>
-<div class='note'>영상의 소리는 플레이리스트 음악과 섞이지 않도록 항상 사용하지 않습니다. 미리보기에서는 부드러운 재생을 위해 저화질 프록시를 자동으로 만들 수 있으며, 내보내기는 원본으로 렌더링합니다. MotionCore의 영상 소스는 지원되는 SDR H.264 MP4·MOV·M4V로 제한됩니다.</div>""",
+<p>MotionCore 영상 요소는 기본 등장·퇴장 프리셋, <a href='topic:custom_motion'>사용자 지정 키프레임</a>, 일반 반복 모션을 처리합니다. 지원하지 않는 효과 조합은 내보내기 전에 안내합니다. 사용자 지정 편집 창의 <b>영상 동기화</b>는 재생 위치에 맞춰 영상을 갱신합니다. 끄면 정지 화면을 유지합니다.</p>
+<div class='note'>영상의 소리는 플레이리스트 음악과 섞이지 않도록 항상 사용하지 않습니다. 미리보기에서는 부드러운 재생을 위해 저화질 프록시를 자동으로 만들 수 있으며, 내보내기는 원본으로 렌더링합니다. MotionCore는 H.264 MP4·MOV·M4V 고속 디코딩과 비-H.264/추가 컨테이너/VFR/SDR 10-bit/PQ·HLG HDR 톤 매핑 소프트웨어 디코딩을 지원합니다.</div>""",
        """<p>A <b>Video</b> source plays clips inside the canvas. Adding one, or its settings button in the inspector, opens <b>Video playback settings</b>.</p>
 <ol>
 <li><b>Where do the videos come from?</b>
@@ -390,8 +390,8 @@ _CANVAS = (
 <li><b>How should they play?</b> Once · loop the first video · loop all in order · loop all shuffled, then <b>until the end</b> or a <b>number of cycles</b></li>
 <li><b>Speed and look</b>: playback speed, saturation, black and white</li>
 </ol>
-<p>MotionCore video sources implement built-in entrance/exit presets, <a href='topic:custom_motion'>custom keyframes</a> and ordinary loop motion. Unsupported combinations are checked before export; choose FFmpeg (Legacy) when necessary. The custom editor's <b>Sync video</b> updates frames at the playhead. Turn it off to keep a still.</p>
-<div class='note'>Video sound is never used, so it cannot mix into the playlist music. Preview may build low-resolution proxies for smooth playback; Export always renders the originals. MotionCore video sources are limited to supported SDR H.264 MP4, MOV and M4V files.</div>""",
+<p>MotionCore video sources handle built-in entrance/exit presets, <a href='topic:custom_motion'>custom keyframes</a> and ordinary loop motion. Unsupported combinations are checked before export. The custom editor's <b>Sync video</b> updates frames at the playhead. Turn it off to keep a still.</p>
+<div class='note'>Video sound is never used, so it cannot mix into the playlist music. Preview may build low-resolution proxies for smooth playback; Export always renders the originals. MotionCore supports direct SDR H.264 MP4/MOV/M4V decoding and FFmpeg software decoding for other SDR codecs, containers, VFR, SDR 10-bit, and PQ/HLG HDR tone-mapping.</div>""",
        ("track_details", "sources"),
        ("영상 클립 반복 무작위 재생 속도 흑백 채도 프록시 동영상", "video clip loop shuffle playback speed black and white saturation proxy movie")),
 
@@ -1719,7 +1719,7 @@ _OTHER = (
 <li><b>해상도</b>(HD·Full HD·QHD·4K, 프로젝트 비율 유지)와 <b>프레임 레이트</b>. 예상 작업량이 함께 표시됩니다.</li>
 <li><b>고급 인코딩 설정</b>: 비디오 인코더(자동 선택 권장, CPU H.264/H.265, 지원되는 GPU 인코더), 화질 CRF(낮을수록 고화질), 인코딩 속도(preset), 오디오 품질(AAC). <b>권장 설정으로 되돌리기</b></li>
 <li><b>설정 자동 저장</b>: 프로젝트의 첫 내보내기는 프로그램 기본 설정을 사용하고 이후에는 이 프로젝트의 마지막 내보내기 설정을 기억합니다. 다른 프로젝트 기본값은 변경하지 않습니다.</li>
-<li><b>엔진</b>: <b>MotionCore (베타)</b>는 Direct3D 11 화면 합성 후 MP4·MOV·MKV 영상으로 저장하며, H.264/H.265 인코더의 가용성을 시작할 때 검사합니다. 지원되지 않는 프로젝트에서는 <b>FFmpeg (레거시)</b>를 선택할 수 있습니다. <a href='topic:export_engines'>엔진 비교</a>에서 지원 범위를 확인할 수 있습니다.</li>
+<li><b>렌더링 엔진 및 합성 방식</b>: <b>MotionCore</b> 단일 렌더링 엔진으로 MP4·MOV·MKV 영상을 저장합니다. 합성 방식은 <b>자동(권장)</b>·<b>GPU</b>·<b>CPU(WARP)</b> 중 선택할 수 있으며, H.264/H.265 인코더 가용성은 시작 시 검사합니다. <a href='topic:export_engines'>MotionCore 안내</a>에서 자세히 확인할 수 있습니다.</li>
 </ul>
 <p>내보내기에 포함된 곡만 들어가며(플레이리스트에서 제외한 곡은 빠짐), 곡 전환·곡별 볼륨/EQ·가사·애니메이션이 미리보기와 같게 적용됩니다. 저장되는 <code>thumbnail.png</code>는 항상 프로젝트 캔버스를 새로 캡처합니다.</p>
 <div class='note'>4K나 60 FPS는 화면 준비와 인코딩 시간을 크게 늘립니다. 잘 모르겠으면 <b>권장</b>과 Full HD 30 FPS로 시작하세요.</div>""",
@@ -1733,7 +1733,7 @@ _OTHER = (
 <li><b>Resolution</b> (HD, Full HD, QHD, 4K — the project ratio is kept) and <b>frame rate</b>, with the estimated workload</li>
 <li><b>Advanced encoding</b>: video encoder (automatic recommended, CPU H.264/H.265, supported GPU encoders), quality CRF (lower is better), encoding speed (preset), audio quality (AAC). <b>Back to recommended</b></li>
 <li><b>Automatic settings</b>: the first export uses app defaults. Later exports remember this project's last export settings without changing defaults for other projects.</li>
-<li><b>Engine</b>: <b>MotionCore (Beta)</b> composites through Direct3D 11 and exports MP4, MOV or MKV, checking H.264/H.265 encoder availability at startup. Choose <b>FFmpeg (Legacy)</b> for unsupported projects. See the <a href='topic:export_engines'>engine comparison</a> for supported options.</li>
+<li><b>Rendering engine &amp; compositing</b>: Exports MP4, MOV or MKV with the unified <b>MotionCore</b> Rendering Engine. Choose <b>Automatic (Recommended)</b>, <b>GPU</b>, or <b>CPU (WARP)</b> compositing; H.264/H.265 encoder availability is checked at startup. See the <a href='topic:export_engines'>MotionCore guide</a> for details.</li>
 </ul>
 <p>Only tracks included in export go in (tracks excluded in the playlist are left out); transitions, per-track volume/EQ, lyrics and animations are applied just like in Preview. The project's <code>thumbnail.png</code> is captured from the actual canvas at save time.</p>
 <div class='note'>4K or 60 FPS greatly lengthen screen preparation and encoding. When unsure, start with <b>Recommended</b> at Full HD 30 FPS.</div>""",
@@ -1741,37 +1741,25 @@ _OTHER = (
        ("내보내기 MP4 해상도 FPS 프레임 레이트 인코더 CRF 화질 preset AAC 용도 권장 빠른 고화질 작은 파일 저장공간 H.264 H.265 NVENC",
         "export MP4 resolution FPS frame rate encoder CRF quality preset AAC purpose recommended fast archive small storage H.264 H.265 NVENC")),
 
-    _e("other", "export_engines", ("내보내기 엔진 비교", "Export engine comparison"),
-       ("MotionCore,FFmpeg,내보내기", "MotionCore,FFmpeg,export"),
-       """<h2>MotionCore</h2>
-<p>Windows의 Direct3D 11 기반 MotionCore 렌더링 엔진입니다. H.264 NVENC는 전용 고속 경로를 사용하고, 나머지 H.264/H.265 인코더는 같은 GPU 합성 결과를 FFmpeg로 인코딩합니다. 결과물은 MP4·MOV·MKV 중 선택한 형식으로 저장합니다. GPU 합성 가능 여부와 인코더 가용성은 별도로 검사합니다.</p>
-<ul><li>직접 선택한 인코더를 다른 인코더로 몰래 바꾸지 않습니다. 자동 선택일 때만 사용 가능한 후보를 검사합니다. AMD·Intel 실장치 검증은 완료되지 않았습니다.</li>
-<li>영상 요소의 입력 형식과 최종 출력 형식은 서로 다릅니다. MotionCore의 영상 소스는 지원되는 H.264 MP4·MOV·M4V로 제한됩니다.</li>
-<li>복잡한 장면·가사·효과에 따라 실제 처리 속도와 GPU 사용률이 달라집니다.</li>
-<li>진행 창의 프레임 수와 FPS는 실제 처리된 프레임 기준이며, 표시된 남은 시간은 <b>프레임 처리 단계만</b> 추정합니다. 출력 파일 마무리 시간은 별도입니다.</li>
-<li>지원되지 않는 소스·효과·환경에서는 FFmpeg 방식으로 전환할 수 있습니다.</li></ul>
-<h2>FFmpeg (레거시)</h2>
-<p>다양한 비디오 포맷과 CPU/GPU 인코더를 지원하는 범용 엔진입니다. 캔버스 프레임·오디오·효과를 준비한 후 영상 파일로 합칩니다.</p>
-<ul><li>MP4 외 MOV·MKV 등 여러 영상 형식을 지원합니다.</li>
-<li>자동 인코더 선택 시 사용할 수 있는 NVIDIA NVENC를 우선 검사하고, 불가능하면 CPU 인코더를 선택할 수 있습니다.</li>
-<li>진행률은 여러 작업 단계의 가중치이므로 남은 시간은 <b>추정치</b>이며 파일 내용과 컴퓨터 상태에 따라 달라집니다.</li></ul>
-<div class='note'>빠른 엔진이 항상 같은 것은 아닙니다. 긴 영상과 복잡한 애니메이션은 실제 테스트로 비교하세요.</div>""",
-       """<h2>MotionCore</h2>
-<p>The MotionCore Rendering Engine composites frames using Windows Direct3D 11. H.264 NVENC uses a dedicated fast path; other H.264/H.265 encoders use FFmpeg to encode the same GPU-composited frames. Output is muxed into the selected MP4, MOV or MKV container. GPU compositing and encoder availability are checked separately.</p>
-<ul><li>An explicitly selected encoder is not silently replaced. Only automatic selection checks alternative candidates. Physical AMD/Intel device validation is incomplete.</li>
-<li>Video source formats differ from final output formats. MotionCore video sources are limited to supported H.264 MP4, MOV and M4V files.</li>
-<li>Speed and GPU load depend on scene complexity, lyrics, and effects.</li>
-<li>The frame counter and throughput are measured from accepted frames. Its ETA covers <b>frame processing only</b>, not final output muxing.</li>
-<li>Unsupported sources, effects or hardware can be handled by switching to FFmpeg.</li></ul>
-<h2>FFmpeg (Legacy)</h2>
-<p>A general-purpose engine supporting different containers and CPU/GPU codecs. It prepares canvas frames, audio and effects before producing the final file.</p>
-<ul><li>Supports MP4, MOV and MKV, among others.</li>
-<li>Automatic encoder selection tests NVIDIA NVENC first when available, with CPU encoding as a fallback.</li>
-<li>Progress uses weighted stages, so overall ETA is an <b>estimate</b> that varies with content and system load.</li></ul>
-<div class='note'>Neither engine is universally fastest. Compare using your actual project.</div>""",
+    _e("other", "export_engines", ("MotionCore 렌더링 엔진 안내", "MotionCore Rendering Engine guide"),
+       ("MotionCore,GPU,WARP,내보내기", "MotionCore,GPU,WARP,export"),
+       """<h2>MotionCore 렌더링 엔진</h2>
+<p>Music Motion Studio, powered by MotionCore. Windows Direct3D 11 기반 GPU 합성과 GPU 가속이 없는 환경을 위한 CPU(WARP) 대체 합성을 하나의 엔진으로 통합합니다.</p>
+<ul><li><b>자동 (권장)</b>: 사용 가능한 GPU 하드웨어를 우선 사용하고, GPU 합성이 불가능하면 CPU(WARP)로 안전하게 전환합니다.</li>
+<li><b>인코더 선택</b>: H.264 NVENC는 전용 고속 경로를 사용하고, HEVC NVENC·QSV·AMF·CPU(libx264/libx265)는 FFmpeg 인코딩 파이프를 거쳐 MP4·MOV·MKV로 저장합니다. 직접 선택한 인코더를 다른 인코더로 몰래 바꾸지 않습니다.</li>
+<li><b>영상 소스</b>: SDR H.264 MP4·MOV·M4V는 고속 디코딩을 사용하며, 비-H.264·MKV/WebM·VFR·SDR 10-bit·PQ/HLG HDR 영상은 FFmpeg 소프트웨어 디코더로 SDR BT.709로 변환해 합성합니다.</li>
+<li>진행 창의 프레임 수와 FPS는 실제 처리된 프레임 기준이며, 표시된 남은 시간은 <b>프레임 처리 단계만</b> 추정합니다.</li></ul>
+<div class='note'>오디오 믹싱·단독 오디오(MP3·M4A·WAV·FLAC·OGG)·자막(LRC·SRT)·MP4/MOV/MKV 컨테이너 마무리에는 FFmpeg가 계속 사용됩니다.</div>""",
+       """<h2>MotionCore Rendering Engine</h2>
+<p>Music Motion Studio, powered by MotionCore. Unifies Windows Direct3D 11 GPU compositing and CPU (WARP) fallback compositing in a single engine.</p>
+<ul><li><b>Automatic (Recommended)</b>: Prefers a hardware GPU and falls back safely to CPU (WARP) when GPU compositing is unavailable.</li>
+<li><b>Encoder selection</b>: H.264 NVENC uses a dedicated fast path; HEVC NVENC, QSV, AMF, and CPU (libx264/libx265) encode through FFmpeg into MP4, MOV or MKV. Explicitly selected encoders are never silently substituted.</li>
+<li><b>Video sources</b>: SDR H.264 MP4/MOV/M4V use fast decoding; other SDR codecs, containers, VFR, SDR 10-bit, and PQ/HLG HDR inputs are decoded in software to BT.709 SDR via FFmpeg.</li>
+<li>The frame counter and throughput are measured from accepted frames. Its ETA covers <b>frame processing only</b>, not final output muxing.</li></ul>
+<div class='note'>FFmpeg remains used for audio mixing, audio-only exports (MP3/M4A/WAV/FLAC/OGG), subtitles (LRC/SRT), and MP4/MOV/MKV muxing.</div>""",
        ("export", "export_process", "ffmpeg"),
-       ("MotionCore Rust GPU FFmpeg NVENC 프레임 진행률 남은 시간 H264 MP4 호환성",
-        "MotionCore Rust GPU FFmpeg NVENC frames throughput ETA H264 MP4 compatibility")),
+       ("MotionCore Rust GPU WARP CPU FFmpeg NVENC 프레임 진행률 남은 시간 H264 MP4 호환성",
+        "MotionCore Rust GPU WARP CPU FFmpeg NVENC frames throughput ETA H264 MP4 compatibility")),
 
     _e("other", "export_process", ("내보내기 진행과 완료", "Export progress and completion"),
        ("내보내기,진행", "export,progress"),

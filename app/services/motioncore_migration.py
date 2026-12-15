@@ -11,20 +11,27 @@ from typing import Any
 
 
 OFFICIAL_MAX_EXPORT_FPS = 60
-SUPPORTED_ENGINE_KEYS = frozenset({"native_gpu", "ffmpeg"})
-_MOTIONCORE_ALIASES = frozenset({"motioncore", "rust_gpu", "native_gpu"})
+SUPPORTED_ENGINE_KEYS = frozenset({"native_gpu"})
+SUPPORTED_COMPOSITOR_BACKENDS = frozenset({"auto", "gpu", "warp"})
+_MOTIONCORE_ALIASES = frozenset({"motioncore", "rust_gpu", "native_gpu", "ffmpeg"})
 
 
 def normalize_engine_key(raw: str | None, *, default: str = "native_gpu") -> str:
-    """Map legacy/alias engine identifiers onto the canonical persisted key."""
+    """Map all legacy/alias engine identifiers onto MotionCore (``native_gpu``)."""
     if not isinstance(raw, str) or not raw.strip():
         return default
     cleaned = raw.strip().lower()
     if cleaned in _MOTIONCORE_ALIASES:
         return "native_gpu"
-    if cleaned == "ffmpeg":
-        return "ffmpeg"
     return default
+
+
+def normalize_compositor_backend(raw: str | None, *, default: str = "auto") -> str:
+    """Normalize MotionCore compositor backend selection (auto / gpu / warp)."""
+    if not isinstance(raw, str) or not raw.strip():
+        return default
+    cleaned = raw.strip().lower()
+    return cleaned if cleaned in SUPPORTED_COMPOSITOR_BACKENDS else default
 
 
 def clamp_official_export_fps(raw_fps: Any, *, default: int = 30) -> int:
@@ -56,6 +63,8 @@ def migrate_export_preferences(
         migrated["engine"] = normalize_engine_key(migrated.get("engine"))
     if "render_engine" in migrated:
         migrated["render_engine"] = normalize_engine_key(migrated.get("render_engine"))
+    if "compositor_backend" in migrated:
+        migrated["compositor_backend"] = normalize_compositor_backend(migrated.get("compositor_backend"))
     if clamp_fps:
         if "fps" in migrated:
             migrated["fps"] = clamp_official_export_fps(migrated.get("fps"))

@@ -975,7 +975,7 @@ class GpuUiTests(unittest.TestCase):
             worker.run()
         self.assertEqual(errors, ["cannot open NVENC"])
 
-    def test_export_video_ui_dispatches_gpu_and_explicit_ffmpeg_selection(self):
+    def test_export_video_ui_dispatches_all_video_exports_through_motioncore(self):
         self.window._render_worker = None
         self.window._export_preparation_cancel = None
         self.window.playlist_service.tracks = self.project.playlist
@@ -988,15 +988,13 @@ class GpuUiTests(unittest.TestCase):
             self.controller.export_video(self.options)
             gpu.assert_called_once()
             ffmpeg.assert_not_called()
+            # Legacy saved engine value still routes through MotionCore
             self.options.engine_combo.currentData.return_value = "ffmpeg"
             self.controller.export_video(self.options)
-            self.assertEqual(gpu.call_count, 1)
-            ffmpeg.assert_called_once()
-            ffmpeg.reset_mock()
-            self.options.engine_combo.currentData.return_value = "native_gpu"
-            gpu.return_value = False
-            self.controller.export_video(self.options)
-            self.options.engine_combo.setCurrentIndex.assert_not_called()
+            self.assertEqual(gpu.call_count, 2)
+            ffmpeg.assert_not_called()
+            # Explicit _force_ffmpeg flag (internal only) bypasses MotionCore
+            self.controller.export_video(self.options, _force_ffmpeg=True)
             ffmpeg.assert_called_once()
 
     def test_duplicate_export_is_blocked_before_options(self):

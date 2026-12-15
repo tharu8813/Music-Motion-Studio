@@ -62,7 +62,7 @@ class MotionCoreStep7MigrationTests(unittest.TestCase):
         self.assertEqual(once["fps"], 60)
         self.assertEqual(once["render_fps"], 60)
         self.assertEqual(once["custom_extra"], {"keep": True})
-        self.assertEqual(normalize_engine_key("ffmpeg"), "ffmpeg")
+        self.assertEqual(normalize_engine_key("ffmpeg"), "native_gpu")
         self.assertEqual(normalize_engine_key("motioncore"), "native_gpu")
         self.assertEqual(clamp_official_export_fps(240), 60)
         self.assertEqual(clamp_official_export_fps(30), 30)

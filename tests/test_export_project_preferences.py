@@ -45,7 +45,7 @@ class ProjectExportPreferencesTests(TestCase):
             restored, saved = settings_for_project(app_defaults, first)
             self.assertEqual(restored.fps, 60)
             self.assertEqual(restored.output_directory, "D:/Videos")
-            self.assertEqual(saved["engine"], "ffmpeg")
+            self.assertEqual(saved["engine"], "native_gpu")
             self.assertEqual(saved["format"], "mp3")
             self.assertEqual(settings_for_project(app_defaults, second)[0], app_defaults)
             self.assertEqual(app_defaults.fps, 30)
@@ -76,10 +76,10 @@ class ProjectExportPreferencesTests(TestCase):
         original_storage = dict(storage.values)
         defaults = AppSettings(fps=24)
         with patch("app.services.project_export_preferences.QSettings", return_value=storage) as factory:
-            for project, engine, fps in ((first,"ffmpeg",30),(second,"native_gpu",60)):
+            for project, _engine, fps in ((first,"ffmpeg",30),(second,"native_gpu",60)):
                 restored, preferences = settings_for_project(defaults, project.settings)
                 self.assertEqual(restored.fps, fps)
-                self.assertEqual(preferences["engine"], engine)
+                self.assertEqual(preferences["engine"], "native_gpu")
             remember_export_preferences(first.settings, AppSettings(fps=48),
                 engine="ffmpeg", kind="video", file_format="mkv")
             self.assertEqual(settings_for_project(defaults, first.settings)[0].fps, 48)
@@ -144,7 +144,7 @@ class ProjectExportPreferencesTests(TestCase):
                     self.assertEqual(doc.settings.created_at, "")
                     restored, prefs = settings_for_project(defaults, doc.settings)
                     self.assertEqual((restored.fps, prefs["engine"], prefs["format"]),
-                                     (fps, engine, fmt))
+                                     (fps, "native_gpu", fmt))
                     remember_export_preferences(doc.settings,
                         AppSettings(fps=fps*2, native_nvenc_cq=21, native_nvenc_preset="p5"),
                         engine=engine, kind="video", file_format=fmt)
@@ -170,7 +170,7 @@ class ProjectExportPreferencesTests(TestCase):
                     self.assertEqual(restored.fps, expected["fps"])
                     self.assertEqual(restored.native_nvenc_cq, 21)
                     self.assertEqual(restored.native_nvenc_preset, "p5")
-                    self.assertEqual(prefs["engine"], expected["engine"])
+                    self.assertEqual(prefs["engine"], "native_gpu")
                     self.assertEqual(sha256(target.read_bytes()).hexdigest(), original_hashes[target])
                 factory.assert_not_called()
 

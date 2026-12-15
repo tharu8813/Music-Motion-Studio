@@ -195,13 +195,11 @@ class ExportSettingsDialog(AdaptiveDialog):
         render_group = QGroupBox()
         render_form = QFormLayout(render_group)
         self.engine_label = QLabel()
+        self.engine_value_label = QLabel("MotionCore")
         self.engine_combo = QComboBox()
-        self.engine_combo.addItem("", "native_gpu")
-        self.engine_combo.addItem("", "ffmpeg")
-        selected_engine = self.engine_combo.findData(
-            self._initial_export.get("engine", "native_gpu")
-        )
-        self.engine_combo.setCurrentIndex(max(0, selected_engine))
+        self.engine_combo.addItem("MotionCore", "native_gpu")
+        self.engine_combo.setCurrentIndex(0)
+        self.engine_combo.hide()
         self.engine_help_button = QToolButton(self)
         self.engine_help_button.setIcon(
             self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxQuestion)
@@ -210,9 +208,19 @@ class ExportSettingsDialog(AdaptiveDialog):
             lambda: open_help(self, self.translator, "other", "export_engines")
         )
         engine_row = QHBoxLayout()
-        engine_row.addWidget(self.engine_combo, 1)
+        engine_row.addWidget(self.engine_value_label, 1)
         engine_row.addWidget(self.engine_help_button)
         render_form.addRow(self.engine_label, engine_row)
+        self.compositor_backend_label = QLabel()
+        self.compositor_backend_combo = QComboBox()
+        self.compositor_backend_combo.addItem("", "auto")
+        self.compositor_backend_combo.addItem("", "gpu")
+        self.compositor_backend_combo.addItem("", "warp")
+        selected_backend = self.compositor_backend_combo.findData(
+            self._initial_export.get("compositor_backend", "auto")
+        )
+        self.compositor_backend_combo.setCurrentIndex(max(0, selected_backend))
+        render_form.addRow(self.compositor_backend_label, self.compositor_backend_combo)
         self.resolution_label = QLabel()
         self.fps_label = QLabel()
         self.codec_label = QLabel()
@@ -568,12 +576,10 @@ class ExportSettingsDialog(AdaptiveDialog):
         self.native_dimensions_warning.setText(
             (
                 f"MotionCore는 선택한 {width} × {height} 해상도를 지원하지 않습니다. "
-                "가로 64~3840, 세로 64~2160의 짝수 해상도가 필요합니다. "
-                "지원되는 해상도를 선택하거나 FFmpeg 엔진으로 변경하세요."
+                "가로 64~3840, 세로 64~2160의 짝수 해상도를 선택해 주세요."
             ) if korean else (
                 f"MotionCore does not support the selected {width} × {height} resolution. "
-                "Even dimensions (width 64–3840, height 64–2160) are required. "
-                "Choose a supported resolution or switch to FFmpeg."
+                "Choose even dimensions between 64×64 and 3840×2160."
             )
         )
         self.native_dimensions_warning.setVisible(warning)
@@ -943,19 +949,31 @@ class ExportSettingsDialog(AdaptiveDialog):
             )
         )
         self.engine_help_button.setToolTip(
-            "MotionCore와 FFmpeg 엔진의 차이점 보기" if korean else "Compare MotionCore and FFmpeg engines"
+            "MotionCore 렌더링 엔진 안내 보기" if korean else "View MotionCore Rendering Engine guide"
         )
         self.format_label.setText("파일 형식" if korean else "File format")
         self.filename_label.setText("파일 이름" if korean else "File name")
         self.output_directory_label.setText("저장 폴더" if korean else "Save folder")
-        self.engine_label.setText("엔진" if korean else "Engine")
-        self.engine_combo.setItemText(
-            self.engine_combo.findData("native_gpu"),
-            "MotionCore (베타)" if korean else "MotionCore (Beta)",
+        self.engine_label.setText("렌더링 엔진" if korean else "Rendering engine")
+        self.engine_value_label.setText("MotionCore")
+        self.engine_combo.setItemText(0, "MotionCore")
+        self.compositor_backend_label.setText("합성 방식" if korean else "Compositing")
+        self.compositor_backend_combo.setItemText(
+            self.compositor_backend_combo.findData("auto"),
+            "자동 (권장)" if korean else "Automatic (Recommended)",
         )
-        self.engine_combo.setItemText(
-            self.engine_combo.findData("ffmpeg"),
-            "FFmpeg (레거시)" if korean else "FFmpeg (Legacy)",
+        self.compositor_backend_combo.setItemText(
+            self.compositor_backend_combo.findData("gpu"),
+            "GPU",
+        )
+        self.compositor_backend_combo.setItemText(
+            self.compositor_backend_combo.findData("warp"),
+            "CPU (WARP)",
+        )
+        self.compositor_backend_combo.setToolTip(
+            "자동은 사용 가능한 GPU를 우선 사용하고, GPU 합성이 불가능하면 CPU(WARP)로 전환합니다."
+            if korean else
+            "Automatic prefers a hardware GPU and falls back to CPU (WARP) when GPU compositing is unavailable."
         )
         self.advanced_group.setTitle(
             ("오디오 설정" if korean else "Audio settings") if self.audio_only else

@@ -18,7 +18,7 @@ _RENDER_FIELDS = (
     "output_directory", "resolution_name", "fps", "video_codec", "crf",
     "preset", "audio_bitrate", "native_nvenc_cq", "native_nvenc_preset",
 )
-_EXPORT_FIELDS = ("engine", "kind", "format")
+_EXPORT_FIELDS = ("engine", "compositor_backend", "kind", "format")
 
 
 def _storage_key(project: ProjectSettings) -> str | None:
@@ -67,7 +67,7 @@ def settings_for_project(
 
 def remember_export_preferences(
     project: ProjectSettings, settings: AppSettings,
-    *, engine: str, kind: str, file_format: str,
+    *, engine: str, kind: str, file_format: str, compositor_backend: str = "auto",
 ) -> bool:
     """Store confirmed values; return whether a document-only change needs saving.
 
@@ -80,7 +80,7 @@ def remember_export_preferences(
     data: dict[str, Any] = {
         key: getattr(settings, key) for key in _RENDER_FIELDS
     }
-    data.update(engine=engine, kind=kind, format=file_format)
+    data.update(engine=engine, compositor_backend=compositor_backend, kind=kind, format=file_format)
     changed = project.export_preferences != data
     project.export_preferences = data
     key = _storage_key(project)
