@@ -11,6 +11,7 @@ from PySide6.QtCore import QSettings
 
 from app.models.project import ProjectSettings
 from app.services.app_settings_service import AppSettings
+from app.services.motioncore_migration import migrate_export_preferences
 
 # Do not persist UI-only render dimensions: each project derives those from its canvas.
 _RENDER_FIELDS = (
@@ -36,16 +37,16 @@ def load_export_preferences(project: ProjectSettings) -> dict[str, Any]:
     if key is None:
         # Legacy files intentionally retain unknown creation metadata. Their
         # packaged preferences are the only safe per-project persistence.
-        return dict(project.export_preferences)
+        return migrate_export_preferences(dict(project.export_preferences))
     stored = QSettings().value(key, "")
     if isinstance(stored, str) and stored:
         try:
             decoded = json.loads(stored)
             if isinstance(decoded, dict):
-                return decoded
+                return migrate_export_preferences(decoded)
         except (ValueError, TypeError):
             pass
-    return dict(project.export_preferences)
+    return migrate_export_preferences(dict(project.export_preferences))
 
 
 def settings_for_project(

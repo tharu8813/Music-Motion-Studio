@@ -1723,7 +1723,7 @@ class MainWindowPreviewTests(MainWindowTestCase):
             self.assertEqual(dialog.quality_mode_combo.currentData(), "custom")
             self.assertTrue(dialog.advanced_check.isChecked())
             self.assertFalse(dialog.advanced_group.isHidden())
-            self.assertIn("GPU", dialog.quality_description_label.text())
+            self.assertIn("MotionCore", dialog.quality_description_label.text())
         finally:
             dialog.close()
 

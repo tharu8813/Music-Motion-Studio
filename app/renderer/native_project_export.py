@@ -146,6 +146,8 @@ def export_project_document(
             storage_path_callback=storage_path_callback,
             preparation_progress_callback=preparation_progress_callback,
             encoder_resolved_callback=encoder_resolved_callback,
+            runtime_info_callback=runtime_info_callback,
+            compositor_backend=compositor_backend,
             optimizations=optimizations,
             native_nvenc_preset=native_nvenc_preset, native_nvenc_cq=native_nvenc_cq,
             video_codec=video_codec, encoder_selection=encoder_selection,

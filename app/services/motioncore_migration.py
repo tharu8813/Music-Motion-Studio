@@ -38,22 +38,27 @@ def clamp_official_export_fps(raw_fps: Any, *, default: int = 30) -> int:
     return min(OFFICIAL_MAX_EXPORT_FPS, fps)
 
 
-def migrate_export_preferences(preferences: dict[str, Any] | None) -> dict[str, Any]:
+def migrate_export_preferences(
+    preferences: dict[str, Any] | None, *, clamp_fps: bool = False,
+) -> dict[str, Any]:
     """Idempotently normalize saved export preferences without losing data.
 
     - Preserves ``native_nvenc_cq`` (NVENC CQ) and ``crf`` (CPU CRF / ICQ / QP)
       as separate fields; never copies one value into the other.
     - Preserves explicit ``video_codec`` choices without substituting encoders.
     - Preserves legacy ``ffmpeg`` engine selections while legacy remains active.
-    - Clamps official export FPS to at most 60.
+    - Clamps official export FPS to at most 60 when ``clamp_fps=True``.
     """
     if not isinstance(preferences, dict):
         return {}
     migrated = deepcopy(preferences)
+    if "engine" in migrated:
+        migrated["engine"] = normalize_engine_key(migrated.get("engine"))
     if "render_engine" in migrated:
         migrated["render_engine"] = normalize_engine_key(migrated.get("render_engine"))
-    if "fps" in migrated:
-        migrated["fps"] = clamp_official_export_fps(migrated.get("fps"))
-    if "render_fps" in migrated:
-        migrated["render_fps"] = clamp_official_export_fps(migrated.get("render_fps"))
+    if clamp_fps:
+        if "fps" in migrated:
+            migrated["fps"] = clamp_official_export_fps(migrated.get("fps"))
+        if "render_fps" in migrated:
+            migrated["render_fps"] = clamp_official_export_fps(migrated.get("render_fps"))
     return migrated

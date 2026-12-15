@@ -161,6 +161,12 @@ impl SwVideoSource {
             match stdout.read(&mut self.frame_bytes[filled..]) {
                 Ok(0) => {
                     self.eof = true;
+                    if filled > 0 {
+                        return Err(format!(
+                            "FFmpeg software video decoder ended with a truncated frame ({filled}/{} bytes)",
+                            self.frame_bytes.len()
+                        ));
+                    }
                     return Ok(false);
                 }
                 Ok(n) => filled += n,

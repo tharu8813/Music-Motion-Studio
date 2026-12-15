@@ -52,8 +52,8 @@ class MotionCoreStep7MigrationTests(unittest.TestCase):
             "output_format": "mkv",
             "custom_extra": {"keep": True},
         }
-        once = migrate_export_preferences(legacy)
-        twice = migrate_export_preferences(once)
+        once = migrate_export_preferences(legacy, clamp_fps=True)
+        twice = migrate_export_preferences(once, clamp_fps=True)
         self.assertEqual(once, twice)
         self.assertEqual(once["render_engine"], "native_gpu")
         self.assertEqual(once["video_codec"], "hevc_nvenc")
@@ -66,6 +66,41 @@ class MotionCoreStep7MigrationTests(unittest.TestCase):
         self.assertEqual(normalize_engine_key("motioncore"), "native_gpu")
         self.assertEqual(clamp_official_export_fps(240), 60)
         self.assertEqual(clamp_official_export_fps(30), 30)
+
+    def test_project_export_preferences_roundtrip_wires_motioncore_migration(self):
+        from app.models.project import ProjectSettings
+        from app.services.app_settings_service import AppSettings
+        from app.services.project_export_preferences import (
+            load_export_preferences, settings_for_project,
+        )
+
+        # Legacy project with unknown creation timestamp (no QSettings side effect)
+        project_settings = ProjectSettings(
+            created_at="",
+            export_preferences={
+                "engine": "rust_gpu",
+                "video_codec": "libx265",
+                "native_nvenc_cq": 18,
+                "crf": 21,
+                "fps": 120,
+                "kind": "video",
+                "format": "mkv",
+            },
+        )
+        loaded_once = load_export_preferences(project_settings)
+        loaded_twice = load_export_preferences(project_settings)
+        self.assertEqual(loaded_once, loaded_twice)
+        self.assertEqual(loaded_once["engine"], "native_gpu")
+        self.assertEqual(loaded_once["fps"], 120)
+        self.assertEqual(loaded_once["native_nvenc_cq"], 18)
+        self.assertEqual(loaded_once["crf"], 21)
+        # Original in-memory dict is never mutated on read
+        self.assertEqual(project_settings.export_preferences["engine"], "rust_gpu")
+        resolved, _ = settings_for_project(AppSettings(), project_settings)
+        self.assertEqual(resolved.video_codec, "libx265")
+        self.assertEqual(resolved.fps, 120)
+        self.assertEqual(resolved.native_nvenc_cq, 18)
+        self.assertEqual(resolved.crf, 21)
 
 
 class MotionCoreStep569WarpIntegrationTests(unittest.TestCase):

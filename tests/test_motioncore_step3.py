@@ -161,31 +161,56 @@ class MotionCoreStep3Tests(unittest.TestCase):
                 )
             self.assertEqual(list(cancel_staging.glob("*.mp4")), [])
 
-    def test_sw_video_decoder_rejects_10bit_input(self):
+    def test_sw_video_decoder_distinguishes_sdr_10bit_from_hdr(self):
         ffmpeg = shutil.which("ffmpeg")
         ffprobe = shutil.which("ffprobe")
         if not ffmpeg or not ffprobe:
             self.skipTest("FFmpeg and FFprobe are required")
         with TemporaryDirectory(prefix="mms-step3-10bit-") as raw:
             root = Path(raw)
-            src = root / "hdr10.mkv"
             staging = root / "staging"
+            # 1. SDR 10-bit (BT.709) -> cleanly normalized to SDR 8-bit yuv420p
+            sdr10 = root / "sdr10.mkv"
             result = subprocess.run(
                 [
                     ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                     "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=0.25",
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p10le", str(src),
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p10le",
+                    "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709",
+                    str(sdr10),
                 ],
                 capture_output=True,
             )
-            if result.returncode != 0:
-                self.skipTest("FFmpeg libx264 does not support 10-bit encoding in this build")
-            info = probe_video_stream(ffprobe, src, Event())
-            self.assertTrue(info.is_hdr_or_high_bit_depth)
-            with self.assertRaisesRegex(RenderError, "HDR or >8-bit"):
-                normalize_video_to_sdr_cfr_h264(
+            if result.returncode == 0:
+                info = probe_video_stream(ffprobe, sdr10, Event())
+                self.assertFalse(info.is_hdr)
+                self.assertTrue(info.is_high_bit_depth)
+                staged = normalize_video_to_sdr_cfr_h264(
                     ffmpeg, info, staging, target_fps=30, cancel=Event(),
                 )
+                norm = probe_video_stream(ffprobe, staged, Event())
+                self.assertTrue(norm.is_direct_dxva_compatible)
+                self.assertEqual(norm.pix_fmt, "yuv420p")
+
+            # 2. Real HDR (PQ / BT.2020) -> explicitly rejected (fail-closed)
+            hdr = root / "hdr_pq.mkv"
+            hdr_gen = subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=0.25",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p10le",
+                    "-colorspace", "bt2020nc", "-color_trc", "smpte2084", "-color_primaries", "bt2020",
+                    str(hdr),
+                ],
+                capture_output=True,
+            )
+            if hdr_gen.returncode == 0:
+                hdr_info = probe_video_stream(ffprobe, hdr, Event())
+                self.assertTrue(hdr_info.is_hdr)
+                with self.assertRaisesRegex(RenderError, "HDR video input"):
+                    normalize_video_to_sdr_cfr_h264(
+                        ffmpeg, hdr_info, staging, target_fps=30, cancel=Event(),
+                    )
 
 
 if __name__ == "__main__":

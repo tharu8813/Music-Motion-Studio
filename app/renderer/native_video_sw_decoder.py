@@ -57,6 +57,8 @@ class VideoStreamInfo:
     rotation: int
     start_time: float
     is_vfr: bool
+    is_hdr: bool
+    is_high_bit_depth: bool
     is_hdr_or_high_bit_depth: bool
     is_direct_dxva_compatible: bool
 
@@ -71,18 +73,24 @@ def _parse_rate(raw: str | None) -> Fraction | None:
         return None
 
 
-def _is_hdr_or_high_bit_depth(
-    pix_fmt: str, color_space: str | None, color_transfer: str | None, color_primaries: str | None,
-) -> bool:
+def _is_hdr(color_space: str | None, color_transfer: str | None, color_primaries: str | None) -> bool:
     if color_transfer and color_transfer.lower() in _HDR_TRANSFERS:
         return True
     if color_primaries and color_primaries.lower() in _HDR_PRIMARIES:
         return True
     if color_space and color_space.lower() in _HDR_COLOR_SPACES:
         return True
-    if _HIGH_BIT_DEPTH_PIX_FMT.search(pix_fmt or ""):
-        return True
     return False
+
+
+def _is_high_bit_depth(pix_fmt: str) -> bool:
+    return bool(_HIGH_BIT_DEPTH_PIX_FMT.search(pix_fmt or ""))
+
+
+def _is_hdr_or_high_bit_depth(
+    pix_fmt: str, color_space: str | None, color_transfer: str | None, color_primaries: str | None,
+) -> bool:
+    return _is_hdr(color_space, color_transfer, color_primaries) or _is_high_bit_depth(pix_fmt)
 
 
 def _is_vfr_from_packets(probe: Path | str, path: Path, cancel) -> bool:
@@ -169,7 +177,9 @@ def probe_video_stream(probe: Path | str, path: Path, cancel, *, check_packet_vf
         rotations = [int(item.get("rotation", 0)) for item in video.get("side_data_list", ()) if "rotation" in item]
         rotation = rotations[0] if rotations else 0
         start_time = float(video.get("start_time") or 0.0)
-        hdr_or_high_bit = _is_hdr_or_high_bit_depth(pix_fmt, color_space, color_transfer, color_primaries)
+        hdr = _is_hdr(color_space, color_transfer, color_primaries)
+        high_bit = _is_high_bit_depth(pix_fmt)
+        hdr_or_high_bit = hdr or high_bit
         vfr = _is_vfr(r_rate, avg_rate)
         if not vfr and check_packet_vfr and path.suffix.lower() in _DIRECT_DXVA_SUFFIXES and codec_name == "h264":
             vfr = _is_vfr_from_packets(probe, path, cancel)
@@ -206,6 +216,8 @@ def probe_video_stream(probe: Path | str, path: Path, cancel, *, check_packet_vf
             rotation=rotation,
             start_time=start_time,
             is_vfr=vfr,
+            is_hdr=hdr,
+            is_high_bit_depth=high_bit,
             is_hdr_or_high_bit_depth=hdr_or_high_bit,
             is_direct_dxva_compatible=direct_dxva,
         )
@@ -233,11 +245,11 @@ def normalize_video_to_sdr_cfr_h264(
     data, non-zero start times, odd dimensions, and non-4:2:0 SDR pixel formats.
     HDR and >8-bit inputs are rejected before launching FFmpeg.
     """
-    if info.is_hdr_or_high_bit_depth:
+    if info.is_hdr:
         raise RenderError(
-            f"HDR or >8-bit video input is not yet supported in MotionCore ({info.path.name}: "
-            f"pix_fmt={info.pix_fmt}, transfer={info.color_transfer}). "
-            "Dedicated color-space and tone-mapping support is required."
+            f"HDR video input is not yet supported in MotionCore ({info.path.name}: "
+            f"transfer={info.color_transfer}, primaries={info.color_primaries}, "
+            f"space={info.color_space}). Dedicated SDR tone-mapping is required."
         )
     if not supports_sw_video_container(info.path):
         raise RenderError(f"Unsupported video container for MotionCore: {info.path.name}")
