@@ -794,3 +794,8 @@ python scripts/review_local_gpu_validation.py --evidence-dir "<evidence director
 ### 출시 우선 기능 통합 후보와 실장치 검증 준비
 
 #705 (2cd9b82) 13/13 workflow runs successful. Reuse existing project/recovery, media and GPU regressions; do not repeat speculative development. New scripts/run_release_gpu_matrix.py drives the existing full-project production CLI once per 1080p/4K × 30/60/120 combination, preserving native and ffprobe evidence and exact source/worker hashes; docs/RENDER_RELEASE_ACCEPTANCE.md adds the minimal actual PC review. Automated matrix is not yet run, does not approve release, and does not replace manual parity, cancellation, recovery, memory and installer evidence. Unsupported effects/codecs and unverified devices remain restrictions; existing STEP 1–5 gates and legacy path remain. No production runtime change or new CI tests in this bundle.
+
+
+### 1.4.3.0 출시 후보 최종 검증 정리 (2026-12-15)
+
+후보 2530f0f1 GitHub Actions 14/14, PR 검사 24/24, 설치 acceptance run 49165342352 성공. main 가상 병합 tree가 후보 tree와 같아 main 전용 변경(#498 FFmpeg CI 기준선)이 보존된다. 9b4aac74 실제 RTX 5060 장시간 1080p60/4K60 결과는 렌더링 엔진 변경이 없어 소스 검증으로 재사용하고, 설치본 결과와 구분해 [RENDER_RELEASE_ACCEPTANCE.md](RENDER_RELEASE_ACCEPTANCE.md#4-143-0-출시-후보-결과-2026-12-15)에 기록했다. #600/#607 체크리스트는 과거 후보용으로 대체되었다. AMD/Intel, 장치 손실, 일부 코덱·효과 미지원, 120 FPS 제외, Rust GPU 베타 및 FFmpeg 레거시 유지. STEP 1~5 전체 완료 처리 안 함. Main/legacy/default/version/tag/release unchanged.
