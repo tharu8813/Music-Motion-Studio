@@ -8,11 +8,14 @@ short real encoding probe.
 """
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from pathlib import Path
+import subprocess
 from threading import Event
 
-from app.renderer.native_ffmpeg_encoder import _failure_detail
+from app.renderer.ffmpeg_renderer import RenderCancelledError
+from app.utils.cancellable_subprocess import run_probe
 
 
 VENDOR_NAMES: dict[int, str] = {
@@ -81,8 +84,27 @@ def parse_adapter_list(raw_adapters: list[dict] | tuple[dict, ...]) -> tuple[Ren
     return tuple(parsed)
 
 
+def _cancellable_encoder_probe(ffmpeg: str, arguments: list[str], cancel_event: Event | None) -> str | None:
+    """Short 8-frame encode probe with bounded timeout and clean process kill on cancel."""
+    try:
+        completed = run_probe(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30", "-frames:v", "8",
+             *arguments, "-f", "null", "-"],
+            cancel_event=cancel_event or Event(), timeout=15, output_limit=8192,
+        )
+    except CancelledError as error:
+        raise RenderCancelledError("MotionCore encoder probe was cancelled.") from error
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return str(error)
+    if completed.returncode == 0:
+        return None
+    detail = completed.stderr.decode("utf-8", "replace").strip()
+    return detail[-500:] or f"FFmpeg exited with code {completed.returncode}."
+
+
 def probe_ffmpeg_encoders(
-    ffmpeg: str | Path, *, codecs: tuple[str, ...] | None = None,
+    ffmpeg: str | Path, *, codecs: tuple[str, ...] | None = None, cancel_event: Event | None = None,
 ) -> tuple[EncoderProbeResult, ...]:
     """Verify each requested encoder via a short real 8-frame FFmpeg encode."""
     wanted = set(codecs) if codecs is not None else None
@@ -90,7 +112,7 @@ def probe_ffmpeg_encoders(
     for codec, args in PROBE_ENCODERS:
         if wanted is not None and codec not in wanted:
             continue
-        detail = _failure_detail(str(ffmpeg), args)
+        detail = _cancellable_encoder_probe(str(ffmpeg), args, cancel_event)
         results.append(EncoderProbeResult(codec=codec, available=detail is None, detail=detail))
     return tuple(results)
 

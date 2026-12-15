@@ -42,6 +42,7 @@ class RenderWorker(QThread):
     failed = Signal(str)
     native_preflight_failed = Signal(str)
     native_encoder_resolved = Signal(str, object)
+    native_runtime_info = Signal(dict)
     cancelled = Signal()
     storage_path_changed = Signal(str, object)
 
@@ -136,6 +137,7 @@ class RenderWorker(QThread):
                     optimizations=self.native_optimizations,
                     storage_path_callback=self.storage_path_changed.emit,
                     encoder_resolved_callback=self.native_encoder_resolved.emit,
+                    runtime_info_callback=self.native_runtime_info.emit,
                     preparation_progress_callback=lambda stage, fraction, message: self.progress.emit(
                         stage, 0.07 * fraction, message,
                     ),

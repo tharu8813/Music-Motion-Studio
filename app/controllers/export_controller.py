@@ -1808,18 +1808,41 @@ class ExportOrchestrator:
                         ) if option(flag) is not None
                     ), "자동" if korean else "Auto")
                     speed = option("-preset") or option("-quality") or ("자동" if korean else "Auto")
+            backend = runtime_meta.get("backend")
+            adapter = runtime_meta.get("adapter")
+            if backend == "warp":
+                engine_desc = "MotionCore (CPU · WARP)"
+            elif adapter:
+                engine_desc = f"MotionCore (GPU · {adapter})"
+            else:
+                engine_desc = "MotionCore"
             gpu_label = (
                 f"해상도 {settings.output_width} × {settings.output_height} · {settings.fps} FPS\n"
-                f"엔진 MotionCore · {name}\n화질 {quality} · 인코딩 속도 {speed} · 오디오 AAC {settings.audio_bitrate}"
+                f"엔진 {engine_desc} · {name}\n화질 {quality} · 인코딩 속도 {speed} · 오디오 AAC {settings.audio_bitrate}"
                 if korean else
                 f"Resolution {settings.output_width} × {settings.output_height} · {settings.fps} FPS\n"
-                f"Engine MotionCore · {name}\nQuality {quality} · Encoding speed {speed} · AAC audio {settings.audio_bitrate}"
+                f"Engine {engine_desc} · {name}\nQuality {quality} · Encoding speed {speed} · AAC audio {settings.audio_bitrate}"
             )
             dialog.set_export_details(len(tracks), window._playlist_duration(tracks), gpu_label, output)
 
+        runtime_meta: dict[str, str] = {"backend": "", "adapter": ""}
+        last_encoder: dict[str, object] = {"codec": None, "args": ()}
+
+        def on_encoder_resolved(codec: str, worker_arguments=()) -> None:
+            last_encoder["codec"] = codec
+            last_encoder["args"] = worker_arguments
+            show_encoder(codec, worker_arguments)
+
+        def on_runtime_info(info: dict) -> None:
+            runtime_meta["backend"] = str(info.get("compositor_backend") or "")
+            runtime_meta["adapter"] = str(info.get("adapter_name") or "")
+            show_encoder(last_encoder["codec"], last_encoder["args"])
+
         try:
             show_encoder(None if automatic_encoder else settings.video_codec)
-            worker.native_encoder_resolved.connect(show_encoder, Qt.ConnectionType.QueuedConnection)
+            worker.native_encoder_resolved.connect(on_encoder_resolved, Qt.ConnectionType.QueuedConnection)
+            if hasattr(worker, "native_runtime_info"):
+                worker.native_runtime_info.connect(on_runtime_info, Qt.ConnectionType.QueuedConnection)
             checking_gpu = "선택한 내보내기 설정 확인 중" if korean else "Checking selected export settings"
             dialog.set_busy("Checking GPU", checking_gpu)
             dialog.setWindowModality(Qt.WindowModality.WindowModal)

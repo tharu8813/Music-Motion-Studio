@@ -99,6 +99,67 @@ class MotionCoreStep3Tests(unittest.TestCase):
             self.assertEqual(normalized.codec_name, "h264")
             self.assertTrue(normalized.is_direct_dxva_compatible)
             self.assertEqual((normalized.width, normalized.height), (160, 90))
+            # Calling again reuses the exact deduplicated staging file without re-encoding
+            mtime_before = staged.stat().st_mtime_ns
+            staged_again = normalize_video_to_sdr_cfr_h264(
+                ffmpeg, info, staging, target_fps=30, cancel=Event(),
+            )
+            self.assertEqual(staged_again, staged)
+            self.assertEqual(staged_again.stat().st_mtime_ns, mtime_before)
+
+    def test_sw_video_decoder_normalizes_hevc_vp9_and_nonzero_start_and_cancellation(self):
+        ffmpeg = shutil.which("ffmpeg")
+        ffprobe = shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            self.skipTest("FFmpeg and FFprobe are required")
+        with TemporaryDirectory(prefix="mms-step3-codecs-") as raw:
+            root = Path(raw)
+            staging = root / "staging"
+            for name, ext, codec_args in (
+                ("hevc", ".mp4", ["-c:v", "libx265", "-pix_fmt", "yuv420p"]),
+                ("vp9", ".webm", ["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-deadline", "realtime"]),
+                ("nonzero_start", ".mp4", ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-output_ts_offset", "1.5"]),
+            ):
+                src = root / f"{name}{ext}"
+                gen = subprocess.run(
+                    [
+                        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", "color=c=green:s=160x90:r=24:d=0.4",
+                        *codec_args, str(src),
+                    ],
+                    capture_output=True,
+                )
+                if gen.returncode != 0:
+                    continue
+                info = probe_video_stream(ffprobe, src, Event())
+                self.assertFalse(info.is_direct_dxva_compatible, f"{name} should require SW normalization")
+                staged = normalize_video_to_sdr_cfr_h264(
+                    ffmpeg, info, staging, target_fps=30, cancel=Event(),
+                )
+                norm = probe_video_stream(ffprobe, staged, Event())
+                self.assertTrue(norm.is_direct_dxva_compatible, f"{name} normalized output should be DXVA-ready")
+                self.assertAlmostEqual(norm.start_time, 0.0, places=3)
+
+            # Verify pre-cancelled normalization cleans up and raises RenderCancelledError
+            from app.renderer.ffmpeg_renderer import RenderCancelledError
+            cancel_src = root / "cancel.mkv"
+            subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=yellow:s=160x90:r=24:d=0.4",
+                    "-c:v", "mpeg4", "-pix_fmt", "yuv420p", str(cancel_src),
+                ],
+                check=True,
+            )
+            cancel_info = probe_video_stream(ffprobe, cancel_src, Event())
+            cancel_event = Event()
+            cancel_event.set()
+            cancel_staging = root / "cancel_staging"
+            with self.assertRaises(RenderCancelledError):
+                normalize_video_to_sdr_cfr_h264(
+                    ffmpeg, cancel_info, cancel_staging, target_fps=30, cancel=cancel_event,
+                )
+            self.assertEqual(list(cancel_staging.glob("*.mp4")), [])
 
     def test_sw_video_decoder_rejects_10bit_input(self):
         ffmpeg = shutil.which("ffmpeg")

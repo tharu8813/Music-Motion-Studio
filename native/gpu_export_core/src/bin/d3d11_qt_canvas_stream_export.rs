@@ -129,6 +129,7 @@ mod windows_export {
     use music_motion_gpu_core::resident_layer_cache::ResidentLayerCache;
     use music_motion_gpu_core::d3d11_affine::AffineLayerRenderer;
     use music_motion_gpu_core::d3d11_video_source::{GpuVideoSource, VideoDecodeRuntime};
+    use music_motion_gpu_core::d3d11_sw_video_source::SwVideoSource;
     use std::collections::{HashMap, HashSet};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -464,8 +465,48 @@ mod windows_export {
         compositor_backend: &'static str,
     }
 
+    enum VideoSourceDecoder<'runtime> {
+        Gpu(GpuVideoSource<'runtime>),
+        Sw(SwVideoSource),
+    }
+
+    impl<'runtime> VideoSourceDecoder<'runtime> {
+        fn luma(&self) -> [f32; 3] {
+            match self {
+                Self::Gpu(d) => d.luma,
+                Self::Sw(d) => d.luma,
+            }
+        }
+        fn decoded_frames(&self) -> u64 {
+            match self {
+                Self::Gpu(d) => d.decoded_frames,
+                Self::Sw(d) => d.decoded_frames,
+            }
+        }
+        fn converted_frames(&self) -> u64 {
+            match self {
+                Self::Gpu(d) => d.converted_frames,
+                Self::Sw(d) => d.converted_frames,
+            }
+        }
+        fn seeks(&self) -> u64 {
+            match self {
+                Self::Gpu(d) => d.seeks,
+                Self::Sw(d) => d.seeks,
+            }
+        }
+        fn frame_with_limit(
+            &mut self, time_100ns: i64, limit_100ns: Option<i64>,
+        ) -> Result<Option<(&ID3D11Texture2D, i64)>, String> {
+            match self {
+                Self::Gpu(d) => d.frame_with_limit(time_100ns, limit_100ns),
+                Self::Sw(d) => d.frame_with_limit(time_100ns, limit_100ns),
+            }
+        }
+    }
+
     struct VideoLayer<'runtime> {
-        decoder: GpuVideoSource<'runtime>,
+        decoder: VideoSourceDecoder<'runtime>,
         texture: ID3D11Texture2D,
         view: ID3D11RenderTargetView,
         clip: [u32; 4],
@@ -1075,7 +1116,11 @@ mod windows_export {
             return Err("First Canvas packet dimensions differ from export settings".into());
         }
         let mut resident = ResidentLayerCache::new(width, height);
-        let runtime = if options.video_sources.is_empty() { None } else { Some(VideoDecodeRuntime::new(&pool)?) };
+        let runtime = if options.video_sources.is_empty() || processor.is_none() {
+            None
+        } else {
+            Some(VideoDecodeRuntime::new(&pool)?)
+        };
         let mut videos: HashMap<usize, VideoLayer> = HashMap::new();
         let mut video_frames = 0u64;
         let mut video_peak_decoders = 0usize;
@@ -1126,19 +1171,28 @@ mod windows_export {
                 });
                 if size_changed {
                     if let Some(retired) = videos.remove(&request.asset) {
-                        retired_video_totals.add_instance(retired.decoder.decoded_frames,
-                            retired.decoder.converted_frames, retired.decoder.seeks);
+                        retired_video_totals.add_instance(retired.decoder.decoded_frames(),
+                            retired.decoder.converted_frames(), retired.decoder.seeks());
                         video_decoder_resets += 1;
                     }
                 }
                 let entry = match videos.entry(request.asset) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        let runtime = runtime.as_ref().ok_or("Missing native video runtime")?;
-                        let decoder = GpuVideoSource::open(
-                            runtime, &pool, path,
-                            (request.decode_width, request.decode_height), request.decoder_crop(),
-                        )?;
+                        let decoder = if let Some(runtime) = runtime.as_ref() {
+                            VideoSourceDecoder::Gpu(GpuVideoSource::open(
+                                runtime, &pool, path,
+                                (request.decode_width, request.decode_height), request.decoder_crop(),
+                            )?)
+                        } else {
+                            let ffmpeg_exe = options.ffmpeg.as_ref()
+                                .ok_or("WARP software video decoding requires --ffmpeg")?
+                                .executable.as_path();
+                            VideoSourceDecoder::Sw(SwVideoSource::open(
+                                &pool, ffmpeg_exe, path,
+                                (request.decode_width, request.decode_height), request.decoder_crop(),
+                            )?)
+                        };
                         let (texture, view) = affine.create_output()?;
                         affine.clear_output(&view);
                         video_decoder_opens += 1;
@@ -1153,7 +1207,7 @@ mod windows_export {
                 if moved {
                     affine.clear_output(&entry.view);
                 }
-                let luma = entry.decoder.luma;
+                let luma = entry.decoder.luma();
                 let Some((decoded, actual)) = entry.decoder.frame_with_limit(time, request.media_limit)?
                     else { continue; };
                 if moved || entry.last_pts != Some(actual) {
@@ -1174,8 +1228,8 @@ mod windows_export {
             let active: Vec<usize> = active_video.iter().copied().collect();
             for asset in idle_video_decoders_to_release(&open_decoders, &active, MAX_RESIDENT_VIDEO_DECODERS) {
                 if let Some(retired) = videos.remove(&asset) {
-                    retired_video_totals.add_instance(retired.decoder.decoded_frames,
-                        retired.decoder.converted_frames, retired.decoder.seeks);
+                    retired_video_totals.add_instance(retired.decoder.decoded_frames(),
+                        retired.decoder.converted_frames(), retired.decoder.seeks());
                     video_decoder_releases += 1;
                 }
             }
@@ -1401,8 +1455,8 @@ mod windows_export {
         });
         let mut video_totals = retired_video_totals;
         for video in videos.values() {
-            video_totals.add_instance(video.decoder.decoded_frames,
-                video.decoder.converted_frames, video.decoder.seeks);
+            video_totals.add_instance(video.decoder.decoded_frames(),
+                video.decoder.converted_frames(), video.decoder.seeks());
         }
         result["d3d11_video_sources"] = json!({
             "composited_frames": video_frames,
@@ -1651,16 +1705,25 @@ mod windows_export {
             Command::Probe(options, paths, ffmpeg) => {
                 let resources = open_encoder(options, ffmpeg.as_ref())?;
                 if !paths.is_empty() {
-                    let runtime = VideoDecodeRuntime::new(&resources.pool)?;
                     let mut opened = HashSet::new();
-                    for path in &paths {
-                        // The same file may be listed twice when two sources
-                        // play it independently. Validate the file once, and
-                        // drop each decoder before opening the next.
-                        if !opened.insert(path.clone()) {
-                            continue;
+                    if resources.processor.is_some() {
+                        let runtime = VideoDecodeRuntime::new(&resources.pool)?;
+                        for path in &paths {
+                            if !opened.insert(path.clone()) {
+                                continue;
+                            }
+                            GpuVideoSource::open(&runtime, &resources.pool, path, (64, 64), false)?;
                         }
-                        GpuVideoSource::open(&runtime, &resources.pool, path, (64, 64), false)?;
+                    } else {
+                        let ffmpeg_exe = ffmpeg.as_ref()
+                            .ok_or("WARP software video probing requires --ffmpeg")?
+                            .executable.as_path();
+                        for path in &paths {
+                            if !opened.insert(path.clone()) {
+                                continue;
+                            }
+                            SwVideoSource::open(&resources.pool, ffmpeg_exe, path, (64, 64), false)?;
+                        }
                     }
                 }
                 json!({

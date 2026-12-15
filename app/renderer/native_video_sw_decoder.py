@@ -85,6 +85,42 @@ def _is_hdr_or_high_bit_depth(
     return False
 
 
+def _is_vfr_from_packets(probe: Path | str, path: Path, cancel) -> bool:
+    """Inspect up to 30 video packets to catch VFR even when header rates match."""
+    try:
+        result = run_probe([
+            str(probe), "-v", "error", "-select_streams", "v:0",
+            "-read_intervals", "%+#30",
+            "-show_entries", "packet=pts_time,duration_time",
+            "-of", "json", str(path),
+        ], cancel_event=cancel, timeout=10, output_limit=65536)
+        if result.returncode != 0:
+            return False
+        packets = json.loads(result.stdout).get("packets") or []
+        if len(packets) < 4:
+            return False
+        pts_values: list[float] = []
+        for pkt in packets:
+            raw_pts = pkt.get("pts_time")
+            if raw_pts not in (None, "N/A"):
+                pts_values.append(float(raw_pts))
+        if len(pts_values) < 4:
+            return False
+        pts_values.sort()
+        deltas = [b - a for a, b in zip(pts_values, pts_values[1:]) if b > a + 1e-6]
+        if len(deltas) < 3:
+            return False
+        median_delta = sorted(deltas)[len(deltas) // 2]
+        if median_delta <= 0:
+            return False
+        # Flag VFR if any frame step deviates by more than 10% from median cadence.
+        return any(abs(delta - median_delta) / median_delta > 0.10 for delta in deltas)
+    except CancelledError as error:
+        raise RenderCancelledError("MotionCore export was cancelled.") from error
+    except (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _is_vfr(r_rate: Fraction | None, avg_rate: Fraction | None) -> bool:
     if r_rate is None or avg_rate is None or avg_rate <= 0:
         return False
@@ -92,7 +128,7 @@ def _is_vfr(r_rate: Fraction | None, avg_rate: Fraction | None) -> bool:
     return abs(ratio - 1.0) > 0.02
 
 
-def probe_video_stream(probe: Path | str, path: Path, cancel) -> VideoStreamInfo:
+def probe_video_stream(probe: Path | str, path: Path, cancel, *, check_packet_vfr: bool = True) -> VideoStreamInfo:
     """Inspect a local video file with FFprobe and classify DXVA vs SW decode."""
     try:
         result = run_probe([
@@ -135,6 +171,8 @@ def probe_video_stream(probe: Path | str, path: Path, cancel) -> VideoStreamInfo
         start_time = float(video.get("start_time") or 0.0)
         hdr_or_high_bit = _is_hdr_or_high_bit_depth(pix_fmt, color_space, color_transfer, color_primaries)
         vfr = _is_vfr(r_rate, avg_rate)
+        if not vfr and check_packet_vfr and path.suffix.lower() in _DIRECT_DXVA_SUFFIXES and codec_name == "h264":
+            vfr = _is_vfr_from_packets(probe, path, cancel)
         direct_dxva = (
             path.suffix.lower() in _DIRECT_DXVA_SUFFIXES
             and not hdr_or_high_bit
@@ -204,8 +242,9 @@ def normalize_video_to_sdr_cfr_h264(
     if not supports_sw_video_container(info.path):
         raise RenderError(f"Unsupported video container for MotionCore: {info.path.name}")
     cfr_fps = max(1, min(60, int(target_fps)))
+    stat = info.path.stat()
     digest = hashlib.sha256(
-        f"{info.path.resolve()}|{info.width}x{info.height}|{cfr_fps}".encode("utf-8")
+        f"{info.path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{info.width}x{info.height}|{cfr_fps}".encode("utf-8")
     ).hexdigest()[:12]
     staged = staging_dir / f"sw-norm-{digest}.mp4"
     if staged.is_file():
