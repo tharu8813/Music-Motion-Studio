@@ -4,6 +4,7 @@ On a render worker pass a GuiProjectFrameSource created by the GUI, sharing
 cancel_event. On the GUI/CLI thread the default lazy producer can be used
 directly. No editor scenes or source models are mutated or passed to workers.
 """
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
 import logging
@@ -207,12 +208,48 @@ def _export_project_document(
     crossfade = project.settings.transition_mode == "crossfade"
     plan = (native_crossfade_plan(project) if crossfade
             else compile_playlist(project.playlist, enabled_only=True))
+    video_staging_stack = ExitStack()
     try:
-        video_sources = prepare_native_video_sources(project, plan, scale, renderer.executable, cancel) if has_video else {}
-    except RenderCancelledError:
-        raise
-    except RenderError as error:
-        raise NativeGpuPreflightError(str(error)) from error
+        video_staging = (
+            Path(video_staging_stack.enter_context(TemporaryDirectory(prefix="mms-native-video-")))
+            if has_video else None
+        )
+        try:
+            video_sources = (
+                prepare_native_video_sources(
+                    project, plan, scale, renderer.executable, cancel,
+                    staging_dir=video_staging, target_fps=fps,
+                ) if has_video else {}
+            )
+        except RenderCancelledError:
+            raise
+        except RenderError as error:
+            raise NativeGpuPreflightError(str(error)) from error
+        return _export_prepared_project_document(
+            project, output, fps=fps, scale=scale, ffmpeg=ffmpeg, native_exe=native_exe,
+            cancel=cancel, frame_source=frame_source, renderer=renderer, executable=executable,
+            tracks=tracks, automix=automix, crossfade=crossfade, plan=plan, stack=stack,
+            video_sources=video_sources, audio_bitrate=audio_bitrate,
+            native_nvenc_preset=native_nvenc_preset, native_nvenc_cq=native_nvenc_cq,
+            video_codec=video_codec, encoder_selection=encoder_selection, crf=crf, preset=preset,
+            optimizations=optimizations, progress_callback=progress_callback,
+            preparation_progress_callback=preparation_progress_callback,
+            storage_path_callback=storage_path_callback,
+            encoder_resolved_callback=encoder_resolved_callback,
+            stage_callback=stage_callback,
+            video_staging_dir=video_staging,
+        )
+    finally:
+        video_staging_stack.close()
+
+
+def _export_prepared_project_document(
+    project, output, *, fps, scale, ffmpeg, native_exe, cancel, frame_source, renderer,
+    executable, tracks, automix, crossfade, plan, stack, video_sources, audio_bitrate,
+    native_nvenc_preset, native_nvenc_cq, video_codec, encoder_selection, crf, preset,
+    optimizations, progress_callback, preparation_progress_callback, storage_path_callback,
+    encoder_resolved_callback, stage_callback, video_staging_dir=None,
+):
     settings = RenderSettings(
         fps=fps, video_codec=video_codec, crf=crf, preset=preset,
         audio_bitrate=audio_bitrate,
@@ -354,7 +391,10 @@ def _export_project_document(
             if (gapless or automix) and video_sources:
                 # The preflight probes file paths only; rebuild occurrences
                 # against the actual duration without changing the GPU inputs.
-                video_sources = prepare_native_video_sources(project, plan, scale, renderer.executable, cancel)
+                video_sources = prepare_native_video_sources(
+                    project, plan, scale, renderer.executable, cancel,
+                    staging_dir=video_staging_dir, target_fps=fps,
+                )
                 if frame_source is not None:
                     frame_source.video_sources = video_sources
             if preparation_progress_callback is not None:

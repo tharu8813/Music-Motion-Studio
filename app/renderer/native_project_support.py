@@ -10,7 +10,9 @@ from app.timeline.compiler import compile_playlist
 from app.timeline.crossfade import compile_crossfade
 from app.services.native_gpu_limits import supports_native_gpu_dimensions
 from app.renderer.native_dynamic_layers import DYNAMIC_TYPES
-from app.renderer.native_project_transitions import frame_window_and_segment, transition_preflight_reason
+from app.renderer.native_project_transitions import (
+    frame_window_and_segment, is_presentation_gap, transition_preflight_reason,
+)
 from app.preview.frame_state import segment_junction
 from app.renderer.native_project_video import (
     supports_native_video, video_content_fits, video_placement, video_preflight_reason,
@@ -65,11 +67,11 @@ def check_mix_windows(tracks, plan):
     windows = plan.presentation.windows
     if [w.track_id for w in windows] != [t.id for t in tracks]:
         raise TimelineValidationError("Mixed presentation does not match playlist order")
-    end = 0.0
+    prev_start = -1.0
     for window in windows:
-        if window.timeline_start > end + 1e-9:
-            raise TimelineValidationError("Native mix cannot represent presentation gaps")
-        end = window.timeline_end
+        if window.timeline_start < -1e-9 or window.timeline_start < prev_start - 1e-9:
+            raise TimelineValidationError("Mixed presentation windows must be non-negative and ordered")
+        prev_start = window.timeline_start
 
 
 def validate_mix_plan(project, plan):
@@ -275,20 +277,37 @@ def resolve_project_frame(
         if entry is None:
             raise TimelineValidationError("Compiled presentation references missing playlist track")
         track, number, intro, outro = entry
-    elapsed = window.source_at(global_seconds)
-    if elapsed < -1e-9 or elapsed >= track.duration_seconds + 1e-9:
-        raise TimelineValidationError("Compiled track elapsed time outside source duration")
-    phase = None
-    progress = 1.0
-    phase_duration = 0.0
-    if intro > 0 and elapsed < intro:
-        phase = "in"
-        progress = min(1.0, elapsed / intro)
-        phase_duration = intro
-    elif outro > 0 and elapsed >= track.duration_seconds - outro:
-        phase = "out"
-        progress = min(1.0, (elapsed - (track.duration_seconds - outro)) / outro)
-        phase_duration = outro
+    in_gap = is_presentation_gap(window, global_seconds)
+    if in_gap:
+        # Match ExportTimelinePlanner gap handling: hold the outgoing track at
+        # its end ("out", progress 1.0) or incoming track at 0.0 ("in", 0.0).
+        if global_seconds >= window.timeline_end - 1e-9:
+            elapsed = max(0.0, window.source_at(window.timeline_end))
+            phase = "out" if outro > 0 else None
+            progress = 1.0
+            phase_duration = outro
+        else:
+            elapsed = max(0.0, window.source_at(window.timeline_start))
+            phase = "in" if intro > 0 else None
+            progress = 0.0
+            phase_duration = intro
+        junction = None
+    else:
+        elapsed = window.source_at(global_seconds)
+        if elapsed < -1e-9 or elapsed >= track.duration_seconds + 1e-9:
+            raise TimelineValidationError("Compiled track elapsed time outside source duration")
+        phase = None
+        progress = 1.0
+        phase_duration = 0.0
+        if intro > 0 and elapsed < intro:
+            phase = "in"
+            progress = min(1.0, elapsed / intro)
+            phase_duration = intro
+        elif outro > 0 and elapsed >= track.duration_seconds - outro:
+            phase = "out"
+            progress = min(1.0, (elapsed - (track.duration_seconds - outro)) / outro)
+            phase_duration = outro
+        junction = segment_junction(segment, global_seconds)
     return {
         "track": track,
         "track_number": number,
@@ -301,5 +320,5 @@ def resolve_project_frame(
         "animation_progress": progress,
         "animation_phase_duration": phase_duration,
         "compiled_plan": plan,
-        "junction": segment_junction(segment, global_seconds),
+        "junction": junction,
     }

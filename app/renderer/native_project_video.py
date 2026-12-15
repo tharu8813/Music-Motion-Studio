@@ -26,6 +26,9 @@ from app.preview.native_canvas_layer_packets import (
     MAX_NATIVE_VIDEO_ASSETS, NATIVE_VIDEO_MASK_SHAPES, NativeCanvasVideoLayer,
 )
 from app.renderer.ffmpeg_renderer import RenderCancelledError, RenderError
+from app.renderer.native_video_sw_decoder import (
+    normalize_video_to_sdr_cfr_h264, probe_video_stream, supports_sw_video_container,
+)
 from app.services.export_validation_service import _find_ffprobe
 from app.utils.cancellable_subprocess import run_probe
 from app.utils.source_decoration import frame_geometry
@@ -274,6 +277,40 @@ def supports_native_video(source):
     return not native_video_setting_issues(source)
 
 
+def _fit_mode_supported(source):
+    if source.image_fit_mode in {"stretch", "cover"}:
+        return True
+    if source.image_fit_mode == "contain":
+        # Letterboxed/pillarboxed placement matches Qt when drawn without
+        # outer box mask/frame/shadow/blur geometry that expects the full box.
+        return (
+            not source.blur and source.mask_shape == "none"
+            and not source.frame_width and not source.shadow.enabled
+            and source.border_radius == 0
+        )
+    return False
+
+
+def _contain_inner_rect(rect, src_w, src_h):
+    """Aspect-preserving contain rect inside ``rect``, matching base.py."""
+    x, y, w, h = rect
+    if src_w <= 0 or src_h <= 0 or w <= 0 or h <= 0:
+        return rect
+    ratio = src_w / src_h
+    rect_ratio = w / h
+    if ratio > rect_ratio:
+        inner_w = w
+        inner_h = max(8, round(w / ratio))
+        inner_x = x
+        inner_y = round(y + (h - inner_h) / 2)
+    else:
+        inner_h = h
+        inner_w = max(8, round(h * ratio))
+        inner_x = round(x + (w - inner_w) / 2)
+        inner_y = y
+    return (inner_x, inner_y, inner_w, inner_h)
+
+
 def native_video_setting_issues(source):
     """Name the actual rejected settings; keep the existing support contract."""
     if source.video_timing_mode not in {"timeline", "track"}:
@@ -284,7 +321,7 @@ def native_video_setting_issues(source):
         ("repeat mode", source.video_repeat_mode in {"once", "loop_one", "sequence", "random"}),
         ("video audio", source.video_muted),
         ("playback speed", 0.05 <= source.video_speed <= 5.0),
-        ("fit mode", source.image_fit_mode in {"stretch", "cover"}),
+        ("fit mode", _fit_mode_supported(source)),
         ("loop motion", _loop_supported(source)),
         ("entrance/exit motion", _edge_supported(source)),
         ("mask", source.mask_shape in NATIVE_VIDEO_MASK_SHAPES),
@@ -309,6 +346,7 @@ class NativeVideoAsset:
     path: Path
     duration: float
     filter_size: tuple[int, int] | None = None
+    source_size: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +388,7 @@ class NativeVideoSource:
         media_limit = None
         asset = self.index
         decode_size = self.decode_size
+        selected = None
         if occurrence is not None:
             selected = next(item for item in self.assets if str(item.path) == occurrence.path)
             asset = selected.index
@@ -364,6 +403,8 @@ class NativeVideoSource:
         rect, clip, rotation, radius, opacity = (
             self.rect, self.clip, self.rotation, self.border_radius, self.opacity,
         )
+        if self.source.image_fit_mode == "contain" and selected is not None and selected.source_size is not None:
+            rect = _contain_inner_rect(rect, *selected.source_size)
         drawable = self.drawable
         frame_scale = self.source.scale * self.output_scale
         motion = video_motion_pose(self.source, seconds, frame_state, custom_binding=self.custom_binding)
@@ -657,7 +698,9 @@ def _single_file_timeline_occurrences(source, path, duration, start, available):
     )
 
 
-def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
+def prepare_native_video_sources(
+    project, plan, scale, ffmpeg, cancel, *, staging_dir: Path | None = None, target_fps: int = 30,
+):
     sources = [source for source in project.sources
                if source.visible and source.source_type is SourceType.VIDEO]
     if not sources:
@@ -665,7 +708,7 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
     probe = _find_ffprobe(ffmpeg)
     if probe is None:
         raise RenderError("FFprobe is required to validate native H.264 video sources.")
-    prepared, durations = {}, {}
+    prepared, probed_cache = {}, {}
     registry = {}
 
     def register(source, raw_path):
@@ -673,22 +716,57 @@ def prepare_native_video_sources(project, plan, scale, ffmpeg, cancel):
         key = (source.id, str(path))
         if key in registry:
             return registry[key]
-        if path.suffix.lower() not in _NATIVE_VIDEO_SUFFIXES or not path.is_file():
+        if not path.is_file():
+            raise RenderError(f"Native video requires a local video file: {path.name}")
+        if staging_dir is None and path.suffix.lower() not in _NATIVE_VIDEO_SUFFIXES:
             raise RenderError(f"Native video requires a local H.264 MP4, MOV or M4V file: {path.name}")
+        if staging_dir is not None and not supports_sw_video_container(path):
+            raise RenderError(f"Unsupported video container for MotionCore: {path.name}")
         filter_box = blur_filter_box(source, scale) if source.blur else None
-        duration_key = (path, filter_box)
-        if duration_key not in durations:
-            durations[duration_key] = (_probe_video(probe, path, cancel, filter_box=filter_box)
-                                       if filter_box is not None else _probe_video(probe, path, cancel))
-        if filter_box is None:
-            duration, filter_size = durations[duration_key], None
-        else:
-            duration, filter_size = durations[duration_key]
+        cache_key = (path, filter_box, staging_dir is not None, target_fps, source.image_fit_mode == "contain")
+        if cache_key not in probed_cache:
+            if staging_dir is None and source.image_fit_mode != "contain":
+                probed = (_probe_video(probe, path, cancel, filter_box=filter_box)
+                          if filter_box is not None else _probe_video(probe, path, cancel))
+                if filter_box is None:
+                    duration, filter_size = probed, None
+                else:
+                    duration, filter_size = probed
+                probed_cache[cache_key] = (path, duration, filter_size, None)
+            else:
+                info = probe_video_stream(probe, path, cancel)
+                if info.is_hdr_or_high_bit_depth:
+                    raise RenderError(
+                        f"HDR or >8-bit video input is not yet supported in MotionCore ({path.name}: "
+                        f"pix_fmt={info.pix_fmt}, transfer={info.color_transfer})."
+                    )
+                effective_path = path
+                if not info.is_direct_dxva_compatible:
+                    if staging_dir is None:
+                        raise RenderError(
+                            f"Native video requires one progressive SDR H.264 stream in {path.name}: "
+                            "Unsupported video format or timing"
+                        )
+                    effective_path = normalize_video_to_sdr_cfr_h264(
+                        ffmpeg, info, staging_dir, target_fps=target_fps, cancel=cancel,
+                    )
+                    info = probe_video_stream(probe, effective_path, cancel)
+                filter_size = None
+                if filter_box is not None:
+                    fw, fh = video_filter_extent(info.width, info.height, *filter_box)
+                    if not (8 <= fw <= 1920 and 8 <= fh <= 1080 and fw % 2 == fh % 2 == 0):
+                        raise RenderError(
+                            f"Native video requires one progressive SDR H.264 stream in {path.name}: "
+                            "Native blur requires even aspect-preserving filter dimensions of at least 8 pixels"
+                        )
+                    filter_size = (fw, fh)
+                probed_cache[cache_key] = (effective_path, info.duration, filter_size, (info.width, info.height))
+        effective_path, duration, filter_size, source_size = probed_cache[cache_key]
         if len(registry) >= MAX_NATIVE_VIDEO_ASSETS:
             raise RenderError(
                 f"Native video supports at most {MAX_NATIVE_VIDEO_ASSETS} decoder inputs"
             )
-        asset = NativeVideoAsset(len(registry), path, duration, filter_size)
+        asset = NativeVideoAsset(len(registry), effective_path, duration, filter_size, source_size)
         registry[key] = asset
         return asset
 

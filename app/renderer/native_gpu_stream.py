@@ -69,6 +69,14 @@ def _encoding_arguments(width, height, fps, slots, preset, cq) -> list[str]:
 
 _FORCE_ENCODER_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_ENCODER"
 _COMPOSITOR_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_COMPOSITOR"
+_COMPOSITOR_BACKEND_ENVIRONMENT = "PLAYLIST_CANVAS_NATIVE_COMPOSITOR_BACKEND"
+
+
+def _resolve_compositor_backend(compositor_backend: str | None) -> str:
+    value = (compositor_backend or os.environ.get(_COMPOSITOR_BACKEND_ENVIRONMENT, "") or "gpu").strip().lower()
+    if value not in {"auto", "gpu", "warp"}:
+        raise NativeGpuPreflightError(f"Unknown MotionCore compositor backend: {value}")
+    return value
 
 
 def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event: Event,
@@ -78,7 +86,8 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
                      query_unpremultiply: bool = False,
                      query_fast_digest: bool = False,
                      ffmpeg: str | Path | None = None, encoder: dict | None = None,
-                     selection: str = "auto") -> int:
+                     selection: str = "auto",
+                     compositor_backend: str | None = None) -> int:
     """Open the requested GPU pipeline and return its Windows adapter identity.
 
     ``selection="auto"`` tries in-process NVENC H.264 first, then the defined
@@ -89,6 +98,8 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
     """
     if selection not in {"auto", "nvenc", "explicit"}:
         raise NativeGpuPreflightError(f"Unknown native encoder selection: {selection}")
+    backend = _resolve_compositor_backend(compositor_backend)
+    backend_args = ("--compositor-backend", backend) if backend != "gpu" else ()
     probe_kwargs = dict(
         required_canvas_schema=required_canvas_schema, capabilities=capabilities,
         video_sources=video_sources, query_radial=query_radial, query_bars=query_bars,
@@ -107,19 +118,20 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
             raise NativeGpuPreflightError(str(error)) from error
         adapter = _probe_native_gpu(
             executable, settings, cancel_event=cancel_event,
-            extra=(*extra, "--encoder", "ffmpeg"), **probe_kwargs,
+            extra=(*extra, "--encoder", "ffmpeg", *backend_args), **probe_kwargs,
         )
         if encoder is not None:
-            encoder["arguments"] = (*extra, "--encoder", "ffmpeg")
+            encoder["arguments"] = (*extra, "--encoder", "ffmpeg", *backend_args)
         return adapter
     try:
         # Developer diagnostic: exercise the non-NVENC path on an NVIDIA PC.
         # A directly selected NVENC encoder is not replaced by this override.
         if (selection == "auto" and ffmpeg is not None
-                and os.environ.get(_FORCE_ENCODER_ENVIRONMENT, "").strip().lower() == "ffmpeg"):
-            raise NativeGpuPreflightError("NVENC skipped by developer override.")
+                and (backend == "warp"
+                     or os.environ.get(_FORCE_ENCODER_ENVIRONMENT, "").strip().lower() == "ffmpeg")):
+            raise NativeGpuPreflightError("NVENC skipped for software/FFmpeg path.")
         return _probe_native_gpu(
-            executable, settings, cancel_event=cancel_event, extra=(), **probe_kwargs,
+            executable, settings, cancel_event=cancel_event, extra=backend_args, **probe_kwargs,
         )
     except NativeGpuPreflightError as nvenc_error:
         if selection == "nvenc" or ffmpeg is None:
@@ -141,12 +153,12 @@ def probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_event
         try:
             adapter = _probe_native_gpu(
                 executable, settings, cancel_event=cancel_event,
-                extra=(*extra, "--encoder", "ffmpeg"), **probe_kwargs,
+                extra=(*extra, "--encoder", "ffmpeg", *backend_args), **probe_kwargs,
             )
         except NativeGpuPreflightError as error:
             raise NativeGpuPreflightError(f"{nvenc_error}\n{error}") from error
         if encoder is not None:
-            encoder["arguments"] = (*extra, "--encoder", "ffmpeg")
+            encoder["arguments"] = (*extra, "--encoder", "ffmpeg", *backend_args)
         return adapter
 
 
@@ -180,6 +192,8 @@ def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_even
         if encoder is not None:
             encoder["name"] = report.get("video_encoder", "nvenc")
             encoder["adapter_name"] = report.get("adapter_name", "")
+            encoder["compositor_backend"] = report.get("compositor_backend", "gpu")
+            encoder["available_adapters"] = report.get("available_adapters", [])
         if report["status"] == "ready" and type(adapter) is int and 0 <= adapter < 2**64:
             if required_canvas_schema not in report.get("canvas_packet_schemas", (1, 2)):
                 if required_canvas_schema == 5:

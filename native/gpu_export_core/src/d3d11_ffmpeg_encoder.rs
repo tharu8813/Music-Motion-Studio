@@ -16,7 +16,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
 
 use crate::d3d11_frame_pool::NativeNv12FramePool;
 
@@ -50,6 +52,7 @@ pub struct FfmpegPipeEncoder {
     readback: ID3D11Texture2D,
     width: u32,
     height: u32,
+    bgra: bool,
     frame: Vec<u8>,
     child: Child,
     stdin: Option<ChildStdin>,
@@ -69,6 +72,20 @@ impl FfmpegPipeEncoder {
     pub fn new(
         pool: &NativeNv12FramePool, fps: u32, ffmpeg: &Path, encoder_args: &[String],
     ) -> Result<Self, String> {
+        Self::new_with_format(pool, fps, ffmpeg, encoder_args, false)
+    }
+
+    /// Pipe flattened BGRA8 textures directly to FFmpeg (used by D3D11 WARP
+    /// software compositing where ID3D11VideoProcessor is unavailable).
+    pub fn new_bgra(
+        pool: &NativeNv12FramePool, fps: u32, ffmpeg: &Path, encoder_args: &[String],
+    ) -> Result<Self, String> {
+        Self::new_with_format(pool, fps, ffmpeg, encoder_args, true)
+    }
+
+    fn new_with_format(
+        pool: &NativeNv12FramePool, fps: u32, ffmpeg: &Path, encoder_args: &[String], bgra: bool,
+    ) -> Result<Self, String> {
         let (width, height) = pool.dimensions();
         let codec = encoder_args.iter().position(|arg| arg == "-c:v" || arg == "-vcodec")
             .and_then(|index| encoder_args.get(index + 1)).cloned()
@@ -78,26 +95,34 @@ impl FfmpegPipeEncoder {
         }
         let device = pool.native_device();
         let mut readback = None;
+        let dxgi_format = if bgra { DXGI_FORMAT_B8G8R8A8_UNORM } else { DXGI_FORMAT_NV12 };
         unsafe {
             device.CreateTexture2D(&D3D11_TEXTURE2D_DESC {
                 Width: width, Height: height, MipLevels: 1, ArraySize: 1,
-                Format: DXGI_FORMAT_NV12, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Format: dxgi_format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_STAGING, BindFlags: 0,
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0,
             }, None, Some(&mut readback))
-        }.map_err(|e| format!("Cannot allocate NV12 encoder readback texture: {e}"))?;
-        let readback = readback.ok_or("D3D11 returned no NV12 readback texture")?;
+        }.map_err(|e| format!("Cannot allocate encoder readback texture: {e}"))?;
+        let readback = readback.ok_or("D3D11 returned no readback texture")?;
         let (elementary, metadata_filter) = elementary_stream(&codec)?;
         let size = format!("{width}x{height}");
         let rate = fps.to_string();
         let mut command = Command::new(ffmpeg);
-        command.args(["-hide_banner", "-loglevel", "error", "-nostats",
-            "-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &rate,
-            // The GPU video processor writes full-range BT.709 (set explicitly).
-            "-color_range", "pc", "-colorspace", "bt709",
-            "-color_primaries", "bt709", "-color_trc", "bt709",
-            "-i", "pipe:0"])
-            .args(encoder_args)
+        if bgra {
+            command.args(["-hide_banner", "-loglevel", "error", "-nostats",
+                "-f", "rawvideo", "-pix_fmt", "bgra", "-video_size", &size, "-framerate", &rate,
+                "-i", "pipe:0",
+                "-vf", "scale=in_color_matrix=bt709:out_color_matrix=bt709:in_range=pc:out_range=pc"]);
+        } else {
+            command.args(["-hide_banner", "-loglevel", "error", "-nostats",
+                "-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &rate,
+                // The GPU video processor writes full-range BT.709 (set explicitly).
+                "-color_range", "pc", "-colorspace", "bt709",
+                "-color_primaries", "bt709", "-color_trc", "bt709",
+                "-i", "pipe:0"]);
+        }
+        command.args(encoder_args)
             .args(["-color_range", "pc", "-colorspace", "bt709",
                 "-color_primaries", "bt709", "-color_trc", "bt709",
                 // Not every encoder writes VUI color metadata (Media Foundation
@@ -133,35 +158,38 @@ impl FfmpegPipeEncoder {
             }
             String::from_utf8_lossy(&text).trim().to_owned()
         }).map_err(|e| format!("Cannot start FFmpeg error reader: {e}"))?;
+        let frame_bytes = if bgra {
+            width as usize * height as usize * 4
+        } else {
+            width as usize * height as usize * 3 / 2
+        };
         Ok(Self {
-            context: pool.native_context().clone(), readback, width, height,
-            frame: vec![0u8; width as usize * height as usize * 3 / 2],
+            context: pool.native_context().clone(), readback, width, height, bgra,
+            frame: vec![0u8; frame_bytes],
             child, stdin: Some(stdin), output, reader: Some(reader), stderr: Some(stderr),
             codec, frames: 0, readback_seconds: 0.0, pipe_write_seconds: 0.0,
         })
     }
 
-    /// Read back one GPU-complete NV12 frame and hand it to FFmpeg.
+    /// Read back one GPU/WARP-complete frame and hand it to FFmpeg.
     pub fn encode(&mut self, texture: &ID3D11Texture2D) -> Result<(), String> {
         let started = Instant::now();
         unsafe { self.context.CopyResource(&self.readback, texture) };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe { self.context.Map(&self.readback, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-            .map_err(|e| format!("NV12 encoder readback map failed: {e}"))?;
-        let width = self.width as usize;
+            .map_err(|e| format!("Encoder readback map failed: {e}"))?;
         let stride = mapped.RowPitch as usize;
-        let luma_rows = self.height as usize;
-        // NV12 chroma follows the luma plane at RowPitch * Height in a mapped
-        // D3D11 NV12 subresource; both planes share the same row pitch.
-        if mapped.pData.is_null() || stride < width {
+        let row_bytes = if self.bgra { self.width as usize * 4 } else { self.width as usize };
+        let total_rows = if self.bgra { self.height as usize } else { self.height as usize + self.height as usize / 2 };
+        if mapped.pData.is_null() || stride < row_bytes {
             unsafe { self.context.Unmap(&self.readback, 0) };
-            return Err("Invalid NV12 encoder readback pitch".into());
+            return Err("Invalid encoder readback pitch".into());
         }
         unsafe {
             let source = mapped.pData.cast::<u8>();
-            for row in 0..luma_rows + luma_rows / 2 {
+            for row in 0..total_rows {
                 std::ptr::copy_nonoverlapping(
-                    source.add(row * stride), self.frame.as_mut_ptr().add(row * width), width,
+                    source.add(row * stride), self.frame.as_mut_ptr().add(row * row_bytes), row_bytes,
                 );
             }
             self.context.Unmap(&self.readback, 0);

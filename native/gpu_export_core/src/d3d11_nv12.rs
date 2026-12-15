@@ -12,7 +12,8 @@
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+    D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
@@ -26,7 +27,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
 };
 use windows::core::Interface;
 
@@ -79,19 +80,43 @@ impl NativeD3d11Nv12Surface {
     pub(crate) fn new_for_adapter(
         width: u32, height: u32, adapter: Option<&IDXGIAdapter>,
     ) -> Result<Self, String> {
+        Self::new_with_driver(width, height, adapter, false)
+    }
+
+    /// Explicit Direct3D 11 WARP software adapter for CPU fallback compositing.
+    /// Never called implicitly by hardware paths or hardware measurements.
+    pub(crate) fn new_warp(width: u32, height: u32) -> Result<Self, String> {
+        Self::new_with_driver(width, height, None, true)
+    }
+
+    fn new_with_driver(
+        width: u32, height: u32, adapter: Option<&IDXGIAdapter>, allow_warp: bool,
+    ) -> Result<Self, String> {
         nv12_size(width, height)?;
         let mut device = None;
         let mut context = None;
         let mut feature_level = D3D_FEATURE_LEVEL::default();
-        // Fails clearly on machines without Direct3D11. Do not silently
-        // substitute software/WARP in production hardware measurements.
+        let driver_type = if allow_warp {
+            D3D_DRIVER_TYPE_WARP
+        } else if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
+        let flags = if allow_warp {
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT
+        } else {
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                | windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+        };
+        // Fails clearly on machines without Direct3D11. Hardware callers never
+        // silently substitute software/WARP.
         unsafe {
             D3D11CreateDevice(
-                adapter,
-                if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
+                if allow_warp { None } else { adapter },
+                driver_type,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT
-                    | windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                flags,
                 Some(&[D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -118,8 +143,8 @@ impl NativeD3d11Nv12Surface {
         let adapter_name = String::from_utf16_lossy(
             &identity.Description[..name_length],
         );
-        if identity.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
-            || identity.VendorId == 0x1414
+        if !allow_warp && (identity.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+            || identity.VendorId == 0x1414)
         {
             return Err(format!(
                 "D3D11 software adapter is not real GPU hardware: {} (vendor {:04x})",
@@ -127,17 +152,20 @@ impl NativeD3d11Nv12Surface {
             ));
         }
 
-        let support = unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }
-            .map_err(|e| format!("NV12 format support query failed: {e}"))?;
-        if support & D3D11_FORMAT_SUPPORT_TEXTURE2D.0 as u32 == 0 {
-            return Err("D3D11 adapter does not support NV12 Texture2D".into());
+        let format = if allow_warp { DXGI_FORMAT_B8G8R8A8_UNORM } else { DXGI_FORMAT_NV12 };
+        if !allow_warp {
+            let support = unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }
+                .map_err(|e| format!("NV12 format support query failed: {e}"))?;
+            if support & D3D11_FORMAT_SUPPORT_TEXTURE2D.0 as u32 == 0 {
+                return Err("D3D11 adapter does not support NV12 Texture2D".into());
+            }
         }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: 0,
