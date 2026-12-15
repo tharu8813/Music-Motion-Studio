@@ -47,11 +47,6 @@ from app.timeline.render_plan import visual_segments
 from app.animation.keyframe_render import KeyframeRenderBinding
 from app.preview.album_art import extract_track_cover
 from app.preview.export_plan import build_export_plan, canvas_render_scale
-from app.preview.export_session import (
-    ExportSession,
-    FinalRenderStoppedError,
-    PngStaging,
-)
 from app.controllers.render_outcome_gate import RenderOutcomeGate
 from app.controllers.export_terminal_coordinator import ExportTerminalCoordinator
 from app.dialogs.export_progress_dialog import ExportProgressDialog
@@ -73,12 +68,6 @@ from app.renderer.ffmpeg_renderer import (
     WORK_MODE_MAX_SPEED,
     WORK_MODE_STABLE,
 )
-from app.renderer.png_frame_staging import (
-    PngFrameStagingCancelled,
-    PngFrameStagingError,
-    PngFrameStagingPipeline,
-)
-from app.renderer.canvas_pipe import CanvasPipeError, piped_export_supported
 from app.renderer.render_worker import RenderWorker
 from app.services.app_settings_service import AppSettings, VIDEO_ENCODERS
 from app.services.export_policy import ExportPolicy
@@ -123,6 +112,7 @@ class _RetryExportOptions:
     app_settings: AppSettings
     output_path: Path
     save_as_default: bool = False
+    compositor_backend: str = "auto"
 
 
 @dataclass(slots=True)
@@ -184,7 +174,6 @@ class ExportFrameState:
     # stream key -> last staged (image, path), to reuse identical consecutive frames
     cache: dict[str, tuple[QImage, Path]] = field(default_factory=dict)
     metrics: ExportFrameStagingMetrics | None = None
-    png_pipeline: PngFrameStagingPipeline | None = None
     last_metrics: ExportFrameStagingMetrics | None = None
     """Summary of the most recently cleared staging, kept for diagnostics."""
 
@@ -308,97 +297,31 @@ class ExportOrchestrator:
         path = Path(self.frames.staging.name) / f"frame_{self.frames.index:07d}.png"
         self.frames.index += 1
         owned_image = image.copy()
-        pipeline = self.frames.png_pipeline
-        if pipeline is not None:
-            try:
-                pipeline.submit(owned_image, path, stream_key)
-            except PngFrameStagingCancelled as error:
-                raise RenderCancelledError(str(error)) from error
-            except PngFrameStagingError as error:
-                raise RenderError(str(error)) from error
-        else:
-            writer = QImageWriter(str(path), b"png")
-            # Compression level 1 trades a little temporary disk space for much
-            # faster preparation. FFmpeg output quality is unaffected.
-            writer.setCompression(1)
-            writer.setOptimizedWrite(False)
-            if not writer.write(owned_image):
-                raise RenderError(
-                    f"Could not stage an export frame on disk: {writer.errorString()}"
-                )
-            try:
-                staged_bytes = path.stat().st_size
-            except OSError as error:
-                # Diagnostics must never turn a successfully written export frame
-                # into an export failure on an unusual or transient filesystem.
-                LOGGER.warning("Could not measure staged export frame %s: %s", path, error)
-                staged_bytes = 0
-            self.frames.metrics.record_file(
-                stream_key, owned_image, staged_bytes,
+        writer = QImageWriter(str(path), b"png")
+        # Compression level 1 trades a little temporary disk space for much
+        # faster preparation. FFmpeg output quality is unaffected.
+        writer.setCompression(1)
+        writer.setOptimizedWrite(False)
+        if not writer.write(owned_image):
+            raise RenderError(
+                f"Could not stage an export frame on disk: {writer.errorString()}"
             )
+        try:
+            staged_bytes = path.stat().st_size
+        except OSError as error:
+            # Diagnostics must never turn a successfully written export frame
+            # into an export failure on an unusual or transient filesystem.
+            LOGGER.warning("Could not measure staged export frame %s: %s", path, error)
+            staged_bytes = 0
+        self.frames.metrics.record_file(
+            stream_key, owned_image, staged_bytes,
+        )
         self.frames.cache[stream_key] = (owned_image, path)
         return RenderFrame(path, max(0.001, duration_seconds))
 
-    def start_png_pipeline(
-        self, cancel_event: "threading.Event", *, queue_capacity: int = 3,
-    ) -> None:
-        """Start bounded PNG writes so Canvas capture can continue concurrently."""
-        window = self.window
-        if self.frames.png_pipeline is not None:
-            raise RenderError("Export PNG staging is already active.")
-        if self.frames.metrics is None:
-            self.frames.metrics = ExportFrameStagingMetrics()
-
-        def record_written(stream_key: str, image: QImage, byte_count: int) -> None:
-            metrics = self.frames.metrics
-            if metrics is not None:
-                metrics.record_file(stream_key, image, byte_count)
-
-        pipeline = PngFrameStagingPipeline(
-            record_written,
-            cancel_event=cancel_event,
-            wait_callback=QApplication.processEvents,
-            shutdown_wait_callback=lambda: QApplication.processEvents(
-                QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
-            ),
-            queue_capacity=max(1, queue_capacity),
-            defer_start=True,
-        )
-        # Take ownership before starting any writer; a later start failure
-        # must flow through the normal preparation cleanup/retry path.
-        self.frames.png_pipeline = pipeline
-        try:
-            pipeline.start()
-        except PngFrameStagingCancelled as error:
-            raise RenderCancelledError(str(error)) from error
-        except PngFrameStagingError as error:
-            raise RenderError(str(error)) from error
-
-    def finish_png_pipeline(self) -> None:
-        window = self.window
-        pipeline = self.frames.png_pipeline
-        if pipeline is None:
-            return
-        try:
-            pipeline.finish()
-        except PngFrameStagingCancelled as error:
-            raise RenderCancelledError(str(error)) from error
-        except PngFrameStagingError as error:
-            raise RenderError(str(error)) from error
-        if self.frames.png_pipeline is pipeline:
-            self.frames.png_pipeline = None
-        LOGGER.info(
-            "PNG frame staging pipeline drained: peak_buffered_frames=%d",
-            pipeline.peak_buffered_frames,
-        )
-
     def cancel_png_pipeline(self) -> None:
-        window = self.window
-        pipeline = self.frames.png_pipeline
-        if pipeline is not None:
-            pipeline.cancel()
-            if self.frames.png_pipeline is pipeline:
-                self.frames.png_pipeline = None
+        """Legacy PNG staging pipeline removed in MotionCore single-engine mode."""
+        return
 
     @staticmethod
     def animation_sample_rate(output_fps: int) -> int:
@@ -871,19 +794,9 @@ class ExportOrchestrator:
             raise failures[0]
 
     def cancel_active_session(self) -> None:
-        """Stop capture streams and any final encoder not yet handed over."""
-        window = self.window
-        session = window._active_export_session
-        cancel_streams = (session.cancel_streams if session is not None
-                          else window._cancel_export_png_pipeline)
+        """Stop any final encoder not yet handed over."""
         if self._pending_live_workers:
-            self.stop_live_preparation_workers(cancel_streams)
-        else:
-            cancel_streams()
-        # A failed shutdown may still own staging or a live process.
-        # Keep the session reachable until all cleanup has succeeded.
-        if window._active_export_session is session:
-            window._active_export_session = None
+            self.stop_live_preparation_workers(lambda: None)
 
     def abort_capture_preparation(self, error: Exception, *, cancelled: bool = False) -> None:
         """Keep the preparation reservation and staging until streams stop.
@@ -1061,7 +974,7 @@ class ExportOrchestrator:
 
     # -- core export orchestration -----------------------------------------
 
-    def export_video(self, _options=None, *, _force_ffmpeg=False) -> None:
+    def export_video(self, _options=None) -> None:
         """Render the static Canvas and enabled playlist tracks to an MP4 file."""
         window = self.window
         korean = window.translator.is_korean
@@ -1135,7 +1048,15 @@ class ExportOrchestrator:
         # changing defaults for a different project.
         backend_combo = getattr(export_options, "compositor_backend_combo", None)
         compositor_backend = str(backend_combo.currentData() or "auto") if backend_combo is not None else "auto"
-        needs_document_save = not _force_ffmpeg and remember_export_preferences(
+        is_retry = isinstance(_options, _RetryExportOptions)
+        if is_retry and Path(output).exists():
+            QMessageBox.warning(
+                window, "내보내기 파일 충돌" if korean else "Output file conflict",
+                "출력 파일이 이미 존재합니다. 다른 이름을 선택해 주세요." if korean
+                else "Output now exists; choose a new filename before retrying.",
+            )
+            return
+        needs_document_save = not is_retry and remember_export_preferences(
             window.project_settings, requested_app_settings,
             engine="native_gpu",
             compositor_backend=compositor_backend,
@@ -1197,319 +1118,9 @@ class ExportOrchestrator:
                 window.settings_service.save(requested_app_settings)
             self.start_audio_export(renderer, active_tracks, output, render_settings)
             return
-        if not _force_ffmpeg:
-            renderer.prevent_output_overwrite = True
-            if self.start_gpu_export(renderer, active_tracks, output, export_options):
-                return
-            # Fallback consent applies only to this export, not saved preferences.
-            if Path(output).exists():
-                QMessageBox.warning(
-                    window, "내보내기 파일 충돌" if korean else "Output file conflict",
-                    "출력 파일이 이미 존재합니다. 다른 이름을 선택해 주세요." if korean
-                    else "Output now exists; choose a new filename before retrying.",
-                )
-                return
-        resolved = self.resolve_render_settings(
-            renderer, requested_app_settings, output,
-            not _force_ffmpeg and export_options.save_as_default,
-        )
-        if resolved is None:
-            return
-        (
-            active_tracks, render_settings, selected_app_settings,
-            encoder_name, automatic_encoder,
-        ) = resolved
-        render_scale = canvas_render_scale(
-            window.canvas.scene_model, render_settings,
-        )
-        upscale_warnings = window._export_upscale_warnings(
-            active_tracks, render_settings, render_scale, korean,
-        )
-        if upscale_warnings:
-            listed = "\n".join(upscale_warnings[:5])
-            if QMessageBox.question(
-                window,
-                "낮은 해상도 이미지" if korean else "Low-resolution images",
-                (
-                    "다음 이미지 소스는 원본 해상도보다 크게 표시되어 흐릿할 수 "
-                    f"있습니다:\n\n{listed}\n\n더 큰 이미지를 사용하면 화질이 "
-                    "좋아집니다. 그대로 내보낼까요?"
-                    if korean else
-                    "These image sources are shown larger than their source "
-                    f"resolution and may look soft:\n\n{listed}\n\nUsing larger "
-                    "images improves quality. Export anyway?"
-                ),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            ) != QMessageBox.StandardButton.Yes:
-                return
-        font_warnings = self.font_warnings(korean)
-        if font_warnings:
-            listed = "\n".join(font_warnings[:5])
-            if QMessageBox.question(
-                window,
-                "대체 폰트 확인" if korean else "Check fallback fonts",
-                (
-                    "다음 텍스트 요소의 폰트를 내보내기 환경에서 찾지 못할 수 있습니다:\n\n"
-                    f"{listed}\n\n계속 내보낼까요?"
-                    if korean else
-                    "These text elements may use a fallback font during export:\n\n"
-                    f"{listed}\n\nContinue export?"
-                ),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            ) != QMessageBox.StandardButton.Yes:
-                return
-        work_mode_name = {
-            WORK_MODE_STABLE: "안정" if korean else "Stable",
-            WORK_MODE_AUTO: "자동" if korean else "Automatic",
-            WORK_MODE_MAX_SPEED: "최대 속도" if korean else "Maximum speed",
-        }.get(
-            render_settings.work_mode,
-            "자동" if korean else "Automatic",
-        )
-        settings_summary = (
-            (
-                f"해상도 {render_settings.output_width} × {render_settings.output_height}"
-                f" · {selected_app_settings.fps} FPS\n"
-                f"엔진 FFmpeg · 비디오 인코더 {encoder_name}\n"
-                f"작업 모드 {work_mode_name} · CRF {selected_app_settings.crf}"
-                f" · 인코딩 속도 {selected_app_settings.preset}"
-                f" · 오디오 AAC {selected_app_settings.audio_bitrate}"
-            )
-            if korean else
-            (
-                f"Resolution {render_settings.output_width} × {render_settings.output_height}"
-                f" · {selected_app_settings.fps} FPS\n"
-                f"Engine FFmpeg · Video encoder {encoder_name}\n"
-                f"Work mode {work_mode_name} · CRF {selected_app_settings.crf}"
-                f" · Encoding speed {selected_app_settings.preset}"
-                f" · Audio AAC {selected_app_settings.audio_bitrate}"
-            )
-        )
-        window._export_notified_steps.clear()
-        window._active_export_output_path = Path(output).expanduser().resolve()
-        window._pending_export_result = None
-        preparation_cancel = threading.Event()
-        window._export_preparation_cancel = preparation_cancel
-        window._export_dialog = ExportProgressDialog(window)
-        window._export_dialog.set_korean(korean)
-        window._export_dialog.set_export_details(
-            len(active_tracks), window._playlist_duration(active_tracks),
-            settings_summary, output,
-        )
-        initial_storage_estimate = estimate_export_storage(
-            render_settings.output_width, render_settings.output_height,
-            render_settings.fps, window._playlist_duration(active_tracks),
-            selected_app_settings.crf, selected_app_settings.audio_bitrate,
-            min(3, max(1, len(window.store.sources()))),
-            piped=piped_export_supported(),
-        )
-        window._export_dialog.set_storage_estimate(initial_storage_estimate)
-        window._export_dialog.set_busy(
-            "Preparing visual frames",
-            "캔버스와 애니메이션 프레임을 준비하고 있습니다."
-            if korean else "Capturing Canvas and animation frames.",
-        )
-        request_preparation_cancel = preparation_cancel.set
-        window._export_dialog.cancel_requested.connect(request_preparation_cancel)
-        window._export_dialog.minimize_requested.connect(
-            window._minimize_during_export
-        )
-        window._export_dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        window._lock_main_form_for_export()
-        # Start after user confirmation dialogs and before export preparation.
-        self._video_export_started_at = monotonic()
-        window.activity_progress.begin(
-            "export", "영상 내보내기" if korean else "Exporting video",
-            detail="화면 프레임 준비 중" if korean else "Preparing visual frames",
-        )
-        window._notify_export_stage("Preparing visual frames")
-        window.statusBar().showMessage(
-            "화면 프레임 준비 중..." if korean else "Preparing visual frames..."
-        )
-        try:
-            window._export_dialog.show()
-            QApplication.processEvents()
-            self.clear_audio_staging()
-            window._clear_export_frame_staging()
-            self.frames.staging = TemporaryDirectory(
-                prefix="playlist-video-frames-"
-            )
-            self.frames.index = 0
-        except Exception as error:
-            self.cleanup_aborted_preparation()
-            report_unexpected_error("Starting export preparation", error)
-            self.notify_problem(str(error))
-            window._active_export_output_path = None
-            QMessageBox.critical(
-                window, "내보내기 오류" if korean else "Export error", str(error)
-            )
-            window._resume_close_after_export_cancel()
-            return
-        window._active_export_session = None
-        try:
-            prepared_audio_path, compiled_plan = self.prepare_transition_audio(
-                renderer, active_tracks, render_settings, preparation_cancel,
-                lambda stage, fraction, message: window._export_dialog.set_busy(stage, message),
-            )
-            if (window.project_settings.transition_mode != "none"
-                    and compiled_plan is not None and not compiled_plan.audio.transitions
-                    and sum(track.enabled for track in active_tracks) > 1):
-                # The mix fell back to back-to-back audio (a failed AutoMix
-                # render, or no pair could be blended): say so instead of
-                # letting the export look like the chosen transitions.
-                window._export_dialog.log_output.add_detail(
-                    "곡 전환을 만들지 못해 곡을 순서대로 이어서 내보냅니다."
-                    if korean else
-                    "No transitions could be made; the tracks are exported back to back."
-                )
-            animation_fps = window._export_animation_sample_rate(render_settings.fps)
-            playlist_duration = (compiled_plan.duration_seconds if compiled_plan is not None
-                                 else window._playlist_duration(active_tracks))
-            window._export_dialog.set_export_details(
-                len(active_tracks), playlist_duration, settings_summary, output,
-            )
-            visualizers = window._export_visualizers(active_tracks, render_scale, compiled_plan)
-            video_clips = (
-                self.video_clips(active_tracks, playlist_duration, render_settings.work_mode,
-                                render_scale, compiled_plan)
-                if compiled_plan is not None else
-                window._export_video_clips(active_tracks, playlist_duration,
-                                           render_settings.work_mode, render_scale)
-            )
-            plan = build_export_plan(
-                window.canvas.scene_model, active_tracks, window.store.sources(),
-                render_settings, playlist_duration, visualizers, video_clips,
-                renderer, animation_fps, compiled_plan,
-            )
-            if not window._prepare_export_staging_space(
-                render_settings, playlist_duration, len(plan.z_bands),
-                plan.use_streamed_visuals, korean,
-                piped_visuals=plan.use_piped_visuals,
-            ):
-                raise RenderCancelledError("Export cancelled at the disk-space check.")
-            actual_storage_estimate = estimate_export_storage(
-                render_settings.output_width, render_settings.output_height,
-                render_settings.fps, playlist_duration,
-                selected_app_settings.crf, selected_app_settings.audio_bitrate,
-                max(1, len(plan.z_bands)),
-                piped=plan.use_piped_visuals,
-            )
-            window._export_dialog.set_storage_estimate(actual_storage_estimate)
-            self.start_storage_monitor(output)
-            track_tempos = prepare_track_tempos(
-                active_tracks, window.store.sources(), renderer.executable, preparation_cancel,
-                pump_ui=QApplication.processEvents,
-                on_start=lambda: self.report_preparation_progress(
-                    0, "음악 템포 분석 중" if korean else "Analyzing music tempo",
-                ),
-            )
-            stream_root = (
-                Path(self.frames.staging.name)
-                if (plan.use_streamed_visuals or plan.use_piped_visuals)
-                and self.frames.staging is not None
-                else None
-            )
-
-            def make_session(session_plan, bass_envelopes=None) -> ExportSession:
-                return ExportSession(
-                    scene=window.canvas.scene_model,
-                    renderer=renderer,
-                    plan=session_plan,
-                    render_settings=render_settings,
-                    active_tracks=active_tracks,
-                    stream_root=stream_root,
-                    preparation_cancel=preparation_cancel,
-                    korean=korean,
-                    staging=PngStaging(
-                        stage_frame=window._stage_export_frame,
-                        start_pipeline=lambda capacity: self.start_png_pipeline(
-                            preparation_cancel, queue_capacity=capacity,
-                        ),
-                        finish_pipeline=self.finish_png_pipeline,
-                        cancel_pipeline=window._cancel_export_png_pipeline,
-                        pending_frames=lambda: (
-                            self.frames.png_pipeline.pending_frames
-                            if self.frames.png_pipeline is not None else 0
-                        ),
-                        queue_capacity=window._export_png_queue_capacity(render_settings),
-                    ),
-                    layer_worker_count=lambda count: window._export_layer_worker_count(
-                        render_settings, count,
-                    ),
-                    report_progress=self.report_preparation_progress,
-                    pump_ui=QApplication.processEvents,
-                    shutdown_wait_callback=lambda: QApplication.processEvents(
-                        QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
-                    ),
-                    bass_envelopes=bass_envelopes,
-                    track_tempos=track_tempos,
-                )
-
-            export_session = make_session(plan)
-            window._active_export_session = export_session
-            if plan.use_piped_visuals:
-                if self.run_piped_export(
-                    export_session,
-                    lambda frames, static_layers: self.create_render_worker(
-                        renderer, frames, static_layers, output, render_settings,
-                        visualizers, video_clips, compiled_plan,
-                        prepared_audio_path, preparation_weight=0.0,
-                    ),
-                    preparation_cancel,
-                    request_preparation_cancel,
-                    korean,
-                ):
-                    return
-                # Nothing to pipe, or the live path failed: capture again
-                # into the proven intermediate files. Those need far more room
-                # than the live estimate checked above, so check again (this
-                # also gives the fallback a fresh staging folder).
-                plan = replace(plan, use_piped_visuals=False)
-                if not window._prepare_export_staging_space(
-                    render_settings, playlist_duration, len(plan.z_bands),
-                    plan.use_streamed_visuals, korean,
-                ):
-                    raise RenderCancelledError(
-                        "Export cancelled at the disk-space check."
-                    )
-                window._export_dialog.set_storage_estimate(estimate_export_storage(
-                    render_settings.output_width, render_settings.output_height,
-                    render_settings.fps, playlist_duration,
-                    selected_app_settings.crf, selected_app_settings.audio_bitrate,
-                    max(1, len(plan.z_bands)),
-                ))
-                # The recheck replaced the staging folder and stopped the
-                # storage monitor along with the old one.
-                self.start_storage_monitor(output)
-                stream_root = (
-                    Path(self.frames.staging.name)
-                    if plan.use_streamed_visuals and self.frames.staging is not None
-                    else None
-                )
-                export_session = make_session(plan, export_session.bass_envelopes)
-                window._active_export_session = export_session
-            artifacts = export_session.run()
-            frames = artifacts.frames
-            static_layers = artifacts.static_layers
-        except RenderCancelledError as error:
-            self.abort_capture_preparation(error, cancelled=True)
-            return
-        except Exception as error:
-            self.abort_capture_preparation(error)
-            return
-        # Capture completed; the prepared artifacts now belong to staging,
-        # not to the session. Retain the preparation reservation until the
-        # final worker has accepted ownership.
-        window._active_export_session = None
-        self.start_prepared_worker(
-            lambda: self.create_render_worker(
-                renderer, frames, static_layers, output, render_settings,
-                visualizers, video_clips, compiled_plan, prepared_audio_path,
-            ),
-            preparation_cancel, request_preparation_cancel, korean,
-        )
+        renderer.prevent_output_overwrite = True
+        self.start_gpu_export(renderer, active_tracks, output, export_options)
+        return
 
     def start_prepared_worker(
         self, make_worker, preparation_cancel: threading.Event,
@@ -1714,30 +1325,21 @@ class ExportOrchestrator:
             canvas_size = f"{width}×{height}"
             output_size = f"{settings.output_width}×{settings.output_height}"
             if korean:
-                title = "GPU 내보내기를 사용할 수 없음"
+                title = "MotionCore 내보내기를 사용할 수 없음"
                 message = (
                     f"{detail_ko}\n\n"
                     f"프로젝트 캔버스: {canvas_size}\n"
-                    f"선택한 출력 해상도: {output_size}\n\n"
-                    "이번 내보내기만 기존 FFmpeg 방식으로 계속할까요?"
+                    f"선택한 출력 해상도: {output_size}"
                 )
             else:
-                title = "GPU export unavailable"
+                title = "MotionCore export unavailable"
                 message = (
                     f"{detail_en}\n\n"
                     f"Project Canvas: {canvas_size}\n"
-                    f"Selected output: {output_size}\n\n"
-                    "Continue this export only with the legacy FFmpeg engine?"
+                    f"Selected output: {output_size}"
                 )
-            if Path(output).exists():
-                QMessageBox.warning(window, title, detail_ko if korean else detail_en)
-                return True
-            answer = QMessageBox.question(
-                window, title, message,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            return answer != QMessageBox.StandardButton.Yes
+            QMessageBox.warning(window, title, message)
+            return True
 
         # Exactly two user-facing render engines: FFmpeg or Rust GPU.
         # The Rust GPU engine automatically enables its proven pipeline/ROI
@@ -1775,7 +1377,9 @@ class ExportOrchestrator:
             worker.native_encoder_selection = encoder_selection
             backend_combo = getattr(options, "compositor_backend_combo", None)
             worker.native_compositor_backend = (
-                str(backend_combo.currentData() or "auto") if backend_combo is not None else "auto"
+                str(backend_combo.currentData() or "auto")
+                if backend_combo is not None
+                else str(getattr(options, "compositor_backend", "auto") or "auto")
             )
             dialog = ExportProgressDialog(window)
             window._export_dialog = dialog
@@ -1884,37 +1488,48 @@ class ExportOrchestrator:
                     self.cancelled()
                 elif not Path(output).exists():
                     logging.warning("Native GPU export failed: %s", state["error"])
-                    if state["gpu_unavailable"]:
-                        title = "MotionCore 내보내기를 사용할 수 없음" if korean else "MotionCore export unavailable"
+                    if worker.native_compositor_backend != "warp":
+                        if state["gpu_unavailable"]:
+                            title = "MotionCore 내보내기를 사용할 수 없음" if korean else "MotionCore export unavailable"
+                            message = (
+                                "선택한 설정이나 영상 소스로 MotionCore GPU 내보내기를 시작할 수 없습니다.\n"
+                                "그래픽 드라이버(NVIDIA·AMD·Intel), 다른 프로그램의 GPU 인코딩 사용 여부, "
+                                "선택한 출력 설정 및 영상 소스를 확인해 주세요."
+                                if korean else
+                                "MotionCore GPU export could not start with the selected settings or video sources.\n"
+                                "Check the graphics driver (NVIDIA, AMD or Intel), other applications using GPU encoding, "
+                                "the selected output settings, and video sources."
+                            )
+                        else:
+                            title = "MotionCore 렌더링 오류" if korean else "MotionCore rendering error"
+                            message = (
+                                "MotionCore GPU 내보내기에 실패했습니다. 자세한 오류는 로그에서 확인할 수 있습니다."
+                                if korean else
+                                "MotionCore GPU export failed. See the application log for technical details."
+                            )
+                        retry = QMessageBox.question(
+                            window, title,
+                            message + ("\n\n이번 내보내기만 CPU (WARP) 합성 방식으로 다시 시도할까요?"
+                                       if korean else "\n\nRetry this export only with CPU (WARP) compositing?"),
+                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                            QMessageBox.StandardButton.No,
+                        ) == QMessageBox.StandardButton.Yes
+                        # The modal question runs a nested Qt event loop. A
+                        # cancellation or window-close request can arrive there.
+                        retry = retry and not cancel.is_set()
+                        if retry:
+                            if window._export_dialog:
+                                window._export_dialog.complete(False)
+                                window._export_dialog = None
+                        else:
+                            self.cancelled()
+                    else:
                         message = (
-                            "선택한 설정이나 영상 소스로 MotionCore 내보내기를 시작할 수 없습니다.\n"
-                            "그래픽 드라이버(NVIDIA·AMD·Intel), 다른 프로그램의 GPU 인코딩 사용 여부, "
-                            "선택한 출력 설정 및 영상 소스를 확인해 주세요."
+                            "MotionCore 내보내기에 실패했습니다. 자세한 오류는 로그에서 확인할 수 있습니다."
                             if korean else
-                            "MotionCore export could not start with the selected settings or video sources.\n"
-                            "Check the graphics driver (NVIDIA, AMD or Intel), other applications using GPU encoding, "
-                            "the selected output settings, and video sources."
+                            "MotionCore export failed. See the application log for technical details."
                         )
-                    else:
-                        title = "MotionCore 렌더링 오류" if korean else "MotionCore rendering error"
-                        message = ("MotionCore 내보내기에 실패했습니다. 자세한 오류는 로그에서 확인할 수 있습니다."
-                                   if korean else "MotionCore export failed. See the application log for technical details.")
-                    retry = QMessageBox.question(
-                        window, title,
-                        message + ("\n\n이번 내보내기만 기존 FFmpeg 방식으로 다시 시도할까요?"
-                                   if korean else "\n\nRetry this export only with the legacy FFmpeg engine?"),
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.No,
-                    ) == QMessageBox.StandardButton.Yes
-                    # The modal question runs a nested Qt event loop. A
-                    # cancellation or window-close request can arrive there.
-                    retry = retry and not cancel.is_set()
-                    if retry:
-                        if window._export_dialog:
-                            window._export_dialog.complete(False)
-                            window._export_dialog = None
-                    else:
-                        self.cancelled()
+                        self.failed(message)
                 else:
                     logging.warning("Native GPU export failed: %s", state["error"])
                     self.failed("출력 파일이 이미 존재하여 다시 시도할 수 없습니다." if korean
@@ -1927,27 +1542,27 @@ class ExportOrchestrator:
             source.deleteLater()
             if retry:
                 window._lock_main_form_for_export()
+                warp_retry_options = replace(
+                    retry_options,
+                    compositor_backend="warp",
+                )
 
-                def retry_ffmpeg():
+                def retry_warp():
                     if window._export_preparation_cancel is not cancel:
                         return
-                    # The two zero-delay callbacks have no ordering contract.
-                    # Both lifetime signals were received, so release this
-                    # completed worker here if its queued release is pending.
-                    # Never release or retry over a replacement worker.
                     if window._render_worker is worker:
                         self.release_render_worker()
                     window._export_preparation_cancel = None
                     try:
                         if window._render_worker is None and not cancel.is_set():
-                            self.export_video(retry_options, _force_ffmpeg=True)
+                            self.export_video(warp_retry_options)
                     finally:
                         if window._render_worker is None and window._export_preparation_cancel is None:
                             window._unlock_main_form_after_export()
                             if cancel.is_set():
                                 window._resume_close_after_export_cancel()
 
-                QTimer.singleShot(0, retry_ffmpeg)
+                QTimer.singleShot(0, retry_warp)
 
         def mark_closed():
             state["closed"] = True
@@ -2201,130 +1816,6 @@ class ExportOrchestrator:
         if storage_path_signal is not None:
             storage_path_signal.connect(window._handle_export_storage_path)
         return worker
-
-    def run_piped_export(
-        self,
-        session: ExportSession,
-        make_worker,
-        preparation_cancel: threading.Event,
-        request_preparation_cancel,
-        korean: bool,
-    ) -> bool:
-        """Capture the Canvas straight into a running final encoder.
-
-        Returns ``True`` once the final render owns the export (its normal
-        completion handlers take over), or ``False`` when nothing could be
-        piped or the live path failed in a way intermediate files can
-        survive; the caller then captures again the proven way. Cancellation
-        and unrecoverable errors propagate to the caller's handlers.
-        """
-        window = self.window
-        if self._pending_live_workers:
-            raise RenderError("A previous final render worker still requires cleanup.")
-        gate = RenderOutcomeGate(window)
-
-        def start_final_render(artifacts) -> None:
-            worker = make_worker(artifacts.frames, artifacts.static_layers)
-            # Take durable ownership before signal wiring, which can fail.
-            self._pending_live_workers.append(worker)
-            gate.watch(worker)
-            worker.start()
-
-        def stop_final_render() -> None:
-            # Suppress stale UI events before stopping the producer/consumer.
-            # A failed join leaves the worker reachable for preparation retry.
-            gate.discard()
-            try:
-                self.stop_live_preparation_workers(session.cancel_streams)
-            finally:
-                gate.deleteLater()
-
-        try:
-            artifacts = session.run_piped(start_final_render, gate.failure_message)
-        except RenderCancelledError:
-            stop_final_render()
-            raise
-        except Exception as error:
-            try:
-                reached_encoder = session.live_encoder_reached
-            finally:
-                stop_final_render()
-            if preparation_cancel.is_set():
-                raise RenderCancelledError(
-                    "Export preparation was cancelled."
-                ) from error
-            if not self.piped_failure_is_recoverable(error, reached_encoder):
-                raise
-            LOGGER.warning(
-                "Live Canvas capture failed; retrying with intermediate files: %s",
-                error,
-            )
-            dialog = window._export_dialog
-            if dialog is not None:
-                dialog.log_output.add_detail(
-                    "실시간 캡처를 쓸 수 없어 중간 파일 방식으로 다시 준비합니다."
-                    if korean else
-                    "Live capture was unavailable; preparing again with "
-                    "intermediate files."
-                )
-            return False
-        if artifacts is None:
-            if self._pending_live_workers:
-                stop_final_render()
-            else:
-                gate.discard()
-                gate.deleteLater()
-            return False
-
-        worker = self._pending_live_workers[0]
-        try:
-            dialog = window._export_dialog
-            if dialog is not None:
-                dialog.cancel_requested.connect(worker.cancel)
-            if preparation_cancel.is_set():
-                worker.cancel()
-            window.statusBar().showMessage("렌더링 중..." if korean else "Rendering...")
-        except Exception:
-            stop_final_render()
-            raise
-        if dialog is not None:
-            try:
-                dialog.cancel_requested.disconnect(request_preparation_cancel)
-            except (RuntimeError, TypeError):
-                pass
-        # Commit handoff before replaying buffered outcomes.
-        window._render_worker = worker
-        self._pending_live_workers.remove(worker)
-        window._active_export_session = None
-        window._export_preparation_cancel = None
-        gate.open(
-            succeeded=window._export_succeeded,
-            failed=window._export_failed,
-            cancelled=window._export_cancelled,
-            finished=window._export_finished,
-        )
-        return True
-
-    @staticmethod
-    def piped_failure_is_recoverable(error: BaseException, reached_encoder: bool) -> bool:
-        """Whether retrying with intermediate files can fix a live-capture failure.
-
-        Pipe errors and stalls can. A final render that failed after it
-        started reading the Canvas may be a pipe problem too, unless the disk
-        is full (intermediate files need more room, not less). A render that
-        failed before opening its pipes (audio, visualizers) would fail the
-        same way again.
-        """
-        if isinstance(error, CanvasPipeError):
-            return True
-        if isinstance(error, FinalRenderStoppedError):
-            message = str(error).lower()
-            if any(marker in message for marker in (
-                "no space left", "disk full", "not enough space",
-            )):
-                return False
-            return reached_encoder
-        return False
 
     def minimize_during_export(self) -> None:
         """Minimize the app while keeping preparation or rendering active."""

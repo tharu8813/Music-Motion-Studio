@@ -1814,7 +1814,7 @@ _OTHER = (
 <h2>내보내기가 오래 걸릴 때</h2>
 <ul><li>필요하지 않다면 4K·60 FPS 대신 Full HD 30 FPS를 씁니다.</li>
 <li>가사 애니메이션이나 매우 짧은 변화가 많으면 준비할 화면이 늘어납니다.</li>
-<li><b>FFmpeg (레거시)</b>의 GPU 인코더는 최종 인코딩 단계에 사용됩니다. <a href='topic:export_engines'>엔진 비교</a>에서 MotionCore의 지원 환경과 출력 형식을 확인할 수 있습니다.</li>
+<li><b>MotionCore</b>는 GPU 합성과 하드웨어 인코더(NVENC 등)를 지원하며, GPU가 없을 때는 CPU(WARP) 합성으로 내보낼 수 있습니다. <a href='topic:export_engines'>MotionCore 안내</a>에서 지원 환경과 출력 형식을 확인할 수 있습니다.</li>
 <li>진행 창의 단계명과 백분율로 시간이 어디(화면·효과·인코딩)에서 쓰이는지 먼저 확인하세요.</li></ul>
 <h2>작업 모드</h2>
 <p><b>도구 → 설정 → 내보내기 → 작업 모드</b></p>
@@ -1829,7 +1829,7 @@ _OTHER = (
 <h2>If Export takes long</h2>
 <ul><li>Prefer Full HD 30 FPS over 4K or 60 FPS unless you need them.</li>
 <li>Lots of lyric animation or very short changes mean more screens to prepare.</li>
-<li>GPU encoders in <b>FFmpeg (Legacy)</b> are used in the final encoding stage. See the <a href='topic:export_engines'>engine comparison</a> for MotionCore requirements and output formats.</li>
+<li><b>MotionCore</b> supports GPU compositing with hardware encoders (such as NVENC), and falls back to CPU (WARP) compositing when GPU acceleration is unavailable. See <a href='topic:export_engines'>MotionCore guide</a> for requirements and output formats.</li>
 <li>Check the stage and percentage in the progress window to see where the time goes (screen, effects, encoding).</li></ul>
 <h2>Work mode</h2>
 <p><b>Tools → Settings → Export → Work mode</b></p>

@@ -9,10 +9,14 @@ from dataclasses import dataclass
 from app.models.playlist import PlaylistTrack
 from app.models.source import Source, SourceType
 from app.preview.canvas_snapshot import CanvasSnapshot
-from app.renderer.canvas_pipe import piped_export_supported
 from app.renderer.export_timeline import ExportFrameSample, ExportFrameSchedule, ExportTimelinePlanner
 from app.renderer.ffmpeg_renderer import RenderError, RenderSettings
 from app.timeline.render_plan import CompiledRenderPlan
+
+
+def piped_export_supported() -> bool:
+    """Legacy piped FFmpeg video export was removed in favor of MotionCore."""
+    return False
 
 LOGGER = logging.getLogger(__name__)
 

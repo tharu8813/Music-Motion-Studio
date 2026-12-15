@@ -24,10 +24,10 @@ from app.utils.i18n import Language
 
 
 def accept_ffmpeg_export(dialog) -> object:
-    """Accept a dialog using FFmpeg, independent of the production default engine."""
-    index = dialog.engine_combo.findData("ffmpeg")
+    """Accept a dialog using MotionCore (legacy FFmpeg engine removed in STEP 10)."""
+    index = dialog.engine_combo.findData("native_gpu")
     if index < 0:
-        raise AssertionError("FFmpeg export engine is missing")
+        raise AssertionError("MotionCore export engine is missing")
     dialog.engine_combo.setCurrentIndex(index)
     return dialog.DialogCode.Accepted
 

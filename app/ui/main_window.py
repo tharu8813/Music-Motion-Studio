@@ -139,7 +139,6 @@ from app.services.update_service import (
 from app.presets.preset_service import PresetDefinition
 from app.presets.user_preset_service import UserPresetError, UserPresetService
 from app.preview.canvas_snapshot import CanvasSnapshot
-from app.preview.export_session import ExportSession
 from app.preview.gpu_texture_surface import (
     GPU_TEXTURE_SURFACE_AVAILABLE, GpuTexturePreviewSurface,
 )
@@ -320,7 +319,6 @@ class MainWindow(QMainWindow):
         self._sidebar_transition = False
         self._panel_transition_serial = {"left": 0, "right": 0, "bottom": 0}
         self._render_worker: RenderWorker | None = None
-        self._active_export_session: ExportSession | None = None
         self._export_dialog: ExportProgressDialog | None = None
         self._export_storage_monitor: ExportStorageMonitor | None = None
         self._export_ui_lock_state: tuple[bool, bool, bool, bool, bool] | None = None

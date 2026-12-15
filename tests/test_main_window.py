@@ -2612,11 +2612,6 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
         ))
         try:
             with (
-                patch("app.controllers.export_controller.FFmpegRenderer") as renderer_type,
-                patch(
-                    "app.controllers.export_controller.ExportSettingsDialog.exec",
-                    new=accept_ffmpeg_export,
-                ),
                 patch.object(
                     VideoEncoderAdvisor, "automatic_encoder",
                     return_value=NVIDIA_H264_ENCODER,
@@ -2627,21 +2622,22 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
                 ) as warning,
                 patch.object(QMessageBox, "critical") as critical,
             ):
-                renderer_type.return_value.preflight_export.side_effect = [
+                renderer = MagicMock()
+                renderer.preflight_export.side_effect = [
                     EncoderUnavailableError("NVENC startup failed"),
                     RenderError("stop after CPU retry"),
                 ]
-                self.window._export_video()
+                resolved = self.window.export_orchestrator.resolve_render_settings(
+                    renderer,
+                    self.window.settings_service.current,
+                    Path("automatic-encoder-test.mp4"),
+                    False,
+                )
 
-            self.assertEqual(
-                renderer_type.return_value.preflight_export.call_count, 2,
-            )
-            first_settings = (
-                renderer_type.return_value.preflight_export.call_args_list[0].args[2]
-            )
-            second_settings = (
-                renderer_type.return_value.preflight_export.call_args_list[1].args[2]
-            )
+            self.assertIsNone(resolved)
+            self.assertEqual(renderer.preflight_export.call_count, 2)
+            first_settings = renderer.preflight_export.call_args_list[0].args[2]
+            second_settings = renderer.preflight_export.call_args_list[1].args[2]
             self.assertEqual(first_settings.video_codec, NVIDIA_H264_ENCODER)
             self.assertEqual(second_settings.video_codec, CPU_H264_ENCODER)
             self.assertIn("NVIDIA 인코더 사용 실패", warning.call_args.args[1])

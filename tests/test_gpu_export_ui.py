@@ -311,25 +311,25 @@ class GpuUiTests(unittest.TestCase):
     def test_gpu_preflight_fallback_is_in_selected_language_and_explains_sizes(self):
         self.options.app_settings = AppSettings(render_width=4000, render_height=2250)
         self.window.translator.is_korean = True
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as notice:
-            self.assertFalse(
+        with patch.object(QMessageBox, "warning") as notice:
+            self.assertTrue(
                 self.controller.start_gpu_export(MagicMock(), [], self.output, self.options)
             )
         title, message = notice.call_args.args[1:3]
-        self.assertIn("GPU 내보내기", title)
+        self.assertIn("MotionCore", title)
         self.assertIn("해상도", message)
         self.assertIn("1280×720", message)
         self.assertIn("4000×2250", message)
         self.assertNotIn("GPU export unavailable", message)
-        self.assertNotIn("Continuing with FFmpeg", message)
+        self.assertNotIn("FFmpeg", message)
 
         self.window.translator.is_korean = False
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as notice:
-            self.assertFalse(
+        with patch.object(QMessageBox, "warning") as notice:
+            self.assertTrue(
                 self.controller.start_gpu_export(MagicMock(), [], self.output, self.options)
             )
         title, message = notice.call_args.args[1:3]
-        self.assertEqual(title, "GPU export unavailable")
+        self.assertEqual(title, "MotionCore export unavailable")
         self.assertIn("3840×2160", message)
         self.assertNotIn("기존 FFmpeg", message)
 
@@ -346,36 +346,35 @@ class GpuUiTests(unittest.TestCase):
                     patch("app.controllers.export_controller.sys.frozen", frozen, create=True),
                     patch("app.renderer.native_project_export.resolve_native_executable",
                           side_effect=RenderError("Native GPU executable is missing. Expected: private/path")),
-                    patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as notice,
+                    patch.object(QMessageBox, "warning") as notice,
                 ):
-                    self.assertFalse(self.controller.start_gpu_export(
+                    self.assertTrue(self.controller.start_gpu_export(
                         MagicMock(), [], self.output, self.options,
                     ))
                 message = notice.call_args.args[2]
                 self.assertIn(expected, message)
                 self.assertNotIn(forbidden, message)
                 self.assertNotIn("private/path", message)
-                self.assertIn("FFmpeg", message)
+                self.assertIn("MotionCore", message)
         self.assertFalse(self.bridges)
         self.controller.start_storage_monitor.assert_not_called()
 
-    def test_unsupported_preflight_uses_ffmpeg_before_worker(self):
+    def test_unsupported_preflight_stops_before_worker(self):
         self.project.settings.transition_mode = "crossfade"
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
-            self.assertFalse(self.controller.start_gpu_export(MagicMock(), [], self.output, self.options))
+        with patch.object(QMessageBox, "warning") as notice:
+            self.assertTrue(self.controller.start_gpu_export(MagicMock(), [], self.output, self.options))
+        notice.assert_called_once()
         self.controller.start_storage_monitor.assert_not_called()
 
-    def test_gpu_tries_supported_video_and_routes_unsupported_effects_to_ffmpeg(self):
+    def test_gpu_tries_supported_video_and_blocks_unsupported_effects(self):
         source = Source(SourceType.VIDEO, "Video", width=320, height=180, z_index=30,
                         video_paths=["movie.mp4"], image_fit_mode="cover")
         self.project.sources.append(source)
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as notice:
+        with patch.object(QMessageBox, "warning") as notice:
             worker = self.start()
             notice.assert_not_called()
             self.assertTrue(worker.native_optimizations.gpu_video)
             source.blur = 5.0
-            # Cover now filters the whole image before cropping. It must
-            # remain eligible for GPU export, not trigger the fallback.
             blurred_worker = self.start()
             self.assertTrue(blurred_worker.native_optimizations.gpu_video)
             notice.assert_not_called()
@@ -384,9 +383,9 @@ class GpuUiTests(unittest.TestCase):
             shadowed_worker = self.start()
             self.assertTrue(shadowed_worker.native_optimizations.gpu_video)
             notice.assert_not_called()
-            # An actually unsupported effect must still route to FFmpeg.
+            # An actually unsupported effect must be rejected cleanly.
             source.gradient.enabled = True
-            self.assertFalse(self.controller.start_gpu_export(MagicMock(), [], self.output, self.options))
+            self.assertTrue(self.controller.start_gpu_export(MagicMock(), [], self.output, self.options))
             notice.assert_called_once()
 
     def test_1080p_export_accepts_visualizer_and_text_with_shared_layer_order(self):
@@ -409,8 +408,7 @@ class GpuUiTests(unittest.TestCase):
             self.close_bridge()
             self.app.processEvents()
             retry.assert_called_once_with(
-                _RetryExportOptions(self.options.app_settings, Path(self.output).resolve()),
-                _force_ffmpeg=True,
+                _RetryExportOptions(self.options.app_settings, Path(self.output).resolve(), compositor_backend="warp"),
             )
         self.options.engine_combo.setCurrentIndex.assert_not_called()
 
@@ -425,21 +423,20 @@ class GpuUiTests(unittest.TestCase):
             self.close_bridge()
             self.app.processEvents()
             retry.assert_called_once_with(
-                _RetryExportOptions(self.options.app_settings, Path(self.output).resolve()),
-                _force_ffmpeg=True,
+                _RetryExportOptions(self.options.app_settings, Path(self.output).resolve(), compositor_backend="warp"),
             )
         self.assertIn("MotionCore", question.call_args.args[2])
         self.assertIn("그래픽 드라이버(NVIDIA·AMD·Intel)", question.call_args.args[2])
-        self.assertIn("FFmpeg", question.call_args.args[2])
+        self.assertIn("CPU (WARP)", question.call_args.args[2])
         self.assertNotIn("driver rejected resolution", question.call_args.args[2])
         self.assertEqual(question.call_args.args[-1], QMessageBox.StandardButton.No)
         self.options.engine_combo.setCurrentIndex.assert_not_called()
 
     def test_declining_gpu_fallback_stops_before_worker_or_retry(self):
         self.options.app_settings = AppSettings(render_width=4000, render_height=2250)
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as question:
+        with patch.object(QMessageBox, "warning") as warning:
             self.assertTrue(self.controller.start_gpu_export(MagicMock(), [], self.output, self.options))
-        self.assertEqual(question.call_args.args[-1], QMessageBox.StandardButton.No)
+        warning.assert_called_once()
         self.assertFalse(self.bridges)
         self.controller.start_storage_monitor.assert_not_called()
 
@@ -507,7 +504,7 @@ class GpuUiTests(unittest.TestCase):
             self.assertIsNotNone(self.window._export_preparation_cancel)
             self.app.processEvents()
             retry.assert_called_once_with(
-                _RetryExportOptions(accepted, Path(self.output).resolve()), _force_ffmpeg=True,
+                _RetryExportOptions(accepted, Path(self.output).resolve(), compositor_backend="warp"),
             )
         self.assertIsNone(self.window._export_preparation_cancel)
         self.window.settings_service.save.assert_not_called()
@@ -545,8 +542,7 @@ class GpuUiTests(unittest.TestCase):
             # Deliberately execute retry before terminal coordinator release.
             queued[1]()
             retry.assert_called_once_with(
-                _RetryExportOptions(self.options.app_settings, Path(self.output).resolve()),
-                _force_ffmpeg=True,
+                _RetryExportOptions(self.options.app_settings, Path(self.output).resolve(), compositor_backend="warp"),
             )
             queued[0]()
             self.assertIs(self.window._render_worker, replacement)
@@ -871,22 +867,24 @@ class GpuUiTests(unittest.TestCase):
                                  (3840, 2160, 60, 23, "slow", "320k"))
                 self.window.settings_service.save.assert_called_once_with(requested)
 
-    def test_forced_retry_never_persists_settings_or_enters_gpu(self):
+    def test_warp_retry_never_persists_settings_and_uses_motioncore(self):
         self.window._render_worker = None
         self.window._export_preparation_cancel = None
         self.window.playlist_service.tracks = self.project.playlist
         self.window.settings_service.current = AppSettings()
         self.window.settings_service.default_output_directory.return_value = Path(self.directory.name)
         accepted = AppSettings(video_codec="libx265", crf=23, preset="slow", fps=50)
-        snapshot = _RetryExportOptions(accepted, Path(self.output), save_as_default=True)
+        snapshot = _RetryExportOptions(
+            accepted, Path(self.output), save_as_default=True, compositor_backend="warp",
+        )
         with patch("app.controllers.export_controller.FFmpegRenderer") as renderer, \
              patch("app.controllers.export_controller.remember_export_preferences") as remember, \
-             patch.object(self.controller, "start_gpu_export") as gpu, \
-             patch.object(self.controller, "resolve_render_settings", return_value=None) as resolve:
-            self.controller.export_video(snapshot, _force_ffmpeg=True)
+             patch.object(self.controller, "start_gpu_export", return_value=True) as gpu:
+            self.controller.export_video(snapshot)
             remember.assert_not_called()
-            gpu.assert_not_called()
-            resolve.assert_called_once_with(renderer.return_value, accepted, self.output, False)
+            gpu.assert_called_once_with(
+                renderer.return_value, self.project.playlist, self.output, snapshot,
+            )
         self.assertTrue(renderer.return_value.prevent_output_overwrite)
         self.window.settings_service.save.assert_not_called()
 
@@ -993,9 +991,6 @@ class GpuUiTests(unittest.TestCase):
             self.controller.export_video(self.options)
             self.assertEqual(gpu.call_count, 2)
             ffmpeg.assert_not_called()
-            # Explicit _force_ffmpeg flag (internal only) bypasses MotionCore
-            self.controller.export_video(self.options, _force_ffmpeg=True)
-            ffmpeg.assert_called_once()
 
     def test_duplicate_export_is_blocked_before_options(self):
         self.window._render_worker = object()

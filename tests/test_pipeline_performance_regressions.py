@@ -16,7 +16,6 @@ from PySide6.QtWidgets import QApplication
 from app.models.playlist import PlaylistTrack
 from app.preview.frame_state import MixJunction
 from app.preview import canvas_snapshot as snapshot
-from app.preview.canvas_process_stream import _pack_sample, _unpack_sample
 from app.renderer.export_timeline import ExportFrameSample
 from app.renderer.python_visualizer import PythonVisualizerError, PythonVisualizerRenderer
 
@@ -25,29 +24,6 @@ class PipelinePerformanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
-
-    def test_compact_samples_preserve_every_field_and_worker_track_identity(self):
-        tracks = [PlaylistTrack("same.wav", f"Track {i}", id=str(i),
-                                lyrics=[dict(start=0, end=2, text=f"Lyric {i}")]) for i in range(2)]
-        indexes = {id(track): index for index, track in enumerate(tracks)}
-        for index in (0, 1, 0):
-            sample = ExportFrameSample(tracks[index], index + 1, 7.5, .013, .25, 7.75,
-                                       "out", .4, .8, MixJunction(.5, .2, 3, 2), False)
-            packet = pickle.loads(pickle.dumps(_pack_sample(sample, indexes)))
-            restored = _unpack_sample(packet, tracks)
-            self.assertIs(restored.track, tracks[index])
-            for field in fields(sample):
-                self.assertEqual(getattr(sample, field.name), getattr(restored, field.name))
-        self.assertIsNone(_pack_sample(None, indexes))
-        self.assertIsNone(_unpack_sample(None, tracks))
-        tracks[0].lyrics *= 2000
-        self.assertLess(len(pickle.dumps(_pack_sample(sample, indexes))), 512)
-
-    def test_compact_sample_rejects_unregistered_track_instead_of_wrong_metadata(self):
-        track = PlaylistTrack("x.wav", "Track")
-        sample = ExportFrameSample(track, 1, 0, .1, 0, 0)
-        with self.assertRaisesRegex(ValueError, "track"):
-            _pack_sample(sample, {})
 
     def test_fft_batch_matches_frozen_per_frame_reducer_exactly(self):
         renderer = PythonVisualizerRenderer(Path("unused"))
