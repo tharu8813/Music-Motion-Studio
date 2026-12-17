@@ -19,6 +19,7 @@ from app.models.playlist import PlaylistTrack
 from app.models.source import SUBTITLE_ANIMATIONS, Source, SourceType
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.export_canvas_capture import ExportCanvasCapturer
+from app.preview.frame_state import resolve_lyrics_cue_state, resolve_lyrics_fades
 from app.renderer.export_timeline import ExportTimelinePlanner
 from app.ui.design_system import apply_studio_style
 from app.utils.i18n import Language, Translator
@@ -72,6 +73,48 @@ class LyricsCustomizationTests(unittest.TestCase):
         self.assertEqual(item._subtitle_transition_raw, 1)
         self.assertEqual(item._subtitle_cue_layout, ())
         return recorded, frame
+
+    def test_current_cue_fades_are_independent_of_scroll_and_context(self):
+        source = self.source(subtitle_animation="none", subtitle_context_lines=1, subtitle_next_lines=1)
+        dialog = LyricsAnimationDialog(source, Translator())
+        self.addCleanup(dialog.close)
+        self.assertFalse(source.uses_lyric_fades)
+        for key, seconds in (("subtitle_fade_in", .2), ("subtitle_fade_out", .3)):
+            self.assertTrue(dialog.controls[key].isEnabled())
+            dialog.controls[key].setValue(seconds)
+        saved = Source.from_dict(source.to_dict() | dialog.settings())
+        self.assertEqual((saved.subtitle_fade_in, saved.subtitle_fade_out), (.2, .3))
+        full, _ = self.record(saved, 3, multiline=True)
+        for time in (2.1, 3.85):
+            rows, _ = self.record(saved, time, multiline=True)
+            for line in ("Current A", "Current B", "Previous", "Next"):
+                factor = .5 if line.startswith("Current") else 1
+                self.assertAlmostEqual(rows[line][2], full[line][2] * factor, places=4)
+        samples = ExportTimelinePlanner.build([self.track()], [saved], 30)
+        times = {round(sample.elapsed_seconds * 30) for sample in samples}
+        self.assertTrue(set(range(60, 67)) | set(range(111, 121)) <= times)
+
+    def test_single_fade_offsets_gaps_and_short_cues(self):
+        track = self.track()
+        track.lyrics[1]["end"] = 2.3
+        track.lyrics_timing_offset_seconds = .1
+        source = self.source(subtitle_animation="none", subtitle_timing_offset=.1)
+
+        def opacity(time):
+            state = resolve_lyrics_cue_state(track, time, .1, .1, "none", .6)
+            return resolve_lyrics_fades(track, source, time, state).get(1, 1.0)
+
+        source.subtitle_fade_in = .2
+        self.assertAlmostEqual(opacity(1.9), .5)
+        self.assertEqual(opacity(2.09), 1)
+        source.subtitle_fade_in = 0
+        source.subtitle_fade_out = .2
+        self.assertEqual(opacity(1.8), 1)
+        self.assertAlmostEqual(opacity(2), .5)
+        self.assertEqual(opacity(2.4), 0)
+        source.subtitle_fade_in = .4
+        self.assertAlmostEqual(opacity(2), 1)
+        self.assertAlmostEqual(opacity(2.05), .5)
 
     def test_directions_preserve_multiline_cue_order_and_per_line_colors(self):
         for direction in ("up", "down", "left", "right"):

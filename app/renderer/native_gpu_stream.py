@@ -322,6 +322,7 @@ def stream_native_canvas_h264(
     native_nvenc_cq: int = 0,
     adapter_luid: int | None = None,
     video_sources=(),
+    screen_effects: tuple[tuple[int, ...], ...] = (),
     encoder_arguments: tuple[str, ...] = (),
     encoder_flush_callback: Callable[[], None] | None = None,
     staging_job_id: str | None = None,
@@ -385,6 +386,8 @@ def stream_native_canvas_h264(
         ]
         if adapter_luid is not None:
             args.extend(("--adapter-luid", str(adapter_luid)))
+        if screen_effects:
+            args.extend(("--side-flash", json.dumps(screen_effects, separators=(",", ":"))))
         args.extend(encoder_arguments)
         if os.environ.get(_COMPOSITOR_ENVIRONMENT, "").strip().lower() == "shader":
             args.extend(("--compositor", "shader"))
@@ -884,6 +887,7 @@ def render_native_gpu_playlist(
     adapter_luid: int | None = None,
     video_sources=(),
     staging_job_id: str | None = None,
+    screen_effects: tuple[tuple[int, ...], ...] = (),
     encoder_arguments: tuple[str, ...] = (),
 ) -> RenderResult:
     """Full native production hand-off: lazy frames -> H264 -> final AAC MP4.
@@ -920,6 +924,7 @@ def render_native_gpu_playlist(
             native_nvenc_cq=settings.native_nvenc_cq,
             adapter_luid=adapter_luid,
             encoder_arguments=encoder_arguments,
+            screen_effects=screen_effects,
             encoder_flush_callback=report_encoder_flush,
             staging_job_id=job_id,
             **({"video_sources": video_sources} if video_sources else {}),

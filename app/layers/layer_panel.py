@@ -187,10 +187,15 @@ class LayerPanel(QFrame):
                 & ~(Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsEditable)
             )
             self.tree.addTopLevelItem(ungrouped)
+            effect_count = 0
             for source in reversed(self.store.sources()):
                 parent = group_items.get(source.group_id, ungrouped)
                 item = self._source_item(source)
-                parent.addChild(item)
+                if source.is_screen_effect:
+                    self.tree.insertTopLevelItem(effect_count, item)
+                    effect_count += 1
+                else:
+                    parent.addChild(item)
                 if source.id in selected_ids:
                     item.setSelected(True)
                 if source.id == active_id:
@@ -231,6 +236,8 @@ class LayerPanel(QFrame):
             | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsDragEnabled
             | Qt.ItemFlag.ItemIsEditable
         ) & ~Qt.ItemFlag.ItemIsDropEnabled
+        if source.is_screen_effect:
+            flags &= ~Qt.ItemFlag.ItemIsDragEnabled
         if source.locked:
             # A locked source is not selectable on the Canvas; keep the Layer row
             # consistent while its lock checkbox stays clickable (unlock path).
@@ -307,6 +314,8 @@ class LayerPanel(QFrame):
         active_item: QTreeWidgetItem | None = None
         for row in range(self.tree.topLevelItemCount()):
             root = self.tree.topLevelItem(row)
+            if active is not None and root.data(0, Qt.ItemDataRole.UserRole) == active.id:
+                active_item = root
             for child_index in range(root.childCount()):
                 child = root.child(child_index)
                 source_id = child.data(0, Qt.ItemDataRole.UserRole)
@@ -317,6 +326,8 @@ class LayerPanel(QFrame):
             self.tree.clearSelection()
             for row in range(self.tree.topLevelItemCount()):
                 root = self.tree.topLevelItem(row)
+                if root.data(0, self._kind_role) == "source":
+                    root.setSelected(root.data(0, Qt.ItemDataRole.UserRole) in selected)
                 for child_index in range(root.childCount()):
                     child = root.child(child_index)
                     child.setSelected(
@@ -353,6 +364,9 @@ class LayerPanel(QFrame):
         if ungrouped is not None:
             for item in top_level_sources:
                 index = self.tree.indexOfTopLevelItem(item)
+                source = self.store.get(item.data(0, Qt.ItemDataRole.UserRole))
+                if source and source.is_screen_effect:
+                    continue
                 if index >= 0:
                     self.tree.takeTopLevelItem(index)
                     ungrouped.insertChild(0, item)
@@ -384,15 +398,17 @@ class LayerPanel(QFrame):
 
     def _update_controls(self) -> None:
         selected = set(self.selected_source_ids())
-        ordered = self.store.sources()
+        all_sources = self.store.sources()
+        ordered = [s for s in all_sources if not s.is_screen_effect]
+        fixed = any(s.is_screen_effect and s.id in selected for s in all_sources)
         selected_indices = [
             index for index, source in enumerate(ordered) if source.id in selected
         ]
-        can_forward = any(
+        can_forward = not fixed and any(
             index + 1 < len(ordered) and ordered[index + 1].id not in selected
             for index in selected_indices
         )
-        can_backward = any(
+        can_backward = not fixed and any(
             index > 0 and ordered[index - 1].id not in selected
             for index in selected_indices
         )
@@ -400,10 +416,10 @@ class LayerPanel(QFrame):
         self.up_button.setEnabled(can_forward)
         self.down_button.setEnabled(can_backward)
         self.back_button.setEnabled(can_backward)
-        locked_count = sum(source.locked for source in ordered)
+        locked_count = sum(source.locked for source in all_sources)
         self.unlock_all_button.setEnabled(locked_count > 0)
         self.unlock_all_button.setVisible(locked_count > 0)
-        self.group_button.setEnabled(len(selected) >= 2)
+        self.group_button.setEnabled(not fixed and len(selected) >= 2)
         selected_groups = {
             item.data(0, self._group_role)
             for item in self.tree.selectedItems()
@@ -418,8 +434,8 @@ class LayerPanel(QFrame):
         )
         korean = self.translator.is_korean
         self.summary_label.setText(
-            f"{len(ordered)}개 · {len(selected)}개 선택"
-            if korean else f"{len(ordered)} layers · {len(selected)} selected"
+            f"{len(all_sources)}개 · {len(selected)}개 선택"
+            if korean else f"{len(all_sources)} layers · {len(selected)} selected"
         )
 
     def _create_group(self) -> None:

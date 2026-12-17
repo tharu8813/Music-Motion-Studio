@@ -30,9 +30,11 @@ class LyricsSection(FieldSection):
     """The lyrics-only Inspector fields (``Source.subtitle_*``)."""
 
     FAMILY = ("가사", "lyrics")
-    TRANSITION_KEYS = ("subtitle_animation", "subtitle_animation_duration")
+    MOTION_KEYS = ("subtitle_animation", "subtitle_animation_duration")
+    FADE_KEYS = ("subtitle_fade_in", "subtitle_fade_out")
+    TRANSITION_KEYS = MOTION_KEYS + FADE_KEYS
     ADVANCED_BASIC_FIELDS = {
-        "motion": TRANSITION_KEYS,
+        "motion": MOTION_KEYS,
         "layout": ("subtitle_context_lines", "subtitle_next_lines", "subtitle_line_spacing", "subtitle_cue_spacing", "text_alignment"),
         "styles": ("subtitle_previous_opacity", "subtitle_current_scale"),
         "intro": (),
@@ -45,6 +47,8 @@ class LyricsSection(FieldSection):
         ("subtitle_wrap_width", "sub_layout"),
         ("subtitle_animation", "sub_transition"),
         ("subtitle_animation_duration", "sub_transition"),
+        ("subtitle_fade_in", "sub_transition"),
+        ("subtitle_fade_out", "sub_transition"),
         ("subtitle_context_lines", "sub_layout"),
         ("subtitle_next_lines", "sub_layout"),
         ("subtitle_line_spacing", "sub_layout"),
@@ -68,6 +72,8 @@ class LyricsSection(FieldSection):
         "subtitle_wrap_to_source": ("줄바꿈 기준", "Wrap width basis"),
         "subtitle_wrap_width": ("줄바꿈 너비", "Wrap width"),
         "subtitle_animation": ("전환 효과", "Transition effect"),
+        "subtitle_fade_in": ("현재 가사 변경 시작 애니메이션", "Current cue entrance animation"),
+        "subtitle_fade_out": ("현재 가사 변경 종료 애니메이션", "Current cue exit animation"),
         "subtitle_animation_duration": ("전환 시간", "Transition duration"),
         "subtitle_context_lines": ("이전 가사 줄", "Previous lyric lines"),
         "subtitle_next_lines": ("다음 가사 줄", "Next lyric lines"),
@@ -102,6 +108,8 @@ class LyricsSection(FieldSection):
         "wrap_to_source": ("요소 너비를 사용하거나 별도의 줄바꿈 너비를 지정합니다. 가로 이동에서는 각 가사의 표시 영역 너비를 사용합니다.", "Use the element width or a custom wrap width. Horizontal flow uses each cue's available width."),
         "wrap_width": ("배율 적용 전 픽셀 단위 너비입니다. 요소 크기와 별도로 줄바꿈 위치를 정합니다.", "Width in pixels before element scaling, independent of the element size."),
         "animation": ("재생 중 가사·자막 큐가 바뀔 때 적용할 효과입니다. 미리보기와 내보내기에 동일하게 적용됩니다.", "Effect used when a lyric or subtitle cue changes during playback. Applies to both preview and export."),
+        "fade_in": ("가사 시작 시점부터 서서히 나타나는 시간입니다. 0초로 설정하면 꺼집니다.", "Time to fade in from the start of each cue. Set to zero to disable."),
+        "fade_out": ("가사 종료 시점까지 서서히 사라지는 시간입니다. 0초로 설정하면 꺼집니다.", "Time to fade out before the end of each cue. Set to zero to disable."),
         "animation_duration": ("자막 전환 효과가 재생되는 시간입니다. 효과를 없음으로 선택하면 즉시 전환됩니다.", "Duration of each subtitle transition. None switches cues immediately."),
         "context_lines": ("현재 가사와 함께 표시할 이전 가사 수입니다. 위치는 이동 방향을 따릅니다.", "Previous cues shown alongside the current cue. Their position follows the flow direction."),
         "next_lines": ("미리 표시할 다음 가사 수입니다. 위치는 이동 방향을 따릅니다.", "Upcoming cues shown in advance. Their position follows the flow direction."),
@@ -156,6 +164,7 @@ class LyricsSection(FieldSection):
             "subtitle_wrap_width": spin(16, 100_000, 10),
             "subtitle_animation": animation,
             "subtitle_animation_duration": animation_duration,
+            **{key: spin(0, 3, 0.05) for key in self.FADE_KEYS},
             "subtitle_context_lines": context_lines,
             "subtitle_next_lines": next_lines,
             "subtitle_line_spacing": spin(0, 120, 1),
@@ -224,6 +233,9 @@ class LyricsSection(FieldSection):
         self.widgets["subtitle_wrap_width"].setSuffix(" px")
         self.widgets["subtitle_line_spacing"].setSuffix(" px")
         self.widgets["subtitle_cue_spacing"].setSuffix(" px")
+        for key in self.FADE_KEYS:
+            self.widgets[key].setSuffix(" 초" if korean else " s")
+            self.widgets[key].setSpecialValueText("없음" if korean else "None")
         self.widgets["subtitle_animation_duration"].setSuffix(" 초" if korean else " s")
         self.widgets["subtitle_accent_enabled"].setText("사용" if korean else "Enabled")
         self.widgets["subtitle_karaoke_enabled"].setText("사용" if korean else "Enabled")

@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QLineF, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QAction, QColor, QContextMenuEvent, QCursor, QDragEnterEvent, QDropEvent,
-    QFocusEvent, QKeySequence, QPainter, QPen, QWheelEvent,
+    QFocusEvent, QKeySequence, QImage, QPainter, QPen, QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QApplication, QGraphicsScene, QGraphicsView, QLabel, QMenu,
@@ -476,6 +476,7 @@ class LiveCanvas(QGraphicsView):
         self.translator = translator
         self.scene_model = CanvasScene(self)
         self.setScene(self.scene_model)
+        self._screen_effects: tuple[Source, ...] = ()
         self._items: dict[str, SourceItem] = {}
         self._retired_items: dict[str, SourceItem] = {}
         self._pan_button = Qt.MouseButton.NoButton
@@ -522,6 +523,35 @@ class LiveCanvas(QGraphicsView):
         )
         self._interaction_hint.hide()
 
+    def _refresh_screen_effects(self) -> None:
+        # A small edit can change the halo well outside the item's dirty rect.
+        effects = [s for s in self.store.sources() if s.is_screen_effect]
+        board = self.scene_model.artboard_rect
+        for effect in effects:
+            effect.width, effect.height = board.width(), board.height()
+        self._screen_effects = tuple(s for s in effects if s.visible)
+        mode = QGraphicsView.ViewportUpdateMode
+        self.setViewportUpdateMode(mode.FullViewportUpdate if self._screen_effects else mode.MinimalViewportUpdate)
+        self.viewport().update()
+
+    def drawForeground(self, painter: QPainter, rect: QRectF) -> None:
+        # View-only preview. Scene captures for export must remain unfiltered.
+        effects = self._screen_effects
+        board = self.scene_model.artboard_rect
+        if not effects or not rect.intersects(board):
+            super().drawForeground(painter, rect)
+            return
+        from app.preview.side_flash import apply_flash
+        scale = min(self.transform().m11(), 1280/max(board.width(), board.height()))
+        frame = QImage(max(1, round(board.width()*scale)), max(1, round(board.height()*scale)),
+                       QImage.Format.Format_RGB32)
+        with QPainter(frame) as capture:
+            capture.setRenderHints(painter.renderHints())
+            self.scene_model.render(capture, QRectF(frame.rect()), board, Qt.AspectRatioMode.IgnoreAspectRatio)
+        for effect in effects:
+            frame = apply_flash(frame, effect, 0.0)
+        painter.drawImage(board, frame)
+
     def source_content_bounds(self, source_id: str) -> QRectF | None:
         """Expose transformed content geometry without exposing the item collection."""
         item = self._items.get(source_id)
@@ -541,12 +571,16 @@ class LiveCanvas(QGraphicsView):
             item.source = source
             item.apply_source()
         self._items[source.id] = item
+        if source.is_screen_effect:
+            self._refresh_screen_effects()
 
     def remove_source(self, source_id: str) -> None:
         """Remove a source graphics item."""
         item = self._items.pop(source_id, None)
         if item:
             self._retire_item(source_id, item)
+            if item.source.is_screen_effect:
+                self._refresh_screen_effects()
 
     def replace_sources(self) -> None:
         """Safely rebuild all graphics items after a bulk project or preset change."""
@@ -569,9 +603,11 @@ class LiveCanvas(QGraphicsView):
             self.scene_model.blockSignals(False)
             self._setting_selection = False
         self.scene_model.clear_alignment_guides()
+        self._refresh_screen_effects()
 
     def _retire_item(self, source_id: str, item: SourceItem) -> None:
         """Hide removed items for safe reuse by Undo instead of deleting Qt objects."""
+        item.set_font_preview("")
         item.setSelected(False)
         item.setVisible(False)
         item.release_video_decoder()
@@ -592,12 +628,20 @@ class LiveCanvas(QGraphicsView):
         for item in {*self._items.values(), *self._retired_items.values()}:
             item.release_video_decoder()
 
+    def preview_font(self, source_ids: tuple[str, ...], family: str) -> None:
+        for source_id in source_ids:
+            item = self._items.get(source_id)
+            if item is not None:
+                item.set_font_preview(family)
+
     def update_source(self, source: Source) -> None:
         """Refresh canvas representation after an Inspector update."""
         item = self._items.get(source.id)
         if item:
             item.source = source
             item.apply_source()
+            if source.is_screen_effect:
+                self._refresh_screen_effects()
 
     def _show_interaction_hint(self, text: str) -> None:
         """Float a size / angle read-out near the pointer while dragging a handle."""
@@ -630,7 +674,7 @@ class LiveCanvas(QGraphicsView):
         copied.name = f"{source.name} copy"
         copied.x = x
         copied.y = y
-        copied.z_index = max((entry.z_index for entry in self.store.sources()), default=0) + 1
+        copied.z_index = max((entry.z_index for entry in self.store.sources() if not entry.is_screen_effect), default=0) + 1
         self.store.add(copied)
 
     def _on_selection_changed(self) -> None:

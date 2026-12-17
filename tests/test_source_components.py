@@ -66,6 +66,7 @@ class SourceComponentTests(unittest.TestCase):
             SourceType.NOW_PLAYING: ({"duration": 4.0}, {"now_playing_duration": 4.0}),
             SourceType.AUDIO_WAVEFORM: ({"line_width": 5.0}, {"visualizer_line_width": 5.0}),
             SourceType.AUDIO_LEVEL_METER: ({"segments": 20}, {"level_meter_segments": 20}),
+            SourceType.SCREEN_EFFECT: ({"strength": 20}, {"flash_strength": 20}),
             SourceType.PARTICLE_OVERLAY: ({"density": 30}, {"particle_density": 30}),
         }
         self.assertEqual(set(cases), set(SourceType))

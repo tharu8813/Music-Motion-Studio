@@ -59,6 +59,7 @@ _SOURCE_SHAPES = {
     "lyrics": '<path d="M4 5h16v11H9l-5 4z M8 9h8 M8 12h5"/>',
     "track_list": '<path d="M9 5h12 M9 12h12 M9 19h12 M3 5h1 M3 12h1 M3 19h1"/>',
     "now_playing": '<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>',
+    "screen_effect": '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M12 6l1.5 4.5L18 12l-4.5 1.5L12 18l-1.5-4.5L6 12l4.5-1.5Z"/>',
     "particle_overlay": '<path d="M12 3v4 M12 17v4 M3 12h4 M17 12h4 M6 6l2 2 M16 16l2 2 M18 6l-2 2 M8 16l-2 2"/>',
 }
 

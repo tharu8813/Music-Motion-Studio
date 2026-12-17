@@ -26,6 +26,10 @@ SUBTITLE_ADVANCED_GROUPS = {
 }
 
 
+FLASH_FIELDS = ("flash_filter", "flash_strength", "flash_glow", "flash_range",
+                "flash_thickness", "flash_speed", "flash_texture")
+
+
 class SourceType(str, Enum):
     """Kinds of visual source supported by the editor."""
 
@@ -45,6 +49,7 @@ class SourceType(str, Enum):
     NOW_PLAYING = "now_playing"
     AUDIO_WAVEFORM = "audio_waveform"
     AUDIO_LEVEL_METER = "audio_level_meter"
+    SCREEN_EFFECT = "screen_effect"
     PARTICLE_OVERLAY = "particle_overlay"
 
 
@@ -219,6 +224,8 @@ class Source:
     subtitle_fallback: str = "Lyrics are not available for this track."
     subtitle_animation: str = "glow"
     subtitle_animation_duration: float = 0.36
+    subtitle_fade_in: float = 0.0
+    subtitle_fade_out: float = 0.0
     subtitle_flow_direction: str = "up"
     subtitle_motion_easing: str = "auto"
     subtitle_motion_distance: float = 22.0
@@ -336,6 +343,13 @@ class Source:
     level_meter_low_color: str = "#22C55E"
     level_meter_mid_color: str = "#FACC15"
     level_meter_high_color: str = "#EF4444"
+    flash_filter: int = 75
+    flash_strength: int = 50
+    flash_glow: int = 50
+    flash_range: int = 76
+    flash_thickness: int = 20
+    flash_speed: int = 33
+    flash_texture: int = 70
     particle_style: str = "dust"
     particle_density: int = 42
     particle_speed: float = 1.0
@@ -387,6 +401,11 @@ class Source:
 
     def __post_init__(self) -> None:
         """Honor the former single-duration constructor argument."""
+        if self.is_screen_effect:
+            self.x = self.y = self.rotation = 0.0
+            self.scale = 1.0
+            self.group_id = None
+            self.z_index = 2_147_483_647
         if self.subtitle_cue_spacing is None:
             self.subtitle_cue_spacing = self.subtitle_line_spacing
         advanced = self.subtitle_advanced_settings
@@ -407,9 +426,16 @@ class Source:
             # so Canvas, Inspector, Preview, and export all agree.
             self.height = self.width
 
+    @property
+    def is_screen_effect(self) -> bool:
+        return self.source_type is SourceType.SCREEN_EFFECT
+
     def to_dict(self) -> dict[str, Any]:
         """Convert the model to JSON-compatible data."""
         result = asdict(self)
+        if not self.is_screen_effect:
+            for key in FLASH_FIELDS:
+                result.pop(key)
         if self.keyframes == KeyframeAnimation():
             result.pop("keyframes")
         for name in ("custom_intro_keyframes", "custom_outro_keyframes"):
@@ -485,6 +511,10 @@ class Source:
         return (self.music_reactive_band, self.music_reactive_attack,
                 self.music_reactive_release, self.music_reactive_sensitivity,
                 self.music_reactive_threshold, self.music_reactive_curve)
+
+    @property
+    def uses_lyric_fades(self) -> bool:
+        return self.subtitle_fade_in > 0 or self.subtitle_fade_out > 0
 
     def resolved_lyrics(self) -> Source:
         """Resolve active overrides without changing the saved basic settings."""
@@ -686,6 +716,8 @@ class Source:
             "subtitle_karaoke_blur_min_duration": (0.05, 3.0),
             "subtitle_karaoke_lift": (0.0, 16.0),
             "subtitle_animation_duration": (0.05, 3.0),
+            "subtitle_fade_in": (0.0, 3.0),
+            "subtitle_fade_out": (0.0, 3.0),
             "subtitle_motion_distance": (0.0, 200.0),
             "subtitle_stagger": (0.0, 0.8),
             "subtitle_anchor": (0.0, 1.0),
@@ -720,6 +752,7 @@ class Source:
                     f"{minimum:g} and {maximum:g}."
                 )
         bounded_integers = {
+            **dict.fromkeys(FLASH_FIELDS, (0, 100)),
             "visualizer_bars": (4, 96),
             # -1 means that lyric context is derived from source height. Track
             # lists use 0 because zero was never a valid visible-track count.

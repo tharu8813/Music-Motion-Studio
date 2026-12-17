@@ -10,6 +10,7 @@
     "minimum_app_version": "1.0.2"
   },
   "strings": {
+    "screen_effect": "화면 효과",
     "add_to_canvas": "캔버스에 추가",
     "album_cover": "앨범 커버",
     "app_title": "Music Motion Studio — 새 프로젝트",

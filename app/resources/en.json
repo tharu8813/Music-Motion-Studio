@@ -10,6 +10,7 @@
     "minimum_app_version": "1.0.2"
   },
   "strings": {
+    "screen_effect": "Screen effect",
     "add_to_canvas": "Add to canvas",
     "album_cover": "Album cover",
     "app_title": "Music Motion Studio — Untitled Project",

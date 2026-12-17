@@ -89,7 +89,7 @@ def build_dynamic_stack(project, scale: float, *, gpu_video: bool = False) -> Dy
         for first, second in zip(dynamic, dynamic[1:])
     ):
         raise ValueError("Native video requires a distinct Z position from other effects.")
-    static = [s for s in project.sources if s.visible and s.source_type not in dynamic_types]
+    static = [s for s in project.sources if s.visible and not s.is_screen_effect and s.source_type not in dynamic_types]
     bands: list[tuple[float | None, float | None]] = [
         (None, nextafter(dynamic[0].z_index, -inf)),
     ]

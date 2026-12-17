@@ -68,6 +68,7 @@ _TEXT: dict[str, dict[Language, str]] = {
     "time": {Language.KOREAN: "시간", Language.ENGLISH: "Time"},
     "logo": {Language.KOREAN: "로고", Language.ENGLISH: "Logo"},
     "watermark": {Language.KOREAN: "워터마크", Language.ENGLISH: "Watermark"},
+    "screen_effect": {Language.KOREAN: "화면 효과", Language.ENGLISH: "Screen effect"},
     "background": {Language.KOREAN: "배경", Language.ENGLISH: "Background"},
     "audio_visualizer": {Language.KOREAN: "오디오 비주얼라이저", Language.ENGLISH: "Audio visualizer"},
     "playlist": {Language.KOREAN: "플레이리스트", Language.ENGLISH: "Playlist"},

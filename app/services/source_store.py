@@ -6,7 +6,7 @@ from collections.abc import Iterable
 
 from PySide6.QtCore import QObject, Signal
 
-from app.models.source import Source, SourceType
+from app.models.source import FLASH_FIELDS, Source, SourceType
 from app.models.source_registry import source_registry
 from app.models.layer import LayerGroup
 
@@ -52,7 +52,7 @@ class SourceStore(QObject):
 
     def sources(self) -> list[Source]:
         """Return sources ordered by stacking index."""
-        return sorted(self._sources.values(), key=lambda source: source.z_index)
+        return sorted(self._sources.values(), key=lambda source: (source.is_screen_effect, source.z_index))
 
     def groups(self) -> list[LayerGroup]:
         """Return groups in their creation order."""
@@ -84,7 +84,7 @@ class SourceStore(QObject):
         changed = False
         for source_id in source_ids:
             source = self._sources.get(source_id)
-            if source and source.group_id != group_id:
+            if source and not source.is_screen_effect and source.group_id != group_id:
                 source.group_id = group_id
                 self.source_changed.emit(source)
                 changed = True
@@ -97,10 +97,11 @@ class SourceStore(QObject):
 
     def move_layers(self, source_ids: Iterable[str], direction: int) -> None:
         """Move a selected layer block one step while preserving internal order."""
-        selected = {source_id for source_id in source_ids if source_id in self._sources}
+        selected = {source_id for source_id in source_ids
+                    if source_id in self._sources and not self._sources[source_id].is_screen_effect}
         if not selected or direction == 0:
             return
-        ordered = self.sources()
+        ordered = [s for s in self.sources() if not s.is_screen_effect]
         indices = (
             range(len(ordered) - 2, -1, -1)
             if direction > 0 else range(1, len(ordered))
@@ -113,10 +114,11 @@ class SourceStore(QObject):
 
     def move_layers_to_edge(self, source_ids: Iterable[str], front: bool) -> None:
         """Move selected layers to the front or back as one stable block."""
-        selected = {source_id for source_id in source_ids if source_id in self._sources}
+        selected = {source_id for source_id in source_ids
+                    if source_id in self._sources and not self._sources[source_id].is_screen_effect}
         if not selected:
             return
-        ordered = self.sources()
+        ordered = [s for s in self.sources() if not s.is_screen_effect]
         moving = [source for source in ordered if source.id in selected]
         remaining = [source for source in ordered if source.id not in selected]
         self._apply_back_to_front_order(
@@ -144,7 +146,7 @@ class SourceStore(QObject):
                 if group_id is not None and group_id not in self._groups:
                     continue
                 source = self._sources.get(source_id)
-                if source is not None and source.group_id != group_id:
+                if source is not None and not source.is_screen_effect and source.group_id != group_id:
                     source.group_id = group_id
                     group_changed = True
         self._apply_back_to_front_order(
@@ -162,7 +164,7 @@ class SourceStore(QObject):
             self.groups_changed.emit()
 
     def _apply_back_to_front_order(self, ordered: list[Source]) -> None:
-        for z_index, source in enumerate(ordered):
+        for z_index, source in enumerate(s for s in ordered if not s.is_screen_effect):
             if source.z_index != z_index:
                 source.z_index = z_index
                 self.source_changed.emit(source)
@@ -216,6 +218,11 @@ class SourceStore(QObject):
         source = self._sources.get(source_id)
         if source is None:
             return
+        if source.is_screen_effect:
+            changes = {k: v for k, v in changes.items()
+                       if k in FLASH_FIELDS or k in {"name", "visible", "locked"}}
+            if not changes:
+                return
         if "name" in changes and (not isinstance(changes["name"], str) or not changes["name"].strip()):
             changes["name"] = source.name
         if source.source_type is SourceType.ALBUM_COVER:

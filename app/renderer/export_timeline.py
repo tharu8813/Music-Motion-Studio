@@ -14,7 +14,7 @@ from app.animation.track_edges import bound_edge_durations, maximum_edge_duratio
 from app.models.playlist import PlaylistTrack
 from app.models.source import Source, SourceType
 from app.preview.album_art import AMBIENT_FLOW_HZ
-from app.preview.frame_state import MixJunction, mix_phase_durations, segment_junction, lyric_instrumental_windows
+from app.preview.frame_state import MixJunction, mix_phase_durations, segment_junction, lyric_instrumental_windows, lyric_fade_window
 from app.timeline.compiler import compile_playlist
 from app.timeline.render_plan import CompiledRenderPlan, visual_segments
 
@@ -112,7 +112,7 @@ class ExportTimelinePlanner:
             return
         animated_lyrics = any(
             s.source_type is SourceType.LYRICS and (
-                s.subtitle_animation != "none" or s.subtitle_karaoke_enabled
+                s.subtitle_animation != "none" or s.subtitle_karaoke_enabled or s.uses_lyric_fades
                 or s.subtitle_intro_enabled or s.subtitle_intro_midtrack
             ) for s in sources
         )
@@ -419,7 +419,7 @@ class ExportTimelinePlanner:
     @staticmethod
     def _can_retime_lyric_band(sources: Sequence[Source]) -> bool:
         if not any(source.source_type is SourceType.LYRICS and (
-                source.subtitle_animation != "none" or source.subtitle_karaoke_enabled
+                source.subtitle_animation != "none" or source.subtitle_karaoke_enabled or source.uses_lyric_fades
                 or source.subtitle_intro_enabled or source.subtitle_intro_midtrack)
                 for source in sources):
             return False
@@ -650,6 +650,15 @@ class ExportTimelinePlanner:
         if lyric_sources:
             track_offset = track.lyrics_timing_offset_seconds
             for source in lyric_sources:
+                if source.uses_lyric_fades:
+                    for index in range(len(track.lyrics)):
+                        left, right, entrance, exit_time = lyric_fade_window(track, source, index)
+                        for a, b in ((left, left + entrance), (right - exit_time, right)):
+                            a, b = max(intro, a), min(intro + stable, b)
+                            if b > a:
+                                ranges.append(ExportTimelinePlanner._lyric_frame_range(
+                                    a, b, start, animation_fps,
+                                ))
                 intervals = list(lyric_instrumental_windows(track, source)) if source.subtitle_intro_midtrack else []
                 cues = [cue for cue in track.lyrics if str(cue.get("text", "")).strip()]
                 if source.subtitle_karaoke_enabled:

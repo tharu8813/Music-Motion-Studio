@@ -455,7 +455,7 @@ TYPE_SPECIFIC_FIELD_KEYS: tuple[str, ...] = (
     "track_list_current_scale", "track_list_show_dividers",
     "now_playing_style", "now_playing_duration", "now_playing_exit",
     "now_playing_exit_duration", "now_playing_label", "now_playing_align",
-    "subtitle_animation", "subtitle_animation_duration", "subtitle_context_lines",
+    "subtitle_animation", "subtitle_animation_duration", "subtitle_fade_in", "subtitle_fade_out", "subtitle_context_lines",
     "subtitle_next_lines", "subtitle_line_spacing", "subtitle_cue_spacing", "subtitle_previous_opacity",
     "subtitle_timing_offset", "subtitle_current_scale",
     "subtitle_accent_enabled", "subtitle_accent_color", "subtitle_line_styles",

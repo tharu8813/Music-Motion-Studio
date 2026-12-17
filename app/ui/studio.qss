@@ -108,6 +108,7 @@ QTabBar::tab:selected, #leftProjectTabs QTabBar::tab:selected,
 }
 QTabBar::tab:hover:!selected { background: @hover; color: @text; }
 QTabBar::tab:disabled { color: @muted; }
+QTabBar#fontLanguageTabs::tab { padding: 6px 8px; }
 #settingsTabs::pane, #bottomWorkspaceTabs::pane, #timelineTabs::pane,
 #inspectorPropertyTabs::pane { border: 0; border-radius: 0; top: 0; background: @panel; }
 #timelineTabs QTabBar::tab { background: transparent; color: @muted; border: 0; padding: 7px 16px; margin-right: 4px; }

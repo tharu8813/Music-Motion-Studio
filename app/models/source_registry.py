@@ -15,7 +15,7 @@ from app.models.source import Source, SourceType
 from app.models.source_components import (
     AlbumCoverComponent, BackgroundComponent, ImageComponent, LevelMeterComponent,
     LyricsComponent, NowPlayingComponent, ParticleComponent, ProgressComponent,
-    ShapeComponent, SourceComponent, TextComponent, TimeComponent,
+    ScreenEffectComponent, ShapeComponent, SourceComponent, TextComponent, TimeComponent,
     TrackListComponent, VideoComponent, VisualizerComponent, WaveformComponent,
 )
 
@@ -99,6 +99,7 @@ for _source_type, _component in {
     SourceType.NOW_PLAYING: NowPlayingComponent,
     SourceType.AUDIO_WAVEFORM: WaveformComponent,
     SourceType.AUDIO_LEVEL_METER: LevelMeterComponent,
+    SourceType.SCREEN_EFFECT: ScreenEffectComponent,
     SourceType.PARTICLE_OVERLAY: ParticleComponent,
 }.items():
     source_registry.register(SourceDefinition(_source_type, _component))

@@ -150,6 +150,8 @@ class LyricsComponent(TextComponent):
     fallback: str = _legacy("subtitle_fallback")
     animation: str = _legacy("subtitle_animation")
     animation_duration: float = _legacy("subtitle_animation_duration")
+    fade_in: float = _legacy("subtitle_fade_in")
+    fade_out: float = _legacy("subtitle_fade_out")
     flow_direction: str = _legacy("subtitle_flow_direction")
     motion_easing: str = _legacy("subtitle_motion_easing")
     motion_distance: float = _legacy("subtitle_motion_distance")
@@ -360,3 +362,14 @@ class ParticleComponent(SourceComponent):
     glow: float = _legacy("particle_glow")
     secondary_color: str = _legacy("particle_secondary_color")
     seed: int = _legacy("particle_seed")
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenEffectComponent(SourceComponent):
+    filter: int = _legacy("flash_filter")
+    strength: int = _legacy("flash_strength")
+    glow: int = _legacy("flash_glow")
+    range: int = _legacy("flash_range")
+    thickness: int = _legacy("flash_thickness")
+    speed: int = _legacy("flash_speed")
+    texture: int = _legacy("flash_texture")

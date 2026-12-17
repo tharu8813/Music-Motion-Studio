@@ -295,6 +295,7 @@ class ExportPreviewDialog(QDialog):
         ] = ()
         self._cached_animated_source_ids: frozenset[str] = frozenset()
         self._cached_visible_source_ids: frozenset[str] = frozenset()
+        self._screen_effects: tuple[Source, ...] = ()
         self._cached_source_items: tuple[SourceItem, ...] = ()
         self._cached_music_reaction_items: tuple[SourceItem, ...] = ()
         self._cached_source_z_by_id: dict[str, float] = {}
@@ -1293,7 +1294,9 @@ class ExportPreviewDialog(QDialog):
             gpu_video_filters,
         )
         raster_dynamic_ids = frozenset(canvas_dynamic_ids - direct_video_ids)
-        use_gpu_layers = self.gpu_preview_enabled and self.gpu_surface is not None
+        # Screen-space filtering needs a single frame including the video
+        # and audio overlays. The GPU surface can still present this image.
+        use_gpu_layers = self.gpu_preview_enabled and self.gpu_surface is not None and not self._screen_effects
         audio_overlays = [
             overlay for _index, overlay
             in self._active_overlay_entries(playlist_seconds)
@@ -1314,7 +1317,7 @@ class ExportPreviewDialog(QDialog):
             canvas_dynamic_ids - self._cached_video_source_ids - self._cached_step_lyric_ids
         ) | (canvas_dynamic_ids & self._cached_time_driven_video_ids)
         self._scene_cadence_target = (
-            self.presentation_fps if phase is not None or continuous_canvas_ids
+            self.presentation_fps if phase is not None or continuous_canvas_ids or self._screen_effects
             else min(self.preview_fps, self.presentation_fps) if audio_overlays
             else 0
         )
@@ -1354,6 +1357,8 @@ class ExportPreviewDialog(QDialog):
             ordered_canvas=full_canvas_ordered_required,
             video_z_banded=video_z_banded,
         )
+        if self._screen_effects:
+            composition_key = (*composition_key, playlist_seconds)
         composition_needed = composition_key != self._last_composition_key
         gpu_submitted = False
         if composition_needed:
@@ -1474,6 +1479,10 @@ class ExportPreviewDialog(QDialog):
                         self._paint_cpu_fallback_layer(painter, layer)
                     painter.end()
                 self._composite_export_overlays(track, elapsed)
+                if self._screen_effects:
+                    from app.preview.side_flash import apply_flash
+                    for effect in self._screen_effects:
+                        self._image = apply_flash(self._image, effect, playlist_seconds)
             self._last_composition_key = composition_key
         time_text = (
             f"{format_timestamp(self.timeline.value() / TIMELINE_SCALE)} / "
@@ -1882,6 +1891,7 @@ class ExportPreviewDialog(QDialog):
         transition_backgrounds: list[tuple[str, float]] = []
         animated_source_ids: set[str] = set()
         visible_source_ids: set[str] = set()
+        effects = []
         source_items: list[SourceItem] = []
         music_reaction_items: list[SourceItem] = []
         source_z_by_id: dict[str, float] = {}
@@ -1892,6 +1902,9 @@ class ExportPreviewDialog(QDialog):
                     or not item.source.visible):
                 continue
             source = item.source
+            if source.is_screen_effect:
+                effects.append(source)
+                continue
             source_items.append(item)
             if source.source_type in {SourceType.TEXT, SourceType.LYRICS} and source.uses_bass_reaction:
                 music_reaction_items.append(item)
@@ -1906,7 +1919,7 @@ class ExportPreviewDialog(QDialog):
             effective = source.resolved_lyrics() if source.source_type is SourceType.LYRICS else source
             if (
                 source.source_type is SourceType.LYRICS
-                and effective.subtitle_animation == "none"
+                and effective.subtitle_animation == "none" and not effective.uses_lyric_fades
                 and not effective.subtitle_karaoke_enabled
                 and not effective.subtitle_intro_enabled
                 and effective.subtitle_next_lines == 0
@@ -1960,6 +1973,8 @@ class ExportPreviewDialog(QDialog):
         )
         self._cached_animated_source_ids = frozenset(animated_source_ids)
         self._cached_visible_source_ids = frozenset(visible_source_ids)
+        # QGraphicsScene.items() lists the topmost item first.
+        self._screen_effects = tuple(reversed(effects))
         self._cached_source_items = tuple(source_items)
         # The editor invalidates partitions when source visibility or settings
         # change. Only reactive text/lyrics need a per-frame music envelope.
@@ -2134,7 +2149,7 @@ class ExportPreviewDialog(QDialog):
     ) -> dict[str, GpuColorFilter]:
         """Configure direct frame retention and shader-owned color effects."""
         direct_gpu_available = (
-            self.gpu_preview_enabled
+            not getattr(self, "_screen_effects", ()) and self.gpu_preview_enabled
             and self.gpu_surface is not None
         )
         result: dict[str, GpuColorFilter] = {}
@@ -2186,7 +2201,7 @@ class ExportPreviewDialog(QDialog):
         """
         if (
             not self.gpu_preview_enabled
-            or self.gpu_surface is None
+            or self.gpu_surface is None or getattr(self, "_screen_effects", ())
         ):
             return frozenset(), []
         scale = self._active_render_scale

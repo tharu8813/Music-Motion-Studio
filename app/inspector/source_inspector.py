@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from PySide6.QtCore import Qt, QSettings, Signal
-from PySide6.QtGui import QColor, QFontDatabase
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -30,6 +30,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.dialogs.online_font_dialog import OnlineFontDialog
+from app.services.online_fonts import CATALOG
+from app.inspector.font_family_combo import FontFamilyCombo
 from app.inspector.editors import (
     album_cover_editor,
     audio_level_meter_editor,
@@ -58,7 +61,7 @@ from app.inspector.editors.now_playing_editor import NowPlayingSection
 from app.inspector.editors.album_cover_editor import AlbumDiscSection
 from app.inspector.editors.particle_overlay_editor import ParticleSection
 from app.inspector.editors.track_list_editor import TrackListSection
-from app.models.source import SHAPE_KINDS, TEXT_SOURCE_TYPES, Source, SourceType
+from app.models.source import FLASH_FIELDS, SHAPE_KINDS, TEXT_SOURCE_TYPES, Source, SourceType
 from app.models.source_registry import source_registry
 from app.dialogs.color_editor_dialog import ColorEditorDialog
 from app.dialogs.lyrics_line_style_dialog import LyricsLineStyleDialog
@@ -125,6 +128,7 @@ class SourceInspector(QScrollArea):
     """Editable property panel with guarded, two-way SourceStore binding."""
 
     animation_preview_requested = Signal(str)
+    font_preview_requested = Signal(object, str)
     custom_motion_requested = Signal(str, str)
 
     _ANIMATION_LABELS = {
@@ -397,6 +401,14 @@ class SourceInspector(QScrollArea):
         for label, value in (("Line", "line"), ("Filled", "filled"), ("Mirror", "mirror")):
             self.waveform_style_combo.addItem(label, value)
         self.level_meter = LevelMeterSection(self._spin, self._color_button)
+        self.flash_controls = {}
+        for key in FLASH_FIELDS:
+            spin = self._spin(0, 100, 1)
+            spin.setDecimals(0)
+            self._slider_spin_editor(spin)
+            self._add_labeled_row(content_form, key, spin)
+            spin.valueChanged.connect(lambda value, field=key: self._update(field, int(value)))
+            self.flash_controls[key] = spin
         self.particle = ParticleSection(self._spin, self._color_button)
         self._add_labeled_row(content_form, "shape", self.shape_kind_combo)
         self._add_labeled_row(content_form, "progress_style", self.progress_style_combo)
@@ -489,11 +501,19 @@ class SourceInspector(QScrollArea):
             ("Black · 900", 900),
         ):
             self.font_weight_combo.addItem(label, value)
-        self.font_family_combo = QComboBox()
-        self.font_family_combo.setEditable(True)
-        self.font_family_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.font_family_combo.addItems(sorted(QFontDatabase.families(), key=str.casefold))
+        self.font_family_combo = FontFamilyCombo()
+        self._font_paths: dict[str, str] = {}
+        for font in CATALOG:
+            if font.path.is_file():
+                self._register_font(str(font.path))
+        self.font_family_combo.preview_changed.connect(
+            lambda family: self.font_preview_requested.emit(self._source_ids, family)
+        )
         self.font_add_button = QPushButton()
+        font_menu = QMenu(self.font_add_button)
+        self.font_local_action = font_menu.addAction("")
+        self.font_online_action = font_menu.addAction("")
+        self.font_add_button.setMenu(font_menu)
         font_row = QWidget()
         font_layout = QHBoxLayout(font_row)
         font_layout.setContentsMargins(0, 0, 0, 0)
@@ -631,6 +651,7 @@ class SourceInspector(QScrollArea):
             self.waveform_style_combo,
             *self.level_meter.widgets.values(),
             *self.particle.widgets.values(),
+            *self.flash_controls.values(),
             self.width_spin, self.height_spin, self.rotation_spin, self.scale_spin,
             self.opacity_spin, self.radius_spin, self.outline_spin, self.font_size_spin,
             self.font_weight_combo,
@@ -728,6 +749,13 @@ class SourceInspector(QScrollArea):
         """Return localized, user-facing guidance for one Inspector property."""
         korean = self.translator.is_korean
         common = {
+            "flash_filter": ("어두운 색조와 대비를 조절합니다.", "Adjust the darker tone and contrast."),
+            "flash_strength": ("화면이 흔들리는 폭을 조절합니다.", "Adjust camera movement."),
+            "flash_glow": ("밝은 부분에서 퍼지는 빛의 세기를 조절합니다.", "Adjust the light from highlights."),
+            "flash_range": ("빛이 퍼지는 범위를 조절합니다. 0이면 글로우가 꺼집니다.", "Adjust the spread of light. Zero disables glow."),
+            "flash_thickness": ("빛 번짐의 폭을 조절합니다.", "Adjust the width of the halo."),
+            "flash_speed": ("플래시와 화면 흔들림의 속도를 조절합니다.", "Adjust flash and camera speed."),
+            "flash_texture": ("필름 입자와 세로 흠집의 선명도를 조절합니다.", "Adjust film grain and vertical scratches."),
             **MotionSection.HELP,
             "name": ("레이어와 캔버스에서 이 요소를 구분하는 이름입니다. 영상에는 직접 표시되지 않습니다.", "Identifies this source in Layers and on the Canvas. It is not rendered into the video."),
             "text": ("표시할 문구입니다. %title%, %artist%, %album% 같은 토큰은 재생 중인 곡 정보로 자동 교체됩니다.", "Text to display. Tokens such as %title%, %artist%, and %album% are replaced with current-track data."),
@@ -762,7 +790,7 @@ class SourceInspector(QScrollArea):
             "outline": ("요소 가장자리에 그리는 윤곽선의 두께입니다. 0이면 표시하지 않습니다.", "Width of the outline drawn around the source. Set to 0 to hide it."),
             "font_size": ("텍스트의 기준 글꼴 크기입니다. 요소 크기와 배율은 별도로 적용됩니다.", "Base text size. Source dimensions and scale are applied separately."),
             "font_weight": ("글자의 굵기를 가늘게부터 매우 굵게까지 선택합니다. 글꼴이 지원하지 않는 굵기는 가장 가까운 굵기로 표시될 수 있습니다.", "Selects the glyph weight from light to black. Fonts without an exact weight may use the nearest available weight."),
-            "font_family": ("텍스트에 사용할 글꼴입니다. 글꼴 추가 버튼으로 TTF 또는 OTF 파일을 등록할 수 있습니다.", "Font used for text. Add Font can register a TTF or OTF file."),
+            "font_family": ("글꼴 추가에서 온라인 글꼴을 내려받거나 TTF·OTF 파일을 등록할 수 있습니다.", "Use Add font to download online fonts or register a TTF or OTF file."),
             "fill_color": ("도형, 텍스트 또는 효과의 주 색상입니다. 색상 창에서 알파를 0으로 설정하면 요소 전체 투명도는 유지하면서 배경만 완전히 투명하게 만들 수 있습니다.", "Primary fill or background color. Set alpha to 0 in the color dialog to make the background fully transparent without changing overall source opacity."),
             "text_color": ("글자에 직접 적용되는 기본 색상입니다. 색상 창에서 현재 곡의 퍼스널 컬러와 밝기·채도·색조 보정도 함께 설정할 수 있습니다.", "The primary color applied directly to the text. The color dialog also supports the current track's personal color with brightness, saturation, and hue adjustments."),
             "outline_color": ("윤곽선에 사용할 색상입니다. 윤곽선 두께가 0보다 클 때 보입니다.", "Outline color, visible when outline width is greater than zero."),
@@ -956,6 +984,7 @@ class SourceInspector(QScrollArea):
             SourceType.NOW_PLAYING: ("현재 재생", "Now playing"),
             SourceType.AUDIO_WAVEFORM: ("오디오 파형", "Audio waveform"),
             SourceType.AUDIO_LEVEL_METER: ("오디오 레벨 미터", "Audio level meter"),
+            SourceType.SCREEN_EFFECT: ("화면 효과", "Screen effect"),
             SourceType.PARTICLE_OVERLAY: ("파티클/노이즈", "Particles / noise"),
         }
         if source_type is None:
@@ -981,6 +1010,8 @@ class SourceInspector(QScrollArea):
         special_type = next(iter(source_types)) if len(source_types) == 1 else None
         self.property_tabs.setTabText(
             self._tab_indices["special"],
+            ("측면 플래시" if self.translator.is_korean else "Side Flash")
+            if special_type is SourceType.SCREEN_EFFECT else
             CATEGORY_LABELS["special"][0 if self.translator.is_korean else 1],
         )
         label = self._form_labels["text"]
@@ -1000,6 +1031,8 @@ class SourceInspector(QScrollArea):
             )
             if category in {"animation", "other"}:
                 has_visible_field = has_visible_field or bool(sources)
+            if special_type is SourceType.SCREEN_EFFECT:
+                has_visible_field = category == "special"
             self.property_tabs.setTabVisible(
                 self._tab_indices[category], bool(sources) and has_visible_field,
             )
@@ -1024,6 +1057,8 @@ class SourceInspector(QScrollArea):
         korean = self.translator.is_korean
         for key, label in self._form_labels.items():
             category = self._field_categories.get(key)
+            if category and not self.property_tabs.isTabVisible(self._tab_indices[category]):
+                continue
             if category is None or not self._source_ids or not self._field_visibility.get(key, False):
                 continue
             category_name = CATEGORY_LABELS[category][0 if korean else 1]
@@ -1089,6 +1124,8 @@ class SourceInspector(QScrollArea):
     def _update_source_specific_fields(self, source: Source | None) -> None:
         """Dispatch type-specific editing through the registered legacy adapter."""
         with self._batched_field_visibility():
+            for key in FLASH_FIELDS:
+                self._set_field_visible(key, bool(source and source.is_screen_effect))
             if source is None:
                 self._update_legacy_source_specific_fields(None)
                 return
@@ -1099,6 +1136,8 @@ class SourceInspector(QScrollArea):
 
     def _update_legacy_source_specific_fields(self, source: Source | None) -> None:
         source_type = source.source_type if source else None
+        for key in FLASH_FIELDS:
+            self._set_field_visible(key, source_type is SourceType.SCREEN_EFFECT)
         is_background = source_type is SourceType.BACKGROUND
         text_types = {
             SourceType.TEXT, SourceType.TIME, SourceType.LYRICS,
@@ -1457,15 +1496,15 @@ class SourceInspector(QScrollArea):
             widget.valueChanged.connect(
                 lambda _value, key=field, control=widget: self._update(key, control.value())
             )
-        self.font_family_combo.currentTextChanged.connect(
-            lambda value: self._update("font_family", value.strip() or "Segoe UI")
-        )
+        self.font_family_combo.currentTextChanged.connect(self._change_font)
         self.font_weight_combo.currentIndexChanged.connect(
             lambda _index: self._update(
                 "font_weight", self.font_weight_combo.currentData(),
             )
         )
-        self.font_add_button.clicked.connect(self._add_font_file)
+        self.font_local_action.triggered.connect(self._add_font_file)
+        self.font_online_action.triggered.connect(lambda: self._online_font())
+        self.font_family_combo.online_requested.connect(self._online_font)
         self.z_spin.valueChanged.connect(lambda _value: self._update("z_index", self.z_spin.value()))
         self.animation_fit_mix_check.toggled.connect(
             lambda value: self._update("animation_fit_mix", value))
@@ -1553,7 +1592,7 @@ class SourceInspector(QScrollArea):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             changes = dialog.settings()
             if len(self._source_ids) > 1:
-                for key in LyricsAnimationDialog.REALTIME_CONTROLS:
+                for key in (*LyricsAnimationDialog.REALTIME_CONTROLS, *LyricsSection.FADE_KEYS):
                     if key in changes and changes[key] == getattr(source, key):
                         changes.pop(key)
             self._apply_updates(changes)
@@ -1623,6 +1662,30 @@ class SourceInspector(QScrollArea):
         self._update("background_track_transition", enabled)
         self._update_common_visibility(self._selected_sources())
 
+    def _change_font(self, value: str) -> None:
+        if self._updating or not self._source_ids or "font_family" in self._lyrics_locked_fields:
+            return
+        family = value.strip() or "Segoe UI"
+        self._apply_updates({"font_family": family, "font_path": self._font_paths.get(family, "")})
+
+    def _online_font(self, language: int = 0) -> None:
+        selection = self._source_ids
+        if not selection:
+            return
+        dialog = OnlineFontDialog(self, self.translator.is_korean, language)
+        dialog.preview_changed.connect(lambda family: self.font_preview_requested.emit(selection, family))
+        if dialog.exec() and selection == self._source_ids:
+            self._apply_font_file(dialog.path)
+        dialog.deleteLater()
+
+    def _register_font(self, path: str) -> tuple[str, ...]:
+        families = load_application_font(path)
+        for family in families:
+            self._font_paths[family] = path
+            if self.font_family_combo.findText(family) < 0:
+                self.font_family_combo.add_family(family)
+        return families
+
     def _add_font_file(self) -> None:
         """Register a user font and bind its primary family to the selected source."""
         if not self._source_id:
@@ -1634,17 +1697,18 @@ class SourceInspector(QScrollArea):
             "",
             "Font files (*.ttf *.otf);;TrueType/OpenType (*.ttf *.otf)",
         )
-        if not path:
-            return
-        families = load_application_font(path)
+        if path:
+            self._apply_font_file(path)
+
+    def _apply_font_file(self, path: str) -> None:
+        families = self._register_font(path)
         if not families:
             self.subtitle.setText(
-                "글꼴 파일을 등록할 수 없습니다." if korean else "The font file could not be registered."
+                "글꼴 파일을 등록할 수 없습니다." if self.translator.is_korean
+                else "The font file could not be registered."
             )
             return
         family = families[0]
-        if self.font_family_combo.findText(family) < 0:
-            self.font_family_combo.addItem(family)
         self._updating = True
         try:
             self.font_family_combo.setCurrentText(family)
@@ -1891,6 +1955,7 @@ class SourceInspector(QScrollArea):
         self._update_property_navigation()
 
     def retranslate(self) -> None:
+        self.font_family_combo.retranslate(self.translator.is_korean)
         self.property_search.setPlaceholderText(
             "속성 검색…" if self.translator.is_korean else "Search properties…"
         )
@@ -1964,6 +2029,10 @@ class SourceInspector(QScrollArea):
         labels.update(TrackListSection.LABELS)
         labels.update(NowPlayingSection.LABELS)
         labels.update(AlbumDiscSection.LABELS)
+        labels.update(zip(FLASH_FIELDS, (
+            ("필터", "Filter"), ("강도", "Strength"), ("글로우", "Glow"),
+            ("범위", "Range"), ("굵기", "Thickness"), ("속도", "Speed"), ("질감", "Texture"),
+        ), strict=True))
         labels.update(ParticleSection.LABELS)
         labels.update(TypographySection.LABELS)
         labels.update(MotionSection.LABELS)
@@ -2001,6 +2070,8 @@ class SourceInspector(QScrollArea):
             if korean else "Edit long text in a separate window."
         )
         self.font_add_button.setText("글꼴 추가" if korean else "Add font")
+        self.font_local_action.setText("글꼴 파일 추가…" if korean else "Add font file…")
+        self.font_online_action.setText("온라인 글꼴…" if korean else "Online fonts…")
         weight_labels = (
             ("얇게 · 300", "보통 · 400", "중간 · 500", "세미 볼드 · 600",
              "굵게 · 700", "매우 굵게 · 800", "블랙 · 900")
@@ -2192,6 +2263,8 @@ class SourceInspector(QScrollArea):
             if (source := self.store.get(source_id)) is not None
         ]
         selection_changed = identifiers != self._source_ids
+        if selection_changed and self.font_family_combo.view().isVisible():
+            self.font_family_combo.hidePopup()
         self._source_ids = identifiers
         self._source_id = (
             active.id if active is not None and active.id in identifiers
@@ -2314,6 +2387,8 @@ class SourceInspector(QScrollArea):
         self._update_source_specific_fields(source)
         self._updating = True
         try:
+            for key, spin in self.flash_controls.items():
+                spin.setValue(getattr(source, key))
             self.name_edit.setText(source.name)
             self.text_edit.setText(source.text)
             self.file_path_edit.setText(source.content_path)
@@ -2339,9 +2414,9 @@ class SourceInspector(QScrollArea):
                 )
             self.font_weight_combo.setCurrentIndex(weight_index)
             if source.font_path:
-                load_application_font(source.font_path)
+                self._register_font(source.font_path)
             if self.font_family_combo.findText(source.font_family) < 0:
-                self.font_family_combo.addItem(source.font_family)
+                self.font_family_combo.add_family(source.font_family)
             self.font_family_combo.setCurrentText(source.font_family)
             self.shape_kind_combo.setCurrentIndex(self.shape_kind_combo.findData(source.shape_kind))
             self.progress_style_combo.setCurrentIndex(max(0, self.progress_style_combo.findData(source.progress_style)))
@@ -2480,6 +2555,7 @@ source_registry.get(SourceType.TIME).inspector = time_editor.edit
 source_registry.get(SourceType.AUDIO_VISUALIZER).inspector = audio_visualizer_editor.edit
 source_registry.get(SourceType.AUDIO_WAVEFORM).inspector = audio_waveform_editor.edit
 source_registry.get(SourceType.AUDIO_LEVEL_METER).inspector = audio_level_meter_editor.edit
+source_registry.get(SourceType.SCREEN_EFFECT).inspector = _inspect_legacy_source
 source_registry.get(SourceType.PARTICLE_OVERLAY).inspector = particle_overlay_editor.edit
 source_registry.get(SourceType.LYRICS).inspector = lyrics_editor.edit
 source_registry.get(SourceType.TRACK_LIST).inspector = track_list_editor.edit

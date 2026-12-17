@@ -817,15 +817,16 @@ class MainWindow(QMainWindow):
         sources = self._selected_editable_sources()
         if not sources:
             return
-        highest_z = max((source.z_index for source in self.store.sources()), default=0)
+        highest_z = max((source.z_index for source in self.store.sources() if not source.is_screen_effect), default=0)
         for index, source in enumerate(sources, start=1):
             payload = source.to_dict()
             payload.pop("id", None)
             copied = Source.from_dict(payload)
             copied.name = f"{source.name} copy"
-            copied.x += 24
-            copied.y += 24
-            copied.z_index = highest_z + index
+            if not copied.is_screen_effect:
+                copied.x += 24
+                copied.y += 24
+                copied.z_index = highest_z + index
             self.store.add(copied)
         self.statusBar().showMessage(
             "선택한 요소를 복제했습니다." if self.translator.is_korean
@@ -926,7 +927,7 @@ class MainWindow(QMainWindow):
             return
         self._clipboard_paste_serial += 1
         offset = 24.0 * self._clipboard_paste_serial
-        highest_z = max((source.z_index for source in self.store.sources()), default=0.0)
+        highest_z = max((source.z_index for source in self.store.sources() if not source.is_screen_effect), default=0.0)
         pasted: list[Source] = []
         try:
             for index, payload in enumerate(payloads, start=1):
@@ -938,9 +939,10 @@ class MainWindow(QMainWindow):
                     if self.translator.is_korean
                     else f"{copied.name} copy"
                 )
-                copied.x += offset
-                copied.y += offset
-                copied.z_index = highest_z + index
+                if not copied.is_screen_effect:
+                    copied.x += offset
+                    copied.y += offset
+                    copied.z_index = highest_z + index
                 pasted.append(copied)
         except (KeyError, TypeError, ValueError) as error:
             LOGGER.warning("Rejected invalid source clipboard payload: %s", error)
@@ -1265,7 +1267,7 @@ class MainWindow(QMainWindow):
             )),
             ("audio_effects", (
                 SourceType.AUDIO_VISUALIZER, SourceType.AUDIO_WAVEFORM,
-                SourceType.AUDIO_LEVEL_METER, SourceType.PARTICLE_OVERLAY,
+                SourceType.AUDIO_LEVEL_METER, SourceType.PARTICLE_OVERLAY, SourceType.SCREEN_EFFECT,
             )),
         )
         self.insert_category_menus: dict[str, QMenu] = {}
@@ -1559,6 +1561,7 @@ class MainWindow(QMainWindow):
         )
         self.inspector.set_mix_transitions_active(self.project_settings.transition_mode != "none")
         self.playlist_service.playlist_changed.connect(self.inspector.refresh_lyrics_status)
+        self.inspector.font_preview_requested.connect(self.canvas.preview_font)
         self.inspector.animation_preview_requested.connect(
             self._preview_source_animation
         )
@@ -1841,6 +1844,7 @@ class MainWindow(QMainWindow):
             ("audio_waveform", SourceType.AUDIO_WAVEFORM),
             ("audio_level_meter", SourceType.AUDIO_LEVEL_METER),
             ("particle_overlay", SourceType.PARTICLE_OVERLAY),
+            ("screen_effect", SourceType.SCREEN_EFFECT),
         ]
         variant_parents = {
             SourceType.TIME: SourceType.TEXT,
@@ -1864,7 +1868,7 @@ class MainWindow(QMainWindow):
                 SourceType.AUDIO_LEVEL_METER,
             )),
             ("scene", (
-                SourceType.BACKGROUND, SourceType.PARTICLE_OVERLAY,
+                SourceType.BACKGROUND, SourceType.PARTICLE_OVERLAY, SourceType.SCREEN_EFFECT,
             )),
         )
         self._source_category_sections: dict[str, QWidget] = {}
@@ -2162,6 +2166,9 @@ class MainWindow(QMainWindow):
         elif source_type is SourceType.NOW_PLAYING:
             default_text = "NOW PLAYING\nTrack title\nArtist"
         artboard = self.canvas.scene_model.artboard_rect
+        if source_type is SourceType.SCREEN_EFFECT:
+            name = self._source_type_label(source_type)
+            dimensions = (artboard.width(), artboard.height())
         default_x = 170 + (count % 4) * 35
         default_y = 190 + (count % 3) * 35
         if position is not None and hasattr(position, "x") and hasattr(position, "y"):
@@ -4201,6 +4208,10 @@ class MainWindow(QMainWindow):
                 ):
                     source.width = new_width
                     source.height = new_height
+        for source in resized:
+            if source.is_screen_effect:
+                source.x = source.y = 0.0
+                source.width, source.height = new_width, new_height
         with self.project_session.suspend_changes():
             self.canvas.scene_model.set_artboard_size(new_width, new_height)
             self.store.replace(resized, self.store.groups())

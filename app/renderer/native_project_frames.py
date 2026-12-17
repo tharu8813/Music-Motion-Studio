@@ -219,7 +219,7 @@ def produce_complete_project_frames(
     stack = build_dynamic_stack(project, scale, gpu_video=gpu_video)
     included = [
         s for s in project.sources
-        if s.visible and s.source_type not in DYNAMIC_TYPES
+        if s.visible and not s.is_screen_effect and s.source_type not in DYNAMIC_TYPES
         and (not gpu_video or s.source_type is not SourceType.VIDEO)
     ]
     if track_tempos is None:

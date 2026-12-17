@@ -6,6 +6,9 @@
 //! Every D3D11 feature-level-11 GPU supports this shader path. Its output is
 //! one opaque BGRA texture, which the video processor then only converts to
 //! NV12 (a single opaque stream, supported by all hardware video drivers).
+#[path = "side_flash.rs"]
+mod side_flash;
+
 use windows::core::s;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -40,6 +43,7 @@ pub struct CanvasLayerFlattener {
     view: ID3D11RenderTargetView,
     width: u32,
     height: u32,
+    flash: Option<side_flash::FlashPass>,
     pub frames: u64,
     pub layer_draws: u64,
 }
@@ -98,7 +102,7 @@ impl CanvasLayerFlattener {
             rasterizer: rasterizer.ok_or("Missing Canvas flatten rasterizer")?,
             target: target.ok_or("Missing Canvas flatten target")?,
             view: view.ok_or("Missing Canvas flatten view")?,
-            width, height, frames: 0, layer_draws: 0,
+            flash: None, width, height, frames: 0, layer_draws: 0,
         })
     }
 
@@ -147,6 +151,27 @@ impl CanvasLayerFlattener {
         self.unbind();
         self.frames += 1;
         Ok(&self.target)
+    }
+
+    pub fn flatten_with_effects(
+        &mut self, layers: &[(&ID3D11Texture2D, f32)], effects: &[[u8; 7]], seconds: f64,
+    ) -> Result<&ID3D11Texture2D, String> {
+        self.flatten(layers)?;
+        if effects.is_empty() {
+            return Ok(&self.target);
+        }
+        if self.flash.is_none() {
+            self.flash = Some(side_flash::FlashPass::new(&self.device, &self.target, self.width, self.height)?);
+        }
+        let pass = self.flash.as_ref().unwrap();
+        // flatten() leaves the full-screen triangle and rasterizer bound.
+        for (index, settings) in effects.iter().enumerate() {
+            if index > 0 {
+                unsafe { self.context.CopyResource(&self.target, pass.output()) };
+            }
+            pass.draw(&self.context, *settings, seconds);
+        }
+        Ok(pass.output())
     }
 
     fn unbind(&self) {

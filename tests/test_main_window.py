@@ -475,7 +475,7 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
             not section.isHidden()
             for section in self.window._source_category_sections.values()
         ))
-        self.assertIn("17", self.window.source_result_label.text())
+        self.assertIn(str(len(SourceType)), self.window.source_result_label.text())
 
     def test_source_palette_category_tabs_and_search_interplay(self) -> None:
         window = self.window
@@ -1234,6 +1234,147 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
         QTest.keyClicks(editor, "%")
         self.assertEqual(editor.toPlainText(), "%Track: %title%%")
         editor.close()
+
+    def test_online_hover_ignores_stale_results_and_restores_canvas(self) -> None:
+        from app.dialogs.online_font_dialog import OnlineFontDialog
+
+        source = Source(SourceType.TEXT, "Sample")
+        self.window.store.add(source)
+        inspector = self.window.inspector
+        item = self.window.canvas._items[source.id]
+        original = source.font_family
+        dialog = OnlineFontDialog(inspector, True, 1)
+        dialog.preview_changed.connect(lambda family: self.window.canvas.preview_font((source.id,), family))
+        with TemporaryDirectory() as root, patch(
+            "app.services.online_fonts.QStandardPaths.writableLocation", return_value=root
+        ), patch("app.dialogs.online_font_dialog.QThreadPool"), patch(
+            "app.dialogs.online_font_dialog.QFontDatabase"
+        ) as db:
+            db.addApplicationFontFromData.return_value = 15
+            db.applicationFontFamilies.return_value = ["Preview"]
+            dialog._hover(dialog.listing.item(0))
+            dialog._delay.stop()
+            dialog._preview()
+            old = dialog._preview_worker
+            dialog._hover(dialog.listing.item(1))
+            dialog._delay.stop()
+            dialog._preview()
+            self.assertTrue(old.cancelled.is_set())
+            old.result.preview.emit(b"stale")
+            db.addApplicationFontFromData.assert_not_called()
+            dialog._preview_worker.result.preview.emit(b"current")
+            with item.lyric_settings():
+                self.assertEqual(item.text_font(24, 400).family(), "Preview")
+            self.assertEqual(source.font_family, original)
+            self.assertEqual(source.font_path, "")
+            self.application.sendEvent(dialog.listing.viewport(), QEvent(QEvent.Type.Leave))
+            db.removeApplicationFont.assert_called_once_with(15)
+            with item.lyric_settings():
+                self.assertEqual(item.text_font(24, 400).family(), original)
+            dialog._hover(dialog.listing.item(1))
+            dialog._delay.stop()
+            dialog._preview()
+            dialog.reject()
+            self.assertEqual(item._preview_family, "")
+            self.assertFalse(dialog._cache)
+
+    def test_online_font_search_apply_and_reselect(self) -> None:
+        from app.dialogs.online_font_dialog import OnlineFontDialog
+
+        source = Source(SourceType.TEXT, "Sample")
+        self.window.store.add(source)
+        inspector = self.window.inspector
+        dialog = OnlineFontDialog(inspector, True, 1)
+        dialog.search.setText("나눔 고딕")
+        self.assertEqual(dialog.listing.count(), 1)
+        self.assertIn("Nanum Gothic", dialog.listing.currentItem().text())
+        dialog.tabs.setCurrentIndex(3)
+        self.assertFalse(dialog.apply_button.isEnabled())
+        dialog.reject()
+        with patch("app.inspector.source_inspector.OnlineFontDialog") as picker, patch(
+            "app.inspector.source_inspector.load_application_font", return_value=("Downloaded",)
+        ):
+            picker.return_value.exec.return_value = 1
+            picker.return_value.path = "downloaded.ttf"
+            inspector.font_online_action.trigger()
+            self.assertEqual((source.font_family, source.font_path), ("Downloaded", "downloaded.ttf"))
+            inspector.font_family_combo.setCurrentText("Segoe UI")
+            self.assertEqual(source.font_path, "")
+            inspector.font_family_combo.setCurrentText("Downloaded")
+            self.assertEqual(source.font_path, "downloaded.ttf")
+
+    def test_font_tabs_filter_popup_without_changing_selection(self) -> None:
+        source = Source(SourceType.TEXT, "Sample", font_family="Original")
+        self.window.store.add(source)
+        self.window.show()
+        self.application.processEvents()
+        combo = self.window.inspector.font_family_combo
+        combo.add_family("Multilingual")
+        combo.add_family("Latin only")
+        combo.showPopup()
+        self.application.processEvents()
+        tabs = combo.language_tabs
+        view = combo.view()
+        with patch("app.inspector.font_family_combo.QFontDatabase.families",
+                   return_value=["Multilingual"]):
+            QTest.mouseClick(tabs, Qt.MouseButton.LeftButton, pos=tabs.tabRect(1).center())
+        self.assertTrue(view.isVisible())
+        self.assertFalse(view.isRowHidden(combo.findText("Multilingual")))
+        self.assertTrue(view.isRowHidden(combo.findText("Latin only")))
+        self.assertEqual(combo.currentText(), "Original")
+        self.assertEqual(source.font_family, "Original")
+        combo.hidePopup()
+        combo.showPopup()
+        self.assertEqual(tabs.currentIndex(), 0)
+        self.assertFalse(view.isRowHidden(combo.findText("Latin only")))
+        combo.hidePopup()
+
+    def test_font_popup_previews_without_editing_until_clicked(self) -> None:
+        source = Source(SourceType.TEXT, "Font sample", text="Sample")
+        self.window.store.add(source)
+        self.window.show()
+        self.application.processEvents()
+        combo = self.window.inspector.font_family_combo
+        item = self.window.canvas._items[source.id]
+        original = source.font_family
+        changes = QSignalSpy(self.window.store.source_changed)
+        row = next(i for i in range(combo.count()) if combo.itemText(i) != original)
+        family = combo.itemText(row)
+        self.assertEqual(combo.itemData(row, Qt.ItemDataRole.FontRole).family(), family)
+
+        for commit in (False, True):
+            combo.showPopup()
+            view = combo.view()
+            self.assertTrue(QTest.qWaitForWindowExposed(view.window()))
+            index = combo.model().index(row, 0)
+            view.scrollTo(index)
+            self.application.processEvents()
+            point = view.visualRect(index).center()
+            def hover(pos):
+                self.application.sendEvent(view.viewport(), QMouseEvent(
+                    QEvent.Type.MouseMove, QPointF(pos), QPointF(view.viewport().mapToGlobal(pos)),
+                    Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                ))
+
+            hover(point + QPoint(2, 0))
+            self.application.sendEvent(view.viewport(), QEvent(QEvent.Type.Leave))
+            with item.lyric_settings():
+                self.assertEqual(item.text_font(24, 400).family(), original)
+            hover(point)
+            with item.lyric_settings():
+                self.assertEqual(item.text_font(24, 400).family(), family)
+            self.assertEqual(source.font_family, original)
+            self.assertEqual(combo.currentText(), original)
+            self.assertEqual(changes.count(), 0)
+            if commit:
+                QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=point)
+            else:
+                QTest.keyClick(view, Qt.Key.Key_Escape)
+            self.application.processEvents()
+            self.assertFalse(view.isVisible())
+            self.assertEqual(source.font_family, family if commit else original)
+            with item.lyric_settings():
+                self.assertEqual(item.text_font(24, 400).family(), source.font_family)
 
     def test_expanded_text_dialog_and_inspector_apply_long_text(self) -> None:
         source = Source(SourceType.TEXT, "Long text", text="Short")

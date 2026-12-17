@@ -76,6 +76,7 @@ def source_hover_help(source_type: SourceType, korean: bool) -> tuple[str, str]:
             "음량 레벨과 피크를 실시간 미터로 표시합니다.",
             "모드 · 스타일 · 방향 · 감도 · 어택 · 릴리즈 · 구간 · 피크 · 색상",
         ),
+        SourceType.SCREEN_EFFECT: ("전체 화면에 측면 플래시를 적용합니다. 항상 맨 위에 표시됩니다.", "필터 · 강도 · 글로우 · 범위 · 굵기 · 속도 · 질감"),
         SourceType.PARTICLE_OVERLAY: (
             "캔버스 위에 움직이는 파티클 또는 노이즈 효과를 추가합니다.",
             "스타일 · 밀도 · 속도 · 크기 · 방향 · 반짝임 · 광택 · 색상 · 시드",
@@ -98,6 +99,7 @@ def source_hover_help(source_type: SourceType, korean: bool) -> tuple[str, str]:
         SourceType.NOW_PLAYING: ("Show current-track information as a card.", "Card style · duration · exit effect · font · alignment · colors"),
         SourceType.AUDIO_WAVEFORM: ("Show the audio waveform together with playback progress.", "Waveform style · fill color · size · opacity · animation"),
         SourceType.AUDIO_LEVEL_METER: ("Show audio levels and peaks as a live meter.", "Mode · style · direction · sensitivity · attack · release · segments · peak · colors"),
+        SourceType.SCREEN_EFFECT: ("Apply Side Flash to the entire scene above all layers.", "Filter · strength · glow · range · thickness · speed · texture"),
         SourceType.PARTICLE_OVERLAY: ("Add moving particles or noise over the Canvas.", "Style · density · speed · size · direction · twinkle · glow · colors · seed"),
     }
     return (korean_help if korean else english_help)[source_type]
@@ -122,6 +124,7 @@ def source_palette_summary(source_type: SourceType, korean: bool) -> str:
         SourceType.NOW_PLAYING: ("현재 곡 정보 카드", "Current-track info card"),
         SourceType.AUDIO_WAVEFORM: ("재생 반응 오디오 파형", "Playback-reactive waveform"),
         SourceType.AUDIO_LEVEL_METER: ("실시간 음량 미터", "Live audio level meter"),
+        SourceType.SCREEN_EFFECT: ("전체 화면 측면 플래시", "Full-screen side flash"),
         SourceType.PARTICLE_OVERLAY: ("파티클과 노이즈 효과", "Particles and noise effects"),
     }
     localized = summaries.get(source_type, ("캔버스 요소", "Canvas source"))

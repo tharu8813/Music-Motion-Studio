@@ -6,6 +6,7 @@ from app.utils.performance import ENABLED as PROFILE_ENABLED, PROFILE, timed
 
 from collections.abc import Callable
 from contextlib import contextmanager
+from copy import copy
 from math import atan2, ceil, cos, degrees, radians, sin
 from pathlib import Path
 from time import monotonic, perf_counter
@@ -126,6 +127,7 @@ class SourceItem(QGraphicsObject):
     def __init__(self, source: Source) -> None:
         super().__init__()
         self.source = source
+        self._preview_family = ""
         self._resizing = False
         self._resize_origin_scene = QPointF()
         self._resize_size = (source.width, source.height)
@@ -220,6 +222,7 @@ class SourceItem(QGraphicsObject):
         self._subtitle_intro_state = None
         self._subtitle_word_reveal: tuple[float, ...] = ()
         self._subtitle_word_highlight_ranges: tuple[tuple[tuple[float, float], ...] | None, ...] = ()
+        self._subtitle_row_fades: dict[int, float] = {}
         self._subtitle_timed_words: dict[int, tuple[float | None, tuple[tuple[int, int, float, float], ...]]] = {}
         self._subtitle_overlap_prior_rows = 0
         self._subtitle_gap_unblurred = False
@@ -256,6 +259,8 @@ class SourceItem(QGraphicsObject):
 
     def boundingRect(self) -> QRectF:
         """Include painted shape effects so partial repaints clear them on moves."""
+        if self.source.is_screen_effect:
+            return QRectF()
         margin = 30.0 if self.isSelected() else 1.0
         bounds = self.content_rect().adjusted(-margin, -margin, margin, margin)
         if self.source.source_type is SourceType.SHAPE:
@@ -473,8 +478,9 @@ class SourceItem(QGraphicsObject):
         self.setOpacity(1.0)
         self.setZValue(self.source.z_index)
         self.setVisible(self.source.visible)
-        self.setFlag(QGraphicsItem.ItemIsMovable, not self.source.locked)
-        self.setFlag(QGraphicsItem.ItemIsSelectable, not self.source.locked)
+        interactive = not self.source.locked and not self.source.is_screen_effect
+        self.setFlag(QGraphicsItem.ItemIsMovable, interactive)
+        self.setFlag(QGraphicsItem.ItemIsSelectable, interactive)
         if self.source.locked and self.isSelected():
             self.setSelected(False)
         image_path = self.source.content_path
@@ -1972,10 +1978,23 @@ class SourceItem(QGraphicsObject):
         self._text_stroke_cache = None
         return path
 
+    def set_font_preview(self, family: str) -> None:
+        if family == self._preview_family:
+            return
+        self._preview_family = family
+        if self.source.source_type is SourceType.LYRICS:
+            with self.lyric_settings():
+                self._rebuild_lyric_resources()
+        self.update()
+
     @contextmanager
     def lyric_settings(self):
         original = self.source
-        self.source = original.resolved_lyrics()
+        resolved = original.resolved_lyrics()
+        if self._preview_family:
+            resolved = copy(resolved)
+            resolved.font_family = self._preview_family
+        self.source = resolved
         try:
             yield self.source
         finally:
@@ -2282,6 +2301,8 @@ source_registry.get(SourceType.TIME).renderer = time_renderer.render
 source_registry.get(SourceType.AUDIO_VISUALIZER).renderer = audio_visualizer_renderer.render
 source_registry.get(SourceType.AUDIO_WAVEFORM).renderer = audio_waveform_renderer.render
 source_registry.get(SourceType.AUDIO_LEVEL_METER).renderer = audio_level_meter_renderer.render
+# Screen effects are applied once after all canvas and video layers.
+source_registry.get(SourceType.SCREEN_EFFECT).renderer = lambda *_args: None
 source_registry.get(SourceType.PARTICLE_OVERLAY).renderer = particle_overlay_renderer.render
 source_registry.get(SourceType.LYRICS).renderer = lyrics_renderer.render
 source_registry.get(SourceType.TRACK_LIST).renderer = track_list_renderer.render

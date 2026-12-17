@@ -17,7 +17,7 @@ from threading import Event
 from uuid import uuid4
 
 from app.automix.settings import automix_settings_for
-from app.models.source import SourceType
+from app.models.source import FLASH_FIELDS, SourceType
 from app.utils.native_staging_owner import record_native_staging_process, native_child_scope
 from app.renderer.ffmpeg_renderer import (
     FFmpegRenderer, ExportMetadata, RenderSettings, RenderError, RenderCancelledError,
@@ -488,6 +488,10 @@ def _export_prepared_project_document(
                 optimizations=optimizations,
                 adapter_luid=adapter_luid,
                 encoder_arguments=tuple(encoder.get("arguments", ())),
+                screen_effects=tuple(
+                    tuple(getattr(s, key) for key in FLASH_FIELDS)
+                    for s in project.sources if s.visible and s.is_screen_effect
+                ),
                 **({"video_sources": tuple(video_sources.values())} if video_sources else {}),
                 storage_path_callback=storage_path_callback,
                 staging_job_id=job_id,

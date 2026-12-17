@@ -521,6 +521,12 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
             new_visible = new_first <= slot < new_last
             if not old_visible and not new_visible:
                 continue
+        row_fade = item._subtitle_row_fades.get(original_index, 1.0)
+        if was_current and transitioning and source.subtitle_fade_out:
+            # A faded cue must not flash back as the strip begins scrolling.
+            row_fade *= p if source.subtitle_context_lines else 0.0
+        alpha *= row_fade
+        karaoke_alpha *= row_fade
         cue_release, timed_words = item._subtitle_timed_words.get(original_index, (None, ()))
         if max(alpha, karaoke_alpha) <= _VISIBLE and (
             cue_release is None or not was_current
@@ -685,7 +691,7 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
             _paint_karaoke_effects(item, painter, row, flags, line, row_offset, timed_words,
                                    base_opacity * karaoke_alpha, paint_row,
                                    lift_active=karaoke_current or held_lift,
-                                   timed_glow_opacity=base_opacity * float(active["opacity"]),
+                                   timed_glow_opacity=base_opacity * float(active["opacity"]) * row_fade,
                                    cue_release=cue_release)
         else:
             paint_row()

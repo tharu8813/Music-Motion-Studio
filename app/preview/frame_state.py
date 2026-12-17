@@ -337,6 +337,41 @@ def resolve_lyrics_cue_state(
     )
 
 
+def lyric_fade_window(track: PlaylistTrack, source: Source, index: int) -> tuple[float, float, float, float]:
+    """Cue bounds on the track clock and fade lengths scaled to fit short cues."""
+    cue = track.lyrics[index]
+    offset = track.lyrics_timing_offset_seconds + source.subtitle_timing_offset
+    start = float(cue["start"]) - offset
+    end = float(cue.get("end", float(cue["start"]) + 8.0)) - offset
+    if index + 1 < len(track.lyrics):
+        following = float(track.lyrics[index + 1]["start"]) - offset
+        if not source.subtitle_karaoke_enabled:
+            end = min(end, following)
+        elif cue.get("format") != "ttml":
+            end = following
+    if track.duration_seconds > 0:
+        end = min(end, track.duration_seconds)
+    total = source.subtitle_fade_in + source.subtitle_fade_out
+    scale = min(1.0, max(0.0, end - start) / total) if total else 1.0
+    return start, end, source.subtitle_fade_in * scale, source.subtitle_fade_out * scale
+
+
+def resolve_lyrics_fades(track: PlaylistTrack, source: Source, elapsed_seconds: float,
+                         cue_state: LyricsCueState) -> dict[int, float]:
+    """Opacity by original cue, before grouping translated and overlapping lines."""
+    if not source.uses_lyric_fades or cue_state.cue_index is None:
+        return {}
+    indices = cue_state.active_cue_indices or cue_state.held_cue_indices or (cue_state.cue_index,)
+    fades = {}
+    for index in indices:
+        start, end, entrance, exit_time = lyric_fade_window(track, source, index)
+        progress = min((elapsed_seconds - start) / entrance if entrance else 1.0,
+                       (end - elapsed_seconds) / exit_time if exit_time else 1.0)
+        if progress < 1:
+            fades[index] = ease_in_out_cubic(max(0.0, progress))
+    return fades
+
+
 class _TranslatedCues(Sequence):
     def __init__(self, cues):
         self.cues = cues

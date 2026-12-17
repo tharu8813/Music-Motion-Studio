@@ -20,7 +20,7 @@ from app.models.source import Source, SourceType
 from app.preview.album_art import AMBIENT_FLOW_HZ
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.frame_state import (
-    album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_intro_state, resolve_now_playing_exit_state,
+    album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_fades, resolve_lyrics_intro_state, resolve_now_playing_exit_state,
     resolve_lyrics_timed_words, resolve_lyrics_overlapping_word_ranges,
     resolve_lyrics_word_reveal,
     lyrics_display_groups, resolve_lyrics_prefetch_progress,
@@ -291,6 +291,7 @@ class ExportCanvasCapturer:
                 resolve_lyrics_overlapping_word_ranges(
                     sample.track, source, sample.elapsed_seconds, cue_state, intro_state, word_reveal=word_reveal,
                 ) if source.uses_karaoke_character_effects else (),
+                tuple(resolve_lyrics_fades(sample.track, source, sample.elapsed_seconds, cue_state).items()),
                 resolve_lyrics_timed_words(sample.track, source, sample.elapsed_seconds, cue_state, intro_state),
             )
         elif source.source_type is SourceType.TRACK_LIST:
