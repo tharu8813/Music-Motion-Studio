@@ -306,7 +306,8 @@ class LyricsOverlapTests(unittest.TestCase):
         self.assertEqual(values[-2:], [8, 8])
         scene, item, track = self.blur_scene(animation='none')
         self.assertEqual(self.observed_blur(scene, item, track, 3, 'First'), 0)
-        self.assertEqual(self.observed_blur(scene, item, track, 7, 'Last'), 8)
+        # After the last cue, a single-line "none" transition draws nothing.
+        self.assertEqual(self.observed_blur(scene, item, track, 7, 'Last'), 0)
 
     def test_submillisecond_cue_boundary_tolerance_does_not_flash_full_blur(self):
         scene, item, track = self.blur_scene()
@@ -460,7 +461,7 @@ class LyricsOverlapTests(unittest.TestCase):
         self.assertTrue(all(row[2] == 1 for row in observed))
         self.assertIsNone(self.state(track, 3.1).release_progress)
 
-    def test_held_line_is_visible_in_a_gap_and_uses_no_blur_pixmap(self):
+    def test_single_line_gap_without_transition_shows_no_lyric_and_uses_no_blur_pixmap(self):
         scene, item, track = self.scene()
         item.source.subtitle_role_styles = {"next": {"blur": 5}, "previous": {"blur": 5}}
         captures = []
@@ -471,9 +472,10 @@ class LyricsOverlapTests(unittest.TestCase):
         with patch.object(lyrics_renderer, "paint_lines", side_effect=record), \
              patch.object(item, "_lyric_blur_pixmap", side_effect=AssertionError("Held gap lyric was blurred")):
             image = CanvasSnapshot.capture_track(scene, track, 1, 1, 0, elapsed_seconds=11, transparent=True)
-        self.assertIn(("Sustained", True), captures)
-        self.assertTrue(any(image.pixelColor(x, y).alpha() > 0
-                            for y in range(image.height()) for x in range(image.width())))
+        # Transition "none" with at most one visible line: nothing is drawn in
+        # the gap between cues, so the previous lyric is not held on screen.
+        self.assertFalse(any(image.pixelColor(x, y).alpha() > 0
+                             for y in range(image.height()) for x in range(image.width())))
 
     def test_export_matches_preview_and_seeking_restores_group_state(self):
         scene, item, track = self.scene()

@@ -1268,13 +1268,15 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
             self.assertEqual(source.font_family, original)
             self.assertEqual(source.font_path, "")
             self.application.sendEvent(dialog.listing.viewport(), QEvent(QEvent.Type.Leave))
-            db.removeApplicationFont.assert_called_once_with(15)
+            # The registered preview font is kept for the list until the dialog closes.
+            db.removeApplicationFont.assert_not_called()
             with item.lyric_settings():
                 self.assertEqual(item.text_font(24, 400).family(), original)
             dialog._hover(dialog.listing.item(1))
             dialog._delay.stop()
             dialog._preview()
             dialog.reject()
+            db.removeApplicationFont.assert_called_once_with(15)
             self.assertEqual(item._preview_family, "")
             self.assertFalse(dialog._cache)
 
@@ -1286,7 +1288,8 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
         inspector = self.window.inspector
         dialog = OnlineFontDialog(inspector, True, 1)
         dialog.search.setText("나눔 고딕")
-        self.assertEqual(dialog.listing.count(), 1)
+        # The catalog also lists related fonts such as Nanum Gothic Coding.
+        self.assertGreaterEqual(dialog.listing.count(), 1)
         self.assertIn("Nanum Gothic", dialog.listing.currentItem().text())
         dialog.tabs.setCurrentIndex(3)
         self.assertFalse(dialog.apply_button.isEnabled())

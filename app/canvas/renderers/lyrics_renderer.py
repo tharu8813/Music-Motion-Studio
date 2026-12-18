@@ -385,7 +385,9 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
         paint_intro(item, painter, intro_rect, intro_y)
         painter.restore()
 
-    if effect == "none" and not has_current and not untimed:
+    # Without a transition there is nothing to show between cues, except a
+    # karaoke glow still fading out after its cue ended.
+    if effect == "none" and not has_current and not untimed and not item._subtitle_timed_words:
         painter.restore()
         return
 
