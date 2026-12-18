@@ -1309,6 +1309,9 @@ class MainWindow(QMainWindow):
         self.lyrics_search_action = QAction(self)
         self.preview_controller.connect_guarded_action(self.lyrics_search_action, self._show_lyrics_search)
         self.tools_menu.addAction(self.lyrics_search_action)
+        self.batch_lyrics_translation_action = QAction(self)
+        self.preview_controller.connect_guarded_action(self.batch_lyrics_translation_action, self._show_batch_lyrics_translation)
+        self.tools_menu.addAction(self.batch_lyrics_translation_action)
         self.lrc_generator_action = QAction(self)
         self.preview_controller.connect_guarded_action(self.lrc_generator_action, self._show_lrc_generator)
         self.tools_menu.addAction(self.lrc_generator_action)
@@ -1361,6 +1364,7 @@ class MainWindow(QMainWindow):
             self.show_playlist_action: "track_list", self.show_timeline_action: "timeline",
             self.lrc_generator_action: "lyrics", self.automix_editor_action: "automix",
             self.lyrics_search_action: "lyrics_search",
+            self.batch_lyrics_translation_action: "language",
             self.mp3_metadata_action: "audio",
             self.language_menu.menuAction(): "language", self.help_action: "help",
             self.welcome_guide_action: "help",
@@ -4236,6 +4240,37 @@ class MainWindow(QMainWindow):
         dialog.exec()
         dialog.deleteLater()
 
+    def _show_batch_lyrics_translation(self) -> None:
+        """Open the multi-track batch lyrics translation workspace."""
+        from app.dialogs.batch_lyrics_translation_dialog import BatchLyricsTranslationDialog
+
+        tracks = self.playlist_service.tracks
+        korean = self.translator.is_korean
+        if not tracks:
+            QMessageBox.information(
+                self,
+                "다중 곡 가사 번역" if korean else "Batch translate lyrics",
+                "먼저 플레이리스트에 곡을 추가하세요." if korean else "Add tracks to the playlist first.",
+            )
+            return
+        selected_ids = self.playlist_editor._selected_ids()
+
+        def _apply_track_lyrics(track_id: str, updated_cues: list[dict]) -> None:
+            self.playlist_service.update_track(track_id, lyrics=updated_cues)
+
+        dialog = BatchLyricsTranslationDialog(
+            tracks, self.translator, self,
+            initial_selected_ids=selected_ids,
+            on_apply=_apply_track_lyrics,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog._applied_ids:
+            count = len(dialog._applied_ids)
+            self.statusBar().showMessage(
+                f"{count}곡의 가사 번역을 적용했습니다." if korean else f"Applied lyric translations to {count} track(s).",
+                5000,
+            )
+        dialog.deleteLater()
+
     def _attach_found_lyrics(self, document, track_id: str) -> bool:
         """Embed downloaded cues; retain the normal comparison before replacement."""
         from copy import deepcopy
@@ -4421,6 +4456,7 @@ class MainWindow(QMainWindow):
         self.preview_action.setText("미리보기" if self.translator.is_korean else "Preview")
         self.settings_action.setText("설정" if self.translator.is_korean else "Settings")
         self.lyrics_search_action.setText("가사 검색 및 가져오기…" if korean else "Search && Import Lyrics…")
+        self.batch_lyrics_translation_action.setText("다중 곡 가사 번역…" if korean else "Batch Translate Lyrics…")
         self.lrc_generator_action.setText(
             "가사/자막 편집기" if self.translator.is_korean
             else "Lyrics/Subtitle Editor"

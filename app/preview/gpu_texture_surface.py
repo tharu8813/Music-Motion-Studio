@@ -1198,12 +1198,13 @@ if GPU_TEXTURE_SURFACE_AVAILABLE:
             angle = radians(rotation)
             cosine, sine = cos(angle), sin(angle)
             result: list[float] = []
-            # QImage rows start at the top; invert V for OpenGL texture space.
+            # Raw QImage and video planes upload top-to-bottom (row 0 at v=0.0),
+            # matching QOpenGLTextureBlitter.Origin.OriginTopLeft.
             for local_x, local_y, u, v in (
-                (-0.5, -0.5, 0.0, 1.0),
-                (-0.5, 0.5, 0.0, 0.0),
-                (0.5, -0.5, 1.0, 1.0),
-                (0.5, 0.5, 1.0, 0.0),
+                (-0.5, -0.5, 0.0, 0.0),
+                (-0.5, 0.5, 0.0, 1.0),
+                (0.5, -0.5, 1.0, 0.0),
+                (0.5, 0.5, 1.0, 1.0),
             ):
                 x_offset = local_x * target.width()
                 y_offset = local_y * target.height()

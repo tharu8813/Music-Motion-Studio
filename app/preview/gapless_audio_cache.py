@@ -6,7 +6,7 @@ remove another preview's soundtrack. No persistent cache or source mutation.
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 import json
 import os
 import threading
@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 
 from app.timeline.render_plan import CompiledRenderPlan
 
-_MAX_BYTES = 1024 * 1024 * 1024
+_MAX_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_ENTRIES = 3
 
 
@@ -55,6 +55,39 @@ def gapless_preview_key(executable, tracks, audio_effects) -> tuple | None:
         return binary, probe_key, inputs, effects
     except (OSError, ValueError, TypeError):
         return None
+
+
+def preview_mix_key(
+    executable, tracks, transition_mode: str, crossfade_seconds: float,
+    automix_settings=None, audio_effects=None,
+) -> tuple | None:
+    """Cache key for any lossless preview mix mode (gapless, effects, crossfade, automix)."""
+    base = gapless_preview_key(executable, tracks, audio_effects)
+    if base is None:
+        return None
+    mode = str(transition_mode or "none")
+    if mode == "none":
+        return base, "none"
+    if mode == "crossfade":
+        return base, "crossfade", round(float(crossfade_seconds), 6)
+    if mode == "automix":
+        try:
+            from app.automix.renderer import settings_for_ffmpeg
+            from app.automix.settings import AutoMixTransitionSettings
+            from app.automix.structure.sonara import sonara_available
+
+            resolved = settings_for_ffmpeg(
+                automix_settings or AutoMixTransitionSettings(enabled=True),
+                Path(base[0][0]),
+            )
+            serialized = json.dumps(
+                asdict(resolved) if is_dataclass(resolved) else resolved,
+                sort_keys=True, separators=(",", ":"), default=str,
+            )
+            return base, "automix", round(float(crossfade_seconds), 6), serialized, bool(sonara_available())
+        except Exception:  # noqa: BLE001
+            return None
+    return None
 
 
 class GaplessPreviewCache:

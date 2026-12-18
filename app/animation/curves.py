@@ -309,9 +309,16 @@ def _loop_pose_at_cycle(
     return AnimationPose()
 
 
+def music_reactive_extent(source: Source) -> float:
+    """Reference pixel size for bounce distance."""
+    if source.source_type.value in {"background", "image"}:
+        return max(float(source.font_size), source.height * 0.1)
+    return float(source.font_size)
+
+
 def music_reactive_pose(effect: str, level: float, strength: float,
                         font_size: float) -> AnimationPose:
-    """Deterministic text pose from the shared fast-attack, slow-release bass envelope."""
+    """Deterministic pose from the shared fast-attack, slow-release music envelope."""
     amount = clamp_progress(level) * strength
     if effect == "bass_scale":
         return AnimationPose(scale=1.0 + amount)

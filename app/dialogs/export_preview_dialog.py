@@ -56,6 +56,7 @@ from app.canvas.live_canvas import CanvasScene
 from app.canvas.source_item import SourceItem
 from app.models.playlist import PlaylistTrack
 from app.models.source import Source, SourceType
+from app.utils.visualizer_geometry import clamp_visualizer_bars
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.adaptive_quality import AdaptivePreviewQuality
 from app.preview.quality_presets import (
@@ -95,7 +96,7 @@ from app.preview.album_art import prewarm_cover_thumbnail
 from app.preview.audio_analysis_worker import AudioAnalysisWorker
 from app.video.duration_probe_worker import VideoDurationProbeWorker
 from app.preview.overlay_frame_cache import OverlayFrameCache, OverlaySignature
-from app.preview.overlay_frame_worker import OverlayFrameWorker
+from app.preview.overlay_frame_worker import OverlayFrameWorker, render_overlay_frame
 from app.preview.cover_worker import PreviewCoverWorker
 from app.preview.worker_lifecycle import finish_or_detach_worker
 from app.video.timeline import (
@@ -1357,8 +1358,9 @@ class ExportPreviewDialog(QDialog):
             ordered_canvas=full_canvas_ordered_required,
             video_z_banded=video_z_banded,
         )
+        effect_seconds = self._playhead_seconds if self._playing else playlist_seconds
         if self._screen_effects:
-            composition_key = (*composition_key, playlist_seconds)
+            composition_key = (*composition_key, effect_seconds)
         composition_needed = composition_key != self._last_composition_key
         gpu_submitted = False
         if composition_needed:
@@ -1482,7 +1484,7 @@ class ExportPreviewDialog(QDialog):
                 if self._screen_effects:
                     from app.preview.side_flash import apply_flash
                     for effect in self._screen_effects:
-                        self._image = apply_flash(self._image, effect, playlist_seconds)
+                        self._image = apply_flash(self._image, effect, effect_seconds)
             self._last_composition_key = composition_key
         time_text = (
             f"{format_timestamp(self.timeline.value() / TIMELINE_SCALE)} / "
@@ -1906,7 +1908,7 @@ class ExportPreviewDialog(QDialog):
                 effects.append(source)
                 continue
             source_items.append(item)
-            if source.source_type in {SourceType.TEXT, SourceType.LYRICS} and source.uses_bass_reaction:
+            if source.uses_music_reaction:
                 music_reaction_items.append(item)
                 always_dynamic_ids.add(source.id)
                 bass_reactive = True
@@ -2048,19 +2050,19 @@ class ExportPreviewDialog(QDialog):
         self, entries: tuple[tuple[int, VisualizerOverlay], ...],
         track_index: int,
     ) -> tuple[VisualizerOverlay, ...]:
-        """Reuse immutable render-size overlays instead of replacing per frame."""
+        """Reuse logical artboard overlays with per-track personal colors.
+
+        Preview downscaling is applied as a QPainter transform inside
+        ``render_overlay_frame`` so strokes, gaps, particles and borders keep
+        exact export proportions at any preview scale.
+        """
         signature = tuple(index for index, _overlay in entries)
-        key = (signature, self._active_render_scale, track_index)
+        key = (signature, track_index)
         cached = self._scaled_overlay_cache.get(key)
         if cached is not None:
             return cached
         cached = tuple(
-            replace(
-                overlay,
-                width=max(1, round(overlay.width * self._active_render_scale)),
-                height=max(1, round(overlay.height * self._active_render_scale)),
-                **self._personal_overlay_changes(overlay, track_index),
-            )
+            replace(overlay, **changes) if (changes := self._personal_overlay_changes(overlay, track_index)) else overlay
             for _index, overlay in entries
         )
         self._scaled_overlay_cache[key] = cached
@@ -2250,6 +2252,17 @@ class ExportPreviewDialog(QDialog):
                 width * scale, height * scale,
             )
             direct_ids.add(source.id)
+            native_scale = item.video_preview_scale
+            if (
+                gpu_frame.isValid()
+                and gpu_frame.width() * gpu_frame.height() <= 1920 * 1080
+                and getattr(gpu_frame.handleType(), "name", "") == "NoHandle"
+                and getattr(gpu_frame.pixelFormat(), "name", "") in {"Format_NV12", "Format_NV21"}
+            ):
+                # Avoid CPU nearest-neighbor downscaling on <=1080p NV12/NV21
+                # frames: uploading at 1.0 hits the zero-copy GL upload path
+                # and lets the GPU's GL_LINEAR sampler downscale smoothly.
+                native_scale = 1.0
             layers.append((
                 source.z_index,
                 GpuPreviewLayer(
@@ -2260,7 +2273,7 @@ class ExportPreviewDialog(QDialog):
                     video_frame=gpu_frame if gpu_frame.isValid() else None,
                     # Undo can recreate an item with the same project source ID.
                     native_serial=(self._source_partition_revision << 48) + gpu_serial,
-                    native_scale=item.video_preview_scale,
+                    native_scale=native_scale,
                 ),
             ))
         return frozenset(direct_ids), layers
@@ -2420,6 +2433,10 @@ class ExportPreviewDialog(QDialog):
         for source_id, item in source_items.items():
             source = item.source
             padding = max(8.0, source.outline_width)
+            if source.blur > 0:
+                padding += source.blur * 2.0
+            if source.frame_width > 0:
+                padding += source.frame_width * max(1.0, source.scale)
             if source.shadow.enabled:
                 padding += source.shadow.blur_radius + abs(source.shadow.offset_x) + abs(source.shadow.offset_y)
             if source.source_type is SourceType.LYRICS:
@@ -2707,26 +2724,20 @@ class ExportPreviewDialog(QDialog):
             return [], ()
         overlay_signature = tuple(index for index, _overlay in active_entries)
         active_overlays = [overlay for _index, overlay in active_entries]
-        bands = max(max(4, overlay.bar_count) for overlay in self.overlays)
+        bands = max(clamp_visualizer_bars(overlay.bar_count) for overlay in self.overlays)
         analysis, frame_index = self._overlay_audio_at(track, elapsed, timeline_seconds, bands)
-        track_index = next(
-            (index for index, candidate in enumerate(self.tracks)
-             if candidate.id == track.id),
-            -1,
+        track_index = self._overlay_personal_track_index(track, timeline_seconds)
+        particle_time_offset = (
+            0.0 if self._final_overlay_mix_path() is not None
+            else max(0.0, timeline_seconds - elapsed)
         )
         scaled_overlays = self._scaled_active_overlays(
             active_entries, track_index,
         )
-        self._request_overlay_frames(
+        images = self._resolve_overlay_layers(
             track.id, frame_index, scaled_overlays, overlay_signature, analysis,
+            particle_time_offset=particle_time_offset,
         )
-        images = self._overlay_layers_for_frame(
-            track.id, frame_index, overlay_signature,
-        )
-        # Overlay rendering runs asynchronously.  During its first frame the
-        # active overlay list is already known while no matching images exist
-        # yet.  Submit the set only when it is complete so layer indices and Z
-        # positions cannot be paired with the wrong image.
         if len(images) != len(active_overlays):
             return [], ()
         images = self._animated_overlay_images(active_overlays, images, timeline_seconds)
@@ -2837,23 +2848,23 @@ class ExportPreviewDialog(QDialog):
                     binding, timeline_seconds,
                 )
                 ratio = values.get("scale", source.scale) / (source.scale or 1)
-                canvas_width = round(overlay.width * ratio)
-                canvas_height = round(overlay.height * ratio)
-                left = round(
+                canvas_width = overlay.width * ratio
+                canvas_height = overlay.height * ratio
+                left = (
                     (values.get("x", source.x) + source.width / 2)
                     * output_scale - canvas_width / 2
                 )
-                top = round(
+                top = (
                     (values.get("y", source.y) + source.height / 2)
                     * output_scale - canvas_height / 2
                 )
-                width = max(1, round(width * ratio))
-                height = max(1, round(height * ratio))
+                width = max(1.0, width * ratio)
+                height = max(1.0, height * ratio)
                 opacity = min(1.0, max(0.0, values.get("opacity", source.opacity)))
                 rotation = values.get("rotation", source.rotation)
             result.append(GpuPreviewLayer(
                 ("audio-overlay", index), image,
-                QRectF(round(left * scale), round(top * scale), width, height),
+                QRectF(left * scale, top * scale, width, height),
                 opacity=opacity, rotation=rotation,
             ))
         return result
@@ -2966,24 +2977,21 @@ class ExportPreviewDialog(QDialog):
                 return
             overlay_signature = tuple(index for index, _overlay in active_entries)
             active_overlays = [overlay for _index, overlay in active_entries]
-            bands = max(max(4, overlay.bar_count) for overlay in self.overlays)
+            bands = max(clamp_visualizer_bars(overlay.bar_count) for overlay in self.overlays)
             analysis, frame_index = self._overlay_audio_at(track, elapsed, timeline_seconds, bands)
-            track_index = next(
-                (index for index, candidate in enumerate(self.tracks)
-                 if candidate.id == track.id),
-                -1,
+            track_index = self._overlay_personal_track_index(track, timeline_seconds)
+            particle_time_offset = (
+                0.0 if self._final_overlay_mix_path() is not None
+                else max(0.0, timeline_seconds - elapsed)
             )
             scaled_overlays = self._scaled_active_overlays(
                 active_entries, track_index,
             )
-            self._request_overlay_frames(
-                track.id, frame_index, scaled_overlays,
-                overlay_signature, analysis,
+            layers = self._resolve_overlay_layers(
+                track.id, frame_index, scaled_overlays, overlay_signature, analysis,
+                particle_time_offset=particle_time_offset,
             )
-            layers = self._overlay_layers_for_frame(
-                track.id, frame_index, overlay_signature,
-            )
-            if not layers:
+            if len(layers) != len(active_overlays):
                 return
             layers = self._animated_overlay_images(active_overlays, layers, timeline_seconds)
             active_overlays, layers = self._apply_overlay_keyframes(active_overlays, layers, timeline_seconds)
@@ -3211,10 +3219,63 @@ class ExportPreviewDialog(QDialog):
         self._idle_overlay_analyses[normalized_bands] = cached
         return cached
 
+    def _overlay_personal_track_index(
+        self, track: PlaylistTrack, timeline_seconds: float,
+    ) -> int:
+        """Match export personal-color resolution: revert to base color in silent gaps."""
+        plan = getattr(self, "_compiled_plan", None)
+        if plan is not None and plan.presentation.windows:
+            if not any(
+                window.timeline_start <= timeline_seconds < window.timeline_end
+                for window in plan.presentation.windows
+            ):
+                return -1
+        return next(
+            (index for index, candidate in enumerate(self.tracks)
+             if candidate.id == track.id),
+            -1,
+        )
+
+    def _resolve_overlay_layers(
+        self,
+        track_id: str,
+        frame_index: int,
+        overlays: tuple[VisualizerOverlay, ...],
+        overlay_signature: OverlaySignature,
+        analysis: dict[str, np.ndarray],
+        *,
+        particle_time_offset: float = 0.0,
+    ) -> tuple[QImage, ...]:
+        """Return exact overlay layers on pause/seek and prevent empty-cache flashes."""
+        render_scale = self._active_render_scale
+        self._request_overlay_frames(
+            track_id, frame_index, overlays, overlay_signature, analysis,
+            render_scale=render_scale,
+            particle_time_offset=particle_time_offset,
+        )
+        need_exact = not self._playing and not self._overlay_cache.has_exact_frame(
+            track_id, frame_index, overlay_signature,
+        )
+        layers = () if need_exact else self._overlay_layers_for_frame(
+            track_id, frame_index, overlay_signature,
+        )
+        if len(layers) != len(overlays) and not self._closing:
+            layers = render_overlay_frame(
+                frame_index, self.preview_fps, overlays, overlay_signature, analysis,
+                render_scale=render_scale,
+                particle_time_offset=particle_time_offset,
+            )
+            self._overlay_cache.store(track_id, overlay_signature, [(frame_index, layers)])
+            layers = self._overlay_layers_for_frame(track_id, frame_index, overlay_signature)
+        return layers
+
     def _request_overlay_frames(self, track_id: str, frame_index: int,
                                 overlays: tuple[VisualizerOverlay, ...],
                                 overlay_signature: OverlaySignature,
-                                analysis: dict[str, np.ndarray]) -> None:
+                                analysis: dict[str, np.ndarray],
+                                *,
+                                render_scale: float = 1.0,
+                                particle_time_offset: float = 0.0) -> None:
         """Keep a short, newest-first visualizer frame queue ready for presentation."""
         if self._closing:
             return
@@ -3222,6 +3283,7 @@ class ExportPreviewDialog(QDialog):
             if (
                 self._overlay_worker.track_id != track_id
                 or self._overlay_worker.overlay_signature != overlay_signature
+                or getattr(self._overlay_worker, "render_scale", 1.0) != render_scale
             ):
                 self._overlay_worker.cancel()
             return
@@ -3237,12 +3299,20 @@ class ExportPreviewDialog(QDialog):
             overlays, overlay_signature, analysis,
         )
         if self._overlay_worker is None:
-            self._overlay_worker = OverlayFrameWorker(*request, parent=self)
+            self._overlay_worker = OverlayFrameWorker(
+                *request, parent=self,
+                render_scale=render_scale,
+                particle_time_offset=particle_time_offset,
+            )
             self._overlay_worker.ready.connect(self._store_overlay_frames)
             self._overlay_worker.failed.connect(self._preview_worker_failed)
             self._overlay_worker.finished.connect(self._overlay_worker_finished)
         else:
-            self._overlay_worker.prepare(*request)
+            self._overlay_worker.prepare(
+                *request,
+                render_scale=render_scale,
+                particle_time_offset=particle_time_offset,
+            )
         self._overlay_worker.start()
 
     def _store_overlay_frames(
@@ -3388,8 +3458,7 @@ class ExportPreviewDialog(QDialog):
         profiles = tuple({
             item.source.music_reaction_profile
             for item in self._cached_music_reaction_items
-            if item.source.source_type in {SourceType.TEXT, SourceType.LYRICS}
-            and item.source.uses_bass_reaction
+            if item.source.uses_music_reaction
         })
         cached = self._track_levels.get(track.id)
         if self._bass_reactive and isinstance(cached, dict) and "levels" in cached:
@@ -3419,7 +3488,7 @@ class ExportPreviewDialog(QDialog):
         self._analysis_track_id = track.id
         if self._bass_reactive:
             # Tempo, Canvas and overlay requests can arrive in any order.
-            bands = max((max(4, min(96, o.bar_count)) for o in self.overlays), default=CANVAS_REACTION_BANDS)
+            bands = max((clamp_visualizer_bars(o.bar_count) for o in self.overlays), default=CANVAS_REACTION_BANDS)
         self._analysis_worker = AudioAnalysisWorker(
             self.visualizer_renderer, track, bands, self.preview_fps,
             needs_waveform=any(overlay.kind == "waveform" for overlay in self.overlays),
@@ -3449,8 +3518,7 @@ class ExportPreviewDialog(QDialog):
                 elapsed, item.source.music_reactive_offset,
             )
             for item in self._cached_music_reaction_items
-            if item.source.source_type in {SourceType.TEXT, SourceType.LYRICS}
-            and item.source.uses_bass_reaction
+            if item.source.uses_music_reaction
         }
 
     def _bass_level(self, track: PlaylistTrack, elapsed: float) -> float:
@@ -3915,12 +3983,15 @@ class ExportPreviewDialog(QDialog):
             self.play_button.setChecked(False)
             self.timeline.setValue(self.timeline.maximum())
             return
-        old_index = self._track_at(self.timeline.value() / TIMELINE_SCALE)
+        old_value = self.timeline.value()
+        old_index = self._track_at(old_value / TIMELINE_SCALE)
         self._advancing_playhead = True
         try:
             self.timeline.setValue(next_value)
         finally:
             self._advancing_playhead = False
+        if next_value == old_value and self._screen_effects:
+            self._schedule_refresh()
         new_index = self._track_at(next_value / TIMELINE_SCALE)
         if self._active_track_index == _LIVE_MIX_TRACK_INDEX and self._live_mix is not None:
             self._live_mix.sync(self._compiled_plan, self._playhead_seconds, True,

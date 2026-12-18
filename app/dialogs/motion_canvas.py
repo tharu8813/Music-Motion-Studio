@@ -7,7 +7,9 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
 
-from app.animation.curves import AnimationPose, SAMPLE_TEMPO, music_reactive_pose, source_loop_pose
+from app.animation.curves import (
+    AnimationPose, SAMPLE_TEMPO, music_reactive_extent, music_reactive_pose, source_loop_pose,
+)
 from app.canvas.live_canvas import CanvasScene
 from app.canvas.source_item import SourceItem
 from app.models.source import SourceType
@@ -238,10 +240,10 @@ class MotionCanvas(QGraphicsView):
             if target.source_type is SourceType.BACKGROUND and target.background_bass_reactive:
                 bass_scale = 1 + max(0, min(1, bass_level))*target.background_bass_strength
                 total = total.combined(AnimationPose(dx=-target.width*(bass_scale-1)/2, dy=-target.height*(bass_scale-1)/2, scale=bass_scale))
-            elif target.source_type is SourceType.TEXT and target.uses_bass_reaction:
+            if target.source_type is not SourceType.LYRICS and target.uses_music_reaction:
                 level = music_levels.get(target.id, 0) if music_levels is not None else bass_level
                 total = total.combined(music_reactive_pose(target.music_reactive_effect, level,
-                    target.music_reactive_strength, target.font_size))
+                    target.music_reactive_strength, music_reactive_extent(target)))
             self.handles.set_pose(pose, total)
             self.handles.editable = not original and not self.base.locked
             self.handles.update()

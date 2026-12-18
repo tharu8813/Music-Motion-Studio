@@ -1,8 +1,9 @@
 """Unified translation and review workspace with separate technical settings."""
 from copy import deepcopy
 from PySide6.QtCore import QSettings, QTimer, Qt, Signal
-from PySide6.QtWidgets import (QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QProgressBar, QPushButton, QVBoxLayout, QSizePolicy)
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QMenu, QProgressBar, QPushButton, QVBoxLayout, QSizePolicy)
 from app.dialogs.help_dialog import install_help_shortcut
 from app.dialogs.translation_service_dialog import TranslationServiceDialog
 from app.dialogs.translation_advanced_dialog import TranslationAdvancedDialog
@@ -105,6 +106,38 @@ class LyricsTranslationDialog(QDialog):
         self.swap_languages_button.setFixedWidth(38)
         controls.addWidget(self.swap_languages_button, 1, 1)
         settings_layout.addLayout(controls)
+        auto_lang_row = QHBoxLayout()
+        auto_lang_row.setSpacing(10)
+        self.auto_language_check = QCheckBox(self.tr_text(
+            "1단계 분석에서 시작·도착 언어 자동 결정",
+            "Auto-detect source & target languages in Stage 1",
+        ))
+        self.auto_language_check.setToolTip(self.tr_text(
+            "번역 시작 전 1단계 전체 가사 분석에서 원문 언어를 판별하고, 선택한 도착 언어 후보 중 가장 적합한 언어를 자동으로 선택합니다.",
+            "Detects the song's source language during Stage 1 analysis and automatically chooses the best target language from your selected candidates.",
+        ))
+        self.target_languages_button = QPushButton()
+        self.target_languages_menu = QMenu(self)
+        self._target_language_actions: list[tuple[str, QAction]] = []
+        for code, ko, en in (
+            ("ko", "한국어", "Korean"), ("en", "영어", "English"),
+            ("ja", "일본어", "Japanese"), ("zh", "중국어", "Chinese"),
+            ("zh-Hant", "중국어 번체", "Traditional Chinese"),
+            ("fr", "프랑스어", "French"), ("de", "독일어", "German"),
+            ("es", "스페인어", "Spanish"), ("ru", "러시아어", "Russian"),
+            ("pt", "포르투갈어", "Portuguese"), ("it", "이탈리아어", "Italian"),
+        ):
+            action = QAction(f"{self.tr_text(ko, en)} ({code})", self.target_languages_menu)
+            action.setCheckable(True)
+            action.setData(code)
+            action.toggled.connect(self._target_candidates_changed)
+            self.target_languages_menu.addAction(action)
+            self._target_language_actions.append((code, action))
+        self.target_languages_button.setMenu(self.target_languages_menu)
+        auto_lang_row.addWidget(self.auto_language_check)
+        auto_lang_row.addWidget(self.target_languages_button)
+        auto_lang_row.addStretch()
+        settings_layout.addLayout(auto_lang_row)
         actions = QHBoxLayout()
         self.selection_summary = QLabel()
         self.selection_summary.setWordWrap(True)
@@ -141,7 +174,9 @@ class LyricsTranslationDialog(QDialog):
         self.draft = TranslationDraft(cues, self.settings, identity=draft_key, parent=self)
         self.service_dialog = TranslationServiceDialog(translator, self, service=self.service,
             auth=self.auth, settings=self.settings, local_llm_factory=local_llm_factory or LocalLLMService,
-            source_combo=self.source_combo, target_combo=self.target_combo, mode_combo=self.mode_combo)
+            source_combo=self.source_combo, target_combo=self.target_combo, mode_combo=self.mode_combo,
+            auto_language_check=self.auto_language_check, target_languages_getter=self.selected_target_languages,
+            target_languages_setter=self.set_selected_target_languages)
         self.review_panel = TranslationReviewPanel(cues, translator, self.draft, self)
         root.addWidget(self.review_panel, 1)
         self.review_panel.target_combo = self.target_combo
@@ -170,6 +205,7 @@ class LyricsTranslationDialog(QDialog):
         self.service_dialog.changed.connect(self._refresh_summary)
         self.source_combo.currentTextChanged.connect(self._refresh_summary)
         self.target_combo.currentTextChanged.connect(self._refresh_summary)
+        self.auto_language_check.toggled.connect(self._auto_language_toggled)
         self.draft.changed.connect(lambda: self._draft_timer.start())
         self._draft_timer = QTimer(self)
         self._draft_timer.setSingleShot(True)
@@ -182,6 +218,7 @@ class LyricsTranslationDialog(QDialog):
         self.mode_combo.setCurrentIndex(self.mode_combo.findData(mode))
         self.mode_combo.blockSignals(False)
         self.service_dialog._mode_changed()
+        self._update_target_languages_button()
         self._refresh_summary()
         self._readiness_timer = QTimer(self)
         self._readiness_timer.setInterval(30_000)
@@ -192,7 +229,7 @@ class LyricsTranslationDialog(QDialog):
             self._status_changed(self.tr_text("이전에 저장한 번역 초안을 복원했습니다. 아래 표에서 이어서 편집하세요.",
                                               "Saved draft restored. Continue editing in the table below."))
         # Keep existing integration accessors while the editor and settings own their controls.
-        for name in ("provider_combo", "model_combo", "key_edit", "endpoint_edit", "instructions_edit",
+        for name in ("provider_combo", "model_combo", "reasoning_combo", "key_edit", "endpoint_edit", "instructions_edit",
                      "remember_check", "local_models_button", "local_pair_note", "local_accuracy_warning"):
             setattr(self, name, getattr(self.service_dialog, name))
         for name in ("table", "apply_button", "selection_label", "review_summary"):
@@ -204,6 +241,52 @@ class LyricsTranslationDialog(QDialog):
         self._translate, self._start, self._cancel_request = self.workflow.translate, self.workflow.start, self.workflow.cancel
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
+
+    def selected_target_languages(self) -> tuple[str, ...]:
+        return tuple(code for code, action in self._target_language_actions if action.isChecked())
+
+    def set_selected_target_languages(self, codes) -> None:
+        wanted = {str(code).strip() for code in codes if str(code).strip()}
+        for code, action in self._target_language_actions:
+            action.blockSignals(True)
+            action.setChecked(code in wanted)
+            action.blockSignals(False)
+        self._update_target_languages_button()
+
+    def _update_target_languages_button(self) -> None:
+        selected = self.selected_target_languages()
+        if selected:
+            self.target_languages_button.setText(
+                self.tr_text("도착 언어 후보: ", "Target candidates: ") + ", ".join(selected)
+            )
+        else:
+            self.target_languages_button.setText(
+                self.tr_text("도착 언어 복수 선택…", "Multi-target languages…")
+            )
+
+    def _target_candidates_changed(self, *_args) -> None:
+        selected = self.selected_target_languages()
+        if len(selected) >= 2 and not self.auto_language_check.isChecked():
+            self.auto_language_check.blockSignals(True)
+            self.auto_language_check.setChecked(True)
+            self.auto_language_check.blockSignals(False)
+        self._update_target_languages_button()
+        self._refresh_summary()
+
+    def _auto_language_toggled(self, checked: bool) -> None:
+        if checked:
+            idx = self.source_combo.findData("auto")
+            if idx >= 0:
+                self.source_combo.setCurrentIndex(idx)
+            if not self.selected_target_languages():
+                current_target = self._language_value(self.target_combo)
+                default_pair = [current_target] if current_target and current_target != "auto" else []
+                for fallback in ("ko", "en"):
+                    if fallback not in default_pair and len(default_pair) < 2:
+                        default_pair.append(fallback)
+                self.set_selected_target_languages(default_pair)
+        self._update_target_languages_button()
+        self._refresh_summary()
 
     def _autosave_draft(self):
         try:
@@ -250,15 +333,25 @@ class LyricsTranslationDialog(QDialog):
             return
         source_code = s._language_value(self.source_combo)
         target_code = s._language_value(self.target_combo)
+        is_llm = s._provider in (CLOUD_LLM_PROVIDERS | LOCAL_LLM_PROVIDERS)
+        self.auto_language_check.setEnabled(is_llm and self.worker is None)
+        self.target_languages_button.setEnabled(is_llm and self.worker is None)
+        auto_active = is_llm and (self.auto_language_check.isChecked() or len(self.selected_target_languages()) > 1)
+        self.source_combo.setEnabled(self.worker is None and not auto_active)
+        self.target_combo.setEnabled(self.worker is None and not auto_active)
         self.swap_languages_button.setEnabled(
-            source_code not in ("", "auto") and bool(target_code)
+            not auto_active and source_code not in ("", "auto") and bool(target_code)
             and source_code != target_code and self.worker is None
         )
         config = s._config()
+        effort_suffix = ""
+        if config.provider in (CLOUD_LLM_PROVIDERS | LOCAL_LLM_PROVIDERS) and config.reasoning_effort != "default":
+            effort_suffix = self.tr_text(" · 추론: ", " · Reasoning: ") + s.reasoning_combo.currentText()
         self.selection_summary.setText(
             self.tr_text("사용 서비스: ", "Service: ")
             + s.provider_combo.currentText() + " · "
             + (s.model_combo.currentText() or self.tr_text("모델 선택 필요", "Choose a model"))
+            + effort_suffix
         )
         try:
             if config.provider == "chatgpt" and not config.same_language:

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtGui import QColor, QPainter
 
 from app.canvas.renderers.base import paint_background, paint_selection_guide
+from app.utils.visualizer_geometry import clamp_visualizer_bars
 from app.utils.visualizer_paint import draw_visualizer_content
 
 if TYPE_CHECKING:
@@ -19,7 +20,7 @@ def render(
     item: "SourceItem", painter: QPainter, option: object, widget: object | None = None,
 ) -> None:
     rect, fill, _pen = paint_background(item, painter)
-    bar_count = max(4, min(96, item.source.visualizer_bars))
+    bar_count = clamp_visualizer_bars(item.source.visualizer_bars)
     gap = max(1.0, rect.width() * 0.012 / bar_count)
     bar_width = max(1.0, (rect.width() - gap * (bar_count - 1)) / bar_count)
     minimum = max(0.0, min(0.5, item.source.visualizer_min_level))
@@ -41,6 +42,7 @@ def render(
         color=QColor(item.source.fill_color),
         line_width=item.source.visualizer_line_width,
         inner_radius=item.source.visualizer_inner_radius,
+        roundness=item.source.visualizer_roundness,
         fill_brush=fill,
     )
     paint_selection_guide(item, painter, rect)

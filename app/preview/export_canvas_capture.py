@@ -20,12 +20,13 @@ from app.models.source import Source, SourceType
 from app.preview.album_art import AMBIENT_FLOW_HZ
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.frame_state import (
-    album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_fades, resolve_lyrics_intro_state, resolve_now_playing_exit_state,
+    album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_animations, resolve_lyrics_cue_state, resolve_lyrics_intro_state, resolve_now_playing_exit_state,
     resolve_lyrics_timed_words, resolve_lyrics_overlapping_word_ranges,
     resolve_lyrics_word_reveal,
     lyrics_display_groups, resolve_lyrics_prefetch_progress,
 )
 from app.preview.text_template import expand_track_template
+from app.utils.title_format import format_display_title
 from app.services.lyrics_intro_service import instrumental_spans
 from app.renderer.export_timeline import ExportFrameSample
 from app.renderer.python_visualizer import PythonVisualizerRenderer
@@ -251,6 +252,8 @@ class ExportCanvasCapturer:
                     sample.elapsed_seconds,
                     self.playlist_duration,
                     time_format=source.time_format if source.source_type is SourceType.TIME else "HH:mm",
+                    title_feat_mode=source.title_feat_mode,
+                    title_feat_max_artists=source.title_feat_max_artists,
                 ),
             )
         elif source.source_type is SourceType.LYRICS:
@@ -290,8 +293,8 @@ class ExportCanvasCapturer:
                 word_reveal,
                 resolve_lyrics_overlapping_word_ranges(
                     sample.track, source, sample.elapsed_seconds, cue_state, intro_state, word_reveal=word_reveal,
-                ) if source.uses_karaoke_character_effects else (),
-                tuple(resolve_lyrics_fades(sample.track, source, sample.elapsed_seconds, cue_state).items()),
+                ) if source.subtitle_karaoke_enabled else (),
+                tuple(resolve_lyrics_cue_animations(sample.track, source, sample.elapsed_seconds, cue_state).items()),
                 resolve_lyrics_timed_words(sample.track, source, sample.elapsed_seconds, cue_state, intro_state),
             )
         elif source.source_type is SourceType.TRACK_LIST:
@@ -306,7 +309,11 @@ class ExportCanvasCapturer:
                 content_state = (
                     "now_playing",
                     sample.track.file_path,
-                    sample.track.title,
+                    format_display_title(
+                        sample.track.title,
+                        mode=source.title_feat_mode,
+                        max_artists=source.title_feat_max_artists,
+                    ),
                     sample.track.artist,
                     sample.track.album,
                     exit_state.exit_progress,
@@ -576,8 +583,7 @@ class ExportCanvasCapturer:
                 self.bass_fps, sample.elapsed_seconds, item.source.music_reactive_offset,
             )
             for item in self._stream_source_items[stream_key]
-            if item.source.source_type in {SourceType.TEXT, SourceType.LYRICS}
-            and item.source.uses_bass_reaction
+            if item.source.uses_music_reaction
         }
 
     def _bass_level(self, sample: ExportFrameSample) -> float:

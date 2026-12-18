@@ -19,7 +19,9 @@ from PySide6.QtWidgets import (
 
 from app.inspector.editors.base import FieldSection, MotionSection, editing, show_fields
 from app.models.source import Source
-from app.animation.lyrics import LYRIC_EFFECT_LABELS
+from app.animation.lyrics import (
+    LYRIC_CUE_ENTRANCE_LABELS, LYRIC_CUE_EXIT_LABELS, LYRIC_EFFECT_LABELS,
+)
 from app.widgets.visual_preset_combo import VisualPresetComboBox
 
 if TYPE_CHECKING:
@@ -31,7 +33,11 @@ class LyricsSection(FieldSection):
 
     FAMILY = ("가사", "lyrics")
     MOTION_KEYS = ("subtitle_animation", "subtitle_animation_duration")
-    FADE_KEYS = ("subtitle_fade_in", "subtitle_fade_out")
+    FADE_DURATION_KEYS = ("subtitle_fade_in", "subtitle_fade_out")
+    FADE_KEYS = (
+        "subtitle_fade_in_animation", "subtitle_fade_in",
+        "subtitle_fade_out_animation", "subtitle_fade_out",
+    )
     TRANSITION_KEYS = MOTION_KEYS + FADE_KEYS
     ADVANCED_BASIC_FIELDS = {
         "motion": MOTION_KEYS,
@@ -47,8 +53,10 @@ class LyricsSection(FieldSection):
         ("subtitle_wrap_width", "sub_layout"),
         ("subtitle_animation", "sub_transition"),
         ("subtitle_animation_duration", "sub_transition"),
-        ("subtitle_fade_in", "sub_transition"),
-        ("subtitle_fade_out", "sub_transition"),
+        ("subtitle_fade_in_animation", "sub_cue_animation"),
+        ("subtitle_fade_in", "sub_cue_animation"),
+        ("subtitle_fade_out_animation", "sub_cue_animation"),
+        ("subtitle_fade_out", "sub_cue_animation"),
         ("subtitle_context_lines", "sub_layout"),
         ("subtitle_next_lines", "sub_layout"),
         ("subtitle_line_spacing", "sub_layout"),
@@ -72,7 +80,9 @@ class LyricsSection(FieldSection):
         "subtitle_wrap_to_source": ("줄바꿈 기준", "Wrap width basis"),
         "subtitle_wrap_width": ("줄바꿈 너비", "Wrap width"),
         "subtitle_animation": ("전환 효과", "Transition effect"),
+        "subtitle_fade_in_animation": ("시작 애니메이션 효과", "Entrance animation effect"),
         "subtitle_fade_in": ("현재 가사 변경 시작 애니메이션", "Current cue entrance animation"),
+        "subtitle_fade_out_animation": ("종료 애니메이션 효과", "Exit animation effect"),
         "subtitle_fade_out": ("현재 가사 변경 종료 애니메이션", "Current cue exit animation"),
         "subtitle_animation_duration": ("전환 시간", "Transition duration"),
         "subtitle_context_lines": ("이전 가사 줄", "Previous lyric lines"),
@@ -96,6 +106,7 @@ class LyricsSection(FieldSection):
 
     SECTION_TITLES = {
         "sub_transition": ("자막 전환 · 기본", "Subtitle transition · Basic"),
+        "sub_cue_animation": ("가사 전환 애니메이션", "Lyric cue animation"),
         "sub_layout": ("줄 배치 · 기본", "Line layout · Basic"),
         "sub_prev": ("이전 줄 · 기본", "Previous lines · Basic"),
         "sub_current": ("현재 줄 · 기본", "Current line · Basic"),
@@ -108,8 +119,10 @@ class LyricsSection(FieldSection):
         "wrap_to_source": ("요소 너비를 사용하거나 별도의 줄바꿈 너비를 지정합니다. 가로 이동에서는 각 가사의 표시 영역 너비를 사용합니다.", "Use the element width or a custom wrap width. Horizontal flow uses each cue's available width."),
         "wrap_width": ("배율 적용 전 픽셀 단위 너비입니다. 요소 크기와 별도로 줄바꿈 위치를 정합니다.", "Width in pixels before element scaling, independent of the element size."),
         "animation": ("재생 중 가사·자막 큐가 바뀔 때 적용할 효과입니다. 미리보기와 내보내기에 동일하게 적용됩니다.", "Effect used when a lyric or subtitle cue changes during playback. Applies to both preview and export."),
-        "fade_in": ("가사 시작 시점부터 서서히 나타나는 시간입니다. 0초로 설정하면 꺼집니다.", "Time to fade in from the start of each cue. Set to zero to disable."),
-        "fade_out": ("가사 종료 시점까지 서서히 사라지는 시간입니다. 0초로 설정하면 꺼집니다.", "Time to fade out before the end of each cue. Set to zero to disable."),
+        "fade_in_animation": ("전환 효과가 없음일 때 현재 가사가 시작되며 나타나는 애니메이션 종류입니다.", "Entrance animation style for each current cue when transition effect is None."),
+        "fade_in": ("가사 시작 시점부터 나타나는 애니메이션 시간입니다. 0초로 설정하면 꺼집니다.", "Duration of the cue entrance animation. Set to zero to disable."),
+        "fade_out_animation": ("전환 효과가 없음일 때 현재 가사가 끝나며 사라지는 애니메이션 종류입니다.", "Exit animation style for each current cue when transition effect is None."),
+        "fade_out": ("가사 종료 시점까지 사라지는 애니메이션 시간입니다. 0초로 설정하면 꺼집니다.", "Duration of the cue exit animation. Set to zero to disable."),
         "animation_duration": ("자막 전환 효과가 재생되는 시간입니다. 효과를 없음으로 선택하면 즉시 전환됩니다.", "Duration of each subtitle transition. None switches cues immediately."),
         "context_lines": ("현재 가사와 함께 표시할 이전 가사 수입니다. 위치는 이동 방향을 따릅니다.", "Previous cues shown alongside the current cue. Their position follows the flow direction."),
         "next_lines": ("미리 표시할 다음 가사 수입니다. 위치는 이동 방향을 따릅니다.", "Upcoming cues shown in advance. Their position follows the flow direction."),
@@ -140,6 +153,12 @@ class LyricsSection(FieldSection):
         animation.currentIndexChanged.connect(
             lambda _index: animation_duration.setEnabled(animation.currentData() != "none")
         )
+        fade_in_animation = QComboBox()
+        for value, labels in LYRIC_CUE_ENTRANCE_LABELS.items():
+            fade_in_animation.addItem(labels[1], value)
+        fade_out_animation = QComboBox()
+        for value, labels in LYRIC_CUE_EXIT_LABELS.items():
+            fade_out_animation.addItem(labels[1], value)
         context_lines = QSpinBox()
         context_lines.setRange(-1, 6)  # -1 = automatic
         next_lines = QSpinBox()
@@ -164,7 +183,10 @@ class LyricsSection(FieldSection):
             "subtitle_wrap_width": spin(16, 100_000, 10),
             "subtitle_animation": animation,
             "subtitle_animation_duration": animation_duration,
-            **{key: spin(0, 3, 0.05) for key in self.FADE_KEYS},
+            "subtitle_fade_in_animation": fade_in_animation,
+            "subtitle_fade_in": spin(0, 3, 0.05),
+            "subtitle_fade_out_animation": fade_out_animation,
+            "subtitle_fade_out": spin(0, 3, 0.05),
             "subtitle_context_lines": context_lines,
             "subtitle_next_lines": next_lines,
             "subtitle_line_spacing": spin(0, 120, 1),
@@ -211,7 +233,12 @@ class LyricsSection(FieldSection):
     def hidden_when_off(self, source: Source) -> dict[str, bool]:
         """Previous-line styling only matters while previous lines are shown."""
         shows_previous = source.subtitle_context_lines != 0
+        cue_anim = source.resolved_lyrics().subtitle_animation == "none"
         return {
+            "subtitle_fade_in_animation": cue_anim,
+            "subtitle_fade_in": cue_anim,
+            "subtitle_fade_out_animation": cue_anim,
+            "subtitle_fade_out": cue_anim,
             "subtitle_wrap_to_source": source.subtitle_auto_wrap,
             "subtitle_wrap_width": source.subtitle_auto_wrap and not source.subtitle_wrap_to_source,
             "subtitle_previous_opacity": shows_previous,
@@ -233,9 +260,16 @@ class LyricsSection(FieldSection):
         self.widgets["subtitle_wrap_width"].setSuffix(" px")
         self.widgets["subtitle_line_spacing"].setSuffix(" px")
         self.widgets["subtitle_cue_spacing"].setSuffix(" px")
-        for key in self.FADE_KEYS:
+        for key in self.FADE_DURATION_KEYS:
             self.widgets[key].setSuffix(" 초" if korean else " s")
             self.widgets[key].setSpecialValueText("없음" if korean else "None")
+        for key, labels in (
+            ("subtitle_fade_in_animation", LYRIC_CUE_ENTRANCE_LABELS),
+            ("subtitle_fade_out_animation", LYRIC_CUE_EXIT_LABELS),
+        ):
+            combo = self.widgets[key]
+            for index in range(combo.count()):
+                combo.setItemText(index, labels[combo.itemData(index)][0 if korean else 1])
         self.widgets["subtitle_animation_duration"].setSuffix(" 초" if korean else " s")
         self.widgets["subtitle_accent_enabled"].setText("사용" if korean else "Enabled")
         self.widgets["subtitle_karaoke_enabled"].setText("사용" if korean else "Enabled")

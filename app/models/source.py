@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.utils.visualizer_geometry import VISUALIZER_MAX_BARS, VISUALIZER_MIN_BARS
 from copy import deepcopy
 from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from enum import Enum
@@ -13,6 +14,11 @@ from uuid import uuid4
 from app.models.source_components import LyricsComponent, VideoComponent
 from app.animation.keyframes import KeyframeAnimation
 from app.animation.custom_motion import CustomMotion
+from app.utils.title_format import (
+    DEFAULT_TITLE_FEAT_MAX_ARTISTS,
+    TITLE_FEAT_MAX_ARTISTS_RANGE,
+    TITLE_FEAT_MODES,
+)
 
 
 SUBTITLE_ADVANCED_GROUPS = {
@@ -77,6 +83,14 @@ class Shadow:
 
 
 SUBTITLE_ANIMATIONS = ("glow", "rise", "crossfade", "slide", "zoom", "cascade", "bounce", "none")
+SUBTITLE_CUE_ENTRANCE_ANIMATIONS = (
+    "fade", "slide_up", "slide_down", "slide_left", "slide_right",
+    "zoom_in", "zoom_out", "pop", "blur", "wipe_right",
+)
+SUBTITLE_CUE_EXIT_ANIMATIONS = (
+    "fade", "slide_up", "slide_down", "slide_left", "slide_right",
+    "zoom_in", "zoom_out", "blur", "wipe_left",
+)
 TEXT_CASES = ("none", "upper", "lower", "capitalize", "small_caps")
 PROGRESS_KNOBS = ("auto", "none", "circle", "bar")
 LOOP_MOTIONS = ("none", "float", "breathe", "pulse", "sway", "spin", "drift", "wobble",
@@ -88,6 +102,9 @@ SHAPE_KINDS = ("rectangle", "circle", "triangle", "diamond", "hexagon", "star", 
 MUSIC_REACTIVE_EFFECTS = ("bass_scale", "bass_bounce", "bass_stretch", "bass_tilt")
 MUSIC_REACTIVE_BANDS = ("bass", "mid", "treble", "full")
 MUSIC_REACTIVE_CURVES = ("soft", "linear", "punchy")
+MUSIC_REACTIVE_SOURCE_TYPES = frozenset({
+    SourceType.BACKGROUND, SourceType.IMAGE, SourceType.TEXT, SourceType.LYRICS,
+})
 MASK_SHAPES = (
     "none", "circle", "pill", "arch", "diamond", "triangle", "hexagon", "star", "heart",
 )
@@ -154,6 +171,8 @@ class Source:
     shape_kind: str = "rectangle"
     progress_style: str = "rounded"
     time_format: str = "HH:mm"
+    title_feat_mode: str = "none"
+    title_feat_max_artists: int = DEFAULT_TITLE_FEAT_MAX_ARTISTS
     font_family: str = "Segoe UI"
     font_path: str = ""
     font_size: float = 24.0
@@ -221,11 +240,15 @@ class Source:
     visualizer_curve: float = 0.9
     # Radial style: ring radius as a share of the circle that fits the source.
     visualizer_inner_radius: float = 0.55
+    # End roundness for bar-based styles: 0.0 = square ends, 1.0 = fully rounded.
+    visualizer_roundness: float = 1.0
     subtitle_fallback: str = "Lyrics are not available for this track."
     subtitle_animation: str = "glow"
     subtitle_animation_duration: float = 0.36
     subtitle_fade_in: float = 0.0
     subtitle_fade_out: float = 0.0
+    subtitle_fade_in_animation: str = "fade"
+    subtitle_fade_out_animation: str = "fade"
     subtitle_flow_direction: str = "up"
     subtitle_motion_easing: str = "auto"
     subtitle_motion_distance: float = 22.0
@@ -500,10 +523,18 @@ class Source:
                 and self.album_frame_style == "cd" and self.album_disc_rpm > 0.0)
 
     @property
-    def uses_bass_reaction(self) -> bool:
-        return (self.source_type is SourceType.BACKGROUND and self.background_bass_reactive) or (
-            self.source_type in {SourceType.TEXT, SourceType.LYRICS} and self.music_reactive_enabled
+    def uses_music_reaction(self) -> bool:
+        return (
+            self.source_type in MUSIC_REACTIVE_SOURCE_TYPES
+            and self.music_reactive_enabled
             and self.music_reactive_strength > 0
+        )
+
+    @property
+    def uses_bass_reaction(self) -> bool:
+        return (
+            (self.source_type is SourceType.BACKGROUND and self.background_bass_reactive)
+            or self.uses_music_reaction
         )
 
     @property
@@ -514,7 +545,9 @@ class Source:
 
     @property
     def uses_lyric_fades(self) -> bool:
-        return self.subtitle_fade_in > 0 or self.subtitle_fade_out > 0
+        return self.subtitle_animation == "none" and (
+            self.subtitle_fade_in > 0 or self.subtitle_fade_out > 0
+        )
 
     def resolved_lyrics(self) -> Source:
         """Resolve active overrides without changing the saved basic settings."""
@@ -576,6 +609,10 @@ class Source:
         )
         if source_data["subtitle_animation"] not in SUBTITLE_ANIMATIONS:
             source_data["subtitle_animation"] = "glow"
+        if source_data.get("subtitle_fade_in_animation", "fade") not in SUBTITLE_CUE_ENTRANCE_ANIMATIONS:
+            source_data["subtitle_fade_in_animation"] = "fade"
+        if source_data.get("subtitle_fade_out_animation", "fade") not in SUBTITLE_CUE_EXIT_ANIMATIONS:
+            source_data["subtitle_fade_out_animation"] = "fade"
         legacy_animation_duration = source_data.get("animation_duration", 0.45)
         source_data.setdefault("animation_in_duration", legacy_animation_duration)
         source_data.setdefault("animation_out_duration", legacy_animation_duration)
@@ -657,6 +694,7 @@ class Source:
             )
         for name, allowed in (
             ("text_case", TEXT_CASES), ("progress_knob", PROGRESS_KNOBS),
+            ("title_feat_mode", TITLE_FEAT_MODES),
             ("loop_motion", LOOP_MOTIONS), ("mask_shape", MASK_SHAPES),
             ("music_reactive_effect", MUSIC_REACTIVE_EFFECTS),
             ("music_reactive_band", MUSIC_REACTIVE_BANDS),
@@ -730,6 +768,7 @@ class Source:
             "subtitle_intro_period": (1.0, 10.0),
             "subtitle_intro_scale": (0.25, 3.0),
             "visualizer_inner_radius": (0.1, 0.95),
+            "visualizer_roundness": (0.0, 1.0),
             "background_ambient_blur": (0.0, 80.0),
             "background_ambient_motion": (0.0, 3.0),
             "album_disc_rpm": (0.0, 120.0),
@@ -753,12 +792,13 @@ class Source:
                 )
         bounded_integers = {
             **dict.fromkeys(FLASH_FIELDS, (0, 100)),
-            "visualizer_bars": (4, 96),
+            "visualizer_bars": (VISUALIZER_MIN_BARS, VISUALIZER_MAX_BARS),
             # -1 means that lyric context is derived from source height. Track
             # lists use 0 because zero was never a valid visible-track count.
             "subtitle_context_lines": (-1, 6),
             "subtitle_next_lines": (-1, 6),
             "track_list_count": (0, 15),
+            "title_feat_max_artists": TITLE_FEAT_MAX_ARTISTS_RANGE,
             "level_meter_segments": (3, 64),
             "particle_density": (4, 500),
             "particle_seed": (0, 999_999),

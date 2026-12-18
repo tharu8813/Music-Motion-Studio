@@ -41,6 +41,28 @@ class SideFlashTests(unittest.TestCase):
         fx.visible = False
         self.assertEqual(apply_flash(base, fx, .4), original)
 
+    def test_camera_shift_uses_subpixel_bilinear_interpolation(self):
+        fx = Source(
+            SourceType.SCREEN_EFFECT, "Flash",
+            flash_filter=0, flash_strength=50, flash_glow=0, flash_texture=0,
+        )
+        base = QImage(320, 180, QImage.Format.Format_RGB32)
+        base.fill(QColor("black"))
+        for y in range(180):
+            for x in range(160, 320):
+                base.setPixelColor(x, y, QColor("white"))
+        # Choose a timestamp where |dx * w| has a clear fractional component (< 1 px).
+        t = 0.2
+        dx, _dy, _bloom, _tick = flash_state(fx, t)
+        self.assertGreater(abs(dx * 320), 0.1)
+        self.assertLess(abs(dx * 320), 0.9)
+        shifted = apply_flash(base, fx, t)
+        edge_values = [shifted.pixelColor(x, 90).red() for x in range(158, 163)]
+        self.assertTrue(
+            any(10 < value < 245 for value in edge_values),
+            f"Expected sub-pixel blended edge, got {edge_values}",
+        )
+
 
 class ScreenEffectWorkspaceTests(MainWindowTestCase):
     def test_fixed_layer_and_editor(self):

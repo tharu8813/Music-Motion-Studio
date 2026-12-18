@@ -421,6 +421,160 @@ class TextMusicReactionTests(unittest.TestCase):
         for key in ("subtitle_karaoke_enabled", "subtitle_karaoke_offset", "subtitle_accent_color"):
             self.assertEqual(inspector._field_sections[key], ("special", "sub_karaoke"))
 
+    def test_background_music_reaction_controls_preview_capture_and_native_levels(self):
+        from app.models.source_components import BackgroundComponent
+        from app.renderer.native_dynamic_layers import canvas_reaction_at
+
+        store = SourceStore()
+        inspector = SourceInspector(store, Translator())
+        self.addCleanup(inspector.close)
+        background = Source(
+            SourceType.BACKGROUND, "Background", background_mode="color",
+            x=100, y=80, width=320, height=180, fill_color="#3B82F6",
+        )
+        store.add(background)
+        self.assertTrue(inspector._field_visibility["music_reactive_enabled"])
+        self.assertFalse(inspector._field_visibility["music_reactive_effect"])
+        self.assertFalse(inspector.animation_preview_button.isEnabled())
+
+        toggle = inspector.motion.widgets["music_reactive_enabled"]
+        with patch("sys.excepthook") as slot_error:
+            toggle.click()
+            slot_error.assert_not_called()
+        self.assertTrue(background.uses_music_reaction)
+        self.assertTrue(background.uses_bass_reaction)
+        self.assertTrue(inspector.animation_preview_button.isEnabled())
+        self.assertTrue(all(inspector._field_visibility[key] for key in MotionSection.REACTIVE_KEYS))
+        self.assertTrue(BackgroundComponent.from_source(background).music_reactive_enabled)
+
+        track = PlaylistTrack("", "Song", duration_seconds=2)
+        scene = CanvasScene()
+        scene.set_artboard_size(640, 400)
+        item = SourceItem(background)
+        scene.addItem(item)
+        original = deepcopy(background.to_dict())
+
+        preview = ExportPreviewDialog(scene, [track], Translator(), preferred_backend="cpu")
+        try:
+            preview._refresh_source_partitions()
+            self.assertTrue(preview._bass_reactive)
+            self.assertIn(background.id, preview._cached_always_dynamic_ids)
+            self.assertIn(item, preview._cached_music_reaction_items)
+            preview._track_levels[track.id] = {
+                "levels": np.zeros((preview.preview_fps * 2, 24), dtype=np.float32),
+                "bass": np.zeros(preview.preview_fps * 2, dtype=np.float32),
+                "music_envelopes": {background.music_reaction_profile: np.ones(preview.preview_fps * 2)},
+            }
+            self.assertAlmostEqual(preview._music_reaction_levels(track, 0.5)[background.id], 1.0)
+        finally:
+            preview.close()
+            preview.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+        quiet = CanvasSnapshot.capture_track(scene, track, 1, 1, 0, music_levels={background.id: 0.0})
+        images = []
+        for effect in MUSIC_REACTIVE_EFFECTS:
+            background.music_reactive_effect = effect
+            image = CanvasSnapshot.capture_track(scene, track, 1, 1, 0, music_levels={background.id: 1.0})
+            self.assertNotEqual(image, quiet)
+            images.append(image)
+            self.assertEqual(item.scale(), background.scale)
+            self.assertEqual(item.pos(), QPointF(background.x, background.y))
+        self.assertTrue(all(images[i] != images[j] for i in range(4) for j in range(i)))
+        self.assertFalse(CanvasSnapshot.source_is_capture_invariant(background, 2))
+
+        samples = ExportTimelinePlanner.build([track], [background], 30)
+        self.assertEqual(len(samples), 60)
+        envelopes = {
+            track.id: np.zeros(60, dtype=np.float32),
+            (track.id, background.music_reaction_profile): np.ones(60, dtype=np.float32),
+        }
+        capturer = ExportCanvasCapturer(
+            scene, [track], 2, set(), [(None, None)],
+            lambda image, duration, _key: RenderFrame(image, duration), lambda: None,
+            lambda *_: None, bass_envelopes=envelopes, bass_fps=30,
+        )
+        self.assertEqual(capturer.capture_stream(samples[0], "base").image, images[-1])
+
+        bass_level, native_levels = canvas_reaction_at(track, 0.5, 30, [background], envelopes)
+        self.assertEqual(bass_level, 0.0)
+        self.assertAlmostEqual(native_levels[background.id], 1.0)
+
+        controller = CanvasAnimationPreviewController()
+        self.assertTrue(controller.preview(item, background))
+        controller.cancel()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertEqual(item.scale(), background.scale)
+        self.assertEqual(item.rotation(), background.rotation)
+        self.assertEqual(item.pos(), QPointF(background.x, background.y))
+        background.music_reactive_effect = original["music_reactive_effect"]
+        self.assertEqual(background.to_dict(), original)
+
+    def test_image_music_reaction_controls_preview_capture_and_native_support(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from PySide6.QtGui import QColor, QImage
+        from app.models.project import ProjectDocument
+        from app.models.source_components import ImageComponent
+        from app.renderer.native_dynamic_layers import canvas_reaction_at
+        from app.renderer.native_project_support import validate_project_for_gpu_capture
+
+        store = SourceStore()
+        inspector = SourceInspector(store, Translator())
+        self.addCleanup(inspector.close)
+        image_source = Source(
+            SourceType.IMAGE, "Background image",
+            x=100, y=80, width=320, height=180, fill_color="#10B981",
+        )
+        store.add(image_source)
+        self.assertTrue(inspector._field_visibility["music_reactive_enabled"])
+        self.assertFalse(inspector._field_visibility["music_reactive_effect"])
+        self.assertFalse(inspector.animation_preview_button.isEnabled())
+
+        toggle = inspector.motion.widgets["music_reactive_enabled"]
+        with patch("sys.excepthook") as slot_error:
+            toggle.click()
+            slot_error.assert_not_called()
+        self.assertTrue(image_source.uses_music_reaction)
+        self.assertTrue(image_source.uses_bass_reaction)
+        self.assertTrue(inspector.animation_preview_button.isEnabled())
+        self.assertTrue(all(inspector._field_visibility[key] for key in MotionSection.REACTIVE_KEYS))
+        self.assertTrue(ImageComponent.from_source(image_source).music_reactive_enabled)
+
+        track = PlaylistTrack("", "Song", duration_seconds=2)
+        scene = CanvasScene()
+        scene.set_artboard_size(640, 400)
+        item = SourceItem(image_source)
+        scene.addItem(item)
+
+        quiet = CanvasSnapshot.capture_track(scene, track, 1, 1, 0, music_levels={image_source.id: 0.0})
+        images = []
+        for effect in MUSIC_REACTIVE_EFFECTS:
+            image_source.music_reactive_effect = effect
+            frame = CanvasSnapshot.capture_track(scene, track, 1, 1, 0, music_levels={image_source.id: 1.0})
+            self.assertNotEqual(frame, quiet)
+            images.append(frame)
+            self.assertEqual(item.scale(), image_source.scale)
+            self.assertEqual(item.pos(), QPointF(image_source.x, image_source.y))
+        self.assertTrue(all(images[i] != images[j] for i in range(4) for j in range(i)))
+
+        envelopes = {
+            track.id: np.zeros(60, dtype=np.float32),
+            (track.id, image_source.music_reaction_profile): np.ones(60, dtype=np.float32),
+        }
+        bass_level, native_levels = canvas_reaction_at(track, 0.5, 30, [image_source], envelopes)
+        self.assertEqual(bass_level, 0.0)
+        self.assertAlmostEqual(native_levels[image_source.id], 1.0)
+
+        with TemporaryDirectory() as tmp:
+            asset = Path(tmp) / "bg.png"
+            sample = QImage(16, 16, QImage.Format.Format_ARGB32)
+            sample.fill(QColor("#10B981"))
+            self.assertTrue(sample.save(str(asset)))
+            image_source.content_path = str(asset)
+            project = ProjectDocument(sources=[image_source], playlist=[track])
+            validate_project_for_gpu_capture(project, scale=1.0, source_policy="dynamic-audio")
+
 
 if __name__ == "__main__":
     unittest.main()

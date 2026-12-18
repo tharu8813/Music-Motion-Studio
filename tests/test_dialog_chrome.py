@@ -5,11 +5,13 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QLabel,
-    QLineEdit, QListWidget, QPushButton, QStyle, QVBoxLayout,
+    QLineEdit, QListWidget, QMessageBox, QPushButton, QStyle, QVBoxLayout,
 )
 
+from app.ui.design_system import apply_studio_style
 from app.ui.dialog_chrome import (
     DIALOG_MARGINS, add_window_title_header, is_primary, polish_dialog,
 )
@@ -112,6 +114,39 @@ class DialogChromeTests(unittest.TestCase):
             style.styleHint(QStyle.StyleHint.SH_DialogButtonLayout),
             QDialogButtonBox.ButtonLayout.KdeLayout.value,
         )
+
+    def test_message_box_does_not_clip_korean_or_long_text(self):
+        apply_studio_style(self.app)
+        messages = (
+            "프로젝트 저장과 작업 정리를 건너뛰고 즉시 종료합니다.\n"
+            "저장되지 않은 변경 사항은 사라집니다. 정말 강제 종료할까요?",
+            "아주 긴 한 줄 안내 메시지가 팝업창에 표시될 때도 오른쪽 글자가 짤리지 않고 "
+            "자동으로 줄바꿈되거나 창 너비가 충분히 확보되어야 합니다.",
+        )
+        for text in messages:
+            box = QMessageBox()
+            self.addCleanup(box.deleteLater)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("강제 종료 확인")
+            box.setText(text)
+            box.setStandardButtons(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            box.show()
+            self.app.processEvents()
+            label = box.findChild(QLabel, "qt_msgbox_label")
+            self.assertIsNotNone(label)
+            metrics = QFontMetrics(label.font())
+            widest_line = max(metrics.horizontalAdvance(line) for line in text.splitlines())
+            if not label.wordWrap():
+                self.assertGreaterEqual(label.width(), widest_line)
+            needed_height = (
+                label.heightForWidth(label.width())
+                if label.hasHeightForWidth()
+                else label.sizeHint().height()
+            )
+            self.assertGreaterEqual(label.height(), needed_height)
+            box.close()
 
 
 if __name__ == "__main__":

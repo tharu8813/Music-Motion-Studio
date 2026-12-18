@@ -17,6 +17,11 @@ _JAPANESE_KANA = re.compile(r"[\u3040-\u30ff]")
 _DOTTED_INITIALISM = re.compile(r"(?:[A-Za-z]\.\s*){2,}[A-Za-z][!?.,\s]*$")
 # Narrow whitelist of conventional initialisms, not arbitrary capitalized lyrics.
 _CONVENTIONAL_ACRONYMS = frozenset({"NASA", "BTS", "USA", "UN", "UNESCO", "CPU", "GPU", "AI", "DJ"})
+_VOCAL_FILLERS = frozenset({
+    "ooh", "oh", "ohh", "ah", "ahh", "eh", "uh", "uhh",
+    "yeah", "yea", "yay", "hey", "yo", "la", "na", "da", "du", "ba",
+    "woah", "whoa", "hm", "hmm", "mm", "mmm", "ayy", "ay", "ha", "haha", "woo",
+})
 _ENGLISH_CLUES = frozenset((
     "a", "an", "and", "are", "as", "at", "be", "been", "but", "can",
     "come", "did", "do", "does", "for", "from", "have", "has", "had",
@@ -101,6 +106,18 @@ def confidently_unneeded(source: str, source_language: str, target_language: str
         # Kana is positive evidence, unlike shared Han/Kanji characters.
         return all(not char.isalpha() or bool(_JAPANESE_KANA.fullmatch(char))
                    or "\u3400" <= char <= "\u9fff" for char in text)
+    if target == "en":
+        words = _english_words(text)
+        if words and all(not char.isalpha() or ("A" <= char <= "Z" or "a" <= char <= "z") for char in text):
+            lower = [word.casefold() for word in words]
+            if all(word in _VOCAL_FILLERS for word in lower):
+                return True
+            src_lang = source_language.casefold().split("-")[0]
+            # A Latin-only cue inside a Korean/Japanese/Chinese/Russian song
+            # (e.g. "Celebrate", "Hm?") is already English; a model can only
+            # echo it, so demanding a "translation" loops forever.
+            if src_lang in {"ko", "ja", "zh", "ru"}:
+                return True
     return False
 
 
@@ -111,7 +128,9 @@ _EN_NEGATED_VERB = re.compile(
     r"(?:(?:really|even|ever)\s+)?(?P<verb>miss|love|leave|want|need|remember)\b",
     re.IGNORECASE,
 )
-_KOREAN_NEGATION = re.compile(r"않|없|아니|아냐|못|싫|그만|절대|더\s*이상|(?:^|\s)안(?:\s|$)")
+_KOREAN_NEGATION = re.compile(
+    r"않|없|아니|아냐|못|싫|그만|절대|더\s*이상|(?:^|\s)안(?:\s|$)"
+    r"|지\s*마(?:[요라세]|\s|$|[,.!?])|말아|마라|말고")
 _KOREAN_POSITIVE_VERBS = {
     "miss": re.compile(r"그리워|보고\s*싶"),
     "love": re.compile(r"사랑해|사랑하|사랑했|좋아해"),
@@ -157,6 +176,54 @@ def quality_issue(source: str, translated: str | None,
                 len(translated_words) >= 2 or len(translated_words[0]) >= 4):
             return "한국어 대신 영어 문장이 반환됐습니다. / English was returned instead of Korean."
     return None
+
+
+_PAREN_OPEN = re.compile(r"[(（]")
+_WORD_TOKEN = re.compile(r"[\w']+", re.UNICODE)
+
+
+def _tokens(text: str) -> list[str]:
+    return [token.casefold() for token in _WORD_TOKEN.findall(text)]
+
+
+def _contains_run(longer: list[str], shorter: list[str]) -> bool:
+    size = len(shorter)
+    return any(longer[i:i + size] == shorter for i in range(len(longer) - size + 1))
+
+
+def soft_quality_issues(rows: list[tuple[int, str]],
+                        values: list[str | None]) -> dict[int, str]:
+    """Advisory signals for cue-boundary mistakes, retried once and never fatal.
+
+    A sentence split across several timed cues is the usual place where a model
+    repeats a neighbour's words or loses an ad-lib. These heuristics can be
+    wrong for legitimate lyrics, so the caller may keep the original on retry.
+    """
+    flags: dict[int, str] = {}
+    previous: tuple[int, str, str] | None = None
+    for (index, source), value in zip(rows, values):
+        if not value or not value.strip():
+            previous = None
+            continue
+        if len(_PAREN_OPEN.findall(source)) != len(_PAREN_OPEN.findall(value)):
+            flags[index] = ("괄호 안 추임새·보조 가사가 빠지거나 늘었습니다. / "
+                            "A parenthetical ad-lib was dropped, added or duplicated.")
+        if previous is not None and previous[0] + 1 == index:
+            prev_source, prev_value = previous[1], previous[2]
+            sa, sb = _tokens(prev_source), _tokens(source)
+            # Refrain variants ("One more sleep" / "One more sleep (Yeah)") overlap
+            # in the source too, so a shared translation is expected, not a slip.
+            related = bool(sa and sb) and _contains_run(
+                sa if len(sa) >= len(sb) else sb, sb if len(sa) >= len(sb) else sa)
+            if not related and normalized_source(prev_source) != normalized_source(source):
+                a, b = _tokens(prev_value), _tokens(value)
+                shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+                if len(shorter) >= 3 and _contains_run(longer, shorter):
+                    flags.setdefault(index, (
+                        "이웃한 줄의 번역과 겹칩니다. 이 줄의 원문에 있는 내용만 번역하세요. / "
+                        "Translation overlaps the neighbouring cue; translate only this cue's own words."))
+        previous = (index, source, value)
+    return flags
 
 
 def stable_refrain_sources(cues: list[dict]) -> set[str]:

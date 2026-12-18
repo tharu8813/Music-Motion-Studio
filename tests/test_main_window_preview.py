@@ -948,8 +948,8 @@ class MainWindowPreviewTests(MainWindowTestCase):
         )
 
         self.assertEqual(len(vertices), 16)
-        self.assertEqual(vertices[:4], (-1.0, 1.0, 0.0, 1.0))
-        self.assertEqual(vertices[-4:], (0.0, 0.0, 1.0, 0.0))
+        self.assertEqual(vertices[:4], (-1.0, 1.0, 0.0, 0.0))
+        self.assertEqual(vertices[-4:], (0.0, 0.0, 1.0, 1.0))
 
     def test_dynamic_canvas_source_keeps_z_order_below_static_source(self) -> None:
         dynamic = Source(

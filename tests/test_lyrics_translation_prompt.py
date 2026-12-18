@@ -9,7 +9,7 @@ from app.services.lyrics_translation_prompt import (
     build_translation_prompt, neighboring_context, reference_translations, whole_song_context,
 )
 from app.services.lyrics_translation_service import (
-    LLM_PROVIDERS, LyricsTranslationService, TranslationConfig, TranslationError,
+    LLM_PROVIDERS, CLI_LLM_PROVIDERS, LyricsTranslationService, TranslationConfig, TranslationError,
 )
 
 
@@ -167,20 +167,33 @@ class TranslationPromptTests(unittest.TestCase):
                                          {"plan"} if data.get("stage") == "song_analysis" else {"translations"})
                         return {"done": True, "done_reason": "stop", "message": {"content": response}}
                     return {"choices": [{"finish_reason": "stop", "message": {"content": response}}]}
+                def cli_runner(c, cancel, instr, prompt, *, output_schema=None):
+                    data = json.loads(prompt)
+                    response = planning_output if data.get("stage") == "song_analysis" else output
+                    instruction_seen.append(instr)
+                    payloads.append(data)
+                    return response
                 config = TranslationConfig(provider, source="ko", target="ja", model="selected-model",
                     key="test", endpoint="http://localhost:1234/v1", instructions="Keep names unchanged.")
-                result = LyricsTranslationService(transport).translate([{"text": "달은 네 이름을 간직한다."}], config)
+                result = LyricsTranslationService(transport, cli_runner=cli_runner).translate(
+                    [{"text": "달은 네 이름을 간직한다."}], config)
                 self.assertEqual(result, ["月は君の名前を覚えている。"])
-        self.assertEqual(instruction_seen, [value for _ in sorted(LLM_PROVIDERS)
-            for value in (SONG_ANALYSIS_PROMPT, DEFAULT_LYRICS_TRANSLATION_PROMPT)])
-        for i, payload in enumerate(payloads):
+        # A short song fits one CLI turn, which already reads the whole song, so
+        # CLI providers skip the separate (fixed-cost) analysis call.
+        expected = []
+        for provider in sorted(LLM_PROVIDERS):
+            if provider not in CLI_LLM_PROVIDERS:
+                expected.append(SONG_ANALYSIS_PROMPT)
+            expected.append(DEFAULT_LYRICS_TRANSLATION_PROMPT)
+        self.assertEqual(instruction_seen, expected)
+        for payload in payloads:
             self.assertEqual(payload["style_preferences"], "Keep names unchanged.")
             self.assertEqual(payload["source_language"], "ko")
             self.assertEqual(payload["target_language"], "ja")
-            if i % 2 == 0:
+            if payload.get("stage") == "song_analysis":
                 self.assertEqual(payload["full_song"]["cues"], [{"id": 0, "text": "달은 네 이름을 간직한다."}])
             else:
-                self.assertEqual(payload["translation_plan"], plan)
+                self.assertIn(payload["translation_plan"], (plan, None))
                 self.assertEqual(payload["lyrics"], [{"id": 0, "text": "달은 네 이름을 간직한다."}])
 
     def test_song_analysis_validates_exact_plan_and_never_drops_source_cues(self):

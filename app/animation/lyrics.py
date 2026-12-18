@@ -12,6 +12,103 @@ LYRIC_EFFECT_LABELS = {
     "bounce": ("바운스", "Bounce"), "none": ("없음", "None"),
 }
 
+LYRIC_CUE_ENTRANCE_LABELS = {
+    "fade": ("페이드 인", "Fade in"),
+    "slide_up": ("위로 슬라이드", "Slide up"),
+    "slide_down": ("아래로 슬라이드", "Slide down"),
+    "slide_left": ("왼쪽으로 슬라이드", "Slide left"),
+    "slide_right": ("오른쪽으로 슬라이드", "Slide right"),
+    "zoom_in": ("확대", "Zoom in"),
+    "zoom_out": ("축소", "Zoom out"),
+    "pop": ("팝", "Pop"),
+    "blur": ("흐림 해제", "Blur in"),
+    "wipe_right": ("왼쪽에서 펼치기", "Wipe right"),
+}
+
+LYRIC_CUE_EXIT_LABELS = {
+    "fade": ("페이드 아웃", "Fade out"),
+    "slide_up": ("위로 슬라이드", "Slide up"),
+    "slide_down": ("아래로 슬라이드", "Slide down"),
+    "slide_left": ("왼쪽으로 슬라이드", "Slide left"),
+    "slide_right": ("오른쪽으로 슬라이드", "Slide right"),
+    "zoom_in": ("확대", "Zoom in"),
+    "zoom_out": ("축소", "Zoom out"),
+    "blur": ("흐려짐", "Blur out"),
+    "wipe_left": ("오른쪽에서 접기", "Wipe left"),
+}
+
+
+class LyricCueAnimationPose(NamedTuple):
+    opacity: float = 1.0
+    dx: float = 0.0
+    dy: float = 0.0
+    scale: float = 1.0
+    blur: float = 0.0
+    clip_left: float = 0.0
+    clip_right: float = 1.0
+
+
+def lyric_cue_animation_pose(
+    kind: str,
+    progress: float,
+    *,
+    exiting: bool = False,
+    distance: float = 28.0,
+) -> LyricCueAnimationPose:
+    """Resolve entrance or exit pose for a current cue when transition effect is none.
+
+    ``progress`` runs from 0 (fully hidden) to 1 (fully visible) for both entrance
+    and exit so callers share one monotone visibility parameter.
+    """
+    t = clamp_progress(progress)
+    eased = ease_in_out_cubic(t)
+    rem = 1.0 - eased
+    if kind == "slide_up":
+        return LyricCueAnimationPose(
+            opacity=eased, dy=(-distance if exiting else distance) * rem,
+        )
+    if kind == "slide_down":
+        return LyricCueAnimationPose(
+            opacity=eased, dy=(distance if exiting else -distance) * rem,
+        )
+    if kind == "slide_left":
+        return LyricCueAnimationPose(
+            opacity=eased, dx=(-distance * 1.4 if exiting else distance * 1.4) * rem,
+        )
+    if kind == "slide_right":
+        return LyricCueAnimationPose(
+            opacity=eased, dx=(distance * 1.4 if exiting else -distance * 1.4) * rem,
+        )
+    if kind == "zoom_in":
+        scale = 1.0 + 0.25 * rem if exiting else 1.0 - 0.25 * rem
+        return LyricCueAnimationPose(opacity=eased, scale=scale)
+    if kind == "zoom_out":
+        scale = 1.0 - 0.25 * rem if exiting else 1.0 + 0.25 * rem
+        return LyricCueAnimationPose(opacity=eased, scale=scale)
+    if kind == "pop":
+        if exiting:
+            return LyricCueAnimationPose(opacity=eased, scale=1.0 - 0.25 * rem)
+        c1 = 1.70158
+        c3 = c1 + 1.0
+        back = 1.0 + c3 * (t - 1.0) ** 3 + c1 * (t - 1.0) ** 2
+        return LyricCueAnimationPose(
+            opacity=min(1.0, ease_out_quint(t) * 1.15),
+            scale=max(0.05, 0.65 + 0.35 * back),
+        )
+    if kind == "blur":
+        return LyricCueAnimationPose(opacity=eased, blur=10.0 * rem)
+    if kind == "wipe_right":
+        return LyricCueAnimationPose(
+            opacity=1.0 if t > 0.0 else 0.0,
+            clip_right=eased,
+        )
+    if kind == "wipe_left":
+        return LyricCueAnimationPose(
+            opacity=1.0 if t > 0.0 else 0.0,
+            clip_right=eased,
+        )
+    return LyricCueAnimationPose(opacity=eased)
+
 INTRO_STYLE_LABELS = {
     "dots": ("세 점 · 차례로 밝아짐", "Dots · sequential light"),
     "breathing": ("세 점 · 숨쉬기", "Dots · breathing"),

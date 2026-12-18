@@ -1171,15 +1171,16 @@ class CustomMotionDialog(AdaptiveDialog):
             source = getattr(item, "source", None)
             if source is None or not source.visible:
                 continue
-            if source.uses_bass_reaction:
-                if source.source_type.value == "background":
-                    available = envelope is not None and len(envelope) > 0
-                    if available:
-                        bass = float(envelope[min(max(0, round(local*fps)), len(envelope)-1)])
-                else:
-                    data = envelopes.get(source.music_reaction_profile)
-                    available = data is not None and len(data) > 0
-                    levels[source.id] = PythonVisualizerRenderer.music_reaction_level(data, fps, local, source.music_reactive_offset) if available else .5
+            if source.source_type.value == "background" and source.background_bass_reactive:
+                available = envelope is not None and len(envelope) > 0
+                if available:
+                    bass = float(envelope[min(max(0, round(local*fps)), len(envelope)-1)])
+                real |= available
+                sample |= not available
+            if source.uses_music_reaction:
+                data = envelopes.get(source.music_reaction_profile)
+                available = data is not None and len(data) > 0
+                levels[source.id] = PythonVisualizerRenderer.music_reaction_level(data, fps, local, source.music_reactive_offset) if available else .5
                 real |= available
                 sample |= not available
             if source.source_type.value in {"audio_visualizer", "audio_waveform", "audio_level_meter", "particle_overlay"}:

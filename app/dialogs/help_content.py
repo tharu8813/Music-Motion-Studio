@@ -443,7 +443,7 @@ _CANVAS = (
 <li>크로스페이드나 AutoMix에서는 두 곡이 겹치는 구간의 가운데에서 화면이 다음 곡으로 넘어갑니다. 관련 옵션으로 종료 효과가 겹침 구간에 맞춰 재생되도록 할 수 있습니다.</li>
 </ul>
 <p><b>애니메이션 미리보기</b>를 누르면 선택한 요소의 효과가 캔버스에서 바로 재생됩니다. 재생 중에는 편집이 잠기고, 다른 동작을 하면 멈추며, 끝나면 위치와 선택이 원래대로 돌아옵니다.</p>
-<p>텍스트·가사 요소에는 <a href='topic:music_reaction'>음악에 맞춰 반응</a>도 있습니다. 가사가 바뀔 때의 효과는 <a href='topic:lyrics_transition'>자막 전환 설정</a>에서 따로 조절합니다.</p>
+<p>텍스트·가사·배경·이미지 요소에는 <a href='topic:music_reaction'>음악에 맞춰 반응</a>도 있습니다. 가사가 바뀔 때의 효과는 <a href='topic:lyrics_transition'>자막 전환 설정</a>에서 따로 조절합니다.</p>
 <div class='note'>배경 요소는 곡이 바뀔 때 이전 배경에서 새 배경으로 부드럽게 넘어가는 <b>곡 전환 크로스페이드</b>를 따로 켤 수 있습니다. 현재 재생 카드는 표시 시간과 퇴장 효과를 따로 가집니다.</div>""",
        """<p>The inspector's <b>Animation</b> tab sets how a source appears and leaves with each track.</p>
 <p>Open an effect picker to compare motions in a thumbnail grid. Select a thumbnail to apply the effect or click the picker again to close it. Some design pickers also preview styles in a grid.</p>
@@ -457,15 +457,15 @@ _CANVAS = (
 <li>With crossfade or AutoMix the screen switches to the next track in the middle of the overlap; an option lets the exit effect line up with that overlap.</li>
 </ul>
 <p><b>Preview animation</b> plays the selected source's effects right on the canvas. Editing is locked while it plays, any other action stops it, and position and selection are restored afterwards.</p>
-<p>Text and lyric sources also support <a href='topic:music_reaction'>React to music</a>. Effects between lyric cues are configured separately in <a href='topic:lyrics_transition'>Subtitle transition settings</a>.</p>
+<p>Text, lyric, background, and image sources also support <a href='topic:music_reaction'>React to music</a>. Effects between lyric cues are configured separately in <a href='topic:lyrics_transition'>Subtitle transition settings</a>.</p>
 <div class='note'>A Background source can separately <b>crossfade between tracks</b>, easing from the previous track's background to the next. The Now playing card has its own display time and exit effect.</div>""",
        ("properties", "timeline", "preview_mix"),
        ("등장 퇴장 시작 종료 효과 페이드 슬라이드 줌 팝 애니메이션 미리보기 배경 크로스페이드",
         "entrance exit effect fade slide zoom pop bounce preview animation background crossfade")),
 
-    _e("canvas", "music_reaction", ("텍스트·현재 자막의 음악 반응", "Music reaction for text and current subtitles"),
-       ("음악 반응,애니메이션,텍스트,자막", "music reaction,animation,text,subtitles"),
-       """<p>텍스트 또는 가사 / 자막 요소를 선택한 뒤 <b>속성 → 애니메이션 → 음악에 맞춰 반응</b>을 켜세요. 토글을 켜면 효과와 세부 조절 항목이 나타납니다.</p>
+    _e("canvas", "music_reaction", ("텍스트·현재 자막·배경·이미지의 음악 반응", "Music reaction for text, current subtitles, backgrounds, and images"),
+       ("음악 반응,애니메이션,텍스트,자막,배경,이미지", "music reaction,animation,text,subtitles,background,image"),
+       """<p>텍스트, 가사 / 자막, 배경 또는 이미지 요소를 선택한 뒤 <b>속성 → 애니메이션 → 음악에 맞춰 반응</b>을 켜세요. 토글을 켜면 효과와 세부 조절 항목이 나타납니다.</p>
 [[img:canvas_music_reaction]]
 <h2>효과와 반응 음역</h2>
 <ul>
@@ -485,7 +485,7 @@ _CANVAS = (
 <div class='note'>자막은 <b>현재 가사 묶음에만</b> 적용됩니다. 같은 묶음의 여러 텍스트 줄은 함께 움직이고 이전·다음 가사와 인트로 표시는 영향을 받지 않습니다. 고급 자막 모드를 켜지 않아도 사용할 수 있습니다.</div>
 <h2>확인하고 끄기</h2>
 <p><b>애니메이션 미리보기</b>는 예시 박자로 움직임을 확인하는 기능입니다. 실제 곡의 반응은 메인 <b>미리보기</b> 재생에서 확인하세요. 내보내기에도 적용되며, 무음에서는 원래 모습으로 돌아옵니다. 토글을 끄면 반응은 적용되지 않고 조절 값은 유지됩니다.</p>""",
-       """<p>Select a Text or Lyrics / subtitles source, then enable <b>Inspector → Animation → React to music</b>. The effect and tuning controls appear when enabled.</p>
+       """<p>Select a Text, Lyrics / subtitles, Background, or Image source, then enable <b>Inspector → Animation → React to music</b>. The effect and tuning controls appear when enabled.</p>
 [[img:canvas_music_reaction]]
 <h2>Effect and frequency range</h2>
 <ul>

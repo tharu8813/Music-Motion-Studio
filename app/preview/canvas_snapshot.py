@@ -29,7 +29,7 @@ from app.canvas.source_item import SourceItem
 from app.canvas.renderers.lyrics_renderer import lyric_cue_extent, lyric_display_lines, lyric_wrapped_rows
 from app.animation.curves import (
     AnimationPose, TrackTempo, animation_pose, ease_in_out_cubic, motion_padding,
-    music_reactive_pose, source_loop_pose,
+    music_reactive_extent, music_reactive_pose, source_loop_pose,
 )
 from app.models.playlist import PlaylistTrack
 from app.models.source import Source, SourceType
@@ -41,7 +41,7 @@ from app.preview.album_art import (
     extract_track_personal_color,
 )
 from app.preview.frame_state import (
-    MixJunction, album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_state, resolve_lyrics_fades, resolve_lyrics_intro_state,
+    MixJunction, album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_animations, resolve_lyrics_cue_state, resolve_lyrics_intro_state,
     resolve_lyrics_word_reveal, resolve_lyrics_overlapping_word_ranges, resolve_lyrics_timed_words,
     lyrics_display_groups, resolve_lyrics_prefetch_progress,
     resolve_now_playing_exit_state,
@@ -53,6 +53,7 @@ from app.preview.text_template import (
 from app.services.lyrics_service import LyricsService
 from app.services.lyrics_translation_service import display_cue
 from app.services.lyrics_intro_service import instrumental_spans
+from app.utils.title_format import format_display_title
 
 # Text template tokens whose resolved value changes during an export: every
 # token the renderer substitutes except ``track_total``, which is constant for
@@ -516,8 +517,11 @@ class CanvasSnapshot:
                 source.loop_motion, source.loop_motion_amount,
                 source.width, source.height,
             ) * scale
-            if source.source_type is SourceType.TEXT and source.uses_bass_reaction:
-                padding += max(source.width, source.height, source.font_size) * source.music_reactive_strength * scale
+            if source.source_type is not SourceType.LYRICS and source.uses_music_reaction:
+                padding += (
+                    max(source.width, source.height, music_reactive_extent(source))
+                    * source.music_reactive_strength * scale
+                )
             if source.source_type is SourceType.NOW_PLAYING:
                 if source.now_playing_exit_animation in slide_styles:
                     padding += 24.0 * scale
@@ -1074,6 +1078,8 @@ class CanvasSnapshot:
                     global_seconds - elapsed_seconds,
                     elapsed_seconds, playlist_duration_seconds,
                     time_format=source.time_format if source.source_type is SourceType.TIME else "HH:mm",
+                    title_feat_mode=source.title_feat_mode,
+                    title_feat_max_artists=source.title_feat_max_artists,
                 )
                 graphics_item.update()
             if source.source_type is SourceType.LYRICS:
@@ -1158,7 +1164,7 @@ class CanvasSnapshot:
                 )
                 graphics_item._subtitle_timed_words = {}
                 graphics_item._subtitle_row_fades = {}
-                fades = resolve_lyrics_fades(track, source, elapsed_seconds, cue_state)
+                fades = resolve_lyrics_cue_animations(track, source, elapsed_seconds, cue_state)
                 timed_cues = {
                     index: (release, rows)
                     for index, release, rows in resolve_lyrics_timed_words(
@@ -1419,7 +1425,11 @@ class CanvasSnapshot:
                 }.get(source.track_list_marker, "▶")
                 for list_index in range(first, last):
                     entry = tracks[list_index]
-                    title = entry.title or Path(entry.file_path).stem
+                    title = format_display_title(
+                        entry.title or Path(entry.file_path).stem,
+                        mode=source.title_feat_mode,
+                        max_artists=source.title_feat_max_artists,
+                    )
                     prefix = f"{list_index + 1:02d}. " if source.track_list_show_number else ""
                     active_marker = marker if list_index == current_index else " " * len(marker)
                     details: list[str] = []
@@ -1435,7 +1445,11 @@ class CanvasSnapshot:
             if source.source_type is SourceType.NOW_PLAYING:
                 original_text.append((graphics_item, source.text))
                 original_visibility.append((graphics_item, graphics_item.isVisible()))
-                title = track.title or Path(track.file_path).stem
+                title = format_display_title(
+                    track.title or Path(track.file_path).stem,
+                    mode=source.title_feat_mode,
+                    max_artists=source.title_feat_max_artists,
+                )
                 artist = track.artist or "Unknown artist"
                 album = f"\n{track.album}" if track.album else ""
                 source.text = f"NOW PLAYING\n{title}\n{artist}{album}"
@@ -1642,11 +1656,11 @@ class CanvasSnapshot:
                 original_music_levels.append((graphics_item, graphics_item._music_reaction_level,
                                               graphics_item._music_preview_current_line))
                 graphics_item._music_preview_current_line = None
-                graphics_item._music_reaction_level = music_level if source.uses_bass_reaction else 0.0
-            elif source.source_type is SourceType.TEXT and source.uses_bass_reaction:
+                graphics_item._music_reaction_level = music_level if source.uses_music_reaction else 0.0
+            elif source.uses_music_reaction:
                 pose = pose.combined(music_reactive_pose(
                     source.music_reactive_effect, music_level,
-                    source.music_reactive_strength, source.font_size,
+                    source.music_reactive_strength, music_reactive_extent(source),
                 ))
             overridden = motion_pose_overrides is not None and source.id in motion_pose_overrides
             compiled_pose = None

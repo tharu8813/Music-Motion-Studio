@@ -16,11 +16,17 @@ import numpy as np
 LOGGER = logging.getLogger(__name__)
 ENABLE_ENV = "PLAYLIST_CANVAS_ENABLE_RUST_EXPORT_ANALYSIS"
 _TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
 _warned = False
 
 
 def rust_export_enabled() -> bool:
     return os.environ.get(ENABLE_ENV, "").strip().lower() in _TRUE
+
+
+def _rust_sequence_enabled() -> bool:
+    """Use native sequence ballistics whenever installed, unless explicitly disabled."""
+    return os.environ.get(ENABLE_ENV, "").strip().lower() not in _FALSE
 
 
 def reduce_frequency_bands(
@@ -157,3 +163,103 @@ def pack_rgb32_for_bgr24(
         LOGGER.warning("Rust BGR24 frame packing failed; using NumPy for this frame: %s", error)
         source_pixels = np.frombuffer(source, dtype=np.uint8).reshape(height, width, 4)
         return np.ascontiguousarray(source_pixels[:, :, :3]).tobytes()
+
+
+def process_level_sequence_native(
+    levels: np.ndarray,
+    dst_cols: int,
+    *,
+    waveform: bool,
+    sensitivity: float,
+    gate: float,
+    minimum: float,
+    maximum: float,
+    curve: float,
+    spatial: float,
+    attack_alpha: float,
+    release_alpha: float,
+    agc_up_alpha: float = 0.0206,
+    agc_down_alpha: float = 0.00554,
+) -> np.ndarray | None:
+    """Run visualizer/waveform sequence processing in Rust, or None to fall back."""
+    global _warned
+    if not _rust_sequence_enabled():
+        return None
+    try:
+        native = importlib.import_module("music_motion_native")
+        fn = getattr(native, "process_level_sequence")
+        contiguous = np.ascontiguousarray(levels, dtype="<f4")
+        if contiguous.ndim != 2:
+            raise ValueError("Expected 2D level sequence")
+        frames, src_cols = int(contiguous.shape[0]), int(contiguous.shape[1])
+        raw = fn(
+            contiguous,
+            frames,
+            src_cols,
+            int(dst_cols),
+            bool(waveform),
+            float(sensitivity),
+            float(gate),
+            float(minimum),
+            float(maximum),
+            float(curve),
+            float(spatial),
+            float(attack_alpha),
+            float(release_alpha),
+            float(agc_up_alpha),
+            float(agc_down_alpha),
+        )
+        result = np.frombuffer(raw, dtype="<f4")
+        if result.size != frames * int(dst_cols):
+            raise ValueError("Native level sequence has unexpected shape")
+        return result.reshape(frames, int(dst_cols)).copy()
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError, TypeError) as error:
+        if not _warned:
+            LOGGER.warning("Rust sequence processing unavailable; using NumPy: %s", error)
+            _warned = True
+        return None
+
+
+def process_meter_sequence_native(
+    target: np.ndarray,
+    *,
+    minimum: float,
+    attack: float,
+    release: float,
+    hold_frames: int,
+    peak_decay: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Run level-meter ballistics and peak hold in Rust, or None to fall back."""
+    global _warned
+    if not _rust_sequence_enabled():
+        return None
+    try:
+        native = importlib.import_module("music_motion_native")
+        fn = getattr(native, "process_meter_sequence")
+        contiguous = np.ascontiguousarray(target, dtype="<f4")
+        if contiguous.ndim != 2:
+            raise ValueError("Expected 2D meter sequence")
+        frames, channels = int(contiguous.shape[0]), int(contiguous.shape[1])
+        raw_levels, raw_peaks = fn(
+            contiguous,
+            frames,
+            channels,
+            float(minimum),
+            float(attack),
+            float(release),
+            int(hold_frames),
+            float(peak_decay),
+        )
+        levels = np.frombuffer(raw_levels, dtype="<f4")
+        peaks = np.frombuffer(raw_peaks, dtype="<f4")
+        if levels.size != frames * channels or peaks.size != frames * channels:
+            raise ValueError("Native meter sequence has unexpected shape")
+        return (
+            levels.reshape(frames, channels).copy(),
+            peaks.reshape(frames, channels).copy(),
+        )
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError, TypeError) as error:
+        if not _warned:
+            LOGGER.warning("Rust meter processing unavailable; using NumPy: %s", error)
+            _warned = True
+        return None

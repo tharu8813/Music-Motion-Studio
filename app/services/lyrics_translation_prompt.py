@@ -2,6 +2,71 @@
 from __future__ import annotations
 
 import json
+import re
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_THINK_BLOCK = re.compile(r"<(?:think|thought)>[\s\S]*?</(?:think|thought)>", re.IGNORECASE)
+_CODE_FENCE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+def extract_json_object(raw: str, *, required_key: str | None = None) -> dict:
+    """Extract a JSON object from raw LLM output, tolerating fences, thinking tags, and preamble/postamble."""
+    if not isinstance(raw, str):
+        raise ValueError("LLM response is not text")
+    cleaned = _ANSI_ESCAPE.sub("", raw).lstrip("\ufeff").strip()
+    without_think = _THINK_BLOCK.sub("", cleaned).strip()
+    candidate_text = without_think or cleaned
+
+    try:
+        parsed = json.loads(candidate_text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    fenced_dicts: list[dict] = []
+    for match in _CODE_FENCE.finditer(candidate_text):
+        block = match.group(1).strip()
+        if not block:
+            continue
+        try:
+            parsed = json.loads(block)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            if required_key is None or required_key in parsed:
+                return parsed
+            fenced_dicts.append(parsed)
+    if fenced_dicts:
+        return fenced_dicts[0]
+
+    decoder = json.JSONDecoder()
+    decoded_dicts: list[dict] = []
+    pos = 0
+    while True:
+        start = candidate_text.find("{", pos)
+        if start < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(candidate_text, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            if required_key is None or required_key in obj:
+                return obj
+            decoded_dicts.append(obj)
+            pos = end
+        else:
+            pos = start + 1
+    if decoded_dicts:
+        return decoded_dicts[0]
+
+    # Fall back to standard json.loads to preserve exact JSONDecodeError location.
+    parsed = json.loads(candidate_text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected a JSON object")
+    return parsed
 
 
 DEFAULT_LYRICS_TRANSLATION_PROMPT = """Translate ONLY input lyrics into target_language. If source_language is auto, detect each cue's language.
@@ -10,7 +75,8 @@ Write natural, faithful lyrics: keep meaning, imagery, ambiguity, emotion, slang
 Resolve slang and idioms from nearby lyrics, not dictionary meanings. Match profanity intensity and register without sanitizing or adding insults. Preserve plausible double meanings; if rhyme conflicts with meaning, prioritize meaning. Do not infer gender, identity or cultural references without evidence.
 
 Use translation_plan for song-wide tone; context_only.previous_translations and reference_translations for established wording and repeated refrains. Read nearby context_only and song_context only when provided. These are references, NOT new lyrics to translate; the source wins if they conflict.
-For sentences spanning adjacent requested cues, adapt Korean grammar naturally without changing their IDs or timing. If quality_feedback is present, correct those specific errors.
+For sentences spanning adjacent requested cues, adapt Korean grammar naturally without changing their IDs or timing: split meaning exactly along cue boundaries; each id carries ONLY its own cue's words, never a neighbour's, and never omits its own.
+Keep parenthetical ad-libs in parentheses in the same cue, translated once. If quality_feedback is present, correct those specific errors.
 Return "" only if the entire cue is already in the target language or consists solely of names/acronyms needing no translation; never skip translatable English-to-Korean lyrics.
 
 Return ONLY JSON: {"translations":[{"id":0,"text":"translated lyric"}]}
@@ -32,8 +98,98 @@ Keep prose fields under 120 characters, up to 3 refrains and 6 source-grounded g
 SONG_ANALYSIS_MAX_CHARS = 48000
 
 
+SONG_ANALYSIS_AUTO_LANG_ADDON = (
+    "\nAlso detect the song's primary source language and choose the best target language "
+    "from target_language_candidates that differs from the source language. "
+    "Include \"detected_source_language\" and \"selected_target_language\" (BCP-47 codes like ko, en, ja) inside plan."
+)
+
+_LANG_CODE_RE = re.compile(r"^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_HAN_RE = re.compile(r"[\u3400-\u9fff]")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def detect_dominant_language(cues: list[dict]) -> str:
+    """Heuristic script-based fallback when Stage 1 analysis cannot identify the source language."""
+    text = "\n".join(lyric_text(cue) for cue in cues if lyric_text(cue))
+    if not text:
+        return "auto"
+    hangul = len(_HANGUL_RE.findall(text))
+    kana = len(_KANA_RE.findall(text))
+    han = len(_HAN_RE.findall(text))
+    cyrillic = len(_CYRILLIC_RE.findall(text))
+    latin = len(_LATIN_RE.findall(text))
+    scores = {
+        "ko": hangul * 3,
+        "ja": (kana * 4) + (han if kana else 0),
+        "zh": (han * 3) if not kana and not hangul else 0,
+        "ru": cyrillic * 3,
+        "en": latin,
+    }
+    best_lang, best_score = max(scores.items(), key=lambda item: item[1])
+    return best_lang if best_score > 0 else "auto"
+
+
+def resolve_auto_languages(
+    cues: list[dict],
+    *,
+    source: str,
+    target: str,
+    target_languages: tuple[str, ...] = (),
+    plan: dict | None = None,
+) -> tuple[str, str]:
+    """Resolve effective (source, target) from Stage 1 plan or deterministic fallback."""
+    candidates = [code.strip() for code in target_languages if isinstance(code, str) and _LANG_CODE_RE.fullmatch(code.strip()) and code.strip().lower() != "auto"]
+    if not candidates and isinstance(target, str) and _LANG_CODE_RE.fullmatch(target.strip()) and target.strip().lower() != "auto":
+        candidates = [target.strip()]
+
+    detected = ""
+    if isinstance(plan, dict):
+        raw_src = plan.get("detected_source_language")
+        if isinstance(raw_src, str) and _LANG_CODE_RE.fullmatch(raw_src.strip()) and raw_src.strip().lower() != "auto":
+            detected = raw_src.strip()
+    if not detected:
+        if source and source.lower() != "auto":
+            detected = source
+        else:
+            detected = detect_dominant_language(cues)
+
+    effective_source = source if (source and source.lower() != "auto") else (detected or "auto")
+    src_base = effective_source.casefold().split("-")[0]
+
+    selected = ""
+    if isinstance(plan, dict):
+        raw_tgt = plan.get("selected_target_language")
+        if isinstance(raw_tgt, str) and _LANG_CODE_RE.fullmatch(raw_tgt.strip()) and raw_tgt.strip().lower() != "auto":
+            cand = raw_tgt.strip()
+            if not candidates or any(c.casefold() == cand.casefold() for c in candidates):
+                selected = next((c for c in candidates if c.casefold() == cand.casefold()), cand)
+
+    if selected and src_base != "auto" and selected.casefold().split("-")[0] == src_base:
+        # Prefer a candidate that actually differs from the detected source language.
+        alternate = next((c for c in candidates if c.casefold().split("-")[0] != src_base), "")
+        if alternate:
+            selected = alternate
+
+    if not selected:
+        if candidates:
+            selected = next(
+                (c for c in candidates if src_base == "auto" or c.casefold().split("-")[0] != src_base),
+                candidates[0],
+            )
+        else:
+            selected = "en" if src_base == "ko" else "ko"
+
+    return effective_source, selected
+
+
 def build_song_analysis_prompt(cues: list[dict], *, source_language: str,
-                               target_language: str, preferences: str = "") -> tuple[str, str]:
+                               target_language: str, preferences: str = "",
+                               target_languages: tuple[str, ...] = (),
+                               auto_language: bool = False) -> tuple[str, str]:
     """First pass sees all nonempty cues, including rows not selected for retranslation."""
     rows = [{"id": index, "text": lyric_text(cue)} for index, cue in enumerate(cues)
             if lyric_text(cue)]
@@ -42,26 +198,34 @@ def build_song_analysis_prompt(cues: list[dict], *, source_language: str,
     payload = {"stage": "song_analysis", "source_language": source_language,
                "target_language": target_language, "style_preferences": preferences,
                "full_song": {"total_cues": len(cues), "cues": rows}}
-    return SONG_ANALYSIS_PROMPT, json.dumps(payload, ensure_ascii=False)
+    instruction = SONG_ANALYSIS_PROMPT
+    if auto_language or len(target_languages) > 1:
+        payload["auto_language"] = True
+        if target_languages:
+            payload["target_language_candidates"] = list(target_languages)
+        instruction = SONG_ANALYSIS_PROMPT + SONG_ANALYSIS_AUTO_LANG_ADDON
+    return instruction, json.dumps(payload, ensure_ascii=False)
 
 
-def parse_song_analysis(raw: str) -> dict:
+def parse_song_analysis(raw: str, *, allow_language_fields: bool = False) -> dict:
     """Reject malformed plans rather than passing arbitrary model output as instructions."""
     if not isinstance(raw, str):
         raise ValueError("Analysis response is not text")
-    cleaned = raw.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    obj = json.loads(cleaned)
+    obj = extract_json_object(raw, required_key="plan")
     if not isinstance(obj, dict) or set(obj) != {"plan"} or not isinstance(obj["plan"], dict):
         raise ValueError("Analysis must contain a plan")
     plan = obj["plan"]
     fields = {"story", "tone", "voice", "style", "refrains", "glossary"}
-    if set(plan) != fields:
+    optional_lang = {"detected_source_language", "selected_target_language"} if allow_language_fields else set()
+    if not fields <= set(plan) or not set(plan) <= (fields | optional_lang):
         raise ValueError("Analysis plan fields are missing or unexpected")
     if any(not isinstance(plan[key], str) or len(plan[key]) > 1200
            for key in ("story", "tone", "voice", "style")):
         raise ValueError("Invalid analysis prose")
+    for lang_key in optional_lang:
+        if lang_key in plan:
+            if not isinstance(plan[lang_key], str) or len(plan[lang_key]) > 64:
+                raise ValueError("Invalid analysis language field")
     refrains = plan["refrains"]
     glossary = plan["glossary"]
     if (not isinstance(refrains, list) or len(refrains) > 5

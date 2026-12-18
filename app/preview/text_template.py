@@ -6,6 +6,10 @@ import re
 
 from app.models.playlist import PlaylistTrack
 from app.utils.time_format import format_clock
+from app.utils.title_format import (
+    DEFAULT_TITLE_FEAT_MAX_ARTISTS,
+    format_display_title,
+)
 
 
 # Keep the editor's completion list and the renderer's replacement contract in
@@ -30,7 +34,9 @@ def expand_track_template(template: str, track: PlaylistTrack, track_number: int
                           track_total: int, start_seconds: float,
                           track_elapsed_seconds: float = 0.0,
                           playlist_duration_seconds: float | None = None, *,
-                          time_format: str = "HH:mm") -> str:
+                          time_format: str = "HH:mm",
+                          title_feat_mode: str = "none",
+                          title_feat_max_artists: int = DEFAULT_TITLE_FEAT_MAX_ARTISTS) -> str:
     """Replace track and whole-video time tokens while preserving unknown tokens."""
     video_current_seconds = max(0.0, start_seconds + track_elapsed_seconds)
     video_total_seconds = (
@@ -41,7 +47,9 @@ def expand_track_template(template: str, track: PlaylistTrack, track_number: int
         return format_timestamp(seconds, time_format=time_format)
 
     values = {
-        "title": track.title,
+        "title": format_display_title(
+            track.title, mode=title_feat_mode, max_artists=title_feat_max_artists,
+        ),
         "artist": track.artist,
         "album": track.album,
         "track": str(track_number),

@@ -52,10 +52,19 @@ class PreviewMixCoordinator:
         background render, exactly as when a render fails mid-preview.
         """
         from app.controllers.preview_audio_controller import PreviewAudioController
+        from app.preview.gapless_audio_cache import GAPLESS_PREVIEW_CACHE, preview_mix_key
         from app.renderer.ffmpeg_renderer import FFmpegRenderer
 
         window = self.window
         temp_dir = TemporaryDirectory(prefix="playlist-preview-audio-", ignore_cleanup_errors=True)
+        cache_key = preview_mix_key(
+            executable, tracks, transition_mode, crossfade_seconds,
+            automix_settings, audio_effects,
+        )
+        cached_target = Path(temp_dir.name) / "playlist_audio.flac"
+        cached_plan = GAPLESS_PREVIEW_CACHE.restore(cache_key, cached_target)
+        if cached_plan is not None:
+            return (cached_target, cached_plan), None, temp_dir
         if transition_mode == "automix":
             # Analysis lands per track; once Preview is open it plays AutoMix
             # as far as it is analyzed, then the unchanged export mix.

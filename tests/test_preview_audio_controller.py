@@ -83,6 +83,47 @@ class PreviewAudioWorkerTests(unittest.TestCase):
                         self.assertEqual(Path(ready[0][0]).read_bytes(), b"continuous audio")
                 self.assertEqual(prepare.call_count, 1)
 
+    def test_crossfade_worker_reuses_completed_mix_after_reopen(self) -> None:
+        from app.preview.gapless_audio_cache import GaplessPreviewCache
+        from app.timeline.compiler import compile_playlist
+
+        renderer = _renderer()
+        cache = GaplessPreviewCache(max_bytes=1024)
+        self.addCleanup(cache.clear)
+        with TemporaryDirectory(prefix="crossfade-cache-") as directory:
+            root = Path(directory)
+            renderer.executable = root / "ffmpeg.exe"
+            renderer.executable.write_bytes(b"ffmpeg")
+            (root / "ffprobe.exe").write_bytes(b"ffprobe")
+            tracks = []
+            for name in ("a.mp3", "b.mp3"):
+                source = root / name
+                source.write_bytes(b"audio")
+                tracks.append(_track(str(source)))
+            resolved_plan = compile_playlist(tracks)
+
+            def render(_tracks, output_directory, _settings, **kwargs):
+                output = output_directory / "playlist_audio.flac"
+                output.write_bytes(b"crossfade audio")
+                kwargs["plan_callback"](resolved_plan)
+                return output
+
+            with patch("app.controllers.preview_audio_controller.GAPLESS_PREVIEW_CACHE", cache), \
+                 patch.object(renderer, "prepare_playlist_audio", side_effect=render) as prepare:
+                for _ in range(2):
+                    with TemporaryDirectory(dir=root) as output:
+                        worker = _PreviewAudioWorker(
+                            renderer, tracks, Path(output), "crossfade", 3.0,
+                            audio_codec="flac", background=True,
+                        )
+                        ready = []
+                        worker.ready.connect(lambda path, plan: ready.append((path, plan)))
+                        worker.run()
+                        self.assertEqual(len(ready), 1)
+                        self.assertIs(ready[0][1], resolved_plan)
+                        self.assertEqual(Path(ready[0][0]).read_bytes(), b"crossfade audio")
+                self.assertEqual(prepare.call_count, 1)
+
     def test_gapless_worker_reuses_first_playlist_after_intervening_playlist(self) -> None:
         from app.preview.gapless_audio_cache import GaplessPreviewCache
         from app.timeline.compiler import compile_playlist

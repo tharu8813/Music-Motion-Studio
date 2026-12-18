@@ -413,7 +413,10 @@ class VisualizerSectionTests(unittest.TestCase):
             self.assertIn(key, VisualizerSection.LABELS)
         section.fill(source)
         self.assertEqual(section.widgets["visualizer_noise_gate"].text(), "0.012")  # 3 decimals kept
-        self.assertEqual(set(section.notes(korean=False)), {"visualizer_min_level", "visualizer_curve"})
+        self.assertEqual(
+            set(section.notes(korean=False)),
+            {"visualizer_bars", "visualizer_roundness", "visualizer_min_level", "visualizer_curve"},
+        )
 
     def test_open_style_menu_closes_when_multi_selection_changes(self) -> None:
         from app.inspector.source_inspector import SourceInspector

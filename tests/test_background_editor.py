@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from app.inspector.editors import background_editor
-from app.inspector.editors.base import TYPE_SPECIFIC_FIELD_KEYS
+from app.inspector.editors.base import MotionSection, TYPE_SPECIFIC_FIELD_KEYS
 from app.models.source import Source, SourceType
 
 
@@ -48,6 +48,14 @@ class BackgroundEditorTests(unittest.TestCase):
         background_editor.edit(inspector, source)
         self.assertFalse(inspector.visible["background_ambient_blur"])
         self.assertFalse(inspector.visible["background_bass_strength"])
+
+    def test_music_reactive_fields_are_shown_for_all_background_modes(self) -> None:
+        for mode in ("color", "image", "album_art"):
+            inspector = _Inspector()
+            source = Source(SourceType.BACKGROUND, "Background", background_mode=mode)
+            background_editor.edit(inspector, source)
+            for key in MotionSection.REACTIVE_KEYS:
+                self.assertTrue(inspector.visible[key], f"{mode}:{key}")
 
 
 if __name__ == "__main__":

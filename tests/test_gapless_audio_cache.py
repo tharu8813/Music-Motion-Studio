@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from app.models.playlist import PlaylistTrack
-from app.preview.gapless_audio_cache import GaplessPreviewCache, gapless_preview_key
+from app.preview.gapless_audio_cache import GaplessPreviewCache, gapless_preview_key, preview_mix_key
 from app.timeline.compiler import compile_playlist
 
 
@@ -112,3 +112,32 @@ class GaplessPreviewCacheTests(unittest.TestCase):
         target.write_bytes(b"existing")
         self.assertIsNone(self.cache.restore(key, target))
         self.assertEqual(target.read_bytes(), b"existing")
+
+    def test_preview_mix_key_covers_crossfade_and_automix_settings(self):
+        from app.automix.settings import AutoMixTransitionSettings
+
+        none_key = preview_mix_key(self.executable, self.tracks, "none", 3.0)
+        cf_key = preview_mix_key(self.executable, self.tracks, "crossfade", 3.0)
+        cf_longer = preview_mix_key(self.executable, self.tracks, "crossfade", 5.0)
+        am_default = preview_mix_key(
+            self.executable, self.tracks, "automix", 3.0,
+            AutoMixTransitionSettings(enabled=True, preferred_bars=8),
+        )
+        am_other = preview_mix_key(
+            self.executable, self.tracks, "automix", 3.0,
+            AutoMixTransitionSettings(enabled=True, preferred_bars=16),
+        )
+        self.assertNotIn(None, (none_key, cf_key, cf_longer, am_default, am_other))
+        self.assertEqual(len({none_key, cf_key, cf_longer, am_default, am_other}), 5)
+        self.tracks[0].title = "visual edit only"
+        self.assertEqual(
+            preview_mix_key(self.executable, self.tracks, "crossfade", 3.0),
+            cf_key,
+        )
+        self.assertEqual(
+            preview_mix_key(
+                self.executable, self.tracks, "automix", 3.0,
+                AutoMixTransitionSettings(enabled=True, preferred_bars=8),
+            ),
+            am_default,
+        )

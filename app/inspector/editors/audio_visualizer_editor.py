@@ -8,13 +8,20 @@ end to end (see FieldSection).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QSpinBox, QWidget
 
 from app.inspector.editors.base import FieldSection, editing, show_fields
-from app.models.source import Source
+from app.models.source import Source, SourceType
+from app.utils.visualizer_geometry import (
+    VISUALIZER_BASE_MAX_BARS,
+    VISUALIZER_MAX_BARS,
+    VISUALIZER_MIN_BARS,
+    visualizer_max_bars,
+)
+from app.utils.visualizer_paint import VISUALIZER_ROUNDNESS_STYLES
 from app.widgets.visual_preset_combo import VisualPresetComboBox
 
 if TYPE_CHECKING:
@@ -30,7 +37,8 @@ class VisualizerSection(FieldSection):
     # rest after the progress fields; keeping both spots keeps the row order.
     EARLY_KEYS = ("visualizer_style", "visualizer_bars")
     LATE_KEYS = (
-        "visualizer_line_width", "visualizer_inner_radius", "visualizer_sensitivity", "visualizer_reactivity",
+        "visualizer_roundness", "visualizer_line_width", "visualizer_inner_radius",
+        "visualizer_sensitivity", "visualizer_reactivity",
         "visualizer_attack", "visualizer_release", "visualizer_smoothing", "visualizer_curve",
         "visualizer_noise_gate", "visualizer_min_level", "visualizer_max_level",
     )
@@ -38,6 +46,7 @@ class VisualizerSection(FieldSection):
     ROWS = (
         ("visualizer_style", "vz_display"),
         ("visualizer_bars", "vz_display"),
+        ("visualizer_roundness", "vz_display"),
         ("visualizer_line_width", "vz_display"),
         ("visualizer_inner_radius", "vz_display"),
         ("visualizer_sensitivity", "vz_response"),
@@ -54,6 +63,7 @@ class VisualizerSection(FieldSection):
     LABELS = {
         "visualizer_style": ("비주얼라이저 스타일", "Visualizer style"),
         "visualizer_bars": ("막대 / 점 개수", "Bars / dots"),
+        "visualizer_roundness": ("막대 끝 둥글기", "Bar end roundness"),
         "visualizer_line_width": ("선 두께", "Line width"),
         "visualizer_inner_radius": ("원 안쪽 크기", "Inner circle size"),
         "visualizer_sensitivity": ("비주얼라이저 감도", "Visualizer sensitivity"),
@@ -76,7 +86,8 @@ class VisualizerSection(FieldSection):
     # Visualizer-only help. style/sensitivity/attack/release/min_level/max_level
     # are shared with the level meter and stay in SourceInspector's common table.
     HELP = {
-        "bars": ("표시할 막대 또는 점의 개수입니다. 많을수록 세밀하지만 렌더링 부하가 늘어납니다.", "Number of bars or dots. More detail can increase rendering cost."),
+        "bars": ("표시할 막대 또는 점의 개수입니다. 비주얼라이저 크기가 클수록 더 많이 늘릴 수 있습니다.", "Number of bars or dots. Larger visualizer sizes allow higher counts."),
+        "roundness": ("막대 끝부분의 둥근 정도입니다. 0이면 직각, 1이면 완전히 둥근 모양이 됩니다.", "How rounded bar ends are. 0 makes square ends; 1 makes fully rounded ends."),
         "line_width": ("선을 그리는 두께입니다. 값이 클수록 효과가 굵고 강하게 보입니다.", "Stroke width. Larger values make the effect heavier and stronger."),
         "inner_radius": ("원형 스타일에서 막대가 시작되는 원의 크기입니다. 가운데 앨범 커버가 들어갈 공간입니다.", "Radial style: size of the ring the bars grow from, leaving room for a centred cover."),
         "reactivity": ("오디오 변화에 따라 움직이는 민감도입니다. 높을수록 움직임이 빠르고 역동적입니다.", "Movement response to audio changes. Higher values feel faster and more dynamic."),
@@ -97,12 +108,13 @@ class VisualizerSection(FieldSection):
         ):
             style.addItem(label, value)
         bars = QSpinBox()
-        bars.setRange(4, 96)
+        bars.setRange(VISUALIZER_MIN_BARS, VISUALIZER_BASE_MAX_BARS)
         noise_gate = spin(0.0, 0.1, 0.001)
         noise_gate.setDecimals(3)
         self.widgets: dict[str, QWidget] = {
             "visualizer_style": style,
             "visualizer_bars": bars,
+            "visualizer_roundness": spin(0.0, 1.0, 0.05),
             "visualizer_line_width": spin(1, 30, 0.5),
             "visualizer_inner_radius": spin(0.1, 0.95, 0.05),
             "visualizer_sensitivity": spin(0.25, 3.0, 0.05),
@@ -116,12 +128,50 @@ class VisualizerSection(FieldSection):
             "visualizer_curve": spin(0.25, 3.0, 0.05),
         }
 
+    def sync_bar_range(self, sources: Sequence[Source]) -> int:
+        """Adjust the bar-count ceiling to match the selected visualizer size."""
+        limit = VISUALIZER_BASE_MAX_BARS
+        for source in sources:
+            style = (
+                source.visualizer_style
+                if source.source_type is SourceType.AUDIO_VISUALIZER
+                else "bars"
+            )
+            size_limit = visualizer_max_bars(
+                source.width, source.height, source.scale, style,
+            )
+            limit = max(limit, size_limit, int(source.visualizer_bars))
+        limit = min(VISUALIZER_MAX_BARS, max(VISUALIZER_BASE_MAX_BARS, limit))
+        bars = self.widgets["visualizer_bars"]
+        if isinstance(bars, QSpinBox):
+            previous = bars.blockSignals(True)
+            bars.setRange(VISUALIZER_MIN_BARS, limit)
+            bars.blockSignals(previous)
+        return limit
+
+    def fill(self, source: Source, *, set_color=None) -> None:
+        self.sync_bar_range((source,))
+        super().fill(source, set_color=set_color)
+
     def hidden_when_off(self, source: Source) -> dict[str, bool]:
         radial = source.visualizer_style == "radial"
-        return {"visualizer_inner_radius": radial, "visualizer_center_cover": radial}
+        rounded_bars = source.visualizer_style in VISUALIZER_ROUNDNESS_STYLES
+        return {
+            "visualizer_roundness": rounded_bars,
+            "visualizer_inner_radius": radial,
+            "visualizer_center_cover": radial,
+        }
 
     def notes(self, korean: bool) -> dict[str, str]:
         return {
+            "visualizer_bars": (
+                "비주얼라이저 크기를 키우면 설정 가능한 최대 개수가 자동으로 늘어납니다."
+                if korean else "Increasing the visualizer size unlocks a higher maximum bar count."
+            ),
+            "visualizer_roundness": (
+                "0은 완전히 각진 끝, 1은 완전히 둥근 끝입니다."
+                if korean else "0 gives sharp square ends; 1 gives fully rounded ends."
+            ),
             "visualizer_min_level": (
                 "완전히 평평한 대기 파형을 원하면 0으로 설정하세요."
                 if korean else "Set to 0 for a completely flat idle wave."

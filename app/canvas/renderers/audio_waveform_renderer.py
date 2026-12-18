@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtGui import QColor, QPainter
 
 from app.canvas.renderers.base import paint_background, paint_selection_guide
+from app.utils.visualizer_geometry import VISUALIZER_MAX_BARS
 from app.utils.waveform_paint import paint_waveform
 
 if TYPE_CHECKING:
@@ -18,7 +19,7 @@ def render(
     item: "SourceItem", painter: QPainter, option: object, widget: object | None = None,
 ) -> None:
     rect, _fill, _pen = paint_background(item, painter)
-    points = max(24, min(128, item.source.visualizer_bars))
+    points = max(24, min(VISUALIZER_MAX_BARS, item.source.visualizer_bars))
     # An editor-only example. Playback/export supply real waveform amplitudes.
     levels = [0.22 + 0.64 * abs(sin(index * 0.38 + 0.8)) for index in range(points)]
     paint_waveform(

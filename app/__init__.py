@@ -1,6 +1,6 @@
 """Music Motion Studio application package."""
 
-__version__ = "1.5.0.0"
+__version__ = "1.5.1.0"
 # Update this alongside the version so help can flag older revisions offline.
 RELEASE_DATE = "2026-12-14"
 PRODUCT_NAME = "Music Motion Studio"

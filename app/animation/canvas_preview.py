@@ -13,7 +13,9 @@ from PySide6.QtGui import QTransform
 
 from app.canvas.source_item import SourceItem
 from app.models.source import Source, SourceType
-from app.animation.curves import AnimationPose, SAMPLE_TEMPO, music_reactive_pose, source_loop_pose
+from app.animation.curves import (
+    AnimationPose, SAMPLE_TEMPO, music_reactive_extent, music_reactive_pose, source_loop_pose,
+)
 from app.animation.custom_motion import source_motion
 from app.renderer.python_visualizer import PythonVisualizerRenderer
 
@@ -35,7 +37,7 @@ class CanvasAnimationPreviewController(QObject):
 
     def preview(self, item: SourceItem, source: Source) -> bool:
         """Play entrance, loop, sample music reaction and exit without editing the source."""
-        music_reactive = source.source_type in {SourceType.TEXT, SourceType.LYRICS} and source.uses_bass_reaction
+        music_reactive = source.uses_music_reaction
         if self.active or (
             source.animation_in == "none" and source.animation_out == "none"
             and source.loop_motion == "none" and not music_reactive
@@ -91,7 +93,7 @@ class CanvasAnimationPreviewController(QObject):
                     item.update()
                     return rest
                 return rest.combined(music_reactive_pose(source.music_reactive_effect, level,
-                                           source.music_reactive_strength, source.font_size))
+                                           source.music_reactive_strength, music_reactive_extent(source)))
 
             sequence.addAnimation(self._phase(
                 item, source, 4000, music_pose,

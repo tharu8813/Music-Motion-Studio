@@ -6,7 +6,9 @@
 QWidget { font-family: "Segoe UI", "Malgun Gothic"; font-size: 13px; }
 QMainWindow, QDialog { background: @window; color: @text; }
 QMessageBox { background: @window; color: @text; }
-QMessageBox QLabel#qt_msgbox_label { min-width: 320px; font-size: 13px; }
+/* Do not set min-width on #qt_msgbox_label: it interferes with QMessageBox::updateSize()
+   and clips text wider than the fixed minimum width instead of expanding or wrapping. */
+QMessageBox QLabel#qt_msgbox_label { font-size: 13px; }
 QMessageBox QLabel#qt_msgbox_informativelabel { color: @muted; }
 QMessageBox QPushButton { min-width: 84px; }
 QLabel { color: @text; padding: 0; background: transparent; }
@@ -604,4 +606,5 @@ QListView#visualPresetList {
     color: @text;
     border: 0;
     outline: 0;
+    padding: 0;
 }

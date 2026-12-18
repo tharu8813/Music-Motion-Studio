@@ -109,6 +109,38 @@ class VisualPresetComboTests(unittest.TestCase):
         self.assertGreaterEqual(view.viewport().width(), view.gridSize().width() * 3)
         combo.hidePopup()
 
+    def test_studio_stylesheet_scrollable_popup_keeps_three_columns_without_right_gap(self):
+        from app.ui.design_system import studio_stylesheet
+
+        previous_sheet = self.app.styleSheet()
+        self.addCleanup(self.app.setStyleSheet, previous_sheet)
+        self.app.setStyleSheet(studio_stylesheet())
+
+        combo = VisualPresetComboBox("visualizer")
+        self.addCleanup(combo.deleteLater)
+        self.addCleanup(combo.close)
+        for index in range(13):
+            combo.addItem(f"Style {index}", f"style_{index}")
+        combo.show()
+        self.app.processEvents()
+        combo.showPopup()
+        self.app.processEvents()
+
+        view = combo._list
+        self.assertIsNotNone(view)
+        positions = [
+            view.visualRect(view.model().index(i, view.modelColumn(), view.rootIndex()))
+            for i in range(4)
+        ]
+        # QComboBox QAbstractItemView padding must not shrink the viewport below 3 columns.
+        self.assertEqual(positions[0].top(), positions[1].top())
+        self.assertEqual(positions[0].top(), positions[2].top())
+        self.assertGreater(positions[2].left(), positions[1].left())
+        self.assertGreater(positions[3].top(), positions[0].top())
+        unused_right = view.viewport().width() - (positions[2].right() + 1)
+        self.assertLessEqual(unused_right, 6)
+        combo.hidePopup()
+
     def test_click_again_closes_and_subsequent_click_reopens(self):
         combo = self.make_combo()
         combo.show()

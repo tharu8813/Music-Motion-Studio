@@ -240,6 +240,63 @@ class PreviewWorkerModuleTests(TestCase):
             worker.run()
         self.assertEqual(received, [("incomplete.mp4", 3.5)])
 
+    def test_prepared_mix_analysis_reuses_raw_cache_across_reopens(self):
+        from app.preview.audio_reaction_cache import MIXED_ANALYSIS_CACHE
+
+        renderer = PythonVisualizerRenderer(None)
+        overlay_a = VisualizerOverlay(
+            kind="visualizer", width=100, height=100, x=0, y=0,
+            style="bars", color="#ffffff", bar_count=16, sensitivity=1.0,
+        )
+        overlay_b = VisualizerOverlay(
+            kind="visualizer", width=100, height=100, x=0, y=0,
+            style="bars", color="#ffffff", bar_count=16, sensitivity=2.0,
+        )
+        raw_levels = np.full((60, 16), 0.2, dtype=np.float32)
+        MIXED_ANALYSIS_CACHE.clear()
+        with TemporaryDirectory() as directory:
+            mix_path = Path(directory) / "playlist_audio.flac"
+            mix_path.write_bytes(b"fake-lossless-mix")
+            with patch.object(
+                renderer, "_audio_levels", return_value=(raw_levels.copy(), None, None),
+            ) as decode_and_fft:
+                worker_a = AudioAnalysisWorker(
+                    renderer, PlaylistTrack(str(mix_path), "Mix"), 16, 60,
+                    overlays=(overlay_a,), prepared_mix=True,
+                )
+                result_a = worker_a._analyze_audio()
+
+                worker_b = AudioAnalysisWorker(
+                    renderer, PlaylistTrack(str(mix_path), "Mix"), 16, 60,
+                    overlays=(overlay_b,), prepared_mix=True,
+                )
+                result_b = worker_b._analyze_audio()
+
+            decode_and_fft.assert_called_once()
+            self.assertGreater(
+                float(np.mean(result_b["processed"][0])),
+                float(np.mean(result_a["processed"][0])),
+            )
+        MIXED_ANALYSIS_CACHE.clear()
+
+    def test_per_track_preview_applies_track_volume_db(self):
+        renderer = PythonVisualizerRenderer(None)
+        pcm = np.full((800, 1), 0.1, dtype=np.float32)
+        overlay = VisualizerOverlay(
+            kind="visualizer", width=100, height=100, x=0, y=0,
+            style="bars", color="#ffffff", bar_count=8,
+        )
+        track_unity = PlaylistTrack("song.wav", "Song", volume_db=0.0)
+        track_boost = PlaylistTrack("song.wav", "Song", volume_db=6.0)
+        with patch("app.preview.audio_analysis_worker.read_pcm", side_effect=lambda *a, **k: pcm.copy()):
+            res_unity = AudioAnalysisWorker(renderer, track_unity, 8, 30, overlays=(overlay,))._analyze_audio()
+            res_boost = AudioAnalysisWorker(renderer, track_boost, 8, 30, overlays=(overlay,))._analyze_audio()
+        np.testing.assert_allclose(
+            res_boost["levels"],
+            res_unity["levels"] * np.float32(10.0 ** (6.0 / 20.0)),
+            rtol=1e-4, atol=1e-5,
+        )
+
 
 if __name__ == "__main__":
     import unittest

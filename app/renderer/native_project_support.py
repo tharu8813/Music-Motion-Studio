@@ -4,7 +4,7 @@ from pathlib import Path
 from app.utils.image_loader import can_load_canvas_image
 from app.models.playlist import PlaylistTrack
 from app.models.project import ProjectDocument
-from app.models.source import SourceType
+from app.models.source import MUSIC_REACTIVE_SOURCE_TYPES, SourceType
 from app.renderer.export_timeline import ExportTimelinePlanner
 from app.timeline.compiler import compile_playlist
 from app.timeline.crossfade import compile_crossfade
@@ -130,9 +130,7 @@ def validate_project_for_gpu_capture(
         reactive = [
             s for s in visible
             if s.source_type not in DYNAMIC_TYPES and s.uses_bass_reaction
-            and s.source_type not in {
-                SourceType.BACKGROUND, SourceType.TEXT, SourceType.LYRICS,
-            }
+            and s.source_type not in MUSIC_REACTIVE_SOURCE_TYPES
         ]
         if unsupported or reactive:
             details = [

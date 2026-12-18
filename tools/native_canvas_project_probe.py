@@ -78,7 +78,7 @@ def project_source_inventory(project: ProjectDocument) -> list[dict[str, object]
         elif source.source_type in UNSUPPORTED_SOURCES:
             status = "unsupported_video"
         elif source.uses_bass_reaction and source.source_type in {
-            SourceType.BACKGROUND, SourceType.TEXT, SourceType.LYRICS,
+            SourceType.BACKGROUND, SourceType.IMAGE, SourceType.TEXT, SourceType.LYRICS,
         }:
             status = "canvas_audio_reactive_supported"
         else:
@@ -183,7 +183,7 @@ def validate_project_for_gpu_capture(
             s for s in visible
             if s.source_type not in DYNAMIC_TYPES and s.uses_bass_reaction
             and s.source_type not in {
-                SourceType.BACKGROUND, SourceType.TEXT, SourceType.LYRICS,
+                SourceType.BACKGROUND, SourceType.IMAGE, SourceType.TEXT, SourceType.LYRICS,
             }
         ]
         if unsupported or reactive:

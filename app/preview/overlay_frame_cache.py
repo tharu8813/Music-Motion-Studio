@@ -29,6 +29,10 @@ class OverlayFrameCache:
         return next((index for index in range(start, start + count)
                      if (track_id, signature, index) not in self._frames), None)
 
+    def has_exact_frame(self, track_id: str, frame_index: int, signature: OverlaySignature) -> bool:
+        layers = self._frames.get((track_id, signature, frame_index))
+        return layers is not None and len(layers) == len(signature)
+
     def store(self, track_id: str, signature: OverlaySignature, frames: list) -> None:
         for frame_index, layers in frames:
             if isinstance(frame_index, int) and isinstance(layers, tuple):

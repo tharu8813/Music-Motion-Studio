@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from collections.abc import Sequence
 
 from app.animation.curves import ease_in_out_cubic
-from app.animation.lyrics import lyric_progress
+from app.animation.lyrics import LyricCueAnimationPose, lyric_cue_animation_pose, lyric_progress
 from app.models.playlist import PlaylistTrack
 from app.models.source import Source
 from app.services.lyrics_service import LyricsService
@@ -356,20 +356,41 @@ def lyric_fade_window(track: PlaylistTrack, source: Source, index: int) -> tuple
     return start, end, source.subtitle_fade_in * scale, source.subtitle_fade_out * scale
 
 
-def resolve_lyrics_fades(track: PlaylistTrack, source: Source, elapsed_seconds: float,
-                         cue_state: LyricsCueState) -> dict[int, float]:
-    """Opacity by original cue, before grouping translated and overlapping lines."""
+def resolve_lyrics_cue_animations(
+    track: PlaylistTrack,
+    source: Source,
+    elapsed_seconds: float,
+    cue_state: LyricsCueState,
+) -> dict[int, LyricCueAnimationPose]:
+    """Entrance/exit poses by original cue when transition effect is none."""
     if not source.uses_lyric_fades or cue_state.cue_index is None:
         return {}
     indices = cue_state.active_cue_indices or cue_state.held_cue_indices or (cue_state.cue_index,)
-    fades = {}
+    poses: dict[int, LyricCueAnimationPose] = {}
+    distance = max(14.0, float(source.font_size) * 0.65)
     for index in indices:
         start, end, entrance, exit_time = lyric_fade_window(track, source, index)
-        progress = min((elapsed_seconds - start) / entrance if entrance else 1.0,
-                       (end - elapsed_seconds) / exit_time if exit_time else 1.0)
-        if progress < 1:
-            fades[index] = ease_in_out_cubic(max(0.0, progress))
-    return fades
+        in_progress = (elapsed_seconds - start) / entrance if entrance > 0 else 1.0
+        out_progress = (end - elapsed_seconds) / exit_time if exit_time > 0 else 1.0
+        if in_progress < 1.0 and in_progress <= out_progress:
+            poses[index] = lyric_cue_animation_pose(
+                source.subtitle_fade_in_animation, in_progress, exiting=False, distance=distance,
+            )
+        elif out_progress < 1.0:
+            poses[index] = lyric_cue_animation_pose(
+                source.subtitle_fade_out_animation, out_progress, exiting=True, distance=distance,
+            )
+    return poses
+
+
+def resolve_lyrics_fades(track: PlaylistTrack, source: Source, elapsed_seconds: float,
+                         cue_state: LyricsCueState) -> dict[int, float]:
+    """Opacity by original cue, before grouping translated and overlapping lines."""
+    return {
+        index: pose.opacity
+        for index, pose in resolve_lyrics_cue_animations(track, source, elapsed_seconds, cue_state).items()
+        if pose.opacity < 1.0
+    }
 
 
 class _TranslatedCues(Sequence):

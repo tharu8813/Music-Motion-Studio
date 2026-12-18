@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.preview.gpu_texture_surface import (
     GPU_TEXTURE_SURFACE_AVAILABLE,
-    GpuBackendInfo, GpuPreviewLayer,
+    GpuBackendInfo, GpuColorFilter, GpuPreviewLayer,
     GpuTexturePreviewSurface, _TextureEntry, _cached_plane_indices, _plane_indices,
     _presentation_layer, _video_shader_parameters,
 )
@@ -900,6 +900,60 @@ class GpuTextureSurfaceTests(unittest.TestCase):
         )
         surface.close()
         surface.deleteLater()
+
+    @unittest.skipUnless(
+        GPU_TEXTURE_SURFACE_AVAILABLE, "Qt OpenGL widgets are unavailable",
+    )
+    def test_filtered_and_rotated_layers_preserve_top_left_orientation(self) -> None:
+        surface = GpuTexturePreviewSurface()
+        self.addCleanup(surface.deleteLater)
+        self.addCleanup(surface.close)
+        surface.resize(200, 200)
+        surface.show()
+        QTest.qWait(150)
+        if not surface.ready:
+            self.skipTest("OpenGL context unavailable")
+
+        image = QImage(64, 64, QImage.Format.Format_RGBA8888)
+        image.fill(QColor(0, 0, 255, 255))
+        for y in range(32):
+            for x in range(64):
+                image.setPixelColor(x, y, QColor(255, 0, 0, 255))
+        for y in range(16):
+            for x in range(16):
+                image.setPixelColor(x, y, QColor(0, 255, 0, 255))
+
+        target = QRectF(0, 0, 64, 64)
+        cases = (
+            ("unrotated-filtered", 0.0, GpuColorFilter(brightness=0.01),
+             ((0, 255, 0), (255, 0, 0), (0, 0, 255), (0, 0, 255))),
+            ("rotated-180", 180.0, None,
+             ((0, 0, 255), (0, 0, 255), (255, 0, 0), (0, 255, 0))),
+            ("rotated-90", 90.0, None,
+             ((0, 0, 255), (0, 255, 0), (0, 0, 255), (255, 0, 0))),
+        )
+        for label, rotation, color_filter, expected in cases:
+            with self.subTest(case=label):
+                surface.set_layers(
+                    QSize(64, 64),
+                    (GpuPreviewLayer(
+                        "oriented", image, target,
+                        rotation=rotation, color_filter=color_filter,
+                    ),),
+                )
+                surface.repaint()
+                self.application.processEvents()
+                framebuffer = surface.grabFramebuffer()
+                w, h = framebuffer.width(), framebuffer.height()
+                actual = (
+                    framebuffer.pixelColor(w // 8, h // 8).getRgb()[:3],
+                    framebuffer.pixelColor(w - w // 8, h // 8).getRgb()[:3],
+                    framebuffer.pixelColor(w // 8, h - h // 8).getRgb()[:3],
+                    framebuffer.pixelColor(w - w // 8, h - h // 8).getRgb()[:3],
+                )
+                for got, want in zip(actual, expected, strict=True):
+                    for channel_got, channel_want in zip(got, want, strict=True):
+                        self.assertLessEqual(abs(channel_got - channel_want), 3)
 
 
 if __name__ == "__main__":

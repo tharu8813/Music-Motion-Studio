@@ -26,17 +26,38 @@ from app.utils.level_meter_painter import paint_level_meter
 from app.utils.mask_shapes import mask_path
 from app.utils.source_decoration import mirror_content, paint_frame
 from app.utils.particle_painter import paint_particles
+from app.utils.visualizer_geometry import clamp_visualizer_bars
 from app.utils.visualizer_paint import draw_visualizer_content
 from app.utils.waveform_paint import paint_waveform
 from app.utils.subprocess_utils import hidden_process_kwargs
 from app.utils.native_staging_owner import record_scoped_process
-from app.renderer.native_export import analyze_pcm_windows, reduce_frequency_bands
+from app.renderer.native_export import (
+    analyze_pcm_windows,
+    process_level_sequence_native,
+    process_meter_sequence_native,
+    reduce_frequency_bands,
+)
 
 
 CANVAS_REACTION_BANDS = 24
 # Canvas reactions use a fixed source-audio analysis clock. Output FPS only
 # determines when those envelopes are sampled, not how they are constructed.
 CANVAS_REACTION_FPS = 60
+# Musical audio energy drops roughly 3-6 dB/octave toward higher frequencies,
+# and per-bin FFT peak reduction does not integrate across wider high-frequency
+# log bands. Apply a perceptual spectral tilt from 35 Hz to Nyquist so mid and
+# high visualizer bands react cleanly alongside bass.
+SPECTRUM_TILT_FREQ_RATIO = 4000.0 / 35.0
+SPECTRUM_TILT_EXPONENT = 0.55
+# Slow automatic gain control (AGC) keeps visualizer intensity consistent across
+# quiet and loud tracks and lets musical peaks reach full maximum height without
+# amplifying silence or flattening within-song dynamics.
+SPECTRUM_AGC_MIN_REF = 0.005
+SPECTRUM_AGC_INIT_REF = 0.12
+SPECTRUM_AGC_TARGET_GAIN = 0.68
+SPECTRUM_AGC_RISE_SECONDS = 0.8
+SPECTRUM_AGC_FALL_SECONDS = 3.0
+SPECTRUM_LOG_COMPRESSION = 2.0
 
 
 class PythonVisualizerError(RuntimeError):
@@ -70,7 +91,7 @@ class PythonVisualizerRenderer:
         if needs_spectrum:
             self._report(progress_callback, 0.04, "Analyzing visualizer frequency levels")
         bands = max(
-            max(4, min(96, int(getattr(item, "bar_count", 32))))
+            clamp_visualizer_bars(getattr(item, "bar_count", 32))
             for item in overlays
         )
         levels = (
@@ -472,9 +493,11 @@ class PythonVisualizerRenderer:
                       frame_index: int, processed: bool = False,
                       frame_rate: int = 60,
                       channel_values: tuple[float, ...] | None = None,
-                      peak_values: tuple[float, ...] | None = None) -> QImage:
+                      peak_values: tuple[float, ...] | None = None,
+                      logical_size: tuple[float, float] | None = None,
+                      time_seconds: float | None = None) -> QImage:
         """Create one overlay image with the same drawing rules used for export."""
-        count = max(4, min(96, int(getattr(overlay, "bar_count", 32))))
+        count = clamp_visualizer_bars(getattr(overlay, "bar_count", 32))
         if processed:
             values = PythonVisualizerRenderer._resample_levels(levels, count)
         else:
@@ -485,6 +508,8 @@ class PythonVisualizerRenderer:
             width, height, overlay, values, frame_index,
             channel_values=channel_values, frame_rate=frame_rate,
             peak_values=peak_values,
+            logical_size=logical_size,
+            time_seconds=time_seconds,
         )
 
     @timed("audio.fft_levels_seconds")
@@ -499,28 +524,49 @@ class PythonVisualizerRenderer:
         window = np.hanning(self.fft_size).astype(np.float32)
         frequencies = np.fft.rfftfreq(self.fft_size, 1 / self.sample_rate)
         layouts = {}
+        interp_plans = {}
         results = {}
         for count in dict.fromkeys(band_counts):
             edges = np.geomspace(35.0, self.sample_rate / 2, count + 1)
-            layouts[count] = self._frequency_band_layout(frequencies, edges)
+            bins, probes = self._frequency_band_layout(frequencies, edges)
+            layouts[count] = (bins, probes)
+            # Precompute linear interpolation indices and weights once per band
+            # layout so the NumPy fallback never runs per-frame np.interp loops.
+            flat_probes = probes.reshape(-1).astype(np.float64)
+            right_idx = np.clip(
+                np.searchsorted(frequencies, flat_probes, side="right"),
+                1, len(frequencies) - 1,
+            )
+            left_idx = right_idx - 1
+            f_left = frequencies[left_idx]
+            f_right = frequencies[right_idx]
+            dx = f_right - f_left
+            safe_dx = np.where(dx == 0.0, 1.0, dx)
+            weight = np.where(dx == 0.0, 1.0, (flat_probes - f_left) / safe_dx)
+            weight = np.where(
+                flat_probes <= frequencies[0], 0.0,
+                np.where(flat_probes >= frequencies[-1], 1.0, weight),
+            )
+            interp_plans[count] = (left_idx, right_idx, weight)
             results[count] = np.zeros((frame_count, count), dtype=np.float32)
-        # Construct and transform several independent FFT windows at once.
-        # Keeping the established per-spectrum band reducer preserves the exact
-        # float32 output while removing thousands of Python-level FFT calls.
-        frame_offsets = (
-            np.arange(self.fft_size, dtype=np.int64) - self.fft_size // 2
+        # Pad the signal once so every centered FFT window can be gathered with
+        # direct integer indexing instead of per-batch boolean masking.
+        half = self.fft_size // 2
+        safe_fps = max(1, fps)
+        max_center = (frame_count - 1) * self.sample_rate // safe_fps
+        right_pad = max(half, max_center + self.fft_size - (half + len(samples)))
+        padded_samples = np.pad(
+            np.asarray(samples, dtype=np.float32), (half, right_pad), mode="constant",
         )
-        batch_size = 256
+        window_offsets = np.arange(self.fft_size, dtype=np.int64)
+        batch_size = 2048
         for batch_start in range(0, frame_count, batch_size):
             if cancel_event.is_set():
                 raise PythonVisualizerError("Rendering was cancelled.")
             batch_end = min(frame_count, batch_start + batch_size)
             frame_indices = np.arange(batch_start, batch_end, dtype=np.int64)
-            centers = frame_indices * self.sample_rate // max(1, fps)
-            sample_indices = centers[:, None] + frame_offsets[None, :]
-            valid = (sample_indices >= 0) & (sample_indices < len(samples))
-            segments = np.zeros(sample_indices.shape, dtype=np.float32)
-            segments[valid] = samples[sample_indices[valid]]
+            centers = frame_indices * self.sample_rate // safe_fps
+            segments = padded_samples[centers[:, None] + window_offsets[None, :]]
             # Normalize FFT magnitude by its window size.  Raw FFT values are much
             # larger than audible amplitude and previously saturated almost every
             # bar, making quiet passages look like a solid rectangle.
@@ -528,20 +574,18 @@ class PythonVisualizerRenderer:
                 np.abs(np.fft.rfft(segments * window, axis=1))
                 / (self.fft_size / 2)
             )
-            # Preserve np.interp's exact per-spectrum math, but reduce each
-            # frequency band across the batch instead of issuing a Python/NumPy
-            # reduction for every (frame, band) pair. Storage stays batch-bounded.
             for count, (bins, probes) in layouts.items():
                 result = results[count]
                 accelerated = reduce_frequency_bands(spectra, frequencies, bins, probes)
                 if accelerated is not None:
                     result[batch_start:batch_end] = accelerated
                     continue
-                values = np.stack([
-                    np.max(np.interp(probes.reshape(-1), frequencies, spectrum)
-                           .reshape(probes.shape), axis=1)
-                    for spectrum in spectra
-                ])
+                left_idx, right_idx, weight = interp_plans[count]
+                interpolated = (
+                    spectra[:, left_idx]
+                    + (spectra[:, right_idx] - spectra[:, left_idx]) * weight
+                )
+                values = np.max(interpolated.reshape(len(spectra), count, 5), axis=2)
                 for band_index, band in enumerate(bins):
                     if len(band):
                         values[:, band_index] = np.maximum(
@@ -722,7 +766,7 @@ class PythonVisualizerRenderer:
         """
         width = max(8, int(getattr(overlay, "width")))
         height = max(8, int(getattr(overlay, "height")))
-        bar_count = max(4, min(96, int(getattr(overlay, "bar_count", 32))))
+        bar_count = clamp_visualizer_bars(getattr(overlay, "bar_count", 32))
         processed_levels = (
             np.zeros((len(all_levels), 1), dtype=np.float32)
             if getattr(overlay, "kind", "") in {"particles", "level_meter"}
@@ -992,7 +1036,7 @@ class PythonVisualizerRenderer:
         levels = np.asarray(all_levels, dtype=np.float32)
         if levels.ndim == 1:
             levels = levels.reshape(1, -1)
-        count = max(4, min(96, int(count)))
+        count = clamp_visualizer_bars(count)
         kind = str(getattr(overlay, "kind", "visualizer"))
         waveform = kind == "waveform"
         sensitivity = max(0.25, min(3.0, float(getattr(overlay, "sensitivity", 1.2))))
@@ -1011,31 +1055,95 @@ class PythonVisualizerRenderer:
         release = max(0.01, min(1.0, float(getattr(overlay, "release", 0.16))))
         attack_alpha = 1.0 - (1.0 - attack) ** response_scale
         release_alpha = 1.0 - (1.0 - release) ** response_scale
+        agc_up_alpha = 1.0 - math.exp(-1.0 / (fps * SPECTRUM_AGC_RISE_SECONDS))
+        agc_down_alpha = 1.0 - math.exp(-1.0 / (fps * SPECTRUM_AGC_FALL_SECONDS))
 
-        result = np.zeros((len(levels), count), dtype=np.float32)
+        native_result = process_level_sequence_native(
+            levels,
+            count,
+            waveform=waveform,
+            sensitivity=sensitivity,
+            gate=gate,
+            minimum=minimum,
+            maximum=maximum,
+            curve=curve,
+            spatial=spatial,
+            attack_alpha=attack_alpha,
+            release_alpha=release_alpha,
+            agc_up_alpha=agc_up_alpha,
+            agc_down_alpha=agc_down_alpha,
+        )
+        if native_result is not None:
+            return native_result
+
+        if len(levels) == 0:
+            return np.zeros((0, count), dtype=np.float32)
+
+        src_cols = levels.shape[1]
+        if src_cols == count:
+            work = levels.astype(np.float32, copy=True)
+        else:
+            positions = np.linspace(0, src_cols - 1, count)
+            lower = np.floor(positions).astype(np.intp)
+            upper = np.minimum(lower + 1, src_cols - 1)
+            frac = (positions - lower).astype(np.float64)
+            left_vals = levels[:, lower].astype(np.float64)
+            right_vals = levels[:, upper].astype(np.float64)
+            work = (left_vals + (right_vals - left_vals) * frac).astype(np.float32)
+
+        if waveform:
+            work *= sensitivity
+            work[np.abs(work) < gate] = 0.0
+            work = np.sign(work) * np.power(
+                np.clip(np.abs(work), 0.0, 1.0), curve,
+            ) * maximum
+        else:
+            if count > 1:
+                positions = np.linspace(0.0, 1.0, count, dtype=np.float32)
+                tilt = np.power(
+                    np.float32(SPECTRUM_TILT_FREQ_RATIO),
+                    np.float32(SPECTRUM_TILT_EXPONENT) * positions,
+                ).astype(np.float32, copy=False)
+                work *= tilt
+            min_ref = np.float32(SPECTRUM_AGC_MIN_REF)
+            init_ref = np.float32(SPECTRUM_AGC_INIT_REF)
+            target_gain = np.float32(SPECTRUM_AGC_TARGET_GAIN)
+            comp = np.float32(SPECTRUM_LOG_COMPRESSION)
+            inv_log = np.float32(1.0 / math.log(1.0 + SPECTRUM_LOG_COMPRESSION))
+            sens_f32 = np.float32(sensitivity)
+            gate_f32 = np.float32(gate)
+            agc_up_f32 = np.float32(agc_up_alpha)
+            agc_down_f32 = np.float32(agc_down_alpha)
+
+            first_peak = np.float32(np.max(work[0]))
+            agc_ref = np.maximum(min_ref, first_peak) if first_peak > gate_f32 else init_ref
+            for frame_index in range(len(work)):
+                row = work[frame_index]
+                frame_peak = np.float32(np.max(row))
+                if frame_peak > gate_f32:
+                    target_ref = np.maximum(min_ref, frame_peak)
+                    agc_alpha = agc_up_f32 if target_ref > agc_ref else agc_down_f32
+                    agc_ref = np.float32(agc_ref + (target_ref - agc_ref) * agc_alpha)
+                scale = np.float32((sens_f32 * target_gain) / agc_ref)
+                gated = np.where(np.abs(row * sens_f32) < gate_f32, np.float32(0.0), row)
+                norm = np.maximum(gated * scale, np.float32(0.0))
+                val = np.log1p(norm * comp) * inv_log
+                val = np.power(np.clip(val, np.float32(0.0), np.float32(1.0)), np.float32(curve))
+                work[frame_index] = np.float32(minimum) + val * np.float32(maximum - minimum)
+        if spatial > 0.0 and count > 2:
+            padded = np.pad(work, ((0, 0), (1, 1)), mode="edge")
+            neighbours = (padded[:, :-2] + 2.0 * padded[:, 1:-1] + padded[:, 2:]) * 0.25
+            work = work * (1.0 - spatial) + neighbours * spatial
+
+        result = np.zeros((len(work), count), dtype=np.float32)
         previous = np.zeros(count, dtype=np.float32)
         if not waveform:
             previous.fill(minimum)
-        for frame_index, raw_values in enumerate(levels):
-            values = PythonVisualizerRenderer._resample_levels(raw_values, count).astype(
-                np.float32, copy=False,
-            )
-            values *= sensitivity
-            values[np.abs(values) < gate] = 0.0
-            if waveform:
-                values = np.sign(values) * np.power(
-                    np.clip(np.abs(values), 0.0, 1.0), curve,
-                ) * maximum
-            else:
-                values = np.log1p(np.maximum(values, 0.0) * 30.0) / math.log(31.0)
-                values = np.power(np.clip(values, 0.0, 1.0), curve)
-                values = minimum + values * (maximum - minimum)
-            if spatial > 0.0 and count > 2:
-                padded = np.pad(values, (1, 1), mode="edge")
-                neighbours = (padded[:-2] + 2.0 * padded[1:-1] + padded[2:]) / 4.0
-                values = values * (1.0 - spatial) + neighbours * spatial
+        attack_f32 = np.float32(attack_alpha)
+        release_f32 = np.float32(release_alpha)
+        for frame_index, values in enumerate(work):
             rising = np.abs(values) > np.abs(previous) if waveform else values > previous
-            alpha = np.where(rising, attack_alpha, release_alpha).astype(np.float32)
+            alpha = np.where(rising, attack_f32, release_f32)
             previous = previous + (values - previous) * alpha
             result[frame_index] = previous
         return result
@@ -1063,21 +1171,38 @@ class PythonVisualizerRenderer:
         )
         target = np.sqrt(np.clip(raw * sensitivity * 1.8, 0.0, 1.0))
         target = minimum + target * (maximum - minimum)
+        fps_scale = 60.0 / max(1.0, float(fps))
         attack = max(0.01, min(1.0, float(getattr(overlay, "level_meter_attack", 0.65))))
         release = max(0.01, min(1.0, float(getattr(overlay, "level_meter_release", 0.18))))
+        if fps_scale == 1.0:
+            attack_alpha = attack
+            release_alpha = release
+        else:
+            attack_alpha = 1.0 if attack >= 1.0 else 1.0 - (1.0 - attack) ** fps_scale
+            release_alpha = 1.0 if release >= 1.0 else 1.0 - (1.0 - release) ** fps_scale
         hold_frames = max(
             0, round(float(getattr(overlay, "level_meter_peak_hold", 0.35)) * max(1, fps))
         )
         peak_decay = max(
             0.05, min(3.0, float(getattr(overlay, "level_meter_peak_decay", 0.7)))
         ) / max(1, fps)
+        native_result = process_meter_sequence_native(
+            target,
+            minimum=minimum,
+            attack=attack_alpha,
+            release=release_alpha,
+            hold_frames=hold_frames,
+            peak_decay=peak_decay,
+        )
+        if native_result is not None:
+            return native_result
         levels = np.zeros_like(target, dtype=np.float32)
         peaks = np.zeros_like(target, dtype=np.float32)
         previous = np.full(target.shape[1], minimum, dtype=np.float32)
         peak = previous.copy()
         hold = np.zeros(target.shape[1], dtype=np.int32)
         for frame_index, values in enumerate(target):
-            alpha = np.where(values > previous, attack, release).astype(np.float32)
+            alpha = np.where(values > previous, attack_alpha, release_alpha).astype(np.float32)
             previous = previous + (values - previous) * alpha
             levels[frame_index] = previous
             raised = previous >= peak
@@ -1092,7 +1217,9 @@ class PythonVisualizerRenderer:
                     frame_index: int = 0, channel_values: tuple[float, ...] | None = None,
                     image_buffer: QImage | None = None, frame_rate: int = 60,
                     peak_values: tuple[float, ...] | None = None,
-                    image_format: QImage.Format = QImage.Format.Format_RGBA8888) -> QImage:
+                    image_format: QImage.Format = QImage.Format.Format_RGBA8888,
+                    logical_size: tuple[float, float] | None = None,
+                    time_seconds: float | None = None) -> QImage:
         if (image_buffer is not None and image_buffer.width() == width
                 and image_buffer.height() == height and image_buffer.format() == image_format):
             image = image_buffer
@@ -1101,7 +1228,14 @@ class PythonVisualizerRenderer:
         image.fill(0)
         painter = QPainter(image)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(0, 0, width, height)
+        if logical_size is not None:
+            logical_width = max(1.0, float(logical_size[0]))
+            logical_height = max(1.0, float(logical_size[1]))
+            if logical_width != width or logical_height != height:
+                painter.scale(width / logical_width, height / logical_height)
+            rect = QRectF(0, 0, logical_width, logical_height)
+        else:
+            rect = QRectF(0, 0, width, height)
         mirror_content(painter, rect, overlay)
         color = QColor(str(getattr(overlay, "color", "#FFFFFF")))
         style = str(getattr(overlay, "style", "bars"))
@@ -1160,7 +1294,10 @@ class PythonVisualizerRenderer:
                 twinkle=float(getattr(overlay, "particle_twinkle", 0.25)),
                 glow=float(getattr(overlay, "particle_glow", 0.2)),
                 seed=int(getattr(overlay, "particle_seed", 17)),
-                time_seconds=frame_index / max(1, frame_rate),
+                time_seconds=(
+                    float(time_seconds) if time_seconds is not None
+                    else frame_index / max(1, frame_rate)
+                ),
             )
         else:
             # Editor, preview and video encoder use the same local bar geometry.
@@ -1169,6 +1306,7 @@ class PythonVisualizerRenderer:
                 painter, rect, levels,
                 style=style, color=color, line_width=line_width,
                 inner_radius=float(getattr(overlay, "inner_radius", 0.55)),
+                roundness=float(getattr(overlay, "roundness", 1.0)),
             )
         painter.save()
         paint_frame(painter, rect, overlay)

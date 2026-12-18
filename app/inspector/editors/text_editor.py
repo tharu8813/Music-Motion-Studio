@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 _OWN_FIELD_KEYS = (
     "text", "font_size", "font_weight", "font_family",
     "text_stroke_color", "text_stroke_width", "text_alignment", "text_overflow",
+    "title_feat_mode",
     *MotionSection.REACTIVE_KEYS,
 )
 
@@ -21,3 +22,6 @@ _OWN_FIELD_KEYS = (
 def edit(inspector: "SourceInspector", source: Source) -> None:
     with editing(inspector, source):
         show_fields(inspector, _OWN_FIELD_KEYS)
+        inspector._set_field_visible(
+            "title_feat_max_artists", source.title_feat_mode == "ellipsis",
+        )

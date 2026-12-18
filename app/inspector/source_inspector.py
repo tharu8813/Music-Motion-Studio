@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.dialogs.online_font_dialog import OnlineFontDialog
-from app.services.online_fonts import CATALOG
+from app.services.online_fonts import iter_downloaded_fonts
 from app.inspector.font_family_combo import FontFamilyCombo
 from app.inspector.editors import (
     album_cover_editor,
@@ -61,7 +61,9 @@ from app.inspector.editors.now_playing_editor import NowPlayingSection
 from app.inspector.editors.album_cover_editor import AlbumDiscSection
 from app.inspector.editors.particle_overlay_editor import ParticleSection
 from app.inspector.editors.track_list_editor import TrackListSection
-from app.models.source import FLASH_FIELDS, SHAPE_KINDS, TEXT_SOURCE_TYPES, Source, SourceType
+from app.models.source import (
+    FLASH_FIELDS, MUSIC_REACTIVE_SOURCE_TYPES, SHAPE_KINDS, TEXT_SOURCE_TYPES, Source, SourceType,
+)
 from app.models.source_registry import source_registry
 from app.dialogs.color_editor_dialog import ColorEditorDialog
 from app.dialogs.lyrics_line_style_dialog import LyricsLineStyleDialog
@@ -355,6 +357,18 @@ class SourceInspector(QScrollArea):
             ("Hours:minutes:seconds", "HH:mm:ss"),
         ):
             self.time_format_combo.addItem(label, value)
+        self.title_feat_mode_combo = QComboBox()
+        for label, value in (
+            ("Original", "none"),
+            ("First N + ... (feat. A, B...)", "ellipsis"),
+            ("First + count (feat. A 외 N명)", "count"),
+            ("Hide featuring (Title only)", "remove"),
+            ("First...last (feat. A...Z)", "first_last"),
+        ):
+            self.title_feat_mode_combo.addItem(label, value)
+        self.title_feat_max_artists_spin = QSpinBox()
+        self.title_feat_max_artists_spin.setRange(1, 10)
+        self.title_feat_max_artists_spin.setValue(2)
         self.image_fit_combo = QComboBox()
         for label, value in (("Cover", "cover"), ("Contain", "contain"), ("Stretch", "stretch")):
             self.image_fit_combo.addItem(label, value)
@@ -416,6 +430,10 @@ class SourceInspector(QScrollArea):
         self._add_labeled_row(text_form, "text_alignment", self.text_alignment_combo)
         self._add_labeled_row(text_form, "text_overflow", self.text_overflow_combo)
         self._add_labeled_row(text_form, "time_format", self.time_format_combo)
+        self._add_labeled_row(text_form, "title_feat_mode", self.title_feat_mode_combo)
+        self._add_labeled_row(
+            text_form, "title_feat_max_artists", self.title_feat_max_artists_spin,
+        )
         self._add_labeled_row(content_form, "image_fit", self.image_fit_combo)
         self._add_labeled_row(content_form, "background_mode", self.background_mode_combo)
         self._add_labeled_row(content_form, "background_ambient", self.background_ambient_check)
@@ -503,9 +521,8 @@ class SourceInspector(QScrollArea):
             self.font_weight_combo.addItem(label, value)
         self.font_family_combo = FontFamilyCombo()
         self._font_paths: dict[str, str] = {}
-        for font in CATALOG:
-            if font.path.is_file():
-                self._register_font(str(font.path))
+        for font_path in iter_downloaded_fonts():
+            self._register_font(str(font_path))
         self.font_family_combo.preview_changed.connect(
             lambda family: self.font_preview_requested.emit(self._source_ids, family)
         )
@@ -630,6 +647,7 @@ class SourceInspector(QScrollArea):
             self.x_spin, self.y_spin,
             self.text_alignment_combo, self.text_overflow_combo,
             self.time_format_combo,
+            self.title_feat_mode_combo, self.title_feat_max_artists_spin,
             self.image_fit_combo, self.progress_value_spin,
             self.progress_mode_combo, self.progress_knob_combo,
             *self.typography.widgets.values(), self.gradient_angle_spin,
@@ -765,6 +783,8 @@ class SourceInspector(QScrollArea):
             "text_alignment": ("요소 영역 안에서 텍스트를 왼쪽, 가운데 또는 오른쪽으로 정렬합니다.", "Aligns text left, center, or right inside the source box."),
             "text_overflow": ("영역보다 긴 문장을 줄바꿈할지, 말줄임표로 줄일지, 영역 밖을 자를지 정합니다.", "Chooses whether long text wraps, ends with an ellipsis, or is clipped to the source box."),
             "time_format": ("시간 토큰의 표시 형식입니다. 자동은 한 시간 미만에서 분:초, 한 시간부터 시:분:초로 바꿉니다.", "Controls the time tokens. Auto shows minutes:seconds below an hour and hours:minutes:seconds above it."),
+            "title_feat_mode": ("곡 제목에 포함된 피처링 목록(feat. …)을 줄여서 표시하는 방식입니다.", "Shortens or removes featuring credits (feat. …) when displaying track titles."),
+            "title_feat_max_artists": ("말줄임표(...) 앞에 표시할 피처링 아티스트 수입니다.", "Number of featured artists to show before the ellipsis (...)."),
             "image_fit": ("원본 비율을 유지하며 채우기, 전체 이미지 맞추기 또는 영역에 늘이기 중 하나를 선택합니다.", "Chooses cover, contain, or stretch behavior for the image inside its source box."),
             "background_mode": ("단색·그라데이션, 지정 이미지 또는 현재 앨범 커버를 배경으로 사용합니다.", "Uses a color/gradient, selected image, or current album artwork as the background."),
             "background_ambient": ("앨범 커버를 확대하고 흐리게 처리해 캔버스를 채우는 앰비언트 배경을 만듭니다.", "Expands and blurs album artwork to create an ambient full-Canvas background."),
@@ -1175,6 +1195,7 @@ class SourceInspector(QScrollArea):
         self._set_field_visible("visualizer_sensitivity", source_type is SourceType.AUDIO_VISUALIZER)
         self._set_field_visible("visualizer_reactivity", source_type is SourceType.AUDIO_VISUALIZER)
         for key in (
+            "visualizer_roundness",
             "visualizer_noise_gate", "visualizer_min_level", "visualizer_max_level",
             "visualizer_attack", "visualizer_release", "visualizer_smoothing",
             "visualizer_curve", "visualizer_inner_radius", "visualizer_center_cover",
@@ -1185,6 +1206,14 @@ class SourceInspector(QScrollArea):
             "text_overflow", source_type in {SourceType.TEXT, SourceType.TRACK_LIST}
         )
         self._set_field_visible("time_format", source_type is SourceType.TIME)
+        has_title_feat = source_type in {
+            SourceType.TEXT, SourceType.TRACK_LIST, SourceType.NOW_PLAYING,
+        }
+        self._set_field_visible("title_feat_mode", has_title_feat)
+        self._set_field_visible(
+            "title_feat_max_artists",
+            has_title_feat and source is not None and source.title_feat_mode == "ellipsis",
+        )
         self._set_field_visible("image_fit", source_type in self.IMAGE_BACKED_TYPES)
         self._set_field_visible("background_mode", is_background)
         album_art_background = (
@@ -1261,7 +1290,7 @@ class SourceInspector(QScrollArea):
         for key in ("brightness", "contrast"):
             self._set_field_visible(key, source_type in self.IMAGE_BACKED_TYPES)
         for key in MotionSection.REACTIVE_KEYS:
-            self._set_field_visible(key, source_type in {SourceType.TEXT, SourceType.LYRICS})
+            self._set_field_visible(key, source_type in MUSIC_REACTIVE_SOURCE_TYPES)
         for key in (
             "shadow", "shadow_color", "shadow_opacity", "shadow_blur",
             "shadow_x", "shadow_y", *MotionSection.LOOP_KEYS, *MotionSection.APPEARANCE_KEYS,
@@ -1406,6 +1435,10 @@ class SourceInspector(QScrollArea):
         )
         self.time_format_combo.currentIndexChanged.connect(
             lambda _index: self._update("time_format", self.time_format_combo.currentData())
+        )
+        self.title_feat_mode_combo.currentIndexChanged.connect(self._update_title_feat_mode)
+        self.title_feat_max_artists_spin.valueChanged.connect(
+            lambda value: self._update("title_feat_max_artists", int(value))
         )
         self.image_fit_combo.currentIndexChanged.connect(lambda _index: self._update("image_fit_mode", self.image_fit_combo.currentData()))
         self.background_mode_combo.currentIndexChanged.connect(self._update_background_mode)
@@ -1648,6 +1681,13 @@ class SourceInspector(QScrollArea):
         if mixed_key in self._mixed_fields:
             self._update_nested(container, field, checked)
 
+    def _update_title_feat_mode(self, _index: int) -> None:
+        """Apply the featuring title display mode and toggle max-artists visibility."""
+        if self._updating:
+            return
+        self._update("title_feat_mode", self.title_feat_mode_combo.currentData())
+        self._update_common_visibility(self._selected_sources())
+
     def _update_background_mode(self, _index: int) -> None:
         """Apply the selected background mode and refresh dependent fields."""
         if self._updating:
@@ -1709,6 +1749,7 @@ class SourceInspector(QScrollArea):
             )
             return
         family = families[0]
+        self.font_family_combo.record_recent(family)
         self._updating = True
         try:
             self.font_family_combo.setCurrentText(family)
@@ -1885,7 +1926,7 @@ class SourceInspector(QScrollArea):
             self.animation_in_combo.currentData() != "none"
             or self.animation_out_combo.currentData() != "none"
             or self.motion.widgets["loop_motion"].currentData() not in {None, "none"}
-            or (source is not None and source.source_type in {SourceType.TEXT, SourceType.LYRICS} and source.uses_bass_reaction)
+            or (source is not None and source.uses_music_reaction)
         )
         self.animation_preview_button.setEnabled(
             self._source_id is not None and has_animation
@@ -1980,6 +2021,8 @@ class SourceInspector(QScrollArea):
             "text_alignment": ("텍스트 정렬", "Text alignment"),
             "text_overflow": ("긴 텍스트 처리", "Long text handling"),
             "time_format": ("시간 표시 형식", "Time display format"),
+            "title_feat_mode": ("피처링 표시", "Featuring display"),
+            "title_feat_max_artists": ("피처링 표시 인원", "Max featured artists"),
             "image_fit": ("이미지 맞춤", "Image fit"),
             "progress_value": ("진행 값", "Progress value"), "progress_track_color": ("트랙 색", "Track color"),
             "x": ("X", "X"), "y": ("Y", "Y"), "width": ("너비", "Width"),
@@ -2093,6 +2136,23 @@ class SourceInspector(QScrollArea):
             else ("Automatic", "Minutes:seconds", "Hours:minutes:seconds")
         ):
             self.time_format_combo.setItemText(index, label)
+        for index, label in enumerate(
+            (
+                "원본 유지",
+                "앞 N명 + ... (feat. A, B...)",
+                "외 N명 (feat. A 외 N명)",
+                "피처링 숨김 (노래 이름)",
+                "처음...마지막 (feat. A...Z)",
+            )
+            if korean else (
+                "Original",
+                "First N + ... (feat. A, B...)",
+                "First + count (feat. A 외 N명)",
+                "Hide featuring (Title only)",
+                "First...last (feat. A...Z)",
+            )
+        ):
+            self.title_feat_mode_combo.setItemText(index, label)
         for combo in (self.animation_in_combo, self.animation_out_combo):
             for index in range(combo.count()):
                 combo.setItemText(
@@ -2428,6 +2488,10 @@ class SourceInspector(QScrollArea):
             self.time_format_combo.setCurrentIndex(
                 max(0, self.time_format_combo.findData(source.time_format))
             )
+            self.title_feat_mode_combo.setCurrentIndex(
+                max(0, self.title_feat_mode_combo.findData(source.title_feat_mode))
+            )
+            self.title_feat_max_artists_spin.setValue(int(source.title_feat_max_artists))
             self.image_fit_combo.setCurrentIndex(max(0, self.image_fit_combo.findData(source.image_fit_mode)))
             self.background_mode_combo.setCurrentIndex(max(0, self.background_mode_combo.findData(source.background_mode)))
             self.background_ambient_check.setChecked(source.background_ambient)

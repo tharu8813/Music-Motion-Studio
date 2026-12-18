@@ -14,6 +14,10 @@ from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen
 
 from app.utils.radial_visualizer import paint_radial_bars
 
+VISUALIZER_ROUNDNESS_STYLES = frozenset({
+    "bars", "center", "mirror", "capsule", "spectrum", "led", "radial",
+})
+
 
 def solid_mirror_path(rect: QRectF, levels: Sequence[float], line_width: float,
                       *, one_sided: bool = False) -> QPainterPath:
@@ -74,6 +78,7 @@ def draw_visualizer_content(
     color: QColor,
     line_width: float,
     inner_radius: float = 0.55,
+    roundness: float = 1.0,
     fill_brush: QBrush | None = None,
 ) -> None:
     """Draw source-local coordinates without implicitly flipping the content.
@@ -85,6 +90,7 @@ def draw_visualizer_content(
     count = len(levels)
     if count == 0:
         return
+    bar_roundness = max(0.0, min(1.0, float(roundness)))
     gap = max(1.0, rect.width() * 0.012 / count)
     bar_width = max(1.0, (rect.width() - gap * (count - 1)) / count)
     painter.save()
@@ -111,7 +117,7 @@ def draw_visualizer_content(
             ))
         elif style == "radial":
             paint_radial_bars(painter, rect, [float(level) for level in levels],
-                              color, line_width, inner_radius)
+                              color, line_width, inner_radius, roundness=bar_roundness)
         elif style == "arc":
             painter.setBrush(Qt.BrushStyle.NoBrush)
             for index, level in enumerate(levels):
@@ -135,27 +141,32 @@ def draw_visualizer_content(
                     segment_gap = max(1.0, rect.height() * 0.025)
                     segment_height = (rect.height() - segment_gap * (segments - 1)) / segments
                     active = max(1, round(value * segments))
+                    led_radius = 2.0 * bar_roundness
                     for segment in range(active):
                         y = rect.bottom() - (segment + 1) * segment_height - segment * segment_gap
                         led_color = QColor(color)
                         led_color.setAlpha(max(80, color.alpha() - segment * 9))
                         painter.setBrush(led_color)
-                        painter.drawRoundedRect(QRectF(x, y, bar_width, segment_height), 2, 2)
+                        painter.drawRoundedRect(
+                            QRectF(x, y, bar_width, segment_height), led_radius, led_radius,
+                        )
                 elif style == "center":
                     bar_height = rect.height() * value
+                    radius = (bar_width / 2) * bar_roundness
                     painter.drawRoundedRect(
                         QRectF(x, rect.bottom() - bar_height, bar_width, bar_height),
-                        bar_width / 2, bar_width / 2,
+                        radius, radius,
                     )
                 elif style == "mirror":
                     bar_height = rect.height() * value * 0.48
+                    radius = (bar_width / 2) * bar_roundness
                     painter.drawRoundedRect(
                         QRectF(x, rect.center().y() - bar_height, bar_width, bar_height),
-                        bar_width / 2, bar_width / 2,
+                        radius, radius,
                     )
                     painter.drawRoundedRect(
                         QRectF(x, rect.center().y(), bar_width, bar_height),
-                        bar_width / 2, bar_width / 2,
+                        radius, radius,
                     )
                 elif style == "dots":
                     dot_size = max(3.0, min(bar_width * 1.35, rect.height() * 0.16))
@@ -165,7 +176,7 @@ def draw_visualizer_content(
                 else:
                     bar_height = rect.height() * value
                     draw_width = bar_width * 0.62 if style == "capsule" else bar_width
-                    radius = draw_width / 2
+                    radius = (draw_width / 2) * bar_roundness
                     painter.drawRoundedRect(
                         QRectF(x + (bar_width - draw_width) / 2,
                                rect.center().y() - bar_height / 2,

@@ -126,6 +126,7 @@ def visualizer_overlays(sources, tracks, render_scale=1.0, compiled_plan=None) -
             loop_motion_amount=source.loop_motion_amount,
             mask_shape=source.mask_shape,
             inner_radius=source.visualizer_inner_radius,
+            roundness=source.visualizer_roundness,
             flip_horizontal=source.flip_horizontal,
             flip_vertical=source.flip_vertical,
             frame_width=source.frame_width * source.scale * render_scale,

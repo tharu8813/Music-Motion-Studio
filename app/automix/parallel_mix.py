@@ -334,37 +334,63 @@ def finish_parts(
         LOGGER.info("Mix measured %.1f LUFS (near-silent or unmeasurable); skipping loudness normalization",
                     integrated)
 
-    normalized = [work / f"normalized_{k:03d}.f32" for k in range(len(parts))]
-    finished = [0]
-
-    def normalize_job(k: int, part: MixPart) -> Callable[[], None]:
-        def run() -> None:
-            graph = (f"[0:a]atrim=start_sample={part.first - part.run_up}:end_sample={part.first + part.count},"
-                     f"asetpts=PTS-STARTPTS,{chain + ',' if chain else ''}"
-                     f"atrim=start_sample={part.run_up},asetpts=PTS-STARTPTS,"
-                     f"apad=whole_len={part.count},atrim=end_sample={part.count}[n]")
-            pipeline._run(_command(executable, [part.path], graph, "n", normalized[k],
-                                   ["-c:a", "pcm_f32le", "-ar", str(SAMPLE_RATE), "-ac", "2", "-f", "f32le"],
-                                   work / f"normalize_{k:03d}.txt"), cancel_event, None)
-            with lock:
-                finished[0] += 1
-                say(0.3 + 0.4 * finished[0] / len(parts), f"Normalizing loudness {finished[0]}/{len(parts)}")
-        return run
+    normalized: list[Path] = []
+    needs_parallel_normalize = bool(chain and "alimiter" in chain)
+    total = sum(part.count for part in parts) / SAMPLE_RATE
 
     try:
-        _parallel(workers, [normalize_job(k, part) for k, part in enumerate(parts)])
-        for part in parts:
-            part.path.unlink(missing_ok=True)
-        total = sum(part.count for part in parts) / SAMPLE_RATE
-        joined = "".join(f"[{k}:a]" for k in range(len(parts))) + f"concat=n={len(parts)}:v=0:a=1[out]"
+        if needs_parallel_normalize:
+            normalized = [work / f"normalized_{k:03d}.f32" for k in range(len(parts))]
+            finished = [0]
+
+            def normalize_job(k: int, part: MixPart) -> Callable[[], None]:
+                def run() -> None:
+                    graph = (f"[0:a]atrim=start_sample={part.first - part.run_up}:end_sample={part.first + part.count},"
+                             f"asetpts=PTS-STARTPTS,{chain},"
+                             f"atrim=start_sample={part.run_up},asetpts=PTS-STARTPTS,"
+                             f"apad=whole_len={part.count},atrim=end_sample={part.count}[n]")
+                    pipeline._run(_command(executable, [part.path], graph, "n", normalized[k],
+                                           ["-c:a", "pcm_f32le", "-ar", str(SAMPLE_RATE), "-ac", "2", "-f", "f32le"],
+                                           work / f"normalize_{k:03d}.txt"), cancel_event, None)
+                    with lock:
+                        finished[0] += 1
+                        say(0.3 + 0.4 * finished[0] / len(parts), f"Normalizing loudness {finished[0]}/{len(parts)}")
+                return run
+
+            _parallel(workers, [normalize_job(k, part) for k, part in enumerate(parts)])
+            for part in parts:
+                part.path.unlink(missing_ok=True)
+            encode_inputs: Sequence[Path] = normalized
+            joined = "".join(f"[{k}:a]" for k in range(len(parts))) + f"concat=n={len(parts)}:v=0:a=1[out]"
+            progress_base, progress_span = 0.7, 0.3
+        else:
+            # No stateful limiter: skip the intermediate normalized_*.f32 write/read
+            # pass (~2.7 GB I/O per hour) and apply the linear gain while encoding.
+            encode_inputs = [part.path for part in parts]
+            if len(parts) == 1:
+                part = parts[0]
+                trim = (f"[0:a]atrim=start_sample={part.first}:end_sample={part.first + part.count},"
+                        f"asetpts=PTS-STARTPTS")
+                joined = f"{trim},{chain}[out]" if chain else f"{trim}[out]"
+            else:
+                trims = [
+                    f"[{k}:a]atrim=start_sample={part.first}:end_sample={part.first + part.count},"
+                    f"asetpts=PTS-STARTPTS[p{k}]"
+                    for k, part in enumerate(parts)
+                ]
+                concat = "".join(f"[p{k}]" for k in range(len(parts))) + f"concat=n={len(parts)}:v=0:a=1"
+                concat += f",{chain}[out]" if chain else "[out]"
+                joined = ";".join([*trims, concat])
+            progress_base, progress_span = 0.3, 0.7
+
         effects = audio_effect_graph(audio_effects, "out", "master", total)
         if effects:
             joined += ";" + effects
         pipeline._run(
-            _command(executable, normalized, joined, "master" if effects else "out", output, output_args,
+            _command(executable, encode_inputs, joined, "master" if effects else "out", output, output_args,
                      work / "encode.txt"),
             cancel_event,
-            lambda seconds: say(0.7 + 0.3 * min(1.0, seconds / max(0.01, total)),
+            lambda seconds: say(progress_base + progress_span * min(1.0, seconds / max(0.01, total)),
                                 f"Saving audio {seconds:.1f}s / {total:.1f}s"),
         )
     finally:

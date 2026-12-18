@@ -1,8 +1,13 @@
-"""Read-only model discovery for API credentials; never sends lyric content."""
-from app.services.lyrics_translation_service import TranslationError
+"""Read-only model discovery for API credentials and CLI tools; never sends lyric content."""
+from app.services.lyrics_translation_service import CLI_LLM_PROVIDERS, TranslationError
 
 
-def available_models(request, config, cancel):
+def available_models(request, config, cancel, *, cli_probe=None, korean=True):
+    if config.provider in CLI_LLM_PROVIDERS:
+        if cli_probe is not None:
+            return cli_probe(config.provider, config.endpoint, cancel)
+        from app.services.cli_llm_service import probe_cli_provider
+        return probe_cli_provider(config.provider, config.endpoint, cancel, korean=korean)
     if not config.key.strip():
         raise TranslationError("API 키를 입력한 뒤 연결을 테스트하세요. / Enter an API key first.")
     if config.provider == "gemini":

@@ -142,7 +142,8 @@ class GpuAmbientBackgroundTests(unittest.TestCase):
 
     def test_unsupported_backdrops_stay_in_the_qt_base(self):
         for overrides in ({"rotation": 5.0}, {"opacity": 0.5}, {"background_ambient": False},
-                          {"border_radius": 8.0}, {"x": 10.0}, {"loop_motion": "float"}):
+                          {"border_radius": 8.0}, {"x": 10.0}, {"loop_motion": "float"},
+                          {"music_reactive_enabled": True}):
             with self.subTest(**overrides):
                 self.scene.clear()
                 self.background(**overrides)

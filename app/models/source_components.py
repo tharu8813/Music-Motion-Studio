@@ -43,6 +43,16 @@ class SourceComponent:
 class ImageComponent(SourceComponent):
     path: str = _legacy("content_path")
     fit_mode: str = _legacy("image_fit_mode")
+    music_reactive_enabled: bool = _legacy("music_reactive_enabled")
+    music_reactive_effect: str = _legacy("music_reactive_effect")
+    music_reactive_strength: float = _legacy("music_reactive_strength")
+    music_reactive_attack: float = _legacy("music_reactive_attack")
+    music_reactive_release: float = _legacy("music_reactive_release")
+    music_reactive_band: str = _legacy("music_reactive_band")
+    music_reactive_sensitivity: float = _legacy("music_reactive_sensitivity")
+    music_reactive_threshold: float = _legacy("music_reactive_threshold")
+    music_reactive_curve: str = _legacy("music_reactive_curve")
+    music_reactive_offset: float = _legacy("music_reactive_offset")
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +124,8 @@ class TextComponent(SourceComponent):
     font_weight: int
     alignment: str = _legacy("text_alignment")
     overflow: str = _legacy("text_overflow")
+    title_feat_mode: str = _legacy("title_feat_mode")
+    title_feat_max_artists: int = _legacy("title_feat_max_artists")
     stroke_color: str = _legacy("text_stroke_color")
     stroke_width: float = _legacy("text_stroke_width")
     letter_spacing: float = _legacy("text_letter_spacing")
@@ -152,6 +164,8 @@ class LyricsComponent(TextComponent):
     animation_duration: float = _legacy("subtitle_animation_duration")
     fade_in: float = _legacy("subtitle_fade_in")
     fade_out: float = _legacy("subtitle_fade_out")
+    fade_in_animation: str = _legacy("subtitle_fade_in_animation")
+    fade_out_animation: str = _legacy("subtitle_fade_out_animation")
     flow_direction: str = _legacy("subtitle_flow_direction")
     motion_easing: str = _legacy("subtitle_motion_easing")
     motion_distance: float = _legacy("subtitle_motion_distance")
@@ -318,6 +332,7 @@ class VisualizerComponent(SourceComponent):
     smoothing: float = _legacy("visualizer_smoothing")
     curve: float = _legacy("visualizer_curve")
     inner_radius: float = _legacy("visualizer_inner_radius")
+    roundness: float = _legacy("visualizer_roundness")
 
 
 @dataclass(frozen=True, slots=True)

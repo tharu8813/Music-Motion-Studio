@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from app.inspector.editors.base import apply_image_backed_fields, editing
+from app.inspector.editors.base import MotionSection, apply_image_backed_fields, editing, show_fields
 from app.models.source import Source
 
 if TYPE_CHECKING:
@@ -16,6 +16,7 @@ def edit(inspector: "SourceInspector", source: Source) -> None:
     with editing(inspector, source):
         inspector._set_field_visible("background_mode", True)
         apply_image_backed_fields(inspector, source, show_file=source.background_mode == "image")
+        show_fields(inspector, MotionSection.REACTIVE_KEYS)
         album_art_background = source.background_mode == "album_art"
         inspector._set_field_visible("background_ambient", album_art_background)
         ambient_background = album_art_background and source.background_ambient

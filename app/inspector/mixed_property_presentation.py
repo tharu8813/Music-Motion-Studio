@@ -48,6 +48,7 @@ class MixedPropertyPresentation:
         # Settle each row once, on the common set, instead of per source.
         with self.inspector._batched_field_visibility():
             self.inspector._fill(active)
+            self.inspector.visualizer.sync_bar_range(sources)
             self._update_common_visibility(sources)
         self.inspector._mixed_fields.clear()
         self.inspector._dirty_line_fields.clear()
@@ -119,6 +120,7 @@ class MixedPropertyPresentation:
             "text_alignment": self.inspector.text_alignment_combo,
             "text_overflow": self.inspector.text_overflow_combo,
             "time_format": self.inspector.time_format_combo,
+            "title_feat_mode": self.inspector.title_feat_mode_combo,
             "image_fit_mode": self.inspector.image_fit_combo,
             "background_mode": self.inspector.background_mode_combo,
             "progress_mode": self.inspector.progress_mode_combo,
@@ -136,6 +138,7 @@ class MixedPropertyPresentation:
             "scale": self.inspector.scale_spin, "opacity": self.inspector.opacity_spin,
             "border_radius": self.inspector.radius_spin, "outline_width": self.inspector.outline_spin,
             "font_size": self.inspector.font_size_spin, "z_index": self.inspector.z_spin,
+            "title_feat_max_artists": self.inspector.title_feat_max_artists_spin,
             "progress_value": self.inspector.progress_value_spin,
             "background_track_transition_seconds":
                 self.inspector.background_track_transition_seconds_spin,

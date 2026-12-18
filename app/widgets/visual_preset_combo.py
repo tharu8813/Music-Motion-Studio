@@ -29,6 +29,7 @@ from app.services.app_settings_service import preset_preview_on_hover
 from app.ui.design_system import COLORS
 from app.utils.level_meter_painter import paint_level_meter
 from app.utils.particle_painter import paint_particles
+from app.utils.visualizer_geometry import VISUALIZER_MAX_BARS
 from app.utils.visualizer_paint import draw_visualizer_content
 from app.utils.mask_shapes import mask_path
 from app.utils.progress_style_paint import progress_fill_brush, paint_progress_design
@@ -348,6 +349,7 @@ def _preview_icon(
         draw_visualizer_content(
             p, QRectF(13, 9, 86, 53), levels, style=key, color=color,
             line_width=2.0, inner_radius=source.visualizer_inner_radius if source else .55,
+            roundness=source.visualizer_roundness if source else 1.0,
         )
     elif kind == "meter":
         # Use exactly the same painter as the Canvas, preview and export.
@@ -364,7 +366,7 @@ def _preview_icon(
         )
     elif kind == "waveform":
         rect = QRectF(9, 13, 94, 46)
-        count = max(24, min(128, source.visualizer_bars if source else 32))
+        count = max(24, min(VISUALIZER_MAX_BARS, source.visualizer_bars if source else 32))
         levels = [0.22 + 0.64 * abs(sin(index * 0.38 + 0.8)) for index in range(count)]
         paint_waveform(
             p, rect, levels, style=key, color=color,
@@ -774,7 +776,7 @@ class VisualPresetComboBox(QComboBox):
 
     def _position_popup(self, anchor: QRect, bounds: QRect) -> None:
         popup, view = self._popup, self._list
-        margins = popup.layout().contentsMargins() + popup.contentsMargins()
+        margins = popup.layout().contentsMargins() + popup.contentsMargins() + view.contentsMargins()
         # Qt reserves a few viewport pixels beyond the icon grid itself.
         grid_slack = 4
         scrollbar_width = view.verticalScrollBar().sizeHint().width()

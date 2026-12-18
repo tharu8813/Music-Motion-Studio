@@ -12,7 +12,10 @@ from PySide6.QtWidgets import (
     QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from app.animation.lyrics import INTRO_EXIT_LABELS, INTRO_STYLE_LABELS, LYRIC_EFFECT_LABELS, role_style
+from app.animation.lyrics import (
+    INTRO_EXIT_LABELS, INTRO_STYLE_LABELS, LYRIC_CUE_ENTRANCE_LABELS,
+    LYRIC_CUE_EXIT_LABELS, LYRIC_EFFECT_LABELS, role_style,
+)
 from app.canvas.live_canvas import CanvasScene
 from app.canvas.renderers.lyrics_renderer import _grapheme_boundaries
 from app.canvas.source_item import SourceItem
@@ -30,8 +33,10 @@ from app.utils.i18n import Translator
 class LyricsAnimationDialog(QDialog):
     HELP = {
         "subtitle_animation": ("가사 줄이 바뀔 때의 효과입니다. 없음은 즉시 전환하고, 순차 이동은 다음 가사에만 시차를 적용합니다.", "Effect when cues change. None switches instantly; staggered flow delays only upcoming cues."),
-        "subtitle_fade_in": ("가사 시작 시점부터 서서히 나타나는 시간입니다. 0초로 설정하면 꺼집니다.", "Time to fade in from the start of each cue. Set to zero to disable."),
-        "subtitle_fade_out": ("가사 종료 시점까지 서서히 사라지는 시간입니다. 0초로 설정하면 꺼집니다.", "Time to fade out before the end of each cue. Set to zero to disable."),
+        "subtitle_fade_in_animation": ("전환 효과가 없음일 때 현재 가사가 시작되며 나타나는 애니메이션 종류입니다.", "Entrance animation style for each current cue when transition effect is None."),
+        "subtitle_fade_in": ("가사 시작 시점부터 나타나는 애니메이션 시간입니다. 0초로 설정하면 꺼집니다.", "Duration of the cue entrance animation. Set to zero to disable."),
+        "subtitle_fade_out_animation": ("전환 효과가 없음일 때 현재 가사가 끝나며 사라지는 애니메이션 종류입니다.", "Exit animation style for each current cue when transition effect is None."),
+        "subtitle_fade_out": ("가사 종료 시점까지 사라지는 애니메이션 시간입니다. 0초로 설정하면 꺼집니다.", "Duration of the cue exit animation. Set to zero to disable."),
         "subtitle_animation_duration": ("한 번의 줄 전환이 끝나는 시간입니다. 인트로 임시 줄도 이 시간을 따릅니다.", "Time for a cue transition, including temporary intro rows."),
         "subtitle_flow_direction": ("다음 가사가 현재 위치로 들어오고 이전 가사가 나가는 방향입니다.", "Direction in which upcoming cues enter and previous cues leave."),
         "subtitle_motion_easing": ("이동 속도가 변하는 방식입니다. 효과에 맞게는 선택한 효과에 권장되는 속도 곡선을 사용합니다.", "How transition speed changes. Match effect selects the effect's default easing."),
@@ -79,7 +84,8 @@ class LyricsAnimationDialog(QDialog):
         "subtitle_karaoke_lift", "subtitle_karaoke_lift_unit",
     )
     DIRECT_SETTINGS = (
-        "subtitle_fade_in", "subtitle_fade_out",
+        "subtitle_fade_in_animation", "subtitle_fade_in",
+        "subtitle_fade_out_animation", "subtitle_fade_out",
         "subtitle_previous_blur", "subtitle_karaoke_edge_blur", "subtitle_karaoke_blur_mode",
         "subtitle_karaoke_blur_unit", "subtitle_karaoke_blur_radius", "subtitle_karaoke_blur_min_duration",
         "subtitle_karaoke_glow_fade_in", "subtitle_karaoke_glow_fade_out",
@@ -128,11 +134,6 @@ class LyricsAnimationDialog(QDialog):
         body.addWidget(self.tabs, 5)
 
         motion_page = self._page(self.line_tabs, "줄 전환", "Cue transitions")
-        fades = self._group(motion_page, "현재 가사 페이드", "Current cue fades")
-        self._spin(fades, "subtitle_fade_in", "현재 가사 변경 시작 애니메이션", "Current cue entrance animation", 0, 3, 0.05, " s")
-        self.controls["subtitle_fade_in"].setSpecialValueText(self._tr("없음", "None"))
-        self._spin(fades, "subtitle_fade_out", "현재 가사 변경 종료 애니메이션", "Current cue exit animation", 0, 3, 0.05, " s")
-        self.controls["subtitle_fade_out"].setSpecialValueText(self._tr("없음", "None"))
         motion_panel = self._category(motion_page, "motion", "줄 전환 직접 설정", "Customize cue transitions",
                                       "가사 줄이 바뀔 때의 효과와 이동 방향을 조절합니다.",
                                       "Adjust the effect and direction as lyric cues change.")
@@ -157,6 +158,23 @@ class LyricsAnimationDialog(QDialog):
         self._spin(motion, "subtitle_zoom_amount", "크기 변화 폭", "Scale change", 0, 0.5, 0.05)
         self._spin(motion, "subtitle_glow_strength", "전환 빛 밝기", "Transition glow brightness", 0, 1, 0.05)
         self._spin(motion, "subtitle_glow_radius", "전환 빛 범위", "Transition glow spread", 0, 30, 0.5, " px")
+
+        cue_anim_page = self._page(self.line_tabs, "가사 전환 애니메이션", "Lyric cue animation")
+        self._cue_anim_tab_index = self.line_tabs.count() - 1
+        self._hint(
+            cue_anim_page,
+            "전환 효과가 ‘없음’일 때 현재 가사가 나타나고 사라지는 애니메이션을 설정합니다.",
+            "Configure entrance and exit animations for each current cue while transition effect is None.",
+        )
+        entrance_group = self._group(cue_anim_page, "시작 애니메이션", "Entrance animation")
+        self._combo(entrance_group, "subtitle_fade_in_animation", "애니메이션 종류", "Animation style", LYRIC_CUE_ENTRANCE_LABELS)
+        self._spin(entrance_group, "subtitle_fade_in", "현재 가사 변경 시작 애니메이션", "Current cue entrance animation", 0, 3, 0.05, " s")
+        self.controls["subtitle_fade_in"].setSpecialValueText(self._tr("없음", "None"))
+        exit_group = self._group(cue_anim_page, "종료 애니메이션", "Exit animation")
+        self._combo(exit_group, "subtitle_fade_out_animation", "애니메이션 종류", "Animation style", LYRIC_CUE_EXIT_LABELS)
+        self._spin(exit_group, "subtitle_fade_out", "현재 가사 변경 종료 애니메이션", "Current cue exit animation", 0, 3, 0.05, " s")
+        self.controls["subtitle_fade_out"].setSpecialValueText(self._tr("없음", "None"))
+        cue_anim_page.addStretch()
 
         layout_page = self._page(self.general_tabs, "가사 배치", "Lyric layout")
         layout_panel = self._category(layout_page, "layout", "가사 배치 직접 설정", "Customize lyric layout",
@@ -555,6 +573,11 @@ class LyricsAnimationDialog(QDialog):
             self.category_notes[key].setVisible(not active)
         self.basic_style.setVisible(not self.category_toggles["styles"].isChecked())
         effect = self._draft.subtitle_animation
+        cue_anim_visible = effective.subtitle_animation == "none"
+        was_on_cue_anim = self.line_tabs.currentIndex() == self._cue_anim_tab_index
+        self.line_tabs.setTabVisible(self._cue_anim_tab_index, cue_anim_visible)
+        if not cue_anim_visible and was_on_cue_anim:
+            self.line_tabs.setCurrentIndex(0)
         intro_enabled = self._draft.subtitle_intro_enabled or self._draft.subtitle_intro_midtrack
         self.intro_appearance.setVisible(intro_enabled)
         self._show_option("subtitle_intro_gap", self._draft.subtitle_intro_midtrack)

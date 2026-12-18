@@ -260,6 +260,289 @@ fn pack_bgr24<'py>(
     })
 }
 
+/// Apply resampling, response curve, spatial smoothing and attack/release
+/// ballistics to a contiguous (frames, src_cols) float32 sequence.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn process_level_sequence<'py>(
+    py: Python<'py>,
+    input: &Bound<'py, PyAny>,
+    frames: usize,
+    src_cols: usize,
+    dst_cols: usize,
+    waveform: bool,
+    sensitivity: f32,
+    gate: f32,
+    minimum: f32,
+    maximum: f32,
+    curve: f32,
+    spatial: f32,
+    attack_alpha: f32,
+    release_alpha: f32,
+    agc_up_alpha: f32,
+    agc_down_alpha: f32,
+) -> PyResult<Bound<'py, PyBytes>> {
+    use pyo3::buffer::PyBuffer;
+
+    if src_cols == 0 || dst_cols == 0 || dst_cols > 8192 {
+        return Err(PyValueError::new_err("Invalid visualizer column dimensions"));
+    }
+    let input_elems = frames
+        .checked_mul(src_cols)
+        .ok_or_else(|| PyValueError::new_err("Input dimensions overflow"))?;
+    let output_elems = frames
+        .checked_mul(dst_cols)
+        .ok_or_else(|| PyValueError::new_err("Output dimensions overflow"))?;
+    let output_bytes = output_elems
+        .checked_mul(4)
+        .filter(|&n| n <= 512 * 1024 * 1024)
+        .ok_or_else(|| PyValueError::new_err("Output sequence is too large"))?;
+
+    let buffer = PyBuffer::<f32>::get(input)?;
+    let source = buffer.as_slice(py).ok_or_else(|| {
+        PyValueError::new_err("Expected a contiguous float32 level buffer")
+    })?;
+    if source.len() != input_elems {
+        return Err(PyValueError::new_err("Level buffer length does not match shape"));
+    }
+    if frames == 0 {
+        return Ok(PyBytes::new(py, &[]));
+    }
+
+    let resample_map: Option<Vec<(usize, usize, f64)>> = if src_cols == dst_cols {
+        None
+    } else {
+        let mut map = Vec::with_capacity(dst_cols);
+        for j in 0..dst_cols {
+            let pos = if dst_cols == 1 || src_cols == 1 {
+                0.0_f64
+            } else {
+                (j as f64) * ((src_cols - 1) as f64) / ((dst_cols - 1) as f64)
+            };
+            let lower = (pos.floor() as usize).min(src_cols - 1);
+            let upper = (lower + 1).min(src_cols - 1);
+            let frac = pos - lower as f64;
+            map.push((lower, upper, frac));
+        }
+        Some(map)
+    };
+
+    const SPECTRUM_TILT_FREQ_RATIO: f32 = 4000.0 / 35.0;
+    const SPECTRUM_TILT_EXPONENT: f32 = 0.55;
+    const SPECTRUM_AGC_MIN_REF: f32 = 0.005;
+    const SPECTRUM_AGC_INIT_REF: f32 = 0.12;
+    const SPECTRUM_AGC_TARGET_GAIN: f32 = 0.68;
+    const SPECTRUM_LOG_COMPRESSION: f32 = 2.0;
+    let inv_log = 1.0_f32 / (1.0_f32 + SPECTRUM_LOG_COMPRESSION).ln();
+    let range = maximum - minimum;
+    let use_spatial = spatial > 0.0 && dst_cols > 2;
+    let keep_spatial = 1.0_f32 - spatial;
+    let band_tilt: Vec<f32> = if waveform || dst_cols == 1 {
+        vec![1.0_f32; dst_cols]
+    } else {
+        let denom = (dst_cols - 1) as f32;
+        (0..dst_cols)
+            .map(|j| {
+                let t = (j as f32) / denom;
+                SPECTRUM_TILT_FREQ_RATIO.powf(SPECTRUM_TILT_EXPONENT * t)
+            })
+            .collect()
+    };
+
+    let mut work = vec![0.0_f32; dst_cols];
+    let mut smoothed = if use_spatial {
+        vec![0.0_f32; dst_cols]
+    } else {
+        Vec::new()
+    };
+    let mut previous = vec![if waveform { 0.0_f32 } else { minimum }; dst_cols];
+    let mut agc_ref = SPECTRUM_AGC_INIT_REF;
+    let mut agc_initialized = false;
+
+    PyBytes::new_with(py, output_bytes, |output| {
+        for frame in 0..frames {
+            let row = &source[frame * src_cols..(frame + 1) * src_cols];
+            if let Some(ref map) = resample_map {
+                for (j, &(lower, upper, frac)) in map.iter().enumerate() {
+                    let v = if lower == upper {
+                        row[lower].get()
+                    } else {
+                        let a = row[lower].get() as f64;
+                        let b = row[upper].get() as f64;
+                        (a + (b - a) * frac) as f32
+                    };
+                    work[j] = v;
+                }
+            } else {
+                for (j, cell) in row.iter().enumerate() {
+                    work[j] = cell.get();
+                }
+            }
+
+            if waveform {
+                for v in work.iter_mut() {
+                    let mut val = *v * sensitivity;
+                    if val.abs() < gate {
+                        val = 0.0;
+                    }
+                    let sign = if val > 0.0 {
+                        1.0_f32
+                    } else if val < 0.0 {
+                        -1.0_f32
+                    } else {
+                        0.0_f32
+                    };
+                    *v = sign * val.abs().clamp(0.0, 1.0).powf(curve) * maximum;
+                }
+            } else {
+                let mut frame_peak = f32::NEG_INFINITY;
+                for (j, v) in work.iter_mut().enumerate() {
+                    let tilted = *v * band_tilt[j];
+                    *v = tilted;
+                    if tilted > frame_peak {
+                        frame_peak = tilted;
+                    }
+                }
+                if !agc_initialized {
+                    agc_initialized = true;
+                    agc_ref = if frame_peak > gate {
+                        frame_peak.max(SPECTRUM_AGC_MIN_REF)
+                    } else {
+                        SPECTRUM_AGC_INIT_REF
+                    };
+                }
+                if frame_peak > gate {
+                    let target_ref = frame_peak.max(SPECTRUM_AGC_MIN_REF);
+                    let agc_alpha = if target_ref > agc_ref {
+                        agc_up_alpha
+                    } else {
+                        agc_down_alpha
+                    };
+                    agc_ref = agc_ref + (target_ref - agc_ref) * agc_alpha;
+                }
+                let scale = (sensitivity * SPECTRUM_AGC_TARGET_GAIN) / agc_ref;
+                for v in work.iter_mut() {
+                    let raw_t = *v;
+                    let gated = if (raw_t * sensitivity).abs() < gate {
+                        0.0_f32
+                    } else {
+                        raw_t
+                    };
+                    let norm = (gated * scale).max(0.0_f32);
+                    let mut val = (norm * SPECTRUM_LOG_COMPRESSION).ln_1p() * inv_log;
+                    val = val.clamp(0.0, 1.0).powf(curve);
+                    *v = minimum + val * range;
+                }
+            }
+
+            let current: &[f32] = if use_spatial {
+                let last = dst_cols - 1;
+                for j in 0..dst_cols {
+                    let left = work[j.saturating_sub(1)];
+                    let mid = work[j];
+                    let right = work[(j + 1).min(last)];
+                    let neighbour = (left + 2.0_f32 * mid + right) * 0.25_f32;
+                    smoothed[j] = mid * keep_spatial + neighbour * spatial;
+                }
+                &smoothed
+            } else {
+                &work
+            };
+
+            let out_row = &mut output[frame * dst_cols * 4..(frame + 1) * dst_cols * 4];
+            for j in 0..dst_cols {
+                let val = current[j];
+                let prev = previous[j];
+                let rising = if waveform {
+                    val.abs() > prev.abs()
+                } else {
+                    val > prev
+                };
+                let alpha = if rising { attack_alpha } else { release_alpha };
+                let next = prev + (val - prev) * alpha;
+                previous[j] = next;
+                let off = j * 4;
+                out_row[off..off + 4].copy_from_slice(&next.to_le_bytes());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Apply attack/release ballistics and peak hold/decay to a contiguous
+/// (frames, channels) float32 target meter sequence.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn process_meter_sequence<'py>(
+    py: Python<'py>,
+    input: &Bound<'py, PyAny>,
+    frames: usize,
+    channels: usize,
+    minimum: f32,
+    attack: f32,
+    release: f32,
+    hold_frames: i32,
+    peak_decay: f32,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+    use pyo3::buffer::PyBuffer;
+
+    if channels == 0 || channels > 64 {
+        return Err(PyValueError::new_err("Invalid meter channel count"));
+    }
+    let total_elems = frames
+        .checked_mul(channels)
+        .ok_or_else(|| PyValueError::new_err("Meter dimensions overflow"))?;
+    let output_bytes = total_elems
+        .checked_mul(4)
+        .filter(|&n| n <= 512 * 1024 * 1024)
+        .ok_or_else(|| PyValueError::new_err("Meter sequence is too large"))?;
+
+    let buffer = PyBuffer::<f32>::get(input)?;
+    let source = buffer.as_slice(py).ok_or_else(|| {
+        PyValueError::new_err("Expected a contiguous float32 meter buffer")
+    })?;
+    if source.len() != total_elems {
+        return Err(PyValueError::new_err("Meter buffer length does not match shape"));
+    }
+
+    let mut levels_bytes = vec![0_u8; output_bytes];
+    let mut peaks_bytes = vec![0_u8; output_bytes];
+    let mut previous = vec![minimum; channels];
+    let mut peak = vec![minimum; channels];
+    let mut hold = vec![0_i32; channels];
+
+    for frame in 0..frames {
+        let base = frame * channels;
+        for c in 0..channels {
+            let val = source[base + c].get();
+            let prev = previous[c];
+            let alpha = if val > prev { attack } else { release };
+            let next = prev + (val - prev) * alpha;
+            previous[c] = next;
+
+            let raised = next >= peak[c];
+            if raised {
+                peak[c] = next;
+                hold[c] = hold_frames;
+            } else {
+                hold[c] = (hold[c] - 1).max(0);
+            }
+            if hold[c] <= 0 {
+                peak[c] = next.max(peak[c] - peak_decay);
+            }
+
+            let off = (base + c) * 4;
+            levels_bytes[off..off + 4].copy_from_slice(&next.to_le_bytes());
+            peaks_bytes[off..off + 4].copy_from_slice(&peak[c].to_le_bytes());
+        }
+    }
+
+    Ok((
+        PyBytes::new(py, &levels_bytes),
+        PyBytes::new(py, &peaks_bytes),
+    ))
+}
+
 #[cfg(windows)]
 mod windows_audio;
 
@@ -269,6 +552,8 @@ fn music_motion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pcm_rms, m)?)?;
     m.add_function(wrap_pyfunction!(pcm_waveform, m)?)?;
     m.add_function(wrap_pyfunction!(pack_bgr24, m)?)?;
+    m.add_function(wrap_pyfunction!(process_level_sequence, m)?)?;
+    m.add_function(wrap_pyfunction!(process_meter_sequence, m)?)?;
     #[cfg(windows)]
     m.add_function(wrap_pyfunction!(windows_audio::decode_windows_audio, m)?)?;
     Ok(())

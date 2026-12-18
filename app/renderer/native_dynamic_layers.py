@@ -199,7 +199,7 @@ def analyze_reactive_canvas_tracks(
     profiles = {
         source.music_reaction_profile
         for source in reactive_sources
-        if source.source_type in {SourceType.TEXT, SourceType.LYRICS}
+        if source.uses_music_reaction
     }
     analyzer = PythonVisualizerRenderer(FFmpegRenderer(ffmpeg).executable)
     cancel = cancel_event or Event()
@@ -252,8 +252,7 @@ def canvas_reaction_at(
             fps, elapsed_seconds, source.music_reactive_offset,
         )
         for source in sources
-        if source.visible and source.source_type in {SourceType.TEXT, SourceType.LYRICS}
-        and source.uses_bass_reaction
+        if source.visible and source.uses_music_reaction
     }
     return bass_level, music_levels
 

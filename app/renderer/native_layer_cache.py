@@ -49,7 +49,7 @@ def _position_keyframes_only(source):
         source.source_type not in {SourceType.IMAGE, SourceType.SHAPE}
         or not animation.animated
         or source.animation_in != "none" or source.animation_out != "none"
-        or source.loop_motion != "none" or source.uses_personal_color
+        or source.loop_motion != "none" or source.uses_personal_color or source.uses_music_reaction
         or source.timeline_start != 0 or source.timeline_duration != 0
         or source.rotation != 0 or source.scale != 1 or source.shadow.enabled
     ):
@@ -120,7 +120,7 @@ def _gpu_ambient_background(item, artboard):
         and source.image_fit_mode in {"cover", "stretch"} and source.mask_shape == "none"
         and source.animation_in == source.animation_out == source.loop_motion == "none"
         and source.timeline_start == source.timeline_duration == 0
-        and not (source.keyframes.animated or source.uses_personal_color)
+        and not (source.keyframes.animated or source.uses_personal_color or source.uses_music_reaction)
         and isclose(item.x(), artboard.left()) and isclose(item.y(), artboard.top())
         and isclose(source.width, artboard.width()) and isclose(source.height, artboard.height())
     )

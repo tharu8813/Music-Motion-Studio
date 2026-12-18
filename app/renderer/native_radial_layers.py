@@ -12,8 +12,10 @@ from app.preview.native_canvas_layer_packets import NativeCanvasRadialLayer
 from app.renderer.ffmpeg_renderer import RenderCancelledError, VisualizerOverlay
 from app.renderer.python_visualizer import PythonVisualizerRenderer
 from app.utils.radial_visualizer import radial_bar_directions, radial_bar_geometry
+from app.utils.visualizer_geometry import clamp_visualizer_bars
 
 
+_MAX_GPU_RADIAL_BARS = 96
 _SEGMENT = Struct("<fffffI")
 
 
@@ -28,9 +30,12 @@ def supports_native_radial(overlay: VisualizerOverlay, width: int, height: int) 
         and -overlay.width < overlay.x < width
         and -overlay.height < overlay.y < height
         and isfinite(overlay.line_width)
+        and float(getattr(overlay, "roundness", 1.0)) >= 1.0
     ):
         return False
-    count = max(4, min(96, int(overlay.bar_count)))
+    count = clamp_visualizer_bars(overlay.bar_count)
+    if count > _MAX_GPU_RADIAL_BARS:
+        return False
     _, _, stroke = radial_bar_geometry(overlay.width, overlay.height, count,
                                        max(1.0, overlay.line_width), overlay.inner_radius)
     return stroke <= 320.0
@@ -45,7 +50,7 @@ def radial_layers(overlay: VisualizerOverlay, levels: np.ndarray, start: int, fp
         raise ValueError("Overlay frame step must be a positive integer")
     if cancel.is_set():
         raise RenderCancelledError("Native GPU export was cancelled.")
-    count = max(4, min(96, int(overlay.bar_count)))
+    count = clamp_visualizer_bars(overlay.bar_count)
     processed = PythonVisualizerRenderer.process_level_sequence(levels, overlay, count, fps=fps)
     left, top = overlay.x, overlay.y
     width, height = overlay.width, overlay.height

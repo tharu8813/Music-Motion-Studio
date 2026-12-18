@@ -250,6 +250,7 @@ class VisualizerOverlay:
     loop_motion_amount: float = 1.0
     mask_shape: str = "none"
     inner_radius: float = 0.55
+    roundness: float = 1.0
     flip_horizontal: bool = False
     flip_vertical: bool = False
     frame_width: float = 0.0
@@ -1663,8 +1664,16 @@ class FFmpegRenderer:
         if transition_mode in {"automix", "crossfade"}:
             blended_segments = self._render_fixed_crossfade_audio_segments(
                 active_tracks, output_directory, total_duration, crossfade_seconds,
-                progress_callback, cancel_event, accept_plan,
+                progress_callback, cancel_event, accept_plan, parallel_parts=True,
             )
+            if isinstance(blended_segments, list):
+                self._finish_automix_parts(
+                    blended_segments, audio_path, codec_args, progress_callback, cancel_event,
+                    audio_effects=audio_effects,
+                )
+                if plan_callback is not None:
+                    plan_callback(resolved_plan)
+                return audio_path
         gapless = sample_accurate and transition_mode == "none" and uses_gapless_playlist(active_tracks)
         virtual_pcm = None
         pcm_manifest = output_directory / "playlist.pcm-list"
@@ -1749,31 +1758,87 @@ class FFmpegRenderer:
                                              bounded / total_duration),
             )
 
-        loudness_filter = self._measure_loudness_filter(combining_input_args, cancel_event, measuring_progress)
-        if loudness_filter is not None:
-            combining_label = "Normalizing loudness and saving audio"
-            filters = self._playlist_audio_filters(audio_effects, total_duration, loudness_filter)
-            try:
+        gapless_parallel_segments = (
+            segments
+            if (gapless and virtual_pcm is not None and len(segments) >= 2 and total_duration >= 20.0)
+            else None
+        )
+
+        def parallel_measure_progress(done: int, count: int) -> None:
+            fraction = done / max(1, count)
+            self._report(
+                progress_callback, "Combining audio", 0.53 + fraction * 0.03,
+                f"Measuring loudness {done}/{count} · {round(fraction * 100)}%",
+            )
+
+        loudness_filter = self._measure_loudness_filter(
+            combining_input_args, cancel_event, measuring_progress,
+            parallel_segments=gapless_parallel_segments,
+            parallel_progress=parallel_measure_progress if gapless_parallel_segments else None,
+        )
+        extra_cleanup: list[Path] = []
+        try:
+            if loudness_filter is not None:
+                combining_label = "Normalizing loudness and saving audio"
+                if (gapless_parallel_segments is not None and "alimiter" in loudness_filter):
+                    norm_result = self._normalize_parallel_f32_segments(
+                        gapless_parallel_segments, loudness_filter, output_directory,
+                        cancel_event, progress_callback,
+                    )
+                    if norm_result is not None:
+                        norm_input_args, norm_cleanup = norm_result
+                        extra_cleanup.extend(norm_cleanup)
+                        filters = self._playlist_audio_filters(audio_effects, total_duration)
+                        try:
+                            self._run(
+                                norm_input_args + filters + combining_output_args,
+                                progress_parser=combining_audio_progress, cancel_event=cancel_event,
+                            )
+                            loudness_filter = "applied"
+                        except RenderCancelledError:
+                            raise
+                        except RenderError as error:
+                            LOGGER.warning("Parallel loudness combine failed, falling back to single pass: %s", error)
+                            norm_result = None
+                    if norm_result is None:
+                        filters = self._playlist_audio_filters(audio_effects, total_duration, loudness_filter)
+                        try:
+                            self._run(
+                                combining_input_args + filters + combining_output_args,
+                                progress_parser=combining_audio_progress, cancel_event=cancel_event,
+                            )
+                        except RenderCancelledError:
+                            raise
+                        except RenderError as error:
+                            LOGGER.warning("Loudness normalization failed, exporting without it: %s", error)
+                            loudness_filter = None
+                            combining_label = "Combining audio"
+                else:
+                    filters = self._playlist_audio_filters(audio_effects, total_duration, loudness_filter)
+                    try:
+                        self._run(
+                            combining_input_args + filters + combining_output_args,
+                            progress_parser=combining_audio_progress, cancel_event=cancel_event,
+                        )
+                    except RenderCancelledError:
+                        raise
+                    except RenderError as error:
+                        # Never let a best-effort loudness pass break an export that
+                        # would otherwise have worked fine -- fall back to the plain
+                        # combine, same discipline as every other optional audio
+                        # enhancement in this file.
+                        LOGGER.warning("Loudness normalization failed, exporting without it: %s", error)
+                        loudness_filter = None
+                        combining_label = "Combining audio"
+            if loudness_filter is None:
                 self._run(
-                    combining_input_args + filters + combining_output_args,
+                    combining_input_args + self._playlist_audio_filters(audio_effects, total_duration)
+                    + combining_output_args,
                     progress_parser=combining_audio_progress, cancel_event=cancel_event,
                 )
-            except RenderCancelledError:
-                raise
-            except RenderError as error:
-                # Never let a best-effort loudness pass break an export that
-                # would otherwise have worked fine -- fall back to the plain
-                # combine, same discipline as every other optional audio
-                # enhancement in this file.
-                LOGGER.warning("Loudness normalization failed, exporting without it: %s", error)
-                loudness_filter = None
-                combining_label = "Combining audio"
-        if loudness_filter is None:
-            self._run(
-                combining_input_args + self._playlist_audio_filters(audio_effects, total_duration)
-                + combining_output_args,
-                progress_parser=combining_audio_progress, cancel_event=cancel_event,
-            )
+        finally:
+            for path in extra_cleanup:
+                path.unlink(missing_ok=True)
         self._report(
             progress_callback, "Combining audio", 0.64,
             self._timed_progress_message(
@@ -1802,6 +1867,8 @@ class FFmpegRenderer:
     def _measure_loudness_filter(
         self, combining_input_args: list[str], cancel_event: threading.Event,
         progress_parser: Callable[[str], None] | None = None,
+        *, parallel_segments: list[Path] | None = None,
+        parallel_progress: Callable[[int, int], None] | None = None,
     ) -> str | None:
         """Measure this exact combined audio and build the filter that normalizes it.
 
@@ -1820,6 +1887,21 @@ class FFmpegRenderer:
         samples). The caller falls back to combining audio with no loudness
         filter at all in every such case.
         """
+        if parallel_segments and len(parallel_segments) >= 2:
+            parallel_stats = self._measure_parallel_f32_loudness(
+                parallel_segments, cancel_event, parallel_progress,
+            )
+            if parallel_stats is not None:
+                integrated, true_peak = parallel_stats
+                if not math.isfinite(integrated) or not math.isfinite(true_peak):
+                    LOGGER.info(
+                        "Input measured %.1f LUFS (near-silent); skipping loudness normalization", integrated,
+                    )
+                    return None
+                chain = loudness.normalization_filter(integrated, true_peak)
+                LOGGER.info("Loudness: %.1f LUFS, %.1f dBTP (%d segments) -> %s",
+                            integrated, true_peak, len(parallel_segments), chain)
+                return chain
         stats = self._ebur128_stats(combining_input_args, cancel_event, progress_parser)
         if stats is not None:
             integrated, threshold, loudness_range, true_peak = stats
@@ -1912,6 +1994,151 @@ class FFmpegRenderer:
         if match is None:
             return None
         return tuple(float(match.group(name)) for name in ("i", "threshold", "lra", "true_peak"))
+
+    def _measure_parallel_f32_loudness(
+        self, segments: list[Path], cancel_event: threading.Event,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> tuple[float, float] | None:
+        """Measure raw 48 kHz stereo float32 segments across cores via BS.1770 gating."""
+        from app.automix.parallel_mix import _M_LINE, _TRUE_PEAK, integrated_loudness
+        from app.automix.renderer import render_workers
+        from app.utils.subprocess_utils import lower_thread_if_background
+
+        workers = min(len(segments), render_workers())
+        done = [0]
+        lock = threading.Lock()
+
+        def measure_one(segment: Path) -> tuple[list[float], float]:
+            stderr_lines: list[str] = []
+            self._run(
+                [
+                    "-threads", "1", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(segment),
+                    "-loglevel", "info", "-af", "ebur128=peak=true:framelog=info",
+                    "-f", "null", "-",
+                ],
+                cancel_event=cancel_event, capture_stderr=stderr_lines,
+            )
+            text = "".join(stderr_lines)
+            blocks = [float(m) for _t, m in _M_LINE.findall(text)]
+            peaks = _TRUE_PEAK.findall(text)
+            with lock:
+                done[0] += 1
+                count = done[0]
+            if progress_callback is not None:
+                progress_callback(count, len(segments))
+            return blocks, (float(peaks[-1]) if peaks else -math.inf)
+
+        try:
+            with ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="gapless-loudness",
+                initializer=lower_thread_if_background,
+            ) as executor:
+                futures = [executor.submit(copy_context().run, measure_one, segment) for segment in segments]
+                results = [future.result() for future in futures]
+        except RenderCancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - fall back to single-pass ebur128
+            LOGGER.warning("Parallel gapless loudness measurement failed, falling back: %s", error)
+            return None
+
+        blocks = [block for seg_blocks, _peak in results for block in seg_blocks]
+        if not blocks:
+            return None
+        integrated = integrated_loudness(blocks)
+        true_peak = max(peak for _seg_blocks, peak in results)
+        return integrated, true_peak
+
+    def _normalize_parallel_f32_segments(
+        self, segments: list[Path], loudness_filter: str, output_directory: Path,
+        cancel_event: threading.Event,
+        progress_callback: Callable[[str, float, str], None] | None = None,
+    ) -> tuple[list[str], list[Path]] | None:
+        """Apply a stateful loudness filter (oversampled limiter) across f32 segments in parallel."""
+        from app.automix.renderer import render_workers
+        from app.utils.subprocess_utils import lower_thread_if_background
+
+        frame_bytes = 8
+        run_up_max_samples = 48000
+        workers = min(len(segments), render_workers())
+        norm_paths = [output_directory / f"norm_{index:04d}.f32" for index in range(len(segments))]
+        runup_paths: list[Path] = []
+        norm_manifest = output_directory / "playlist_norm.pcm-list"
+        done = [0]
+        lock = threading.Lock()
+
+        def normalize_one(index: int) -> None:
+            segment = segments[index]
+            seg_samples = segment.stat().st_size // frame_bytes
+            raw_in = ["-f", "f32le", "-ar", "48000", "-ac", "2"]
+            runup_path: Path | None = None
+            runup_samples = 0
+            if index > 0:
+                prev = segments[index - 1]
+                prev_size = prev.stat().st_size
+                runup_samples = min(prev_size // frame_bytes, run_up_max_samples)
+                if runup_samples > 0:
+                    runup_path = output_directory / f"runup_{index:04d}.f32"
+                    with lock:
+                        runup_paths.append(runup_path)
+                    with prev.open("rb") as src:
+                        src.seek(prev_size - runup_samples * frame_bytes)
+                        runup_path.write_bytes(src.read(runup_samples * frame_bytes))
+            if runup_path is not None and runup_samples > 0:
+                args = [
+                    "-threads", "1",
+                    *raw_in, "-i", str(runup_path),
+                    *raw_in, "-i", str(segment),
+                    "-filter_complex",
+                    (f"[0:a][1:a]concat=n=2:v=0:a=1,{loudness_filter},"
+                     f"atrim=start_sample={runup_samples},asetpts=PTS-STARTPTS,"
+                     f"apad=whole_len={seg_samples},atrim=end_sample={seg_samples}[n]"),
+                    "-map", "[n]",
+                    "-c:a", "pcm_f32le", "-ar", "48000", "-ac", "2", "-f", "f32le",
+                    "-y", str(norm_paths[index]),
+                ]
+            else:
+                args = [
+                    "-threads", "1",
+                    *raw_in, "-i", str(segment),
+                    "-af", f"{loudness_filter},apad=whole_len={seg_samples},atrim=end_sample={seg_samples}",
+                    "-c:a", "pcm_f32le", "-ar", "48000", "-ac", "2", "-f", "f32le",
+                    "-y", str(norm_paths[index]),
+                ]
+            self._run(args, cancel_event=cancel_event)
+            with lock:
+                done[0] += 1
+                count = done[0]
+            fraction = count / max(1, len(segments))
+            self._report(
+                progress_callback, "Combining audio", 0.56 + fraction * 0.04,
+                f"Normalizing loudness {count}/{len(segments)} · {round(fraction * 100)}%",
+            )
+
+        try:
+            with ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="gapless-normalize",
+                initializer=lower_thread_if_background,
+            ) as executor:
+                futures = [executor.submit(copy_context().run, normalize_one, i) for i in range(len(segments))]
+                for future in futures:
+                    future.result()
+            for path in runup_paths:
+                path.unlink(missing_ok=True)
+            norm_input = self._virtual_gapless_pcm_input(norm_paths, norm_manifest, cancel_event)
+            if norm_input is None:
+                for path in (*norm_paths, norm_manifest):
+                    path.unlink(missing_ok=True)
+                return None
+            return norm_input, [*norm_paths, norm_manifest]
+        except RenderCancelledError:
+            for path in (*norm_paths, *runup_paths, norm_manifest):
+                path.unlink(missing_ok=True)
+            raise
+        except Exception as error:  # noqa: BLE001 - fall back to single-pass combine
+            LOGGER.warning("Parallel gapless loudness normalization failed, falling back: %s", error)
+            for path in (*norm_paths, *runup_paths, norm_manifest):
+                path.unlink(missing_ok=True)
+            return None
 
     def _render_automix_audio_segments(
         self, active_tracks: list[PlaylistTrack], temporary: Path, sequential_duration: float,
@@ -2046,7 +2273,8 @@ class FFmpegRenderer:
         progress_callback: Callable[[str, float, str], None] | None,
         cancel_event: threading.Event,
         plan_callback: Callable[[CompiledRenderPlan], None] | None = None,
-    ) -> tuple[list[Path], list[float]] | None:
+        *, parallel_parts: bool = False,
+    ) -> tuple[list[Path], list[float]] | list | None:
         """Render the mix and expose its plan only after successful validation."""
         if cancel_event.is_set():
             raise RenderCancelledError("Rendering was cancelled.")
@@ -2060,6 +2288,26 @@ class FFmpegRenderer:
         plan = compiled.audio
         try:
             self._report(progress_callback, "Preparing audio", 0.1, "Rendering crossfades")
+            if parallel_parts:
+                from app.automix.parallel_mix import plan_seams, render_parts
+
+                workers = render_workers()
+                if plan_seams(plan, workers):
+                    parts = render_parts(
+                        AutoMixAudioPipeline(self.executable),
+                        plan,
+                        {track.id: track.file_path for track in active_tracks},
+                        temporary,
+                        workers=workers,
+                        cancel_event=cancel_event,
+                        progress=lambda _stage, fraction, message: self._report(
+                            progress_callback, "Preparing audio", 0.1 + fraction * 0.4, message,
+                        ),
+                        track_filters={track.id: track.audio_filter for track in active_tracks},
+                    )
+                    if plan_callback is not None:
+                        plan_callback(compiled)
+                    return parts
             prepared = AutoMixAudioPipeline(self.executable).render(
                 plan,
                 {track.id: track.file_path for track in active_tracks},

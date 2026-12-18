@@ -11,15 +11,23 @@ from PySide6.QtCore import QRectF, QSizeF, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication
 
-from app.animation.lyrics import context_style_at_distance, lyric_progress, role_style, stagger_progress
+from app.animation.lyrics import (
+    LYRIC_CUE_ENTRANCE_LABELS, LYRIC_CUE_EXIT_LABELS,
+    context_style_at_distance, lyric_cue_animation_pose, lyric_progress,
+    role_style, stagger_progress,
+)
 from app.canvas.live_canvas import CanvasScene
 from app.canvas.source_item import SourceItem
 from app.dialogs.lyrics_animation_dialog import LyricsAnimationDialog
+from app.inspector.source_inspector import SourceInspector
 from app.models.playlist import PlaylistTrack
 from app.models.source import SUBTITLE_ANIMATIONS, Source, SourceType
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.export_canvas_capture import ExportCanvasCapturer
-from app.preview.frame_state import resolve_lyrics_cue_state, resolve_lyrics_fades
+from app.preview.frame_state import (
+    resolve_lyrics_cue_animations, resolve_lyrics_cue_state, resolve_lyrics_fades,
+)
+from app.services.source_store import SourceStore
 from app.renderer.export_timeline import ExportTimelinePlanner
 from app.ui.design_system import apply_studio_style
 from app.utils.i18n import Language, Translator
@@ -115,6 +123,115 @@ class LyricsCustomizationTests(unittest.TestCase):
         source.subtitle_fade_in = .4
         self.assertAlmostEqual(opacity(2), 1)
         self.assertAlmostEqual(opacity(2.05), .5)
+
+    def test_cue_animation_tab_and_section_only_appear_when_transition_is_none(self):
+        source = self.source(subtitle_animation="glow")
+        dialog = LyricsAnimationDialog(source, Translator())
+        self.addCleanup(dialog.close)
+        self.assertFalse(dialog.line_tabs.isTabVisible(dialog._cue_anim_tab_index))
+        dialog.category_toggles["motion"].setChecked(True)
+        combo = dialog.controls["subtitle_animation"]
+        combo.setCurrentIndex(combo.findData("none"))
+        self.assertTrue(dialog.line_tabs.isTabVisible(dialog._cue_anim_tab_index))
+        dialog.line_tabs.setCurrentIndex(dialog._cue_anim_tab_index)
+        combo.setCurrentIndex(combo.findData("glow"))
+        self.assertFalse(dialog.line_tabs.isTabVisible(dialog._cue_anim_tab_index))
+        self.assertEqual(dialog.line_tabs.currentIndex(), 0)
+
+        store = SourceStore()
+        inspector = SourceInspector(store, Translator())
+        self.addCleanup(inspector.close)
+        store.add(source)
+        store.select(source.id)
+        section = inspector._sections[("animation", "sub_cue_animation")]
+        self.assertTrue(section.isHidden())
+        store.update(source.id, subtitle_animation="none")
+        self.assertFalse(section.isHidden())
+        store.update(source.id, subtitle_animation="glow")
+        self.assertTrue(section.isHidden())
+
+    def test_cue_entrance_and_exit_animation_styles_and_serialization(self):
+        for kind in LYRIC_CUE_ENTRANCE_LABELS:
+            pose = lyric_cue_animation_pose(kind, 0.5, exiting=False, distance=28.0)
+            self.assertGreater(pose.opacity, 0.0)
+        for kind in LYRIC_CUE_EXIT_LABELS:
+            pose = lyric_cue_animation_pose(kind, 0.5, exiting=True, distance=28.0)
+            self.assertGreater(pose.opacity, 0.0)
+        self.assertGreater(lyric_cue_animation_pose("slide_up", 0.5, exiting=False).dy, 0.0)
+        self.assertLess(lyric_cue_animation_pose("slide_up", 0.5, exiting=True).dy, 0.0)
+        self.assertLess(lyric_cue_animation_pose("zoom_in", 0.5, exiting=False).scale, 1.0)
+        self.assertGreater(lyric_cue_animation_pose("zoom_in", 0.5, exiting=True).scale, 1.0)
+        self.assertGreater(lyric_cue_animation_pose("blur", 0.5, exiting=False).blur, 0.0)
+        self.assertLess(lyric_cue_animation_pose("wipe_right", 0.5, exiting=False).clip_right, 1.0)
+        self.assertLess(lyric_cue_animation_pose("wipe_left", 0.5, exiting=True).clip_right, 1.0)
+
+        # Cue animations are inactive unless transition effect is "none".
+        glow = self.source(subtitle_animation="glow", subtitle_fade_in=0.3, subtitle_fade_in_animation="slide_up")
+        self.assertFalse(glow.uses_lyric_fades)
+        state = resolve_lyrics_cue_state(self.track(), 2.1, 0.0, 0.0, "glow", 0.36)
+        self.assertEqual(resolve_lyrics_cue_animations(self.track(), glow, 2.1, state), {})
+
+        # Invalid animation names fall back to "fade".
+        restored = Source.from_dict(glow.to_dict() | {
+            "subtitle_fade_in_animation": "unknown_in",
+            "subtitle_fade_out_animation": "unknown_out",
+        })
+        self.assertEqual(restored.subtitle_fade_in_animation, "fade")
+        self.assertEqual(restored.subtitle_fade_out_animation, "fade")
+
+        # Rendering various styles succeeds cleanly.
+        for entrance, exit_style in (("slide_up", "slide_down"), ("zoom_in", "zoom_out"),
+                                     ("pop", "blur"), ("wipe_right", "wipe_left")):
+            src = self.source(
+                subtitle_animation="none",
+                subtitle_fade_in=0.3, subtitle_fade_in_animation=entrance,
+                subtitle_fade_out=0.3, subtitle_fade_out_animation=exit_style,
+            )
+            rows_in, frame_in = self.record(src, 2.15)
+            rows_out, frame_out = self.record(src, 3.85)
+            self.assertIn("Current", rows_in)
+            if exit_style != "blur":
+                self.assertIn("Current", rows_out)
+            else:
+                self.assertFalse(frame_out.isNull())
+
+    def test_none_transition_hides_lyrics_during_gaps_and_starts_at_full_opacity_when_zero(self):
+        track = PlaylistTrack("", "Gap test", duration_seconds=10.0, lyrics=[
+            {"start": 1.0, "end": 2.0, "text": "First"},
+            {"start": 4.0, "end": 6.0, "text": "Second"},
+        ])
+        source = self.source(
+            subtitle_animation="none",
+            subtitle_fade_in=0.0,
+            subtitle_fade_out=0.25,
+            subtitle_context_lines=1,
+            subtitle_next_lines=1,
+            subtitle_intro_enabled=False,
+        )
+
+        def capture(seconds):
+            scene = CanvasScene()
+            scene.set_artboard_size(600, 320)
+            item = SourceItem(source)
+            scene.addItem(item)
+            recorded = {}
+            draw = item._draw_text
+
+            def spy(painter, rect, flags, text):
+                recorded[text] = painter.opacity()
+                draw(painter, rect, flags, text)
+
+            with patch.object(item, "_draw_text", side_effect=spy):
+                CanvasSnapshot.capture_track(scene, track, 1, 1, 0, elapsed_seconds=seconds, transparent=True)
+            return recorded
+
+        # Before first cue and during gap after first cue: nothing drawn.
+        self.assertEqual(capture(0.5), {})
+        self.assertEqual(capture(2.5), {})
+        # At cue start with 0s entrance animation: full opacity immediately (matches mid-cue opacity).
+        started = capture(4.0)
+        steady = capture(5.0)
+        self.assertAlmostEqual(started["Second"], steady["Second"], places=4)
 
     def test_directions_preserve_multiline_cue_order_and_per_line_colors(self):
         for direction in ("up", "down", "left", "right"):

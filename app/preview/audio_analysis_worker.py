@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QWidget
 from app.models.playlist import PlaylistTrack
 from app.renderer.ffmpeg_renderer import VisualizerOverlay
 from app.renderer.python_visualizer import CANVAS_REACTION_BANDS, PythonVisualizerRenderer
+from app.utils.visualizer_geometry import clamp_visualizer_bars
 from app.services.audio_decode import AudioDecodeError, read_pcm
 from app.services.track_tempo_service import analyze_track_tempos
 
@@ -76,13 +77,43 @@ class AudioAnalysisWorker(QThread):
     def _analyze_audio(self) -> dict:
         if self.prepared_mix:
             # The final soundtrack is already normalized, filtered and mixed.
-            # Use the export decoder and analysis path (not per-track decoding).
-            levels, waveform, stereo = self.renderer._audio_levels(
-                Path(self.track.file_path), self.overlays, self.fps, self.cancel_event, None,
+            # Use the export decoder and analysis path (not per-track decoding),
+            # reusing cached raw FFT/waveform/RMS when the same lossless mix
+            # file is analyzed again (e.g. after reopening Preview).
+            from app.preview.audio_reaction_cache import MIXED_ANALYSIS_CACHE
+
+            mix_path = Path(self.track.file_path)
+            needs_stereo = any(getattr(o, "kind", "") == "level_meter" for o in self.overlays)
+            needs_spectrum = any(
+                getattr(o, "kind", "visualizer") not in {"particles", "level_meter", "waveform"}
+                for o in self.overlays
             )
+            needs_waveform = any(getattr(o, "kind", "") == "waveform" for o in self.overlays)
+            spec_bands = max(
+                (clamp_visualizer_bars(getattr(o, "bar_count", 32)) for o in self.overlays),
+                default=self.bands,
+            )
+            wf_points = max(
+                (int(getattr(o, "bar_count", 32)) for o in self.overlays),
+                default=32,
+            )
+            file_key = MIXED_ANALYSIS_CACHE.file_key(mix_path)
+            cache_key = (
+                (file_key, self.fps, spec_bands, max(32, wf_points),
+                 needs_spectrum, needs_waveform, needs_stereo)
+                if file_key is not None else None
+            )
+            cached_raw = MIXED_ANALYSIS_CACHE.get(cache_key)
+            if cached_raw is not None:
+                levels, waveform, raw_meter = cached_raw
+            else:
+                levels, waveform, stereo = self.renderer._audio_levels(
+                    mix_path, self.overlays, self.fps, self.cancel_event, None,
+                )
+                raw_meter = np.column_stack(stereo) if stereo is not None else None
+                MIXED_ANALYSIS_CACHE.store(cache_key, levels, waveform, raw_meter)
             if waveform is None:
                 waveform = np.zeros((1, max(32, self.bands)), dtype=np.float32)
-            raw_meter = np.column_stack(stereo) if stereo is not None else None
             return self._processed_analysis(levels, waveform, raw_meter)
         needs_meter = any(overlay.kind == "level_meter" for overlay in self.overlays)
         path = Path(self.track.file_path)
@@ -118,6 +149,9 @@ class AudioAnalysisWorker(QThread):
                 pcm *= 32768.0
                 np.rint(pcm, out=pcm)
                 pcm /= 32768.0
+        volume_db = float(getattr(self.track, "volume_db", 0.0))
+        if abs(volume_db) >= 0.05:
+            pcm = pcm * np.float32(10.0 ** (volume_db / 20.0))
         stereo = pcm if needs_meter else None
         samples = pcm.mean(axis=1, dtype=np.float32) if needs_meter else pcm[:, 0]
         reaction = None
@@ -155,23 +189,30 @@ class AudioAnalysisWorker(QThread):
         return result
 
     def _processed_analysis(self, levels, waveform, raw_meter, reaction=None) -> dict:
-        processed = tuple(
-            (
-                np.zeros((1, 1), dtype=np.float32)
-                if overlay.kind in {"particles", "level_meter"} else
-                self.renderer.process_level_sequence(
+        processed_list = []
+        for overlay in self.overlays:
+            if self.cancel_event.is_set():
+                raise CancelledError()
+            if overlay.kind in {"particles", "level_meter"}:
+                processed_list.append(np.zeros((1, 1), dtype=np.float32))
+            else:
+                processed_list.append(self.renderer.process_level_sequence(
                     waveform if overlay.kind == "waveform" else levels,
                     overlay,
-                    max(4, min(96, overlay.bar_count)), fps=self.fps,
-                )
-            )
-            for overlay in self.overlays
-        )
-        meters = tuple(
-            self.renderer.process_meter_sequence(raw_meter, overlay, self.fps)
-            if overlay.kind == "level_meter" and raw_meter is not None else None
-            for overlay in self.overlays
-        )
+                    clamp_visualizer_bars(overlay.bar_count), fps=self.fps,
+                ))
+        processed = tuple(processed_list)
+        meters_list = []
+        for overlay in self.overlays:
+            if self.cancel_event.is_set():
+                raise CancelledError()
+            if overlay.kind == "level_meter" and raw_meter is not None:
+                meters_list.append(self.renderer.process_meter_sequence(raw_meter, overlay, self.fps))
+            else:
+                meters_list.append(None)
+        meters = tuple(meters_list)
+        if self.cancel_event.is_set():
+            raise CancelledError()
         reaction = levels if reaction is None else reaction
         return {"levels": levels, "reaction_levels": reaction, "waveform": waveform,
                 "bass": self.renderer.bass_envelope(reaction, self.fps),

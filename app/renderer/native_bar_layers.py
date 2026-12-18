@@ -11,17 +11,24 @@ from app.animation.curves import ease_in_out_cubic
 from app.preview.native_canvas_layer_packets import NativeCanvasRoundedRectLayer
 from app.renderer.ffmpeg_renderer import RenderCancelledError, VisualizerOverlay
 from app.renderer.python_visualizer import PythonVisualizerRenderer
+from app.utils.visualizer_geometry import clamp_visualizer_bars
 
 
 GPU_BAR_STYLES = frozenset({
     "bars", "center", "capsule", "spectrum", "mirror", "led", "dots",
 })
+_MAX_GPU_ROUNDED_RECTS = 768
+_MAX_RECTS_PER_BAR = {
+    "led": 8,
+    "dots": 7,
+    "mirror": 2,
+}
 _RECT = Struct("<fffffI")
 
 
 def supports_native_bars(overlay: VisualizerOverlay, width: int, height: int) -> bool:
     """Return True when a bar-style visualizer can be drawn by the D3D11 shader."""
-    return bool(
+    if not (
         overlay.kind == "visualizer"
         and overlay.style in GPU_BAR_STYLES
         and overlay.animation_in in {"none", "fade"}
@@ -33,18 +40,23 @@ def supports_native_bars(overlay: VisualizerOverlay, width: int, height: int) ->
         and -overlay.width < overlay.x < width
         and -overlay.height < overlay.y < height
         and isfinite(overlay.line_width)
-    )
+    ):
+        return False
+    count = clamp_visualizer_bars(overlay.bar_count)
+    return count * _MAX_RECTS_PER_BAR.get(overlay.style, 1) <= _MAX_GPU_ROUNDED_RECTS
 
 
 def _bar_rects(
     width: float, height: float, levels: np.ndarray, *,
     style: str, base_color: QColor, spectrum_colors: tuple[int, ...],
     flip_horizontal: bool, flip_vertical: bool, left: int, top: int,
+    roundness: float = 1.0,
 ) -> list[tuple[float, float, float, float, float, int]]:
     """Build (x0, y0, x1, y1, radius, rgba) tuples matching draw_visualizer_content."""
     count = len(levels)
     if count == 0:
         return []
+    bar_roundness = max(0.0, min(1.0, float(roundness)))
     gap = max(1.0, width * 0.012 / count)
     bar_width = max(1.0, (width - gap * (count - 1)) / count)
     rgba = base_color.rgba()
@@ -60,25 +72,28 @@ def _bar_rects(
             segment_gap = max(1.0, height * 0.025)
             segment_height = (height - segment_gap * (segments - 1)) / segments
             active = max(1, round(value * segments))
+            led_radius = 2.0 * bar_roundness
             for segment in range(active):
                 y0 = height - (segment + 1) * segment_height - segment * segment_gap
                 alpha = max(80, base_alpha - segment * 9)
                 rects.append((
-                    x, y0, x + bar_width, y0 + segment_height, 2.0,
+                    x, y0, x + bar_width, y0 + segment_height, led_radius,
                     (alpha << 24) | base_rgb,
                 ))
         elif style == "center":
             bar_height = height * value
             if bar_height > 0.0:
                 rects.append((
-                    x, height - bar_height, x + bar_width, height, bar_width / 2.0, color,
+                    x, height - bar_height, x + bar_width, height,
+                    (bar_width / 2.0) * bar_roundness, color,
                 ))
         elif style == "mirror":
             bar_height = height * value * 0.48
             if bar_height > 0.0:
                 cy = height / 2.0
-                rects.append((x, cy - bar_height, x + bar_width, cy, bar_width / 2.0, color))
-                rects.append((x, cy, x + bar_width, cy + bar_height, bar_width / 2.0, color))
+                radius = (bar_width / 2.0) * bar_roundness
+                rects.append((x, cy - bar_height, x + bar_width, cy, radius, color))
+                rects.append((x, cy, x + bar_width, cy + bar_height, radius, color))
         elif style == "dots":
             dot_size = max(3.0, min(bar_width * 1.35, height * 0.16))
             for dot_index in range(max(1, int(value * 7))):
@@ -90,7 +105,10 @@ def _bar_rects(
                 draw_width = bar_width * 0.62 if style == "capsule" else bar_width
                 bx = x + (bar_width - draw_width) / 2.0
                 y0 = height / 2.0 - bar_height / 2.0
-                rects.append((bx, y0, bx + draw_width, y0 + bar_height, draw_width / 2.0, color))
+                rects.append((
+                    bx, y0, bx + draw_width, y0 + bar_height,
+                    (draw_width / 2.0) * bar_roundness, color,
+                ))
     if not (flip_horizontal or flip_vertical or left or top):
         return rects
     transformed: list[tuple[float, float, float, float, float, int]] = []
@@ -115,7 +133,7 @@ def bar_layers(
         raise ValueError("Overlay frame step must be a positive integer")
     if cancel.is_set():
         raise RenderCancelledError("Native GPU export was cancelled.")
-    count = max(4, min(96, int(overlay.bar_count)))
+    count = clamp_visualizer_bars(overlay.bar_count)
     processed = PythonVisualizerRenderer.process_level_sequence(levels, overlay, count, fps=fps)
     left, top = overlay.x, overlay.y
     width, height = overlay.width, overlay.height
@@ -152,6 +170,7 @@ def bar_layers(
                 flip_horizontal=bool(overlay.flip_horizontal),
                 flip_vertical=bool(overlay.flip_vertical),
                 left=left, top=top,
+                roundness=float(getattr(overlay, "roundness", 1.0)),
             )
             if layer_opacity > 0.0 else []
         )

@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QLabel,
 from app.services.lyrics_translation_prompt import (
     DEFAULT_LYRICS_TRANSLATION_PROMPT, SONG_ANALYSIS_PROMPT,
 )
-from app.services.lyrics_translation_service import LLM_PROVIDERS, LOCAL_LLM_PROVIDERS, TranslationError
+from app.services.lyrics_translation_service import CLI_LLM_PROVIDERS, LLM_PROVIDERS, LOCAL_LLM_PROVIDERS, TranslationError
 from app.dialogs.help_dialog import install_help_shortcut
 
 
@@ -77,8 +77,16 @@ class TranslationAdvancedDialog(QDialog):
         cloud = s._provider in LLM_PROVIDERS and s._provider not in LOCAL_LLM_PROVIDERS
         self.model_label.setVisible(cloud)
         self.model_edit.setVisible(cloud)
+        is_local = s._provider in LOCAL_LLM_PROVIDERS
+        is_cli = s._provider in CLI_LLM_PROVIDERS
+        if is_cli:
+            self.endpoint_label.setText(s.tr_text("CLI 실행 파일 경로 (선택)", "CLI executable path (optional)"))
+            self.endpoint_edit.setPlaceholderText(s.tr_text("비워두면 PATH에서 자동 탐색", "Leave blank to auto-detect on PATH"))
+        else:
+            self.endpoint_label.setText(s.tr_text("로컬 서버 주소", "Local server URL"))
+            self.endpoint_edit.setPlaceholderText("")
         for widget in (self.endpoint_label, self.endpoint_edit):
-            widget.setVisible(s._provider in LOCAL_LLM_PROVIDERS)
+            widget.setVisible(is_local or is_cli)
         self.instructions_edit.setEnabled(s._provider in LLM_PROVIDERS)
         self.instructions_edit.setVisible(True)
 

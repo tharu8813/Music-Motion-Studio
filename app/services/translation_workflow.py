@@ -23,6 +23,7 @@ class TranslationWorkflow(QObject):
         self._rows, self._snapshot = [], None
         self._received, self._failed_rows, self.diagnostics = {}, {}, []
         self._current_config = None
+        self._resolved_languages = None
         # Bind model/connection probes to the settings that launched them.
         # The signature hashes credentials rather than retaining plaintext keys.
         self._connection_request = None
@@ -107,6 +108,7 @@ class TranslationWorkflow(QObject):
             self._rows = sorted(self.review._editable_rows)
         if operation == "translate":
             self._received, self._failed_rows, self.diagnostics = {}, {}, []
+            self._resolved_languages = None
             self.review.set_diagnostics([])
             self.review._incomplete_rows.difference_update(self._rows)
             for row in self._rows:
@@ -159,6 +161,20 @@ class TranslationWorkflow(QObject):
         elif stage == "failure":
             for row in event.get("rows", ()):
                 self._failed_rows[row] = event.get("reason", "")
+        elif stage == "language_resolved":
+            src = str(event.get("source") or "")
+            tgt = str(event.get("target") or "")
+            if src and tgt:
+                self._resolved_languages = (src, tgt)
+                if self._current_config is not None:
+                    self._current_config = replace(
+                        self._current_config, source=src, target=tgt,
+                        auto_language=False, target_languages=(),
+                    )
+                self.set_status(self.tr_text(
+                    f"1단계 분석 완료 · 언어 자동 결정: {src} → {tgt}. 번역을 진행 중…",
+                    f"Stage 1 complete · Languages resolved: {src} → {tgt}. Translating…",
+                ))
         elif stage == "diagnostic":
             if len(self.diagnostics) < 100:
                 # Raw model output is intentionally temporary and not persisted in drafts.
@@ -240,6 +256,14 @@ class TranslationWorkflow(QObject):
                                                             "Cancelled. No translations were applied."))
         elif self.operation == "translate" and worker.value is not None:
             config, texts = worker.value
+            if self._resolved_languages is not None:
+                config = replace(
+                    config,
+                    source=self._resolved_languages[0],
+                    target=self._resolved_languages[1],
+                    auto_language=False,
+                    target_languages=(),
+                )
             if not config.same_language and config.provider != "local_nmt":
                 services.record_connection(True, [config.model])
             # Activity can report incomplete physical lines before final results arrive.

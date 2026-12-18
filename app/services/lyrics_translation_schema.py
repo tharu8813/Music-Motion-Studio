@@ -23,12 +23,20 @@ def schema_for_prompt(prompt: str) -> dict | None:
         return None
     if payload.get("stage") == "song_analysis" and "full_song" in payload:
         glossary = _strict_object({"source": {"type": "string"}, "target": {"type": "string"}})
-        plan = _strict_object({
+        plan_props = {
             "story": {"type": "string"}, "tone": {"type": "string"},
             "voice": {"type": "string"}, "style": {"type": "string"},
             "refrains": {"type": "array", "items": {"type": "string"}},
             "glossary": {"type": "array", "items": glossary},
-        })
+        }
+        if payload.get("auto_language") or payload.get("target_language_candidates"):
+            plan_props["detected_source_language"] = {"type": "string"}
+            candidates = payload.get("target_language_candidates")
+            if isinstance(candidates, list) and candidates and all(isinstance(c, str) for c in candidates):
+                plan_props["selected_target_language"] = {"type": "string", "enum": candidates}
+            else:
+                plan_props["selected_target_language"] = {"type": "string"}
+        plan = _strict_object(plan_props)
         return _strict_object({"plan": plan})
     rows = payload.get("lyrics")
     if not isinstance(rows, list) or not rows or any(

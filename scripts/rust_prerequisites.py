@@ -25,7 +25,10 @@ GPU_EXPORT_MANIFEST = PROJECT_ROOT / "native" / "gpu_export_core" / "Cargo.toml"
 GPU_EXPORT_TARGET = GPU_EXPORT_MANIFEST.parent / "target"
 GPU_EXPORT_BIN = "MusicMotionRenderEngine"
 GPU_EXPORT_EXECUTABLE = GPU_EXPORT_TARGET / "release" / f"{GPU_EXPORT_BIN}.exe"
-REQUIRED_NATIVE_FUNCTIONS = ("reduce_spectra", "pcm_rms", "pcm_waveform", "pack_bgr24")
+REQUIRED_NATIVE_FUNCTIONS = (
+    "reduce_spectra", "pcm_rms", "pcm_waveform", "pack_bgr24",
+    "process_level_sequence", "process_meter_sequence",
+)
 if sys.platform == "win32":
     REQUIRED_NATIVE_FUNCTIONS += ("decode_windows_audio",)
 

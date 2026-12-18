@@ -62,7 +62,7 @@ PREVIEW_ANALYSIS_WORKERS = 2
 """Tracks analysed side by side while Preview plays: each worker's Python steps
 contend with playback for the GIL. Measured on 11 tracks: 2 workers finish the
 mix as fast as 4 (the final render dominates) with fewer late frames."""
-LEVEL_WORKERS = 4
+LEVEL_WORKERS = max(4, min(8, (os.cpu_count() or 4) - 2))
 """Loudness scans at once while Preview opens (each is one FFmpeg decode)."""
 PUBLISH_INTERVAL_SECONDS = 0.25
 """At most this often a burst of analysis steps redraws the status line."""

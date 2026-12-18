@@ -385,6 +385,10 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
         paint_intro(item, painter, intro_rect, intro_y)
         painter.restore()
 
+    if effect == "none" and not has_current and not untimed:
+        painter.restore()
+        return
+
     # The tail may have fewer real rows, but the cascade clock must not
     # contract with the virtual window (or the next lyric slows down).
     cascade_last = anchor_slot + cascade_slot_count(
@@ -521,12 +525,16 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
             new_visible = new_first <= slot < new_last
             if not old_visible and not new_visible:
                 continue
-        row_fade = item._subtitle_row_fades.get(original_index, 1.0)
+        row_pose = item._subtitle_row_fades.get(original_index)
+        row_fade = row_pose.opacity if row_pose is not None else 1.0
         if was_current and transitioning and source.subtitle_fade_out:
             # A faded cue must not flash back as the strip begins scrolling.
             row_fade *= p if source.subtitle_context_lines else 0.0
         alpha *= row_fade
         karaoke_alpha *= row_fade
+        if row_pose is not None:
+            blur += row_pose.blur
+            extra_scale *= row_pose.scale
         cue_release, timed_words = item._subtitle_timed_words.get(original_index, (None, ()))
         if max(alpha, karaoke_alpha) <= _VISIBLE and (
             cue_release is None or not was_current
@@ -630,11 +638,27 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
             painter.rotate(pose.rotation)
             painter.scale(pose.scale * pose.scale_x, pose.scale)
             painter.translate(-center)
+        if row_pose is not None and (row_pose.dx or row_pose.dy):
+            painter.translate(row_pose.dx, row_pose.dy)
         scale = size / font_size * extra_scale * fit
         pivot = QPointF(pivot_x, row.center().y())
         painter.translate(pivot)
         painter.scale(scale, scale)
         painter.translate(-pivot)
+        if row_pose is not None and (row_pose.clip_left > 0.0 or row_pose.clip_right < 1.0):
+            text_span = max(1.0, advance)
+            if alignment == Qt.AlignmentFlag.AlignRight:
+                text_left = pivot_x - text_span
+            elif alignment == Qt.AlignmentFlag.AlignLeft:
+                text_left = pivot_x
+            else:
+                text_left = pivot_x - text_span / 2
+            clip_x = text_left + text_span * row_pose.clip_left
+            clip_w = max(0.0, text_span * (row_pose.clip_right - row_pose.clip_left))
+            painter.setClipRect(
+                QRectF(clip_x, row.top() - height, clip_w, row.height() + height * 2),
+                Qt.ClipOperation.IntersectClip,
+            )
         revealed, highlights = 0.0, None
         if karaoke_alpha > _VISIBLE:
             revealed = max(0.0, item._subtitle_word_reveal[original_inner] - offsets[index])

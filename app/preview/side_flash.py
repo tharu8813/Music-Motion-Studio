@@ -66,10 +66,11 @@ def apply_flash(image: QImage, source: Source, seconds: float) -> QImage:
     dx, dy, bloom, tick = flash_state(source, seconds)
     w, h = image.width(), image.height()
     frame = image.convertToFormat(QImage.Format.Format_RGBX8888)
-    pixels = _pixels(frame)
-    lut = _grade(source.flash_filter)
-    for channel in range(3):
-        pixels[:, :, channel] = lut[pixels[:, :, channel], channel]
+    if source.flash_filter:
+        pixels = _pixels(frame)
+        lut = _grade(source.flash_filter)
+        for channel in range(3):
+            pixels[:, :, channel] = lut[pixels[:, :, channel], channel]
     if bloom:
         small = image.scaled(
             240, 135, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation,
@@ -95,16 +96,20 @@ def apply_flash(image: QImage, source: Source, seconds: float) -> QImage:
             painter.fillRect(x, 0, max(1, round(w/960)), h, Qt.GlobalColor.white)
     if not (dx or dy):
         return frame
-    # Reflect the edges exposed by camera movement.
+    # Reflect the edges exposed by camera movement. A pure translation hits
+    # QRasterPaintEngine's integer-snapping fast path even with SmoothPixmapTransform,
+    # making slow camera drift visibly step 1 px at a time; a sub-0.01 px scale
+    # bias forces bilinear filtering to match the export shader's linearMirror.
+    subpixel = 1.0 + 1e-6
     out = QImage(w, h, frame.format())
     with QPainter(out) as painter:
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.translate(dx*w, dy*h)
-        for sx in (1, -1):
-            for sy in (1, -1):
+        for sx in ((1, -1) if dx else (1,)):
+            for sy in ((1, -1) if dy else (1,)):
                 painter.save()
                 painter.translate(2*w if sx < 0 and dx < 0 else 0, 2*h if sy < 0 and dy < 0 else 0)
-                painter.scale(sx, sy)
+                painter.scale(sx*subpixel, sy*subpixel)
                 painter.drawImage(QRectF(0, 0, w, h), frame)
                 painter.restore()
     return out
