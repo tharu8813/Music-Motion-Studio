@@ -204,8 +204,8 @@ class LyricsCustomizationTests(unittest.TestCase):
             subtitle_animation="none",
             subtitle_fade_in=0.0,
             subtitle_fade_out=0.25,
-            subtitle_context_lines=1,
-            subtitle_next_lines=1,
+            subtitle_context_lines=0,
+            subtitle_next_lines=0,
             subtitle_intro_enabled=False,
         )
 

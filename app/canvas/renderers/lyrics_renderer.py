@@ -385,9 +385,11 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
         paint_intro(item, painter, intro_rect, intro_y)
         painter.restore()
 
-    # Without a transition there is nothing to show between cues, except a
-    # karaoke glow still fading out after its cue ended.
-    if effect == "none" and not has_current and not untimed and not item._subtitle_timed_words:
+    # Without a transition and with a single visible line there is nothing to
+    # show between cues, except a karaoke glow still fading out after its cue
+    # ended. Previous/next lines (more than one slot) stay visible in gaps.
+    if (effect == "none" and slots <= 1 and not has_current and not untimed
+            and not item._subtitle_timed_words):
         painter.restore()
         return
 
