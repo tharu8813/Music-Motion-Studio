@@ -1362,8 +1362,9 @@ class FunctionalRegressionTests(unittest.TestCase):
                 samples, fps, bands, threading.Event(),
             )
 
-        self.assertTrue(np.array_equal(actual, expected))
-        self.assertEqual(batched_rfft.call_count, math.ceil(len(actual) / 256))
+        # Precomputed interpolation weights may differ from np.interp by one float32 ulp.
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-8)
+        self.assertEqual(batched_rfft.call_count, math.ceil(len(actual) / 2048))
 
     def test_ffmpeg_encoder_catalog_is_reused_within_one_export(self) -> None:
         with TemporaryDirectory(prefix="encoder-cache-test-") as raw_directory:

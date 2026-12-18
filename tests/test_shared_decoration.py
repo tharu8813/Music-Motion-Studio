@@ -62,7 +62,9 @@ class SharedDecorationTests(unittest.TestCase):
 
     def test_common_inspector_fields_edit_all_types_and_mixed_selection(self):
         store = SourceStore()
-        sources = [Source(kind, kind.value) for kind in SourceType]
+        # The screen effect is a full-canvas flash without a boxed renderer.
+        sources = [Source(kind, kind.value) for kind in SourceType
+                   if kind is not SourceType.SCREEN_EFFECT]
         for source in sources:
             store.add(source)
         inspector = SourceInspector(store, Translator())
@@ -112,6 +114,8 @@ class SharedDecorationTests(unittest.TestCase):
 
     def test_frame_renders_on_all_sources_inside_the_source_box(self):
         for kind in SourceType:
+            if kind is SourceType.SCREEN_EFFECT:
+                continue  # Full-canvas flash overlay has no boxed renderer.
             with self.subTest(kind=kind):
                 source = Source(kind, kind.value, width=100, height=80,
                                 fill_color="#000000", frame_width=4, frame_inset=8,

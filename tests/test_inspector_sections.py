@@ -72,6 +72,8 @@ class LyricsSectionTests(unittest.TestCase):
         self.assertEqual(kinds.pop("subtitle_auto_shrink"), "check")
         self.assertEqual(kinds.pop("subtitle_auto_wrap"), "check")
         self.assertEqual(kinds.pop("subtitle_wrap_to_source"), "combo")
+        self.assertEqual(kinds.pop("subtitle_fade_in_animation"), "combo")
+        self.assertEqual(kinds.pop("subtitle_fade_out_animation"), "combo")
         self.assertEqual(set(kinds.values()), {"spin"})
         self.assertIsInstance(self.section.widgets["subtitle_animation"], QComboBox)
 
@@ -85,6 +87,8 @@ class LyricsSectionTests(unittest.TestCase):
             "subtitle_karaoke_offset": False,
             "subtitle_karaoke_pending_mode": False, "subtitle_karaoke_pending_color": False,
             "subtitle_karaoke_pending_brightness": False,
+            "subtitle_fade_in": False, "subtitle_fade_in_animation": False,
+            "subtitle_fade_out": False, "subtitle_fade_out_animation": False,
         })
 
     def test_highlight_lines_are_one_based_in_ui_and_preserve_legacy_masks(self) -> None:

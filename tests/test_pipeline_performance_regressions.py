@@ -48,7 +48,9 @@ class PipelinePerformanceTests(unittest.TestCase):
                     expected[index] = np.clip(renderer._frequency_band_values(
                         spectrum, frequencies, bins, probes), 0, 2)
                 actual = renderer._analyze_levels(samples, fps, bands, threading.Event())
-                np.testing.assert_array_equal(actual, expected)
+                # Band interpolation uses precomputed weights, which may differ
+                # from np.interp by one float32 ulp (about 1e-7 relative).
+                np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-8)
 
     def test_fft_cancel_stops_before_batch(self):
         cancelled = threading.Event()
