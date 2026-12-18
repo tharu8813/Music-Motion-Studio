@@ -306,8 +306,7 @@ class LyricsOverlapTests(unittest.TestCase):
         self.assertEqual(values[-2:], [8, 8])
         scene, item, track = self.blur_scene(animation='none')
         self.assertEqual(self.observed_blur(scene, item, track, 3, 'First'), 0)
-        # After the last cue, a single-line "none" transition draws nothing.
-        self.assertEqual(self.observed_blur(scene, item, track, 7, 'Last'), 0)
+        self.assertEqual(self.observed_blur(scene, item, track, 7, 'Last'), 8)
 
     def test_submillisecond_cue_boundary_tolerance_does_not_flash_full_blur(self):
         scene, item, track = self.blur_scene()
@@ -476,6 +475,14 @@ class LyricsOverlapTests(unittest.TestCase):
         # the gap between cues, so the previous lyric is not held on screen.
         self.assertFalse(any(image.pixelColor(x, y).alpha() > 0
                              for y in range(image.height()) for x in range(image.width())))
+
+    def test_gap_without_transition_keeps_context_lines_when_several_lines_are_visible(self):
+        scene, item, track = self.scene()
+        item.source.subtitle_context_lines = 1
+        item.source.subtitle_next_lines = 1
+        image = CanvasSnapshot.capture_track(scene, track, 1, 1, 0, elapsed_seconds=11, transparent=True)
+        self.assertTrue(any(image.pixelColor(x, y).alpha() > 0
+                            for y in range(image.height()) for x in range(image.width())))
 
     def test_export_matches_preview_and_seeking_restores_group_state(self):
         scene, item, track = self.scene()
