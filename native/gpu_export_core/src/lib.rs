@@ -34,6 +34,7 @@ mod d3d11_sprites;
 
 #[cfg(windows)]
 pub mod d3d11_video_source;
+#[cfg(windows)]
 pub mod d3d11_sw_video_source;
 
 #[cfg(any(windows, test))]

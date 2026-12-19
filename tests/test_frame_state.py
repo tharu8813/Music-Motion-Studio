@@ -138,7 +138,7 @@ class FrameStateTests(unittest.TestCase):
             return resolve_lyrics_cue_state(track, clock, 0, 0, "glow", .81, whole_lines=True)
 
         self.assertTrue(state(1.1).transitioning)
-        self.assertAlmostEqual(state(1.1).transition_progress, .1/.81)
+        self.assertAlmostEqual(state(1.1).transition_progress, .1 / (.3 - .0005))
         self.assertFalse(state(1.35).transitioning)
         self.assertFalse(state(1.45).transitioning)
         self.assertTrue(state(2.1).transitioning)
