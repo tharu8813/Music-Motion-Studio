@@ -115,7 +115,7 @@ mod windows_export {
     use music_motion_gpu_core::d3d11_frame_pool::NativeNv12FramePool;
     use music_motion_gpu_core::d3d11_nvenc_registration::NativeNvencRegistrationSession;
     use music_motion_gpu_core::d3d11_ffmpeg_encoder::FfmpegPipeEncoder;
-    use music_motion_gpu_core::d3d11_flatten::CanvasLayerFlattener;
+    use music_motion_gpu_core::d3d11_flatten::{CanvasLayerFlattener, ScreenEffectSpec};
     use music_motion_gpu_core::qt_canvas_packet::{
         idle_video_decoders_to_release, load_qt_canvas_packet, CanvasPacketFrame, VideoRequest, VideoDecodeTotals,
         CANVAS_PACKET_SCHEMAS, MAX_RESIDENT_VIDEO_DECODERS, MAX_VIDEO_ASSETS,
@@ -240,7 +240,7 @@ mod windows_export {
         experimental_video_blur_cache: bool,
         /// Shared-map only: acknowledge a packet once its planes are owned,
         /// so the producer writes the next packet during upload and encode.
-        side_flash: Vec<[u8; 7]>,
+        screen_effects: Vec<ScreenEffectSpec>,
         early_packet_ack: bool,
         /// Rotating shared views `<map>.<n>` so the producer writes frame N+1
         /// while the reader thread decodes frame N. 1 keeps the single view.
@@ -270,7 +270,7 @@ mod windows_export {
         let mut shared_packet_map = None;
         let mut parallel_packet_validation = false;
         let mut experimental_video_blur_cache = false;
-        let mut side_flash = Vec::new();
+        let mut screen_effects: Vec<ScreenEffectSpec> = Vec::new();
         let mut early_packet_ack = false;
         let mut shared_packet_slots = 1usize;
         let mut shared_packet_capacity = SHARED_PACKET_CAPACITY;
@@ -317,11 +317,17 @@ mod windows_export {
                 "--parallel-packet-validation" if value == "1" => parallel_packet_validation = true,
                 "--experimental-video-blur-cache" if value == "1" => experimental_video_blur_cache = true,
                 "--side-flash" => {
-                    side_flash = serde_json::from_str::<Vec<[u8; 7]>>(&value)
+                    let parsed = serde_json::from_str::<Vec<[u8; 7]>>(&value)
                         .map_err(|e| format!("Invalid side flash settings: {e}"))?;
-                    if side_flash.iter().flatten().any(|&x| x > 100) {
+                    if parsed.iter().flatten().any(|&x| x > 100) {
                         return Err("Side flash controls must be in 0..100".into());
                     }
+                    screen_effects.extend(
+                        parsed.into_iter().map(|params| ScreenEffectSpec::SideFlash { params })
+                    );
+                }
+                "--screen-effects" => {
+                    screen_effects.extend(ScreenEffectSpec::parse_json_list(&value)?);
                 }
                 "--early-packet-ack" if value == "1" => early_packet_ack = true,
                 "--shared-packet-slots" => shared_packet_slots = value.parse::<usize>().ok()
@@ -416,7 +422,7 @@ mod windows_export {
             shared_packet_map,
             parallel_packet_validation,
             experimental_video_blur_cache,
-            side_flash,
+            screen_effects,
             early_packet_ack,
             shared_packet_slots,
             shared_packet_capacity,
@@ -1262,7 +1268,7 @@ mod windows_export {
             }
             if let Some(ref processor) = processor {
                 let slot = if options.encoding.compositor == CompositorMode::Auto
-                    && options.side_flash.is_empty()
+                    && options.screen_effects.is_empty()
                     && processor.can_blend_streams(layers.len())
                 {
                     processor_composited_frames += 1;
@@ -1270,7 +1276,7 @@ mod windows_export {
                 } else {
                     let ordered: Vec<(&ID3D11Texture2D, f32)> = layers.iter()
                         .map(|layer| (layer.texture, layer.opacity)).collect();
-                    let flat = flattener.flatten_with_effects(&ordered, &options.side_flash, pts as f64 / fps as f64)?;
+                    let flat = flattener.flatten_with_effects(&ordered, &options.screen_effects, pts as f64 / fps as f64)?;
                     pool.queue_gpu_canvas_layers(
                         processor, &[NativeCanvasBgraLayer { texture: flat, opacity: 1.0 }], pts,
                     )?
@@ -1282,7 +1288,7 @@ mod windows_export {
                 // and pipe directly to FFmpeg without ID3D11VideoProcessor.
                 let ordered: Vec<(&ID3D11Texture2D, f32)> = layers.iter()
                     .map(|layer| (layer.texture, layer.opacity)).collect();
-                let flat = flattener.flatten_with_effects(&ordered, &options.side_flash, pts as f64 / fps as f64)?;
+                let flat = flattener.flatten_with_effects(&ordered, &options.screen_effects, pts as f64 / fps as f64)?;
                 timings.gpu_submit += submit_started.elapsed().as_secs_f64();
                 let VideoEncoder::Ffmpeg(pipe) = &mut encoder else {
                     return Err("WARP software compositing requires the FFmpeg pipe encoder".into());
@@ -1386,7 +1392,8 @@ mod windows_export {
             "video_encoder": encoder.name(),
             "canvas_compositor": {
                 "video_processor_frames": processor_composited_frames,
-                "side_flash_count": options.side_flash.len(),
+                "side_flash_count": options.screen_effects.len(),
+                "screen_effects_count": options.screen_effects.len(),
                 "shader_frames": flattener.frames,
                 "shader_layer_draws": flattener.layer_draws,
             },

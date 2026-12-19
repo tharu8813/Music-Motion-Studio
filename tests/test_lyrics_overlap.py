@@ -502,6 +502,407 @@ class LyricsOverlapTests(unittest.TestCase):
         times = [sample.elapsed_seconds for sample in ExportTimelinePlanner.build([track], [item.source], 30)]
         self.assertTrue(any(abs(time - 6) < 1 / 30 for time in times))
 
+    def test_overlap_mode_round_trip_and_validation(self):
+        from app.models.source import SUBTITLE_OVERLAP_MODES
+        for mode in SUBTITLE_OVERLAP_MODES:
+            source = Source(SourceType.LYRICS, "Lyrics", subtitle_overlap_mode=mode)
+            restored = Source.from_dict(source.to_dict())
+            self.assertEqual(restored.subtitle_overlap_mode, mode)
+        legacy = Source(SourceType.LYRICS, "Lyrics").to_dict()
+        legacy.pop("subtitle_overlap_mode")
+        self.assertEqual(Source.from_dict(legacy).subtitle_overlap_mode, "stack")
+        invalid = Source(SourceType.LYRICS, "Lyrics").to_dict()
+        invalid["subtitle_overlap_mode"] = "unknown_mode"
+        with self.assertRaises(ValueError):
+            Source.from_dict(invalid)
+
+    def test_center_mode_highlights_both_and_centers_camera_between_cues(self):
+        scene, item, track = self.scene()
+        item.source.subtitle_overlap_mode = "center"
+        item.source.subtitle_animation = "glow"
+        item.source.subtitle_animation_duration = 0.5
+        track.lyrics = [timed("First", 1, 8), timed("Second", 3, 10)]
+        # Settled overlap at t=4.0: camera midpoint sits right on anchor center (y=150).
+        observed, _ = self.observe(scene, item, track, 4.0)
+        self.assertEqual([row[0] for row in observed], ["First", "Second"])
+        midpoint_y = (observed[0][3].center().y() + observed[1][3].center().y()) / 2.0
+        self.assertAlmostEqual(midpoint_y, 150.0, delta=2.0)
+        # During enter transition (t=3.1), overlap_progress is strictly between 0 and 1.
+        entering = resolve_lyrics_cue_state(
+            track, 3.1, 0.0, 0.0, "glow", 0.5, whole_lines=True, overlap_mode="center",
+        )
+        self.assertEqual(entering.active_cue_indices, (0, 1))
+        self.assertGreater(entering.overlap_progress, 0.0)
+        self.assertLess(entering.overlap_progress, 1.0)
+        # During exit transition (t=8.1 after First ended at 8), camera pans back smoothly.
+        exiting = resolve_lyrics_cue_state(
+            track, 8.1, 0.0, 0.0, "glow", 0.5, whole_lines=True, overlap_mode="center",
+        )
+        self.assertEqual(exiting.active_cue_indices, (1,))
+        self.assertEqual(exiting.overlap_exit_cue_index, 0)
+        self.assertGreater(exiting.overlap_exit_progress, 0.0)
+        self.assertLess(exiting.overlap_exit_progress, 1.0)
+
+    def test_skip_mode_immediately_switches_to_next_cue_and_animates(self):
+        _, _, track = self.scene()
+        track.lyrics = [timed("Sustained", 1, 10), timed("Short", 3, 6), timed("Next", 12, 15)]
+        at_overlap = resolve_lyrics_cue_state(
+            track, 3.1, 0.0, 0.0, "rise", 0.5, whole_lines=True, overlap_mode="skip",
+        )
+        self.assertEqual(at_overlap.active_cue_indices, (1,))
+        self.assertEqual(at_overlap.active_cue_index, 1)
+        self.assertTrue(at_overlap.transitioning)
+        self.assertAlmostEqual(at_overlap.transition_progress, 0.2, places=3)
+        # After Short ends at 6, Sustained was already skipped and is not resurrected.
+        after_short = resolve_lyrics_cue_state(
+            track, 7.0, 0.0, 0.0, "rise", 0.5, whole_lines=True, overlap_mode="skip",
+        )
+        self.assertEqual(after_short.active_cue_indices, ())
+        self.assertEqual(after_short.held_cue_indices, (1,))
+
+    def test_wait_mode_holds_current_until_end_then_transitions_next(self):
+        _, _, track = self.scene()
+        track.lyrics = [timed("First", 1, 5), timed("Second", 3, 8), timed("Third", 10, 12)]
+        during_first = resolve_lyrics_cue_state(
+            track, 4.0, 0.0, 0.0, "slide", 0.5, whole_lines=True, overlap_mode="wait",
+        )
+        self.assertEqual(during_first.active_cue_index, 0)
+        self.assertEqual(during_first.active_cue_indices, (0,))
+        self.assertEqual(during_first.latest_started_cue_index, 0)
+        # Right after First ends at 5.0, Second becomes active and animates in.
+        promoted = resolve_lyrics_cue_state(
+            track, 5.1, 0.0, 0.0, "slide", 0.5, whole_lines=True, overlap_mode="wait",
+        )
+        self.assertEqual(promoted.active_cue_index, 1)
+        self.assertEqual(promoted.active_cue_indices, (1,))
+        self.assertTrue(promoted.transitioning)
+        self.assertAlmostEqual(promoted.transition_progress, 0.2, places=3)
+
+    def test_sub_line_mode_docks_smaller_below_then_promotes_with_animation(self):
+        scene, item, track = self.scene()
+        item.source.subtitle_overlap_mode = "sub_line"
+        item.source.subtitle_animation = "rise"
+        item.source.subtitle_animation_duration = 0.5
+        item.source.subtitle_context_lines = 1
+        item.source.subtitle_next_lines = 1
+        track.lyrics = [timed("Main", 1, 6), timed("Sub", 3, 9), timed("After", 11, 14)]
+        # Settled dock at t=4.0: Main stays at anchor (y=150), Sub is docked below & smaller.
+        dock_state = resolve_lyrics_cue_state(
+            track, 4.0, 0.0, 0.0, "rise", 0.5, whole_lines=True, overlap_mode="sub_line",
+        )
+        self.assertEqual(dock_state.active_cue_indices, (0, 1))
+        self.assertEqual(dock_state.docked_cue_indices, (1,))
+        observed, _ = self.observe(scene, item, track, 4.0)
+        self.assertEqual([row[0] for row in observed], ["Main", "Sub"])
+        self.assertAlmostEqual(observed[0][3].center().y(), 150.0, delta=2.0)
+        self.assertGreater(observed[1][3].center().y(), observed[0][3].center().y())
+        self.assertLess(observed[1][3].height(), observed[0][3].height())
+        # At t=6.1 (just after Main ended at 6.0), Sub promotes with animation.
+        promote_state = resolve_lyrics_cue_state(
+            track, 6.1, 0.0, 0.0, "rise", 0.5, whole_lines=True, overlap_mode="sub_line",
+        )
+        self.assertEqual(promote_state.active_cue_indices, (1,))
+        self.assertEqual(promote_state.docked_cue_indices, ())
+        self.assertTrue(promote_state.transitioning)
+        self.assertAlmostEqual(promote_state.promote_progress, 0.2, places=3)
+        # Export matches preview and does not coalesce frames during docking/promotion.
+        capturer = ExportCanvasCapturer(scene, [track], 18, set(), [(None, None)],
+                                        lambda *args: None, lambda: None, lambda *args: None)
+        capturer.stage_frame = lambda image, duration, key: RenderFrame(image, duration)
+        for elapsed in (3.1, 4.0, 6.1, 6.6):
+            preview = CanvasSnapshot.capture_track(
+                scene, track, 1, 1, 0, elapsed_seconds=elapsed,
+                playlist_duration_seconds=18, playlist_tracks=[track], timeline_seconds=elapsed,
+            )
+            exported = capturer.capture(ExportFrameSample(track, 1, 0, 0.05, elapsed, elapsed)).image
+            self.assertEqual(preview, exported)
+        moving = [ExportFrameSample(track, 1, 0, 0.05, t, t) for t in (6.1, 6.2, 6.3)]
+        self.assertEqual(len(capturer.coalesce_samples(moving, "base")), 3)
+
+    def test_duet_mode_splits_horizontally_and_restores_state(self):
+        scene, item, track = self.scene()
+        item.source.subtitle_overlap_mode = "duet"
+        item.source.subtitle_animation = "glow"
+        item.source.subtitle_animation_duration = 0.4
+        track.lyrics = [timed("LeftVoice", 1, 8), timed("RightVoice", 3, 10)]
+        observed, _ = self.observe(scene, item, track, 4.0)
+        self.assertEqual([row[0] for row in observed], ["LeftVoice", "RightVoice"])
+        self.assertLess(observed[0][3].center().x(), 300.0)
+        self.assertGreater(observed[1][3].center().x(), 300.0)
+        self.assertEqual(item._subtitle_overlap_row_poses, {})
+        self.assertEqual(item._subtitle_overlap_row_blends, {})
+        self.assertEqual(item._subtitle_overlap_cue_ids, ())
+        self.assertEqual(item._subtitle_overlap_camera_shift, 0.0)
+
+    def test_overlapping_cues_preserve_original_cue_spacing_and_smooth_camera_motion(self):
+        scene, item, track = self.scene()
+        item.source.subtitle_line_spacing = 0.0
+        item.source.subtitle_cue_spacing = 24.0
+        item.source.subtitle_animation = "glow"
+        item.source.subtitle_animation_duration = 0.5
+        item.source.subtitle_context_lines = 1
+        item.source.subtitle_next_lines = 1
+        track.lyrics = [timed("First", 1, 8), timed("Second", 3, 10), timed("Third", 12, 15)]
+        line_h = item._lyric_line_height()
+        expected_step = line_h + 24.0
+        for mode in ("stack", "center", "hold_camera"):
+            with self.subTest(mode=mode):
+                item.source.subtitle_overlap_mode = mode
+                observed, _ = self.observe(scene, item, track, 4.0)
+                self.assertEqual([row[0] for row in observed], ["First", "Second"])
+                actual_step = observed[1][3].center().y() - observed[0][3].center().y()
+                self.assertAlmostEqual(actual_step, expected_step, delta=2.0)
+        # In stack mode, camera glides smoothly from First (t=3.0) to Second (t=3.5) instead of snapping.
+        item.source.subtitle_overlap_mode = "stack"
+        early, _ = self.observe(scene, item, track, 3.05)
+        mid, _ = self.observe(scene, item, track, 3.25)
+        late, _ = self.observe(scene, item, track, 3.60)
+        self.assertGreater(early[1][3].center().y(), mid[1][3].center().y())
+        self.assertGreater(mid[1][3].center().y(), late[1][3].center().y())
+        self.assertAlmostEqual(late[1][3].center().y(), 150.0, delta=2.0)
+
+    def test_hold_camera_mode_highlights_in_place_then_scrolls_when_current_ends(self):
+        scene, item, track = self.scene()
+        item.source.subtitle_overlap_mode = "hold_camera"
+        item.source.subtitle_animation = "rise"
+        item.source.subtitle_animation_duration = 0.5
+        item.source.subtitle_line_spacing = 0.0
+        item.source.subtitle_cue_spacing = 20.0
+        item.source.subtitle_context_lines = 1
+        item.source.subtitle_next_lines = 1
+        track.lyrics = [timed("Current", 1, 6), timed("NextOverlap", 3, 9), timed("After", 11, 14)]
+        # During overlap (t=4.0): camera stays pinned on Current (y=150), NextOverlap is highlighted below at full scale.
+        observed, _ = self.observe(scene, item, track, 4.0)
+        self.assertEqual([row[0] for row in observed], ["Current", "NextOverlap"])
+        self.assertAlmostEqual(observed[0][3].center().y(), 150.0, delta=2.0)
+        self.assertAlmostEqual(observed[0][3].height(), observed[1][3].height(), delta=1.0)
+        # When Current ends at 6.0, NextOverlap promotes smoothly to anchor with transitioning=True.
+        promoting = resolve_lyrics_cue_state(
+            track, 6.1, 0.0, 0.0, "rise", 0.5, whole_lines=True, overlap_mode="hold_camera",
+        )
+        self.assertEqual(promoting.active_cue_indices, (1,))
+        self.assertTrue(promoting.transitioning)
+        self.assertAlmostEqual(promoting.promote_progress, 0.2, places=3)
+        settled, _ = self.observe(scene, item, track, 6.6)
+        self.assertEqual([row[0] for row in settled], ["NextOverlap"])
+        self.assertAlmostEqual(settled[0][3].center().y(), 150.0, delta=2.0)
+
+    def test_sub_line_cascade_preserves_full_duration_when_next_cue_overlaps_early(self):
+        scene, item, track = self.scene()
+        item.source.subtitle_overlap_mode = "sub_line"
+        item.source.subtitle_animation = "cascade"
+        item.source.subtitle_animation_duration = 0.71
+        item.source.subtitle_motion_easing = "ease_out"
+        item.source.subtitle_line_spacing = 0.0
+        item.source.subtitle_cue_spacing = 20.0
+        item.source.subtitle_context_lines = 1
+        item.source.subtitle_next_lines = 2
+        track.lyrics = [
+            timed("Before", 0.0, 1.0),
+            timed("Primary", 1.0, 2.0),
+            timed("Overlapping", 1.3, 2.8),
+            timed("Later", 3.0, 4.0),
+        ]
+        # At t=1.20 (before Overlapping starts at 1.3), Primary's cascade duration must be
+        # the full 0.71s (not clamped to 0.30s).
+        before_dock = resolve_lyrics_cue_state(
+            track, 1.20, 0.0, 0.0, "cascade", 0.71, whole_lines=True, overlap_mode="sub_line",
+        )
+        self.assertTrue(before_dock.transitioning)
+        self.assertAlmostEqual(before_dock.transition_progress, 0.20 / 0.71, places=3)
+        # At t=1.40 (after Overlapping starts docking at 1.3), Primary's cascade entrance
+        # must continue smoothly on the same 0.71s clock instead of cutting off.
+        during_dock = resolve_lyrics_cue_state(
+            track, 1.40, 0.0, 0.0, "cascade", 0.71, whole_lines=True, overlap_mode="sub_line",
+        )
+        self.assertTrue(during_dock.transitioning)
+        self.assertEqual(during_dock.docked_cue_indices, (2,))
+        self.assertAlmostEqual(during_dock.transition_progress, 0.40 / 0.71, places=3)
+        # Primary's y-position must move smoothly across the 1.30s dock boundary without snapping.
+        obs_pre, _ = self.observe(scene, item, track, 1.29)
+        obs_post, _ = self.observe(scene, item, track, 1.31)
+        self.assertAlmostEqual(obs_pre[0][3].center().y(), obs_post[0][3].center().y(), delta=3.0)
+
+    def test_stack_mode_exits_previous_cue_smoothly_even_without_karaoke(self):
+        scene, item, track = self.scene()
+        item.source.subtitle_karaoke_enabled = False
+        item.source.subtitle_overlap_mode = "stack"
+        item.source.subtitle_animation = "cascade"
+        item.source.subtitle_animation_duration = 0.5
+        item.source.subtitle_motion_easing = "linear"
+        item.source.subtitle_context_lines = 1
+        item.source.subtitle_next_lines = 1
+        item.source.subtitle_previous_blur = 8.0
+        item.source.subtitle_previous_distance_fade = 0.0
+        track.lyrics = [
+            {"start": 1.0, "end": 4.0, "text": "First"},
+            {"start": 2.5, "end": 5.5, "text": "Second"},
+        ]
+        # Right after First ends at 4.0, First must smoothly ramp its blur (not snap to 8.0).
+        early_state = resolve_lyrics_cue_state(
+            track, 4.1, 0.0, 0.0, "cascade", 0.5, whole_lines=False, overlap_mode="stack",
+        )
+        self.assertEqual(early_state.overlap_exit_cue_index, 0)
+        self.assertAlmostEqual(early_state.overlap_exit_progress, 0.2, places=3)
+        early_blur = self.observed_blur(scene, item, track, 4.1, "First")
+        mid_blur = self.observed_blur(scene, item, track, 4.25, "First")
+        late_blur = self.observed_blur(scene, item, track, 4.6, "First")
+        self.assertGreater(early_blur, 0.0)
+        self.assertLess(early_blur, mid_blur)
+        self.assertLess(mid_blur, late_blur)
+        self.assertAlmostEqual(late_blur, 8.0, places=2)
+
+    def test_ambient_background_blur_zero_differs_visibly_from_max_blur(self):
+        from app.preview.album_art import _render_ambient_field
+        import numpy as np
+
+        palette = (((20, 24, 38), 0.4), ((220, 45, 70), 0.3), ((40, 180, 240), 0.2), ((245, 200, 60), 0.1))
+        sharp = _render_ambient_field(palette, 320, 180, 0.0, 1.0).convertToFormat(
+            _render_ambient_field(palette, 4, 4, 0.0, 0.0).Format.Format_RGBA8888
+        )
+        blurred = _render_ambient_field(palette, 320, 180, 80.0, 1.0).convertToFormat(sharp.format())
+        arr_sharp = np.frombuffer(sharp.constBits(), dtype=np.uint8).reshape(180, 320, 4).astype(np.float32)
+        arr_blur = np.frombuffer(blurred.constBits(), dtype=np.uint8).reshape(180, 320, 4).astype(np.float32)
+        # Mean pixel difference must be substantial and high blur must visibly smooth spatial edges.
+        self.assertGreater(float(np.mean(np.abs(arr_sharp[:, :, :3] - arr_blur[:, :, :3]))), 10.0)
+        grad_sharp = float(np.mean(np.abs(np.diff(arr_sharp[:, :, :3], axis=1))))
+        grad_blur = float(np.mean(np.abs(np.diff(arr_blur[:, :, :3], axis=1))))
+        self.assertGreater(grad_sharp, grad_blur * 1.5)
+
+    def test_overlap_mode_popup_preview_and_ui_controls(self):
+        from app.animation.lyrics import LYRIC_OVERLAP_MODE_LABELS
+        from app.dialogs.lyrics_animation_dialog import LyricsAnimationDialog
+        from app.inspector.editors.lyrics_editor import LyricsSection
+        from app.widgets.visual_preset_combo import VisualPresetComboBox, _preview_icon
+        from PySide6.QtWidgets import QDoubleSpinBox, QPushButton
+
+        source = Source(SourceType.LYRICS, "Lyrics", subtitle_animation="glow")
+        images = {}
+        for mode in LYRIC_OVERLAP_MODE_LABELS:
+            icon = _preview_icon("lyric_overlap", mode, 0.0, source, demo_progress=0.52)
+            image = icon.pixmap(112, 72).toImage()
+            self.assertFalse(image.isNull())
+            images[mode] = image
+        # Every mode must produce a visually distinct preview thumbnail.
+        self.assertEqual(len({img.constBits().tobytes() for img in images.values()}), len(LYRIC_OVERLAP_MODE_LABELS))
+
+        section = LyricsSection(
+            lambda lo, hi, step: QDoubleSpinBox(),
+            lambda: QPushButton(),
+        )
+        combo = section.widgets["subtitle_overlap_mode"]
+        self.assertIsInstance(combo, VisualPresetComboBox)
+        self.assertEqual(combo.preview_kind, "lyric_overlap")
+        self.assertEqual(combo.count(), len(LYRIC_OVERLAP_MODE_LABELS))
+
+        dialog = LyricsAnimationDialog(source, Translator())
+        try:
+            dlg_combo = dialog.controls["subtitle_overlap_mode"]
+            self.assertIsInstance(dlg_combo, VisualPresetComboBox)
+            self.assertEqual(dlg_combo.preview_kind, "lyric_overlap")
+            dlg_combo.setCurrentIndex(dlg_combo.findData("sub_line"))
+            self.assertEqual(dialog.settings()["subtitle_overlap_mode"], "sub_line")
+        finally:
+            dialog.close()
+
+    def test_overlap_audit_boundary_continuity_and_nested_short_cues(self):
+        # 1. stack + nested short cue + whole_lines=False must keep still-active earlier cue
+        #    and smoothly fade out the ended shorter cue.
+        _, _, track = self.scene()
+        track.lyrics = [
+            {"start": 1.0, "end": 5.0, "text": "Long primary"},
+            {"start": 2.0, "end": 3.0, "text": "Short nested"},
+            {"start": 5.5, "end": 7.0, "text": "After"},
+        ]
+        after_short = resolve_lyrics_cue_state(
+            track, 3.1, 0.0, 0.0, "crossfade", 0.5, whole_lines=False, overlap_mode="stack",
+        )
+        self.assertEqual(after_short.active_cue_indices, (0,))
+        self.assertEqual(after_short.cue_index, 0)
+        self.assertEqual(after_short.overlap_exit_cue_index, 1)
+        self.assertAlmostEqual(after_short.overlap_exit_progress, 0.2, places=3)
+
+        # 2. hold_camera & sub_line + nested short cue must emit overlap_exit for the ended docked cue.
+        for mode in ("hold_camera", "sub_line"):
+            dock_exit = resolve_lyrics_cue_state(
+                track, 3.1, 0.0, 0.0, "cascade", 0.5, whole_lines=True, overlap_mode=mode,
+            )
+            self.assertEqual(dock_exit.cue_index, 0)
+            self.assertEqual(dock_exit.overlap_exit_cue_index, 1)
+            self.assertAlmostEqual(dock_exit.overlap_exit_progress, 0.2, places=3)
+
+        # 3. duet mode: ended cue smoothly eases horizontally back toward 0 instead of teleporting.
+        scene, item, duet_track = self.scene()
+        item.source.subtitle_overlap_mode = "duet"
+        item.source.subtitle_animation = "crossfade"
+        item.source.subtitle_animation_duration = 0.5
+        item.source.subtitle_motion_easing = "linear"
+        item.source.subtitle_context_lines = 1
+        item.source.subtitle_next_lines = 1
+        item.source.subtitle_previous_blur = 0.0
+        duet_track.lyrics = [
+            timed("Left", 1.0, 4.0),
+            timed("Right", 2.0, 5.0),
+        ]
+        duet_before = {}
+        duet_after = {}
+        original_draw = item._draw_text
+
+        def _capture_duet(bucket):
+            def _wrapped(painter, rect, flags, text, *args, **kwargs):
+                bucket[text] = painter.worldTransform().mapRect(rect).center().x()
+                return original_draw(painter, rect, flags, text, *args, **kwargs)
+            return _wrapped
+
+        with patch.object(item, "_draw_text", side_effect=_capture_duet(duet_before)):
+            CanvasSnapshot.capture_track(scene, duet_track, 1, 1, 0, elapsed_seconds=3.99, transparent=True)
+        with patch.object(item, "_draw_text", side_effect=_capture_duet(duet_after)):
+            CanvasSnapshot.capture_track(scene, duet_track, 1, 1, 0, elapsed_seconds=4.01, transparent=True)
+        self.assertIn("Left", duet_before)
+        self.assertIn("Left", duet_after)
+        self.assertAlmostEqual(duet_before["Left"], duet_after["Left"], delta=4.0)
+
+        # 4. Non-cascade animation clamps motion_duration before rapid overlap so it doesn't cut off mid-flight.
+        _, _, fast_track = self.scene()
+        fast_track.lyrics = [
+            timed("A", 1.0, 3.0),
+            timed("B", 1.25, 3.5),
+        ]
+        pre_overlap = resolve_lyrics_cue_state(
+            fast_track, 1.24, 0.0, 0.0, "rise", 0.6, whole_lines=True, overlap_mode="stack",
+        )
+        self.assertGreater(pre_overlap.transition_progress, 0.9)
+
+        # 5. Entering overlapping cue with next_distance_fade must not drop opacity at the overlap start.
+        scene2, item2, fade_track = self.scene()
+        item2.source.subtitle_overlap_mode = "stack"
+        item2.source.subtitle_animation = "crossfade"
+        item2.source.subtitle_animation_duration = 0.5
+        item2.source.subtitle_context_lines = 1
+        item2.source.subtitle_next_lines = 1
+        item2.source.subtitle_next_distance_fade = 0.35
+        fade_track.lyrics = [
+            timed("First", 1.0, 4.0),
+            timed("Second", 2.0, 5.0),
+        ]
+        alphas = {}
+        original_draw2 = item2._draw_text
+
+        def _capture_alpha(label):
+            def _wrapped(painter, rect, flags, text, *args, **kwargs):
+                if text == "Second":
+                    alphas[label] = painter.opacity()
+                return original_draw2(painter, rect, flags, text, *args, **kwargs)
+            return _wrapped
+
+        with patch.object(item2, "_draw_text", side_effect=_capture_alpha("before")):
+            CanvasSnapshot.capture_track(scene2, fade_track, 1, 1, 0, elapsed_seconds=1.99, transparent=True)
+        with patch.object(item2, "_draw_text", side_effect=_capture_alpha("after")):
+            CanvasSnapshot.capture_track(scene2, fade_track, 1, 1, 0, elapsed_seconds=2.01, transparent=True)
+        self.assertIn("before", alphas)
+        self.assertIn("after", alphas)
+        self.assertAlmostEqual(alphas["before"], alphas["after"], delta=0.08)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,32 @@ SUBTITLE_ADVANCED_GROUPS = {
 
 FLASH_FIELDS = ("flash_filter", "flash_strength", "flash_glow", "flash_range",
                 "flash_thickness", "flash_speed", "flash_texture")
+SCREEN_EFFECT_TYPES = (
+    "side_flash",
+    "vignette",
+    "chromatic_aberration",
+    "film_grain",
+    "crt_scanlines",
+    "dreamy_bloom",
+    "vhs_retro",
+)
+SCREEN_EFFECT_PARAM_FIELDS = (
+    "screen_effect_intensity",
+    "screen_effect_size",
+    "screen_effect_softness",
+    "screen_effect_speed",
+)
+SCREEN_EFFECT_FIELDS = ("screen_effect_type", *FLASH_FIELDS, *SCREEN_EFFECT_PARAM_FIELDS)
+SCREEN_EFFECT_Z_BASE = 2_147_000_000
+SCREEN_EFFECT_DEFAULTS: dict[str, tuple[int, int, int, int]] = {
+    "side_flash": (50, 50, 50, 25),
+    "vignette": (55, 55, 60, 0),
+    "chromatic_aberration": (45, 65, 50, 25),
+    "film_grain": (45, 35, 25, 50),
+    "crt_scanlines": (50, 40, 25, 20),
+    "dreamy_bloom": (55, 60, 45, 20),
+    "vhs_retro": (45, 40, 50, 40),
+}
 
 
 class SourceType(str, Enum):
@@ -83,6 +109,7 @@ class Shadow:
 
 
 SUBTITLE_ANIMATIONS = ("glow", "rise", "crossfade", "slide", "zoom", "cascade", "bounce", "none")
+SUBTITLE_OVERLAP_MODES = ("stack", "center", "hold_camera", "skip", "wait", "sub_line", "duet")
 SUBTITLE_CUE_ENTRANCE_ANIMATIONS = (
     "fade", "slide_up", "slide_down", "slide_left", "slide_right",
     "zoom_in", "zoom_out", "pop", "blur", "wipe_right",
@@ -92,6 +119,7 @@ SUBTITLE_CUE_EXIT_ANIMATIONS = (
     "zoom_in", "zoom_out", "blur", "wipe_left",
 )
 TEXT_CASES = ("none", "upper", "lower", "capitalize", "small_caps")
+BACKGROUND_AMBIENT_STYLES = ("flow", "ink", "aurora", "prism", "lava")
 PROGRESS_KNOBS = ("auto", "none", "circle", "bar")
 LOOP_MOTIONS = ("none", "float", "breathe", "pulse", "sway", "spin", "drift", "wobble",
                 "orbit", "shake", "nod", "blink")
@@ -209,6 +237,7 @@ class Source:
     image_fit_mode: str = "cover"
     background_mode: str = "color"
     background_ambient: bool = False
+    background_ambient_style: str = "flow"
     background_ambient_blur: float = 24.0
     background_ambient_motion: float = 1.0
     background_bass_reactive: bool = False
@@ -220,6 +249,8 @@ class Source:
     background_track_transition_seconds: float = 0.7
     brightness: float = 0.0
     contrast: float = 0.0
+    saturation: float = 0.0
+    hue_shift: float = 0.0
     progress_value: float = 0.62
     progress_track_color: str = "#303842"
     progress_mode: str = "track"
@@ -245,6 +276,7 @@ class Source:
     subtitle_fallback: str = "Lyrics are not available for this track."
     subtitle_animation: str = "glow"
     subtitle_animation_duration: float = 0.36
+    subtitle_overlap_mode: str = "stack"
     subtitle_fade_in: float = 0.0
     subtitle_fade_out: float = 0.0
     subtitle_fade_in_animation: str = "fade"
@@ -366,6 +398,7 @@ class Source:
     level_meter_low_color: str = "#22C55E"
     level_meter_mid_color: str = "#FACC15"
     level_meter_high_color: str = "#EF4444"
+    screen_effect_type: str = "side_flash"
     flash_filter: int = 75
     flash_strength: int = 50
     flash_glow: int = 50
@@ -373,6 +406,10 @@ class Source:
     flash_thickness: int = 20
     flash_speed: int = 33
     flash_texture: int = 70
+    screen_effect_intensity: int = 50
+    screen_effect_size: int = 50
+    screen_effect_softness: int = 50
+    screen_effect_speed: int = 25
     particle_style: str = "dust"
     particle_density: int = 42
     particle_speed: float = 1.0
@@ -428,7 +465,8 @@ class Source:
             self.x = self.y = self.rotation = 0.0
             self.scale = 1.0
             self.group_id = None
-            self.z_index = 2_147_483_647
+            if self.z_index < SCREEN_EFFECT_Z_BASE:
+                self.z_index = SCREEN_EFFECT_Z_BASE
         if self.subtitle_cue_spacing is None:
             self.subtitle_cue_spacing = self.subtitle_line_spacing
         advanced = self.subtitle_advanced_settings
@@ -457,7 +495,7 @@ class Source:
         """Convert the model to JSON-compatible data."""
         result = asdict(self)
         if not self.is_screen_effect:
-            for key in FLASH_FIELDS:
+            for key in SCREEN_EFFECT_FIELDS:
                 result.pop(key)
         if self.keyframes == KeyframeAnimation():
             result.pop("keyframes")
@@ -694,6 +732,7 @@ class Source:
             )
         for name, allowed in (
             ("text_case", TEXT_CASES), ("progress_knob", PROGRESS_KNOBS),
+            ("background_ambient_style", BACKGROUND_AMBIENT_STYLES),
             ("title_feat_mode", TITLE_FEAT_MODES),
             ("loop_motion", LOOP_MOTIONS), ("mask_shape", MASK_SHAPES),
             ("music_reactive_effect", MUSIC_REACTIVE_EFFECTS),
@@ -702,6 +741,7 @@ class Source:
             ("now_playing_align", ("left", "center", "right")),
             ("album_disc_surface", ("artwork", "silver")),
             ("subtitle_flow_direction", ("up", "down", "left", "right")),
+            ("subtitle_overlap_mode", SUBTITLE_OVERLAP_MODES),
             ("subtitle_motion_easing", ("auto", "linear", "ease_in", "ease_out", "smooth")),
             ("subtitle_stagger_order", ("near_first", "far_first")),
             ("subtitle_intro_style", ("dots", "breathing", "wave", "bars", "ring", "orbit", "ripple", "comet")),
@@ -771,6 +811,8 @@ class Source:
             "visualizer_roundness": (0.0, 1.0),
             "background_ambient_blur": (0.0, 80.0),
             "background_ambient_motion": (0.0, 3.0),
+            "saturation": (-100.0, 100.0),
+            "hue_shift": (-180.0, 180.0),
             "album_disc_rpm": (0.0, 120.0),
             "album_disc_size": (0.25, 0.5),
             "album_disc_opening": (40.0, 180.0),
@@ -790,8 +832,14 @@ class Source:
                     f"Source '{source.name}' value for '{name}' must be between "
                     f"{minimum:g} and {maximum:g}."
                 )
+        if source.screen_effect_type not in SCREEN_EFFECT_TYPES:
+            raise ValueError(
+                f"Source '{source.name}' has an unsupported screen effect type: "
+                f"{source.screen_effect_type!r}."
+            )
         bounded_integers = {
             **dict.fromkeys(FLASH_FIELDS, (0, 100)),
+            **dict.fromkeys(SCREEN_EFFECT_PARAM_FIELDS, (0, 100)),
             "visualizer_bars": (VISUALIZER_MIN_BARS, VISUALIZER_MAX_BARS),
             # -1 means that lyric context is derived from source height. Track
             # lists use 0 because zero was never a valid visible-track count.

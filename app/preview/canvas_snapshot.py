@@ -19,7 +19,7 @@ from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QTransform
 
 from app.canvas.live_canvas import CanvasScene
-from app.animation.lyrics import lyric_progress
+from app.animation.lyrics import LyricCueAnimationPose, lyric_progress
 from app.animation.keyframes import (
     evaluate as evaluate_keyframes, active_track_keyframe_seconds, resolve_keyframe_transform,
 )
@@ -1103,6 +1103,11 @@ class CanvasSnapshot:
                     graphics_item._subtitle_word_highlight_ranges,
                     graphics_item._subtitle_timed_words, graphics_item._subtitle_row_fades,
                     graphics_item._subtitle_overlap_prior_rows,
+                    graphics_item._subtitle_overlap_camera_shift,
+                    graphics_item._subtitle_overlap_docked_extent,
+                    graphics_item._subtitle_overlap_row_poses,
+                    graphics_item._subtitle_overlap_row_blends,
+                    graphics_item._subtitle_overlap_cue_ids,
                     graphics_item._subtitle_gap_unblurred,
                     graphics_item._subtitle_before_first,
                     graphics_item._subtitle_blur_restore_lines,
@@ -1146,6 +1151,7 @@ class CanvasSnapshot:
                     track.lyrics_timing_offset_seconds, source.subtitle_timing_offset,
                     source.subtitle_animation, source.subtitle_animation_duration,
                     whole_lines=source.subtitle_karaoke_enabled,
+                    overlap_mode=source.subtitle_overlap_mode,
                 )
                 active_cue_index = cue_state.active_cue_index
                 display_cues, cue_index = lyrics_display_groups(
@@ -1164,6 +1170,11 @@ class CanvasSnapshot:
                 )
                 graphics_item._subtitle_timed_words = {}
                 graphics_item._subtitle_row_fades = {}
+                graphics_item._subtitle_overlap_camera_shift = 0.0
+                graphics_item._subtitle_overlap_docked_extent = 0.0
+                graphics_item._subtitle_overlap_row_poses = {}
+                graphics_item._subtitle_overlap_row_blends = {}
+                graphics_item._subtitle_overlap_cue_ids = ()
                 fades = resolve_lyrics_cue_animations(track, source, elapsed_seconds, cue_state)
                 timed_cues = {
                     index: (release, rows)
@@ -1171,25 +1182,171 @@ class CanvasSnapshot:
                         track, source, elapsed_seconds, cue_state, graphics_item._subtitle_intro_state,
                     )
                 }
-                # The newest overlapping phrase owns the normal current-line
-                # position. Older active phrases remain visible and highlighted
-                # above it until their own end, without changing stored timings.
+                def _cue_row_count(original_index: int) -> int:
+                    original_cue = track.lyrics[original_index]
+                    if source.subtitle_translation_enabled:
+                        original_cue = display_cue(original_cue)
+                    cue_text = LyricsService.decode_line_breaks(
+                        original_cue.get("text", "")
+                    ).strip()
+                    return max(1, sum(bool(row.strip()) for row in cue_text.splitlines()))
+
+                # Compute overlap camera shift, per-cue poses, and per-cue style blends
+                # according to source.subtitle_overlap_mode, using the configured lyric
+                # animation curve and preserving original cue spacing.
                 graphics_item._subtitle_overlap_prior_rows = 0
-                if len(cue_state.active_cue_indices) > 1 and lyric_cue is not None:
-                    members = lyric_cue.get("display_cue_indices", ())
-                    newest = cue_state.active_cue_indices[-1]
-                    for original_index in members:
-                        if original_index == newest:
-                            break
-                        original_cue = track.lyrics[original_index]
-                        if source.subtitle_translation_enabled:
-                            original_cue = display_cue(original_cue)
-                        previous_cue_text = LyricsService.decode_line_breaks(
-                            original_cue.get("text", "")
-                        ).strip()
-                        graphics_item._subtitle_overlap_prior_rows += max(
-                            1, sum(bool(row.strip()) for row in previous_cue_text.splitlines())
+                overlap_cue_poses: dict[int, LyricCueAnimationPose] = {}
+                overlap_cue_blends: dict[int, tuple[str, float]] = {}
+                overlap_mode = cue_state.overlap_mode
+                line_height = graphics_item._lyric_line_height()
+                horizontal = source.subtitle_flow_direction in {"left", "right"}
+                cue_spacing_val = (
+                    source.subtitle_line_spacing if horizontal
+                    else (source.subtitle_cue_spacing if source.subtitle_cue_spacing is not None
+                          else source.subtitle_line_spacing)
+                )
+                cue_pad = (cue_spacing_val - source.subtitle_line_spacing) / (2.0 * max(1.0, line_height))
+
+                if overlap_mode == "stack":
+                    if len(cue_state.active_cue_indices) > 1 and lyric_cue is not None:
+                        members = lyric_cue.get("display_cue_indices", ())
+                        newest = cue_state.active_cue_indices[-1]
+                        prior_rows = sum(_cue_row_count(idx) for idx in members if idx != newest)
+                        newest_rows = _cue_row_count(newest)
+                        prior_half = (prior_rows + 2.0 * cue_pad) / 2.0
+                        newest_half = (newest_rows + 2.0 * cue_pad) / 2.0
+                        eased_ov = lyric_progress(source, cue_state.overlap_progress)
+                        graphics_item._subtitle_overlap_camera_shift = (
+                            newest_half * (1.0 - eased_ov) - prior_half * eased_ov
                         )
+                        if cue_state.overlap_progress < 1.0:
+                            overlap_cue_blends[newest] = ("next", eased_ov)
+                    elif (len(cue_state.active_cue_indices) <= 1
+                          and cue_state.active_cue_index is not None
+                          and cue_state.overlap_exit_cue_index is not None
+                          and cue_state.overlap_exit_progress < 1.0):
+                        eased_exit = lyric_progress(source, cue_state.overlap_exit_progress)
+                        ended_idx = cue_state.overlap_exit_cue_index
+                        surviving = cue_state.active_cue_index
+                        overlap_cue_blends[ended_idx] = ("previous", 1.0 - eased_exit)
+                        if ended_idx > surviving:
+                            # Surviving earlier cue was one full cue-step above anchor; glide smoothly back.
+                            ended_step = _cue_row_count(ended_idx) + 2.0 * cue_pad
+                            graphics_item._subtitle_overlap_camera_shift = -ended_step * (1.0 - eased_exit)
+                elif overlap_mode in {"center", "duet"}:
+                    if len(cue_state.active_cue_indices) > 1:
+                        eased_ov = lyric_progress(source, cue_state.overlap_progress)
+                        newest = cue_state.active_cue_indices[-1]
+                        newest_rows = _cue_row_count(newest)
+                        newest_half = (newest_rows + 2.0 * cue_pad) / 2.0
+                        graphics_item._subtitle_overlap_camera_shift = newest_half * (1.0 - eased_ov)
+                        if cue_state.overlap_progress < 1.0:
+                            overlap_cue_blends[newest] = ("next", eased_ov)
+                        if overlap_mode == "duet":
+                            align = source.text_alignment
+                            if align == "left":
+                                split_x = min(source.width * 0.20, 120.0)
+                                offsets_x = (0.0, split_x)
+                            elif align == "right":
+                                split_x = min(source.width * 0.20, 120.0)
+                                offsets_x = (-split_x, 0.0)
+                            else:
+                                split_x = min(source.width * 0.14, 72.0)
+                                offsets_x = (-split_x, split_x)
+                            for pos, original_index in enumerate(cue_state.active_cue_indices):
+                                overlap_cue_poses[original_index] = LyricCueAnimationPose(
+                                    dx=offsets_x[pos % 2] * eased_ov,
+                                    scale=1.0 - 0.06 * eased_ov,
+                                )
+                    elif (len(cue_state.active_cue_indices) <= 1
+                          and cue_state.active_cue_index is not None
+                          and cue_state.overlap_exit_cue_index is not None
+                          and cue_state.overlap_exit_progress < 1.0):
+                        eased_exit = lyric_progress(source, cue_state.overlap_exit_progress)
+                        ended_idx = cue_state.overlap_exit_cue_index
+                        ended_half = (_cue_row_count(ended_idx) + 2.0 * cue_pad) / 2.0
+                        surviving = cue_state.active_cue_index
+                        camera_sign = 1.0 if ended_idx < surviving else -1.0
+                        graphics_item._subtitle_overlap_camera_shift = (
+                            camera_sign * ended_half * (1.0 - eased_exit)
+                        )
+                        overlap_cue_blends[ended_idx] = ("previous", 1.0 - eased_exit)
+                        if overlap_mode == "duet":
+                            align = source.text_alignment
+                            if align == "left":
+                                split_x = min(source.width * 0.20, 120.0)
+                                surv_dx = 0.0 if surviving < ended_idx else split_x
+                                ended_dx = 0.0 if ended_idx < surviving else split_x
+                            elif align == "right":
+                                split_x = min(source.width * 0.20, 120.0)
+                                surv_dx = -split_x if surviving < ended_idx else 0.0
+                                ended_dx = -split_x if ended_idx < surviving else 0.0
+                            else:
+                                split_x = min(source.width * 0.14, 72.0)
+                                surv_dx = -split_x if surviving < ended_idx else split_x
+                                ended_dx = -split_x if ended_idx < surviving else split_x
+                            rem = 1.0 - eased_exit
+                            overlap_cue_poses[surviving] = LyricCueAnimationPose(
+                                dx=surv_dx * rem, scale=1.0 - 0.06 * rem,
+                            )
+                            overlap_cue_poses[ended_idx] = LyricCueAnimationPose(
+                                dx=ended_dx * rem, scale=1.0 - 0.06 * rem,
+                            )
+                elif overlap_mode == "hold_camera":
+                    if cue_state.docked_cue_indices:
+                        docked_rows = sum(_cue_row_count(idx) for idx in cue_state.docked_cue_indices)
+                        docked_extent = docked_rows + 2.0 * cue_pad
+                        docked_half = docked_extent / 2.0
+                        # Keep camera pinned at primary cue; only highlight overlapping next cues in place.
+                        graphics_item._subtitle_overlap_camera_shift = docked_half
+                        graphics_item._subtitle_overlap_docked_extent = docked_extent
+                        eased_ov = lyric_progress(source, cue_state.overlap_progress)
+                        if cue_state.overlap_progress < 1.0:
+                            for original_index in cue_state.docked_cue_indices:
+                                overlap_cue_blends[original_index] = ("next", eased_ov)
+                    elif (cue_state.promote_progress < 1.0 and cue_state.active_cue_index is not None):
+                        # Keep the already-highlighted cue at full current emphasis while camera scrolls to it.
+                        overlap_cue_blends[cue_state.active_cue_index] = ("current", 1.0)
+                    elif (cue_state.overlap_exit_cue_index is not None
+                          and cue_state.overlap_exit_progress < 1.0):
+                        eased_exit = lyric_progress(source, cue_state.overlap_exit_progress)
+                        overlap_cue_blends[cue_state.overlap_exit_cue_index] = ("previous", 1.0 - eased_exit)
+                elif overlap_mode == "sub_line":
+                    flow_sign = -1.0 if source.subtitle_flow_direction == "down" else 1.0
+                    extra_gap = max(0.0, cue_spacing_val - source.subtitle_line_spacing)
+                    tuck = 0.0 if horizontal else (extra_gap + line_height * 0.14)
+                    if cue_state.docked_cue_indices:
+                        docked_rows = sum(_cue_row_count(idx) for idx in cue_state.docked_cue_indices)
+                        docked_extent = docked_rows + 2.0 * cue_pad
+                        docked_half = docked_extent / 2.0
+                        # Pin the primary current cue at the anchor while docked cues tuck underneath & shrink.
+                        graphics_item._subtitle_overlap_camera_shift = docked_half
+                        graphics_item._subtitle_overlap_docked_extent = docked_extent
+                        eased_dock = lyric_progress(source, cue_state.overlap_progress)
+                        dock_scale = 1.0 - 0.28 * eased_dock
+                        dock_dy = line_height * 0.12 * eased_dock if horizontal else (-flow_sign * tuck * eased_dock)
+                        for original_index in cue_state.docked_cue_indices:
+                            overlap_cue_poses[original_index] = LyricCueAnimationPose(
+                                dy=dock_dy, scale=dock_scale,
+                            )
+                            if cue_state.overlap_progress < 1.0:
+                                overlap_cue_blends[original_index] = ("next", eased_dock)
+                    elif (cue_state.promote_progress < 1.0 and cue_state.active_cue_index is not None):
+                        eased_promote = lyric_progress(source, cue_state.promote_progress)
+                        reached_dock = lyric_progress(source, cue_state.promote_from_dock)
+                        remaining = reached_dock * (1.0 - eased_promote)
+                        promote_dy = (
+                            line_height * 0.12 * remaining if horizontal
+                            else (-flow_sign * tuck * remaining)
+                        )
+                        overlap_cue_poses[cue_state.active_cue_index] = LyricCueAnimationPose(
+                            dy=promote_dy, scale=1.0 - 0.28 * remaining,
+                        )
+                        overlap_cue_blends[cue_state.active_cue_index] = ("current", 1.0)
+                    elif (cue_state.overlap_exit_cue_index is not None
+                          and cue_state.overlap_exit_progress < 1.0):
+                        eased_exit = lyric_progress(source, cue_state.overlap_exit_progress)
+                        overlap_cue_blends[cue_state.overlap_exit_cue_index] = ("previous", 1.0 - eased_exit)
                 lyric = LyricsService.decode_line_breaks(
                     lyric_cue.get("text", "") if lyric_cue else ""
                 )
@@ -1285,12 +1442,22 @@ class CanvasSnapshot:
                         for slot, line_count in enumerate(block_line_counts)
                         for line_index in range(line_count)
                     )
-                    if timed_cues or fades:
+                    if any(len(display_cues[d].get("display_cue_indices", (d,))) > 1 for d in range(first, last)):
+                        cue_ids: list[int] = []
+                        for display_index, line_count in zip(range(first, last), block_line_counts):
+                            originals = display_cues[display_index].get("display_cue_indices", (display_index,))
+                            if len(originals) == 1:
+                                cue_ids.extend((originals[0],) * line_count)
+                            else:
+                                for orig_idx in originals:
+                                    cue_ids.extend((orig_idx,) * _cue_row_count(orig_idx))
+                        graphics_item._subtitle_overlap_cue_ids = tuple(cue_ids)
+                    if timed_cues or fades or overlap_cue_poses or overlap_cue_blends:
                         row_offset = 0
                         for display_index, line_count in zip(range(first, last), block_line_counts):
                             cue = display_cues[display_index]
                             originals = cue.get("display_cue_indices", (display_index,))
-                            if not any(index in timed_cues or index in fades for index in originals):
+                            if not any(index in timed_cues or index in fades or index in overlap_cue_poses or index in overlap_cue_blends for index in originals):
                                 row_offset += line_count
                                 continue
                             for index in originals:
@@ -1303,10 +1470,17 @@ class CanvasSnapshot:
                                 original = track.lyrics[index]
                                 displayed = display_cue(original) if source.subtitle_translation_enabled else original
                                 rows = lyric_display_lines(LyricsService.decode_line_breaks(displayed.get("text", "")))
+                                row_span = max(1, len(rows))
                                 if index in fades:
-                                    for row in range(max(1, len(rows))):
+                                    for row in range(row_span):
                                         graphics_item._subtitle_row_fades[row_offset + row] = fades[index]
-                                row_offset += max(1, len(rows))
+                                if index in overlap_cue_poses:
+                                    for row in range(row_span):
+                                        graphics_item._subtitle_overlap_row_poses[row_offset + row] = overlap_cue_poses[index]
+                                if index in overlap_cue_blends:
+                                    for row in range(row_span):
+                                        graphics_item._subtitle_overlap_row_blends[row_offset + row] = overlap_cue_blends[index]
+                                row_offset += row_span
                     # Empty timed cues still reserve a strip slot (block_line_counts uses max(1, ...)).
                     # Preserve that slot in rendered text with an invisible row; dropping it
                     # shifts every following slot and can crash window_edges (KeyError).
@@ -1499,7 +1673,8 @@ class CanvasSnapshot:
                 graphics_item.update()
             filter_key = (
                 track.file_path, track.cover_path,
-                source.brightness, source.contrast, source.blur,
+                source.brightness, source.contrast,
+                source.saturation, source.hue_shift, source.blur,
             )
             if source.source_type is SourceType.ALBUM_COVER and source.album_frame_style == "cd":
                 original_discs.append((
@@ -1520,6 +1695,12 @@ class CanvasSnapshot:
                 if source.background_ambient:
                     ambient_motion = max(0.0, min(3.0, source.background_ambient_motion))
                     flow_step = round(global_seconds * ambient_motion * AMBIENT_FLOW_HZ)
+                    ambient_style = source.background_ambient_style
+                    ambient_bass_pulse = (
+                        max(0.0, min(1.0, float(bass_level))) * (source.background_bass_strength / 0.06)
+                        if source.background_bass_reactive and ambient_style != "flow" else 0.0
+                    )
+                    bass_step = round(max(0.0, min(3.5, ambient_bass_pulse)) * 32)
                     graphics_item._pixmap = _filtered_track_pixmap(
                         graphics_item,
                         lambda: create_cached_ambient_background(
@@ -1528,10 +1709,12 @@ class CanvasSnapshot:
                             track.cover_path, phase=global_seconds,
                             motion=ambient_motion,
                             brightness=source.brightness, contrast=source.contrast,
+                            saturation=source.saturation, hue_shift=source.hue_shift,
+                            style=ambient_style, bass_pulse=ambient_bass_pulse,
                         ),
                         ("ambient", round(source.width), round(source.height),
                          round(source.background_ambient_blur, 2), flow_step,
-                         *filter_key),
+                         ambient_style, bass_step, *filter_key),
                         prefiltered=True,
                     )
                 else:
@@ -1551,7 +1734,10 @@ class CanvasSnapshot:
                     blend = ease_in_out_cubic(
                         max(0.0, min(1.0, screen_elapsed / fade_seconds))
                     )
-                    filters = (source.brightness, source.contrast, source.blur)
+                    filters = (
+                        source.brightness, source.contrast,
+                        source.saturation, source.hue_shift, source.blur,
+                    )
                     if source.background_ambient:
                         previous_background = _filtered_track_pixmap(
                             graphics_item,
@@ -1563,10 +1749,13 @@ class CanvasSnapshot:
                                 previous_track.cover_path, phase=global_seconds,
                                 motion=ambient_motion,
                                 brightness=source.brightness, contrast=source.contrast,
+                                saturation=source.saturation, hue_shift=source.hue_shift,
+                                style=ambient_style, bass_pulse=ambient_bass_pulse,
                             ),
                             ("ambient-prev", round(source.width),
                              round(source.height),
                              round(source.background_ambient_blur, 2), flow_step,
+                             ambient_style, bass_step,
                              previous_track.file_path,
                              previous_track.cover_path, *filters),
                             prefiltered=True,
@@ -1643,7 +1832,8 @@ class CanvasSnapshot:
             )
             pose = source_loop_pose(source, global_seconds, elapsed_seconds, track_tempo)
             if (source.source_type is SourceType.BACKGROUND
-                    and source.background_bass_reactive):
+                    and source.background_bass_reactive
+                    and not (source.background_ambient and source.background_ambient_style != "flow")):
                 level = max(0.0, min(1.0, float(bass_level)))
                 bass_scale = 1.0 + level * source.background_bass_strength
                 pose = pose.combined(AnimationPose(
@@ -1819,7 +2009,8 @@ class CanvasSnapshot:
                 graphics_item._subtitle_line_style_indices = indices
                 graphics_item.update()
             for (graphics_item, raw, layout, intro_state, word_reveal, word_highlight_ranges, active_words, row_fades,
-                 overlap_prior_rows, gap_unblurred, before_first,
+                 overlap_prior_rows, overlap_camera_shift, overlap_docked_extent, overlap_row_poses, overlap_row_blends, overlap_cue_ids,
+                 gap_unblurred, before_first,
                  blur_restore_lines, blur_restore_progress, prefetch_line_count, prefetch_progress,
                  prefetch_entry_line_count, strip_window) in original_subtitle_motion:
                 graphics_item._subtitle_transition_raw = raw
@@ -1830,6 +2021,11 @@ class CanvasSnapshot:
                 graphics_item._subtitle_timed_words = active_words
                 graphics_item._subtitle_row_fades = row_fades
                 graphics_item._subtitle_overlap_prior_rows = overlap_prior_rows
+                graphics_item._subtitle_overlap_camera_shift = overlap_camera_shift
+                graphics_item._subtitle_overlap_docked_extent = overlap_docked_extent
+                graphics_item._subtitle_overlap_row_poses = overlap_row_poses
+                graphics_item._subtitle_overlap_row_blends = overlap_row_blends
+                graphics_item._subtitle_overlap_cue_ids = overlap_cue_ids
                 graphics_item._subtitle_gap_unblurred = gap_unblurred
                 graphics_item._subtitle_before_first = before_first
                 graphics_item._subtitle_blur_restore_lines = blur_restore_lines

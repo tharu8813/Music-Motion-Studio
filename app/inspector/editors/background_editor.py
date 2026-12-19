@@ -20,6 +20,7 @@ def edit(inspector: "SourceInspector", source: Source) -> None:
         album_art_background = source.background_mode == "album_art"
         inspector._set_field_visible("background_ambient", album_art_background)
         ambient_background = album_art_background and source.background_ambient
+        inspector._set_field_visible("background_ambient_style", ambient_background)
         inspector._set_field_visible("background_ambient_blur", ambient_background)
         inspector._set_field_visible("background_ambient_motion", ambient_background)
         inspector._set_field_visible("background_bass_reactive", ambient_background)

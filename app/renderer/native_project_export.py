@@ -489,8 +489,21 @@ def _export_prepared_project_document(
                 adapter_luid=adapter_luid,
                 encoder_arguments=tuple(encoder.get("arguments", ())),
                 screen_effects=tuple(
-                    tuple(getattr(s, key) for key in FLASH_FIELDS)
-                    for s in project.sources if s.visible and s.is_screen_effect
+                    (
+                        {"type": "side_flash", "params": [int(getattr(s, key)) for key in FLASH_FIELDS]}
+                        if s.screen_effect_type == "side_flash" else
+                        {
+                            "type": s.screen_effect_type,
+                            "intensity": int(s.screen_effect_intensity),
+                            "size": int(s.screen_effect_size),
+                            "softness": int(s.screen_effect_softness),
+                            "speed": int(s.screen_effect_speed),
+                        }
+                    )
+                    for s in sorted(
+                        (entry for entry in project.sources if entry.visible and entry.is_screen_effect),
+                        key=lambda entry: entry.z_index,
+                    )
                 ),
                 **({"video_sources": tuple(video_sources.values())} if video_sources else {}),
                 storage_path_callback=storage_path_callback,

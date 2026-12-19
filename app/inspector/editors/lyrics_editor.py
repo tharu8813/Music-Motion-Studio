@@ -21,6 +21,7 @@ from app.inspector.editors.base import FieldSection, MotionSection, editing, sho
 from app.models.source import Source
 from app.animation.lyrics import (
     LYRIC_CUE_ENTRANCE_LABELS, LYRIC_CUE_EXIT_LABELS, LYRIC_EFFECT_LABELS,
+    LYRIC_OVERLAP_MODE_LABELS,
 )
 from app.widgets.visual_preset_combo import VisualPresetComboBox
 
@@ -33,12 +34,13 @@ class LyricsSection(FieldSection):
 
     FAMILY = ("가사", "lyrics")
     MOTION_KEYS = ("subtitle_animation", "subtitle_animation_duration")
+    OVERLAP_KEYS = ("subtitle_overlap_mode",)
     FADE_DURATION_KEYS = ("subtitle_fade_in", "subtitle_fade_out")
     FADE_KEYS = (
         "subtitle_fade_in_animation", "subtitle_fade_in",
         "subtitle_fade_out_animation", "subtitle_fade_out",
     )
-    TRANSITION_KEYS = MOTION_KEYS + FADE_KEYS
+    TRANSITION_KEYS = MOTION_KEYS + OVERLAP_KEYS + FADE_KEYS
     ADVANCED_BASIC_FIELDS = {
         "motion": MOTION_KEYS,
         "layout": ("subtitle_context_lines", "subtitle_next_lines", "subtitle_line_spacing", "subtitle_cue_spacing", "text_alignment"),
@@ -47,22 +49,17 @@ class LyricsSection(FieldSection):
     }
 
     ROWS = (
-        ("subtitle_auto_shrink", "sub_layout"),
-        ("subtitle_auto_wrap", "sub_layout"),
-        ("subtitle_wrap_to_source", "sub_layout"),
-        ("subtitle_wrap_width", "sub_layout"),
-        ("subtitle_animation", "sub_transition"),
-        ("subtitle_animation_duration", "sub_transition"),
-        ("subtitle_fade_in_animation", "sub_cue_animation"),
-        ("subtitle_fade_in", "sub_cue_animation"),
-        ("subtitle_fade_out_animation", "sub_cue_animation"),
-        ("subtitle_fade_out", "sub_cue_animation"),
         ("subtitle_context_lines", "sub_layout"),
         ("subtitle_next_lines", "sub_layout"),
         ("subtitle_line_spacing", "sub_layout"),
         ("subtitle_cue_spacing", "sub_layout"),
-        ("subtitle_previous_opacity", "sub_prev"),
-        ("subtitle_current_scale", "sub_current"),
+        ("subtitle_auto_shrink", "sub_wrap"),
+        ("subtitle_auto_wrap", "sub_wrap"),
+        ("subtitle_wrap_to_source", "sub_wrap"),
+        ("subtitle_wrap_width", "sub_wrap"),
+        ("subtitle_current_scale", "sub_style"),
+        ("subtitle_previous_opacity", "sub_style"),
+        ("subtitle_translation_enabled", "sub_style"),
         ("subtitle_karaoke_enabled", "sub_karaoke"),
         ("subtitle_karaoke_lines", "sub_karaoke"),
         ("subtitle_accent_enabled", "sub_karaoke"),
@@ -71,7 +68,15 @@ class LyricsSection(FieldSection):
         ("subtitle_karaoke_pending_color", "sub_karaoke"),
         ("subtitle_karaoke_pending_brightness", "sub_karaoke"),
         ("subtitle_karaoke_offset", "sub_karaoke"),
-        ("subtitle_timing_offset", None),
+        ("subtitle_timing_offset", "sub_timing"),
+        ("subtitle_fallback", "sub_timing"),
+        ("subtitle_animation", "sub_transition"),
+        ("subtitle_animation_duration", "sub_transition"),
+        ("subtitle_overlap_mode", "sub_transition"),
+        ("subtitle_fade_in_animation", "sub_cue_animation"),
+        ("subtitle_fade_in", "sub_cue_animation"),
+        ("subtitle_fade_out_animation", "sub_cue_animation"),
+        ("subtitle_fade_out", "sub_cue_animation"),
     )
 
     LABELS = {
@@ -80,6 +85,7 @@ class LyricsSection(FieldSection):
         "subtitle_wrap_to_source": ("줄바꿈 기준", "Wrap width basis"),
         "subtitle_wrap_width": ("줄바꿈 너비", "Wrap width"),
         "subtitle_animation": ("전환 효과", "Transition effect"),
+        "subtitle_overlap_mode": ("겹치는 가사 처리", "Overlapping lyrics"),
         "subtitle_fade_in_animation": ("시작 애니메이션 효과", "Entrance animation effect"),
         "subtitle_fade_in": ("현재 가사 변경 시작 애니메이션", "Current cue entrance animation"),
         "subtitle_fade_out_animation": ("종료 애니메이션 효과", "Exit animation effect"),
@@ -91,6 +97,7 @@ class LyricsSection(FieldSection):
         "subtitle_cue_spacing": ("가사 묶음 간격", "Between lyric cues"),
         "subtitle_previous_opacity": ("이전 가사 불투명도", "Previous lyric opacity"),
         "subtitle_timing_offset": ("전체 가사 시간 보정 (초)", "All lyric timing offset (s)"),
+        "subtitle_fallback": ("가사 없음 대체 문구", "Fallback text (no lyrics)"),
         "subtitle_current_scale": ("현재 줄 크기", "Current line size"),
         "subtitle_accent_enabled": ("현재 줄 강조 색", "Current line accent"),
         "subtitle_karaoke_enabled": ("실시간 가사", "Real-time lyrics"),
@@ -101,16 +108,18 @@ class LyricsSection(FieldSection):
         "subtitle_karaoke_pending_color": ("부르기 전 색", "Pending lyric color"),
         "subtitle_karaoke_pending_brightness": ("부르기 전 밝기", "Pending brightness"),
         "subtitle_line_styles": ("줄별 스타일", "Per-line styles"),
+        "subtitle_translation_enabled": ("번역 가사 표시", "Show translated lyrics"),
         "subtitle_translation_style": ("번역 가사 스타일", "Translation lyric style"),
     }
 
     SECTION_TITLES = {
         "sub_transition": ("자막 전환 · 기본", "Subtitle transition · Basic"),
         "sub_cue_animation": ("가사 전환 애니메이션", "Lyric cue animation"),
-        "sub_layout": ("줄 배치 · 기본", "Line layout · Basic"),
-        "sub_prev": ("이전 줄 · 기본", "Previous lines · Basic"),
-        "sub_current": ("현재 줄 · 기본", "Current line · Basic"),
+        "sub_layout": ("줄 배치 · 간격", "Line layout · Spacing"),
+        "sub_wrap": ("줄바꿈 · 크기 맞추기", "Wrapping · Auto-fit"),
+        "sub_style": ("줄 스타일 · 번역", "Line styles · Translation"),
         "sub_karaoke": ("실시간 가사 · 색상과 타이밍", "Real-time lyrics · Colors and timing"),
+        "sub_timing": ("시간 보정 · 대체 문구", "Timing offset · Fallback"),
     }
 
     HELP = {
@@ -119,6 +128,7 @@ class LyricsSection(FieldSection):
         "wrap_to_source": ("요소 너비를 사용하거나 별도의 줄바꿈 너비를 지정합니다. 가로 이동에서는 각 가사의 표시 영역 너비를 사용합니다.", "Use the element width or a custom wrap width. Horizontal flow uses each cue's available width."),
         "wrap_width": ("배율 적용 전 픽셀 단위 너비입니다. 요소 크기와 별도로 줄바꿈 위치를 정합니다.", "Width in pixels before element scaling, independent of the element size."),
         "animation": ("재생 중 가사·자막 큐가 바뀔 때 적용할 효과입니다. 미리보기와 내보내기에 동일하게 적용됩니다.", "Effect used when a lyric or subtitle cue changes during playback. Applies to both preview and export."),
+        "overlap_mode": ("현재 가사와 다음 가사의 타이밍이 겹칠 때 강조·카메라·전환 동작을 선택합니다. 애니메이션 속도와 움직임은 설정한 전환 애니메이션을 따릅니다.", "Choose how overlapping lyric timings are highlighted and animated. Motion and timing follow the configured lyric transition animation."),
         "fade_in_animation": ("전환 효과가 없음일 때 현재 가사가 시작되며 나타나는 애니메이션 종류입니다.", "Entrance animation style for each current cue when transition effect is None."),
         "fade_in": ("가사 시작 시점부터 나타나는 애니메이션 시간입니다. 0초로 설정하면 꺼집니다.", "Duration of the cue entrance animation. Set to zero to disable."),
         "fade_out_animation": ("전환 효과가 없음일 때 현재 가사가 끝나며 사라지는 애니메이션 종류입니다.", "Exit animation style for each current cue when transition effect is None."),
@@ -130,6 +140,8 @@ class LyricsSection(FieldSection):
         "cue_spacing": ("이전·현재·다음 가사 묶음 사이의 여백입니다. 묶음 안 줄 간격과 별도로 조절하며, 가로 이동에서는 가사 영역 사이의 여백입니다.", "Gap between previous, current and next cue groups, independent of inner line spacing. In horizontal flow, this is the gap between cue columns."),
         "previous_opacity": ("지나간 가사 줄을 얼마나 흐리게 표시할지 정합니다.", "Controls how faint previous lyric lines appear."),
         "timing_offset": ("모든 곡의 가사를 초 단위로 앞당기거나 늦추는 공통 보정입니다. 곡별 보정값과 합산됩니다.", "Global timing adjustment for lyrics on every track. It is added to each track's individual offset."),
+        "fallback": ("곡에 가사가 없을 때 대신 표시할 문구입니다. 비워 두면 아무것도 표시하지 않습니다.", "Text shown when a track has no lyrics. Leave empty to display nothing."),
+        "translation_enabled": ("번역된 가사가 있는 곡에서 원문 아래에 번역 가사를 함께 표시합니다.", "Display translated lyrics beneath the original text when available."),
         "current_scale": ("앞뒤 가사 줄에 비해 현재 줄을 얼마나 크게 표시할지 정합니다. 1이면 모든 줄이 같은 크기입니다.", "How much larger the current line is than the surrounding lines. 1 keeps every line the same size."),
         "accent_enabled": ("현재 줄만 별도의 강조 색으로 표시합니다. 줄이 바뀔 때 색이 부드럽게 넘어갑니다.", "Shows the current line in its own accent color, blending smoothly as lines change."),
         "karaoke_enabled": ("이 요소에 표시되는 모든 곡에 공통으로 적용합니다. 일반 가사는 처음부터 줄 전체를 표시하고 다음 가사 시간에 전환합니다. TTML만 파일에 기록된 단어·음절 시간으로 강조합니다. 음악 분석이나 시간 추정은 하지 않습니다.", "Applies to every track displayed by this element. Ordinary lyrics show complete lines from the start until the next cue. Only TTML uses the file's word and syllable timings. No audio analysis or timing estimation is used."),
@@ -149,6 +161,9 @@ class LyricsSection(FieldSection):
         animation = VisualPresetComboBox("lyric")
         for value, labels in LYRIC_EFFECT_LABELS.items():
             animation.addItem(labels[1], value)
+        overlap_mode = VisualPresetComboBox("lyric_overlap")
+        for value, labels in LYRIC_OVERLAP_MODE_LABELS.items():
+            overlap_mode.addItem(labels[1], value)
         animation_duration = spin(0.05, 3.0, 0.05)
         animation.currentIndexChanged.connect(
             lambda _index: animation_duration.setEnabled(animation.currentData() != "none")
@@ -176,23 +191,20 @@ class LyricsSection(FieldSection):
         ), lines))
         self._lines_edited = False
         lines.textEdited.connect(self._mark_lines_edited)
+        fallback = QLineEdit()
+        fallback.setMaxLength(200)
         self.widgets: dict[str, QWidget] = {
-            "subtitle_auto_shrink": QCheckBox(),
-            "subtitle_auto_wrap": QCheckBox(),
-            "subtitle_wrap_to_source": wrap_basis,
-            "subtitle_wrap_width": spin(16, 100_000, 10),
-            "subtitle_animation": animation,
-            "subtitle_animation_duration": animation_duration,
-            "subtitle_fade_in_animation": fade_in_animation,
-            "subtitle_fade_in": spin(0, 3, 0.05),
-            "subtitle_fade_out_animation": fade_out_animation,
-            "subtitle_fade_out": spin(0, 3, 0.05),
             "subtitle_context_lines": context_lines,
             "subtitle_next_lines": next_lines,
             "subtitle_line_spacing": spin(0, 120, 1),
             "subtitle_cue_spacing": spin(0, 120, 1),
-            "subtitle_previous_opacity": spin(0.05, 0.9, 0.05),
+            "subtitle_auto_shrink": QCheckBox(),
+            "subtitle_auto_wrap": QCheckBox(),
+            "subtitle_wrap_to_source": wrap_basis,
+            "subtitle_wrap_width": spin(16, 100_000, 10),
             "subtitle_current_scale": spin(1.0, 2.0, 0.02),
+            "subtitle_previous_opacity": spin(0.05, 0.9, 0.05),
+            "subtitle_translation_enabled": QCheckBox(),
             "subtitle_karaoke_enabled": QCheckBox(),
             "subtitle_karaoke_lines": lines,
             "subtitle_accent_enabled": QCheckBox(),
@@ -202,6 +214,14 @@ class LyricsSection(FieldSection):
             "subtitle_karaoke_pending_brightness": spin(0, 1, 0.05),
             "subtitle_karaoke_offset": spin(-5, 5, 0.01),
             "subtitle_timing_offset": spin(-5.0, 5.0, 0.01),
+            "subtitle_fallback": fallback,
+            "subtitle_animation": animation,
+            "subtitle_animation_duration": animation_duration,
+            "subtitle_overlap_mode": overlap_mode,
+            "subtitle_fade_in_animation": fade_in_animation,
+            "subtitle_fade_in": spin(0, 3, 0.05),
+            "subtitle_fade_out_animation": fade_out_animation,
+            "subtitle_fade_out": spin(0, 3, 0.05),
         }
 
     def _mark_lines_edited(self, _text: str) -> None:
@@ -260,6 +280,8 @@ class LyricsSection(FieldSection):
         self.widgets["subtitle_wrap_width"].setSuffix(" px")
         self.widgets["subtitle_line_spacing"].setSuffix(" px")
         self.widgets["subtitle_cue_spacing"].setSuffix(" px")
+        self.widgets["subtitle_translation_enabled"].setText("사용" if korean else "Enabled")
+        self.widgets["subtitle_fallback"].setPlaceholderText("비워 두면 가사 없음 시 숨김" if korean else "Leave blank to hide when no lyrics")
         for key in self.FADE_DURATION_KEYS:
             self.widgets[key].setSuffix(" 초" if korean else " s")
             self.widgets[key].setSpecialValueText("없음" if korean else "None")
@@ -283,6 +305,9 @@ class LyricsSection(FieldSection):
         animation = self.widgets["subtitle_animation"]
         for index in range(animation.count()):
             animation.setItemText(index, LYRIC_EFFECT_LABELS[animation.itemData(index)][0 if korean else 1])
+        overlap = self.widgets["subtitle_overlap_mode"]
+        for index in range(overlap.count()):
+            overlap.setItemText(index, LYRIC_OVERLAP_MODE_LABELS[overlap.itemData(index)][0 if korean else 1])
 
     def notes(self, korean: bool) -> dict[str, str]:
         automatic = (

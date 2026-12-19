@@ -262,6 +262,7 @@ class ExportCanvasCapturer:
                 sample.track.lyrics_timing_offset_seconds, source.subtitle_timing_offset,
                 source.subtitle_animation, source.subtitle_animation_duration,
                 whole_lines=source.subtitle_karaoke_enabled,
+                overlap_mode=source.subtitle_overlap_mode,
             )
             transition = cue_state.transition_progress if cue_state.transitioning else None
             intro_state = resolve_lyrics_intro_state(sample.track, source, sample.elapsed_seconds,
@@ -287,6 +288,9 @@ class ExportCanvasCapturer:
                 cue_state.active_cue_indices, cue_state.held_cue_indices,
                 cue_state.latest_started_cue_index, cue_state.gap_unblurred,
                 cue_state.before_first,
+                cue_state.overlap_mode, cue_state.overlap_progress,
+                cue_state.overlap_exit_cue_index, cue_state.overlap_exit_progress,
+                cue_state.docked_cue_indices, cue_state.promote_progress, cue_state.promote_from_dock,
                 transition, cue_state.release_progress, prefetch,
                 cue_state.blur_restore_cue_indices, cue_state.blur_restore_progress,
                 intro_state,
@@ -344,6 +348,7 @@ class ExportCanvasCapturer:
                     sample.track.file_path,
                     sample.track.cover_path,
                     source.background_ambient,
+                    source.background_ambient_style,
                     source.background_ambient_blur,
                     source.background_ambient_motion,
                     source.background_bass_reactive,

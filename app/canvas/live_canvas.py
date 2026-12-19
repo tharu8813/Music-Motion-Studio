@@ -541,7 +541,7 @@ class LiveCanvas(QGraphicsView):
         if not effects or not rect.intersects(board):
             super().drawForeground(painter, rect)
             return
-        from app.preview.side_flash import apply_flash
+        from app.preview.screen_effects import apply_screen_effect
         scale = min(self.transform().m11(), 1280/max(board.width(), board.height()))
         frame = QImage(max(1, round(board.width()*scale)), max(1, round(board.height()*scale)),
                        QImage.Format.Format_RGB32)
@@ -549,7 +549,7 @@ class LiveCanvas(QGraphicsView):
             capture.setRenderHints(painter.renderHints())
             self.scene_model.render(capture, QRectF(frame.rect()), board, Qt.AspectRatioMode.IgnoreAspectRatio)
         for effect in effects:
-            frame = apply_flash(frame, effect, 0.0)
+            frame = apply_screen_effect(frame, effect, 0.0)
         painter.drawImage(board, frame)
 
     def source_content_bounds(self, source_id: str) -> QRectF | None:

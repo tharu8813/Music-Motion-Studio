@@ -40,8 +40,8 @@ from app.utils.waveform_paint import paint_waveform
 
 
 _ANIMATED_KINDS = frozenset({
-    "entrance", "exit", "loop", "reactive", "lyric", "intro", "intro_exit",
-    "visualizer", "particle",
+    "entrance", "exit", "loop", "reactive", "lyric", "lyric_overlap", "intro", "intro_exit",
+    "visualizer", "particle", "ambient",
 })
 _SELECTABLE = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 _TILE_WIDTH = 144
@@ -52,7 +52,9 @@ def _preview_color(kind: str, source: Source | None, accent: QColor) -> QColor:
     """Use glyph colors for text effects, not their transparent box fill."""
     if source is None:
         return QColor(accent)
-    glyph_motion = kind in {"entrance", "exit", "loop", "reactive", "lyric", "intro", "intro_exit"}
+    glyph_motion = kind in {
+        "entrance", "exit", "loop", "reactive", "lyric", "lyric_overlap", "intro", "intro_exit",
+    }
     if glyph_motion and source.source_type in {SourceType.TEXT, SourceType.TIME, SourceType.LYRICS}:
         value = (
             source.subtitle_accent_color
@@ -103,6 +105,7 @@ def _gallery_progress(kind: str, elapsed: float) -> float:
         "entrance": (0.12, 0.90, 0.38),
         "exit": (0.50, 1.35, 0.40),
         "lyric": (0.30, 1.45, 0.50),
+        "lyric_overlap": (0.05, 2.20, 0.35),
     }[kind]
     phase = max(0.0, elapsed) % (lead + action + hold)
     if phase <= lead:
@@ -181,6 +184,160 @@ def _paint_lyric_thumbnail(
         painter.restore()
 
 
+def _paint_lyric_overlap_thumbnail(
+    painter: QPainter, mode: str, progress: float, source: Source | None, color: QColor,
+) -> None:
+    """Demonstrate how two overlapping cues behave under each overlap mode."""
+    base = source if source is not None else Source(SourceType.LYRICS, "Lyrics")
+    instant = base.subtitle_animation == "none"
+
+    def eased(raw: float) -> float:
+        clamped = max(0.0, min(1.0, raw))
+        if instant:
+            return 1.0 if clamped > 0.0 else 0.0
+        return lyric_progress(base, clamped)
+
+    # Timeline across progress 0..1:
+    # 0.00..0.08: brief lead with LINE 1 singing alone.
+    # 0.08..0.64: Overlap window (enter transition 0.08..0.28, clear hold 0.28..0.64).
+    # 0.64..1.00: LINE 1 ends, LINE 2 continues / promotes (transition 0.64..0.86).
+    enter = eased((progress - 0.08) / 0.20) if progress >= 0.08 else 0.0
+    finish = eased((progress - 0.64) / 0.22) if progress >= 0.64 else 0.0
+    muted = QColor(COLORS["muted"])
+    center_y = 36.0
+
+    # Subtle anchor reference line on the left so camera shift vs pinned anchor is obvious.
+    painter.save()
+    guide = QColor(COLORS["border"])
+    guide.setAlphaF(0.65)
+    painter.setPen(QPen(guide, 1.0, Qt.PenStyle.DashLine))
+    painter.drawLine(QPointF(6.0, center_y), QPointF(106.0, center_y))
+    painter.restore()
+
+    # Defaults for each line: (dx, y, scale, alpha, highlighted)
+    line1_dx, line1_y, line1_scale, line1_alpha, line1_hi = 0.0, center_y, 1.0, 1.0, True
+    line2_dx, line2_y, line2_scale, line2_alpha, line2_hi = 0.0, 56.0, 0.92, 0.42, False
+    show_center_marks = False
+
+    if mode == "stack":
+        # Both highlighted at full cue spacing; camera glides from LINE 1 to LINE 2.
+        line1_y = center_y - 20.0 * enter
+        line2_y = 56.0 - 20.0 * enter
+        line1_hi = finish < 0.5
+        line1_alpha = 1.0 - 0.58 * finish
+        line1_scale = 1.0 - 0.08 * finish
+        line2_hi = enter > 0.15
+        line2_alpha = 0.42 + 0.58 * enter
+        line2_scale = 0.92 + 0.08 * enter
+    elif mode == "center":
+        # Both highlighted at full cue spacing; camera glides to midpoint, then to LINE 2.
+        line1_y = center_y - 10.0 * enter - 10.0 * finish
+        line2_y = 56.0 - 10.0 * enter - 10.0 * finish
+        line1_hi = finish < 0.5
+        line1_alpha = 1.0 - 0.58 * finish
+        line1_scale = 1.0 - 0.08 * finish
+        line2_hi = enter > 0.15
+        line2_alpha = 0.42 + 0.58 * enter
+        line2_scale = 0.92 + 0.08 * enter
+        show_center_marks = enter > 0.15 and finish < 0.85
+    elif mode == "hold_camera":
+        # Camera stays pinned on LINE 1 while LINE 2 highlights in place at full spacing;
+        # once LINE 1 ends, camera scrolls to LINE 2 while keeping it highlighted.
+        line1_y = center_y - 20.0 * finish
+        line2_y = 56.0 - 20.0 * finish
+        line1_hi = finish < 0.35
+        line1_alpha = 1.0 - 0.58 * finish
+        line1_scale = 1.0 - 0.08 * finish
+        line2_hi = enter > 0.15 or finish > 0.0
+        line2_alpha = 0.42 + 0.58 * enter
+        line2_scale = 0.92 + 0.08 * enter
+    elif mode == "skip":
+        # LINE 1 immediately skips to previous when LINE 2 starts.
+        line1_y = center_y - 20.0 * enter
+        line2_y = 56.0 - 20.0 * enter
+        line1_hi = enter < 0.25
+        line1_alpha = 1.0 - 0.62 * enter
+        line1_scale = 1.0 - 0.10 * enter
+        line2_hi = enter >= 0.25
+        line2_alpha = 0.42 + 0.58 * enter
+        line2_scale = 0.92 + 0.08 * enter
+    elif mode == "wait":
+        # LINE 1 stays highlighted at center; LINE 2 waits dimmed until LINE 1 ends.
+        line1_y = center_y - 20.0 * finish
+        line2_y = 56.0 - 20.0 * finish
+        line1_hi = finish < 0.35
+        line1_alpha = 1.0 - 0.60 * finish
+        line1_scale = 1.0 - 0.08 * finish
+        line2_hi = finish >= 0.35
+        line2_alpha = 0.42 + 0.58 * finish
+        line2_scale = 0.92 + 0.08 * finish
+    elif mode == "sub_line":
+        # LINE 1 stays at center; LINE 2 tucks right below LINE 1 & shrinks, then promotes!
+        line1_y = center_y - 20.0 * finish
+        line1_hi = finish < 0.35
+        line1_alpha = 1.0 - 0.60 * finish
+        line1_scale = 1.0 - 0.08 * finish
+        docked_y = center_y + 13.5
+        line2_y = (56.0 + (docked_y - 56.0) * enter) * (1.0 - finish) + center_y * finish
+        docked_scale = 0.92 + (0.72 - 0.92) * enter
+        line2_scale = docked_scale * (1.0 - finish) + 1.0 * finish
+        line2_hi = enter > 0.15 or finish > 0.0
+        line2_alpha = 0.42 + 0.58 * enter
+    elif mode == "duet":
+        # Both highlighted at full cue spacing; LINE 1 shifts left, LINE 2 shifts right.
+        split = 15.0 * enter * (1.0 - finish)
+        line1_dx = -split
+        line2_dx = split
+        line1_y = center_y - 10.0 * enter - 10.0 * finish
+        line2_y = 56.0 - 10.0 * enter - 10.0 * finish
+        line1_hi = finish < 0.5
+        line1_alpha = 1.0 - 0.58 * finish
+        line1_scale = 1.0 - 0.06 * enter - 0.04 * finish
+        line2_hi = enter > 0.15
+        line2_alpha = 0.42 + 0.58 * enter
+        line2_scale = 0.92 + 0.02 * enter + 0.06 * finish
+
+    if show_center_marks:
+        # Subtle camera center ticks showing focus between the two active lines.
+        painter.save()
+        tick_color = QColor(color)
+        tick_color.setAlphaF(0.45 * enter * (1.0 - finish))
+        painter.setPen(QPen(tick_color, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(9.0, center_y), QPointF(15.0, center_y))
+        painter.drawLine(QPointF(97.0, center_y), QPointF(103.0, center_y))
+        painter.restore()
+
+    alignment = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine
+    bounds = QRectF(-48, -10, 96, 20)
+    for label, dx, y, scale, alpha, highlighted in (
+        ("LINE 1", line1_dx, line1_y, line1_scale, line1_alpha, line1_hi),
+        ("LINE 2", line2_dx, line2_y, line2_scale, line2_alpha, line2_hi),
+    ):
+        font = QFont("Segoe UI")
+        font.setPixelSize(11)
+        font.setBold(highlighted)
+        painter.save()
+        painter.setOpacity(max(0.08, min(1.0, alpha)))
+        painter.translate(56.0 + dx, y)
+        painter.scale(scale, scale)
+        painter.setFont(font)
+        if highlighted and base.subtitle_animation == "glow":
+            metrics = QFontMetricsF(font)
+            text_path = QPainterPath()
+            text_path.addText(
+                QPointF(-metrics.horizontalAdvance(label) / 2.0, metrics.ascent() * 0.40),
+                font, label,
+            )
+            halo = QColor(color)
+            halo.setAlphaF(0.30)
+            painter.setPen(QPen(halo, 5.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(text_path)
+        painter.setPen(QPen(color if highlighted else muted))
+        painter.drawText(bounds, alignment, label)
+        painter.restore()
+
+
 def _preview_icon(
     kind: str, value: object, seconds: float, source: Source | None = None, *,
     scale: float = 1.0, demo_progress: float | None = None, demo_loop_period: float | None = None,
@@ -215,6 +372,8 @@ def _preview_icon(
 
     if kind == "lyric":
         _paint_lyric_thumbnail(p, key, t, source, color)
+    elif kind == "lyric_overlap":
+        _paint_lyric_overlap_thumbnail(p, key, t, source, color)
     elif kind in {"entrance", "exit", "loop", "reactive"}:
         if key == "custom":
             p.setPen(QPen(accent, 2))
@@ -342,6 +501,26 @@ def _preview_icon(
             p.setPen(QPen(QColor(255, 255, 255, 180), 1.5))
             p.drawRoundedRect(outer, source.border_radius if source else 0,
                               source.border_radius if source else 0)
+    elif kind == "ambient":
+        from app.preview.album_art import _render_ambient_field
+        sample_palette = (
+            ((18, 22, 36), 0.36),
+            ((226, 72, 118), 0.28),
+            ((54, 178, 240), 0.22),
+            ((246, 196, 84), 0.14),
+        )
+        blur_val = source.background_ambient_blur if source is not None else 20.0
+        pulse = (
+            0.35 + 0.65 * (0.5 + 0.5 * sin(seconds * pi * 2.2))
+            if key != "flow" and (source is None or source.background_bass_reactive)
+            else 0.0
+        )
+        field = _render_ambient_field(
+            sample_palette, 104, 64, min(32.0, blur_val), seconds * 1.4,
+            style=key, bass_pulse=pulse,
+        )
+        if not field.isNull():
+            p.drawImage(QRectF(4, 3, w - 8, h - 6), field)
     elif kind == "visualizer":
         # Shared Canvas / export drawing primitive; one representative audio frame.
         levels = [0.16 + .76 * abs(sin(i * .61 + .8 + seconds * 1.2)) ** .9
@@ -641,12 +820,14 @@ class _PresetTileDelegate(QStyledItemDelegate):
             seconds = max(0.3, source.animation_out_duration if source else 1.6) * 0.26
         elif kind == "lyric":
             seconds = max(0.8, source.subtitle_animation_duration if source else 1.6) * 0.26
+        elif kind == "lyric_overlap":
+            seconds = 0.52
         elif kind == "loop":
             seconds = (source.loop_motion_period if source else 1.6) * 0.25
         else:
             seconds = .6
         if active and kind in _ANIMATED_KINDS and value not in {"none", "custom"}:
-            if kind in {"entrance", "exit", "lyric"}:
+            if kind in {"entrance", "exit", "lyric", "lyric_overlap"}:
                 return _preview_icon(
                     kind, value, 0.0, source, scale=scale,
                     demo_progress=_gallery_progress(kind, self.seconds),
@@ -659,7 +840,12 @@ class _PresetTileDelegate(QStyledItemDelegate):
             return _preview_icon(kind, value, seconds + self.seconds, source, scale=scale)
         key = (value, scale)
         if key not in self._still_icons:
-            self._still_icons[key] = _preview_icon(kind, value, seconds, source, scale=scale)
+            if kind == "lyric_overlap":
+                self._still_icons[key] = _preview_icon(
+                    kind, value, 0.0, source, scale=scale, demo_progress=0.52,
+                )
+            else:
+                self._still_icons[key] = _preview_icon(kind, value, seconds, source, scale=scale)
         return self._still_icons[key]
 
     def helpEvent(self, event, view, option, index) -> bool:

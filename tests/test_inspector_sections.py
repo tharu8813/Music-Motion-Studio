@@ -63,6 +63,7 @@ class LyricsSectionTests(unittest.TestCase):
     def test_bindings_kinds_and_previous_line_dependency(self) -> None:
         kinds = {key: kind for key, (_path, _widget, kind) in self.section.bindings().items()}
         self.assertEqual(kinds.pop("subtitle_animation"), "combo")
+        self.assertEqual(kinds.pop("subtitle_overlap_mode"), "combo")
         self.assertEqual(kinds.pop("subtitle_accent_enabled"), "check")
         self.assertEqual(kinds.pop("subtitle_karaoke_enabled"), "check")
         self.assertEqual(kinds.pop("subtitle_karaoke_lines"), "line")
@@ -74,6 +75,8 @@ class LyricsSectionTests(unittest.TestCase):
         self.assertEqual(kinds.pop("subtitle_wrap_to_source"), "combo")
         self.assertEqual(kinds.pop("subtitle_fade_in_animation"), "combo")
         self.assertEqual(kinds.pop("subtitle_fade_out_animation"), "combo")
+        self.assertEqual(kinds.pop("subtitle_translation_enabled"), "check")
+        self.assertEqual(kinds.pop("subtitle_fallback"), "line")
         self.assertEqual(set(kinds.values()), {"spin"})
         self.assertIsInstance(self.section.widgets["subtitle_animation"], QComboBox)
 
@@ -479,6 +482,52 @@ class VisualizerSectionTests(unittest.TestCase):
                 host.removeEventFilter(counter)
                 self.assertEqual(counter.hides, 0)
                 self.assertFalse(host.isHidden())
+
+    def test_newly_exposed_fields_and_grouped_sections_update_store(self) -> None:
+        from app.inspector.source_inspector import SourceInspector
+        from app.services.source_store import SourceStore
+        from app.utils.i18n import Translator
+
+        store = SourceStore()
+        inspector = SourceInspector(store, Translator())
+        self.addCleanup(inspector.deleteLater)
+        self.addCleanup(inspector.close)
+        lyrics = Source(SourceType.LYRICS, "Lyrics")
+        store.add(lyrics)
+        store.select(lyrics.id)
+
+        # Newly exposed lyrics fields (subtitle_fallback, subtitle_translation_enabled)
+        fallback_edit = inspector.lyrics.widgets["subtitle_fallback"]
+        self.assertFalse(fallback_edit.isHidden())
+        fallback_edit.setText("가사 없음")
+        fallback_edit.editingFinished.emit()
+        self.assertEqual(store.get(lyrics.id).subtitle_fallback, "가사 없음")
+
+        trans_check = inspector.lyrics.widgets["subtitle_translation_enabled"]
+        self.assertFalse(trans_check.isHidden())
+        trans_check.setChecked(False)
+        self.assertFalse(store.get(lyrics.id).subtitle_translation_enabled)
+
+        # Newly exposed universal timeline window fields (timeline_start, timeline_duration)
+        self.assertFalse(inspector._sections[("other", "adv_timeline")].isHidden())
+        inspector.timeline_start_spin.setValue(12.5)
+        inspector.timeline_duration_spin.setValue(30.0)
+        updated = store.get(lyrics.id)
+        self.assertAlmostEqual(updated.timeline_start, 12.5)
+        self.assertAlmostEqual(updated.timeline_duration, 30.0)
+
+        # Reorganized collapsible groups exist across all tabs
+        for key in (
+            ("special", "sub_layout"), ("special", "sub_wrap"), ("special", "sub_style"),
+            ("special", "sub_karaoke"), ("special", "sub_timing"),
+            ("layout", "tf_geometry"), ("layout", "tf_transform"),
+            ("special", "text_font"), ("special", "text_detail"),
+            ("shape", "design_fill"), ("shape", "design_shadow"), ("shape", "design_shape"),
+            ("shape", "design_filter"),
+            ("animation", "sub_transition"), ("animation", "anim_edges"), ("animation", "anim_loop"),
+            ("other", "adv_layer"), ("other", "adv_timeline"),
+        ):
+            self.assertIn(key, inspector._sections)
 
 
 if __name__ == "__main__":

@@ -806,11 +806,11 @@ class MainWindow(QMainWindow):
 
     def _selected_editable_sources(self) -> list[Source]:
         """Return selected, editable Canvas source models in drawing order."""
-        selected_ids = {
-            item.source.id for item in self.canvas.scene_model.selectedItems()
-            if hasattr(item, "source") and not item.source.locked
-        }
-        return [source for source in self.store.sources() if source.id in selected_ids]
+        selected_ids = set(self.store.selected_ids)
+        return [
+            source for source in self.store.sources()
+            if source.id in selected_ids and not source.locked
+        ]
 
     def _duplicate_selected_sources(self) -> None:
         """Duplicate every selected source with a visible offset."""
@@ -1495,6 +1495,8 @@ class MainWindow(QMainWindow):
         self.left_tabs.addTab(self.source_sidebar, "")
         self.left_tabs.addTab(self.content_library_panel, "")
         self.layer_panel = LayerPanel(self.store, self.translator)
+        self.layer_panel.delete_requested.connect(self._delete_selected_sources)
+        self.layer_panel.duplicate_requested.connect(self._duplicate_selected_sources)
         self.left_tabs.addTab(self.layer_panel, "")
         self.left_tabs.setElideMode(Qt.TextElideMode.ElideNone)
         self.left_tabs.tabBar().setExpanding(True)
@@ -4694,11 +4696,7 @@ class MainWindow(QMainWindow):
 
     def _delete_selected_sources(self) -> None:
         """Remove each selected, non-locked source from the canvas."""
-        selected_ids = [
-            item.source.id
-            for item in self.canvas.scene_model.selectedItems()
-            if hasattr(item, "source") and not item.source.locked
-        ]
+        selected_ids = [source.id for source in self._selected_editable_sources()]
         for source_id in selected_ids:
             self.store.remove(source_id)
         if selected_ids:

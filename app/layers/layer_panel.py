@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from app.ui.design_system import COLORS
 
-from PySide6.QtCore import QItemSelectionModel, Qt, QTimer, Signal
+from PySide6.QtCore import QItemSelectionModel, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QMenu,
     QPushButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -38,6 +39,9 @@ class LayerTreeWidget(QTreeWidget):
 
 class LayerPanel(QFrame):
     """Layer tree providing visibility, locking, grouping, and z-order controls."""
+
+    delete_requested = Signal()
+    duplicate_requested = Signal()
 
     _kind_role = Qt.ItemDataRole.UserRole + 1
     _group_role = Qt.ItemDataRole.UserRole + 2
@@ -84,6 +88,8 @@ class LayerPanel(QFrame):
             QAbstractItemView.EditTrigger.DoubleClicked
             | QAbstractItemView.EditTrigger.EditKeyPressed
         )
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._open_context_menu)
         layout.addWidget(self.tree, 1)
         controls = QHBoxLayout()
         self.front_button = QPushButton("⇈")
@@ -93,6 +99,7 @@ class LayerPanel(QFrame):
         self.unlock_all_button = QPushButton()
         self.group_button = QPushButton()
         self.ungroup_button = QPushButton()
+        self.delete_button = QPushButton()
         controls.addWidget(self.front_button)
         controls.addWidget(self.up_button)
         controls.addWidget(self.down_button)
@@ -101,6 +108,7 @@ class LayerPanel(QFrame):
         controls.addWidget(self.unlock_all_button)
         controls.addWidget(self.group_button)
         controls.addWidget(self.ungroup_button)
+        controls.addWidget(self.delete_button)
         layout.addLayout(controls)
         self.tree.itemChanged.connect(self._item_changed)
         self.tree.currentItemChanged.connect(self._current_changed)
@@ -113,6 +121,7 @@ class LayerPanel(QFrame):
         self.group_button.clicked.connect(self._create_group)
         self.ungroup_button.clicked.connect(self._ungroup)
         self.unlock_all_button.clicked.connect(lambda: self.store.unlock_all())
+        self.delete_button.clicked.connect(self._request_delete)
         store.source_added.connect(lambda _source: self.schedule_refresh())
         store.source_removed.connect(lambda _source_id: self.schedule_refresh())
         store.source_changed.connect(lambda _source: self.schedule_refresh())
@@ -132,6 +141,11 @@ class LayerPanel(QFrame):
         )
         self.group_button.setText("그룹" if korean else "Group")
         self.ungroup_button.setText("해제" if korean else "Ungroup")
+        self.delete_button.setText("삭제" if korean else "Delete")
+        self.delete_button.setToolTip(
+            "선택한 레이어를 삭제합니다 (Delete)." if korean else
+            "Delete selected layers (Delete)."
+        )
         self.unlock_all_button.setText("잠금 해제" if korean else "Unlock all")
         self.unlock_all_button.setToolTip(
             "잠긴 모든 레이어의 잠금을 해제합니다." if korean else
@@ -400,18 +414,25 @@ class LayerPanel(QFrame):
         selected = set(self.selected_source_ids())
         all_sources = self.store.sources()
         ordered = [s for s in all_sources if not s.is_screen_effect]
-        fixed = any(s.is_screen_effect and s.id in selected for s in all_sources)
-        selected_indices = [
-            index for index, source in enumerate(ordered) if source.id in selected
-        ]
-        can_forward = not fixed and any(
-            index + 1 < len(ordered) and ordered[index + 1].id not in selected
-            for index in selected_indices
-        )
-        can_backward = not fixed and any(
-            index > 0 and ordered[index - 1].id not in selected
-            for index in selected_indices
-        )
+        effects_ordered = [s for s in all_sources if s.is_screen_effect]
+        has_effect = any(s.is_screen_effect and s.id in selected for s in all_sources)
+        has_regular = any(not s.is_screen_effect and s.id in selected for s in all_sources)
+        if has_effect and has_regular:
+            can_forward = False
+            can_backward = False
+        else:
+            partition = effects_ordered if has_effect else ordered
+            selected_indices = [
+                index for index, source in enumerate(partition) if source.id in selected
+            ]
+            can_forward = any(
+                index + 1 < len(partition) and partition[index + 1].id not in selected
+                for index in selected_indices
+            )
+            can_backward = any(
+                index > 0 and partition[index - 1].id not in selected
+                for index in selected_indices
+            )
         self.front_button.setEnabled(can_forward)
         self.up_button.setEnabled(can_forward)
         self.down_button.setEnabled(can_backward)
@@ -419,7 +440,7 @@ class LayerPanel(QFrame):
         locked_count = sum(source.locked for source in all_sources)
         self.unlock_all_button.setEnabled(locked_count > 0)
         self.unlock_all_button.setVisible(locked_count > 0)
-        self.group_button.setEnabled(not fixed and len(selected) >= 2)
+        self.group_button.setEnabled(not has_effect and len(selected) >= 2)
         selected_groups = {
             item.data(0, self._group_role)
             for item in self.tree.selectedItems()
@@ -432,11 +453,53 @@ class LayerPanel(QFrame):
                 if source.id in selected
             )
         )
+        self.delete_button.setEnabled(bool(selected))
         korean = self.translator.is_korean
         self.summary_label.setText(
             f"{len(all_sources)}개 · {len(selected)}개 선택"
             if korean else f"{len(all_sources)} layers · {len(selected)} selected"
         )
+
+    def _request_delete(self) -> None:
+        if self.selected_source_ids():
+            self.delete_requested.emit()
+
+    def _open_context_menu(self, position: QPoint) -> None:
+        item = self.tree.itemAt(position)
+        if item is None or item.data(0, self._kind_role) != "source":
+            return
+        source_id = str(item.data(0, Qt.ItemDataRole.UserRole))
+        source = self.store.get(source_id)
+        if source is None:
+            return
+        if not source.locked and not item.isSelected():
+            self.tree.clearSelection()
+            item.setSelected(True)
+            self.tree.setCurrentItem(item)
+        korean = self.translator.is_korean
+        menu = QMenu(self)
+        vis_action = menu.addAction(
+            ("숨기기" if source.visible else "표시") if korean
+            else ("Hide" if source.visible else "Show")
+        )
+        lock_action = menu.addAction(
+            ("잠금 해제" if source.locked else "잠그기") if korean
+            else ("Unlock" if source.locked else "Lock")
+        )
+        menu.addSeparator()
+        duplicate_action = menu.addAction("복제" if korean else "Duplicate")
+        delete_action = menu.addAction("삭제" if korean else "Delete")
+        duplicate_action.setEnabled(not source.locked and bool(self.selected_source_ids()))
+        delete_action.setEnabled(not source.locked and bool(self.selected_source_ids()))
+        chosen = menu.exec(self.tree.viewport().mapToGlobal(position))
+        if chosen is vis_action:
+            self.store.update(source_id, visible=not source.visible)
+        elif chosen is lock_action:
+            self.store.update(source_id, locked=not source.locked)
+        elif chosen is duplicate_action:
+            self.duplicate_requested.emit()
+        elif chosen is delete_action:
+            self.delete_requested.emit()
 
     def _create_group(self) -> None:
         selected = self.selected_source_ids()

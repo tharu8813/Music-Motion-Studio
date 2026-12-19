@@ -1482,9 +1482,9 @@ class ExportPreviewDialog(QDialog):
                     painter.end()
                 self._composite_export_overlays(track, elapsed)
                 if self._screen_effects:
-                    from app.preview.side_flash import apply_flash
+                    from app.preview.screen_effects import apply_screen_effect
                     for effect in self._screen_effects:
-                        self._image = apply_flash(self._image, effect, effect_seconds)
+                        self._image = apply_screen_effect(self._image, effect, effect_seconds)
             self._last_composition_key = composition_key
         time_text = (
             f"{format_timestamp(self.timeline.value() / TIMELINE_SCALE)} / "
@@ -2116,6 +2116,7 @@ class ExportPreviewDialog(QDialog):
             resolve_lyrics_cue_state(
                 track, elapsed, track.lyrics_timing_offset_seconds,
                 source.subtitle_timing_offset, "none", source.subtitle_animation_duration,
+                overlap_mode=source.subtitle_overlap_mode,
             )
             for source in self._cached_step_lyrics
             if source.id in raster_dynamic_ids and elapsed is not None

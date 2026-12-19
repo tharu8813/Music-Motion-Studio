@@ -6,7 +6,7 @@ from collections.abc import Iterable
 
 from PySide6.QtCore import QObject, Signal
 
-from app.models.source import FLASH_FIELDS, Source, SourceType
+from app.models.source import SCREEN_EFFECT_FIELDS, SCREEN_EFFECT_Z_BASE, Source, SourceType
 from app.models.source_registry import source_registry
 from app.models.layer import LayerGroup
 
@@ -31,6 +31,12 @@ class SourceStore(QObject):
 
     def add(self, source: Source) -> None:
         """Add a source and make it the active selection."""
+        if source.is_screen_effect:
+            highest_effect_z = max(
+                (entry.z_index for entry in self._sources.values() if entry.is_screen_effect),
+                default=SCREEN_EFFECT_Z_BASE - 1,
+            )
+            source.z_index = max(SCREEN_EFFECT_Z_BASE, highest_effect_z + 1)
         self._sources[source.id] = source
         self.source_added.emit(source)
         self.select(source.id)
@@ -97,11 +103,15 @@ class SourceStore(QObject):
 
     def move_layers(self, source_ids: Iterable[str], direction: int) -> None:
         """Move a selected layer block one step while preserving internal order."""
-        selected = {source_id for source_id in source_ids
-                    if source_id in self._sources and not self._sources[source_id].is_screen_effect}
-        if not selected or direction == 0:
+        valid = [self._sources[sid] for sid in source_ids if sid in self._sources]
+        if not valid or direction == 0:
             return
-        ordered = [s for s in self.sources() if not s.is_screen_effect]
+        kinds = {s.is_screen_effect for s in valid}
+        if len(kinds) != 1:
+            return
+        is_effect = next(iter(kinds))
+        selected = {s.id for s in valid}
+        ordered = [s for s in self.sources() if s.is_screen_effect is is_effect]
         indices = (
             range(len(ordered) - 2, -1, -1)
             if direction > 0 else range(1, len(ordered))
@@ -114,11 +124,15 @@ class SourceStore(QObject):
 
     def move_layers_to_edge(self, source_ids: Iterable[str], front: bool) -> None:
         """Move selected layers to the front or back as one stable block."""
-        selected = {source_id for source_id in source_ids
-                    if source_id in self._sources and not self._sources[source_id].is_screen_effect}
-        if not selected:
+        valid = [self._sources[sid] for sid in source_ids if sid in self._sources]
+        if not valid:
             return
-        ordered = [s for s in self.sources() if not s.is_screen_effect]
+        kinds = {s.is_screen_effect for s in valid}
+        if len(kinds) != 1:
+            return
+        is_effect = next(iter(kinds))
+        selected = {s.id for s in valid}
+        ordered = [s for s in self.sources() if s.is_screen_effect is is_effect]
         moving = [source for source in ordered if source.id in selected]
         remaining = [source for source in ordered if source.id not in selected]
         self._apply_back_to_front_order(
@@ -165,6 +179,11 @@ class SourceStore(QObject):
 
     def _apply_back_to_front_order(self, ordered: list[Source]) -> None:
         for z_index, source in enumerate(s for s in ordered if not s.is_screen_effect):
+            if source.z_index != z_index:
+                source.z_index = z_index
+                self.source_changed.emit(source)
+        for offset, source in enumerate(s for s in ordered if s.is_screen_effect):
+            z_index = SCREEN_EFFECT_Z_BASE + offset
             if source.z_index != z_index:
                 source.z_index = z_index
                 self.source_changed.emit(source)
@@ -220,7 +239,7 @@ class SourceStore(QObject):
             return
         if source.is_screen_effect:
             changes = {k: v for k, v in changes.items()
-                       if k in FLASH_FIELDS or k in {"name", "visible", "locked"}}
+                       if k in SCREEN_EFFECT_FIELDS or k in {"name", "visible", "locked"}}
             if not changes:
                 return
         if "name" in changes and (not isinstance(changes["name"], str) or not changes["name"].strip()):

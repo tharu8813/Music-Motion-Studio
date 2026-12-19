@@ -169,12 +169,12 @@ class TypographySection(FieldSection):
     FAMILY = ("글자", "typography")
     TEXT_KEYS = ("text_letter_spacing", "text_line_gap", "text_italic", "text_case")
     ROWS = (
-        ("text_letter_spacing", None),
-        ("text_line_gap", None),
-        ("text_italic", None),
-        ("text_case", None),
-        ("text_shadow_glyph", None),
-        ("text_gradient", None),
+        ("text_letter_spacing", "text_detail"),
+        ("text_line_gap", "text_detail"),
+        ("text_italic", "text_detail"),
+        ("text_case", "text_detail"),
+        ("text_shadow_glyph", "design_shadow"),
+        ("text_gradient", "design_fill"),
     )
     LABELS = {
         "text_letter_spacing": ("자간", "Letter spacing"),
@@ -244,15 +244,15 @@ class MotionSection(FieldSection):
                      "music_reactive_sensitivity", "music_reactive_threshold",
                      "music_reactive_curve", "music_reactive_offset")
     ROWS = (
-        ("loop_motion", None),
-        ("loop_motion_period", None),
-        ("loop_motion_amount", None),
-        ("loop_tempo_sync", None),
-        ("loop_tempo_beats", None),
-        ("loop_tempo_offset", None),
-        ("mask_shape", None),
-        ("flip_horizontal", None),
-        ("flip_vertical", None),
+        ("loop_motion", "anim_loop"),
+        ("loop_motion_period", "anim_loop"),
+        ("loop_motion_amount", "anim_loop"),
+        ("loop_tempo_sync", "anim_loop"),
+        ("loop_tempo_beats", "anim_loop"),
+        ("loop_tempo_offset", "anim_loop"),
+        ("mask_shape", "design_shape"),
+        ("flip_horizontal", "design_shape"),
+        ("flip_vertical", "design_shape"),
         ("frame_width", "source_frame"),
         ("frame_color", "source_frame"),
         ("frame_inset", "source_frame"),
@@ -432,7 +432,7 @@ TYPE_SPECIFIC_FIELD_KEYS: tuple[str, ...] = (
     "title_feat_mode", "title_feat_max_artists",
     *(key for key, _section in TypographySection.ROWS),
     *MotionSection.REACTIVE_KEYS,
-    "file", "image_fit", "blur", "brightness", "contrast",
+    "file", "image_fit", "blur", "brightness", "contrast", "saturation", "hue_shift",
     "shape", "video_settings",
     "progress_style", "progress_value", "progress_track_color", "progress_mode",
     "progress_knob",
@@ -441,7 +441,7 @@ TYPE_SPECIFIC_FIELD_KEYS: tuple[str, ...] = (
     "visualizer_min_level", "visualizer_max_level", "visualizer_attack",
     "visualizer_release", "visualizer_smoothing", "visualizer_curve",
     "visualizer_inner_radius", "visualizer_center_cover",
-    "background_mode", "background_ambient", "background_ambient_blur",
+    "background_mode", "background_ambient", "background_ambient_style", "background_ambient_blur",
     "background_ambient_motion", "background_bass_reactive",
     "background_bass_strength", "background_track_transition",
     "background_track_transition_seconds",
@@ -456,13 +456,14 @@ TYPE_SPECIFIC_FIELD_KEYS: tuple[str, ...] = (
     "track_list_current_scale", "track_list_show_dividers",
     "now_playing_style", "now_playing_duration", "now_playing_exit",
     "now_playing_exit_duration", "now_playing_label", "now_playing_align",
-    "subtitle_animation", "subtitle_animation_duration",
+    "subtitle_animation", "subtitle_animation_duration", "subtitle_overlap_mode",
     "subtitle_fade_in_animation", "subtitle_fade_in",
     "subtitle_fade_out_animation", "subtitle_fade_out", "subtitle_context_lines",
-    "subtitle_next_lines", "subtitle_line_spacing", "subtitle_cue_spacing", "subtitle_previous_opacity",
-    "subtitle_timing_offset", "subtitle_current_scale",
+    "subtitle_next_lines", "subtitle_line_spacing", "subtitle_cue_spacing",
+    "subtitle_previous_opacity",
+    "subtitle_timing_offset", "subtitle_fallback", "subtitle_current_scale",
     "subtitle_accent_enabled", "subtitle_accent_color", "subtitle_line_styles",
-    "subtitle_translation_style",
+    "subtitle_translation_enabled", "subtitle_translation_style",
     "subtitle_karaoke_enabled", "subtitle_karaoke_pending_mode",
     "subtitle_karaoke_offset", "subtitle_karaoke_lines",
     "subtitle_karaoke_pending_color", "subtitle_karaoke_pending_brightness",
@@ -518,7 +519,7 @@ def apply_image_backed_fields(inspector: "SourceInspector", source: Source, *, s
     (image_fit/blur/brightness/contrast), plus file (whose own visibility
     condition differs per type, e.g. BACKGROUND gates it on background_mode)."""
     inspector._set_field_visible("file", show_file)
-    show_fields(inspector, ("image_fit", "blur", "brightness", "contrast"))
+    show_fields(inspector, ("image_fit", "blur", "brightness", "contrast", "saturation", "hue_shift"))
 
 
 def finish(inspector: "SourceInspector", source: Source) -> None:

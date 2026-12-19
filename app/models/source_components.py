@@ -107,6 +107,7 @@ class AlbumCoverComponent(ImageComponent):
 class BackgroundComponent(ImageComponent):
     mode: str = _legacy("background_mode")
     ambient: bool = _legacy("background_ambient")
+    ambient_style: str = _legacy("background_ambient_style")
     ambient_blur: float = _legacy("background_ambient_blur")
     ambient_motion: float = _legacy("background_ambient_motion")
     bass_reactive: bool = _legacy("background_bass_reactive")
@@ -162,6 +163,7 @@ class LyricsComponent(TextComponent):
     fallback: str = _legacy("subtitle_fallback")
     animation: str = _legacy("subtitle_animation")
     animation_duration: float = _legacy("subtitle_animation_duration")
+    overlap_mode: str = _legacy("subtitle_overlap_mode")
     fade_in: float = _legacy("subtitle_fade_in")
     fade_out: float = _legacy("subtitle_fade_out")
     fade_in_animation: str = _legacy("subtitle_fade_in_animation")
@@ -381,6 +383,7 @@ class ParticleComponent(SourceComponent):
 
 @dataclass(frozen=True, slots=True)
 class ScreenEffectComponent(SourceComponent):
+    effect_type: str = _legacy("screen_effect_type")
     filter: int = _legacy("flash_filter")
     strength: int = _legacy("flash_strength")
     glow: int = _legacy("flash_glow")
@@ -388,3 +391,7 @@ class ScreenEffectComponent(SourceComponent):
     thickness: int = _legacy("flash_thickness")
     speed: int = _legacy("flash_speed")
     texture: int = _legacy("flash_texture")
+    intensity: int = _legacy("screen_effect_intensity")
+    size: int = _legacy("screen_effect_size")
+    softness: int = _legacy("screen_effect_softness")
+    effect_speed: int = _legacy("screen_effect_speed")

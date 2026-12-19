@@ -225,6 +225,11 @@ class SourceItem(QGraphicsObject):
         self._subtitle_row_fades: dict[int, object] = {}
         self._subtitle_timed_words: dict[int, tuple[float | None, tuple[tuple[int, int, float, float], ...]]] = {}
         self._subtitle_overlap_prior_rows = 0
+        self._subtitle_overlap_camera_shift = 0.0
+        self._subtitle_overlap_docked_extent = 0.0
+        self._subtitle_overlap_row_poses: dict[int, object] = {}
+        self._subtitle_overlap_row_blends: dict[int, tuple[str, float]] = {}
+        self._subtitle_overlap_cue_ids: tuple[int, ...] = ()
         self._subtitle_gap_unblurred = False
         self._subtitle_before_first = False
         self._subtitle_blur_restore_lines = frozenset()
@@ -492,7 +497,8 @@ class SourceItem(QGraphicsObject):
         elif self._video_player is not None:
             self.release_video_decoder()
         filter_key = (
-            image_path, self.source.brightness, self.source.contrast, self.source.blur
+            image_path, self.source.brightness, self.source.contrast,
+            self.source.saturation, self.source.hue_shift, self.source.blur,
         )
         if self.source.source_type is not SourceType.VIDEO and filter_key != self._image_filter_key:
             if image_path != self._raw_pixmap_path:
@@ -1569,12 +1575,16 @@ class SourceItem(QGraphicsObject):
                 Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation,
             )
         blur = float(self.source.blur) if include_blur else 0.0
-        if self.source.brightness == 0 and self.source.contrast == 0 and blur <= 0:
+        if (self.source.brightness == 0 and self.source.contrast == 0
+                and self.source.saturation == 0 and self.source.hue_shift == 0
+                and blur <= 0):
             return pixmap
         image = apply_color_filters(
             pixmap.toImage(),
             brightness=float(self.source.brightness),
             contrast=float(self.source.contrast),
+            saturation=max(0.0, 1.0 + float(self.source.saturation) / 100.0),
+            hue_shift=float(self.source.hue_shift),
             blur=blur,
         )
         return QPixmap.fromImage(image)

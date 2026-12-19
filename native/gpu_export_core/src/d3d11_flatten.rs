@@ -8,6 +8,7 @@
 //! NV12 (a single opaque stream, supported by all hardware video drivers).
 #[path = "side_flash.rs"]
 mod side_flash;
+pub use side_flash::ScreenEffectSpec;
 
 use windows::core::s;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -154,7 +155,7 @@ impl CanvasLayerFlattener {
     }
 
     pub fn flatten_with_effects(
-        &mut self, layers: &[(&ID3D11Texture2D, f32)], effects: &[[u8; 7]], seconds: f64,
+        &mut self, layers: &[(&ID3D11Texture2D, f32)], effects: &[ScreenEffectSpec], seconds: f64,
     ) -> Result<&ID3D11Texture2D, String> {
         self.flatten(layers)?;
         if effects.is_empty() {
@@ -169,7 +170,7 @@ impl CanvasLayerFlattener {
             if index > 0 {
                 unsafe { self.context.CopyResource(&self.target, pass.output()) };
             }
-            pass.draw(&self.context, *settings, seconds);
+            pass.draw(&self.context, settings, seconds);
         }
         Ok(pass.output())
     }

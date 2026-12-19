@@ -62,7 +62,9 @@ from app.inspector.editors.album_cover_editor import AlbumDiscSection
 from app.inspector.editors.particle_overlay_editor import ParticleSection
 from app.inspector.editors.track_list_editor import TrackListSection
 from app.models.source import (
-    FLASH_FIELDS, MUSIC_REACTIVE_SOURCE_TYPES, SHAPE_KINDS, TEXT_SOURCE_TYPES, Source, SourceType,
+    FLASH_FIELDS, MUSIC_REACTIVE_SOURCE_TYPES, SCREEN_EFFECT_DEFAULTS,
+    SCREEN_EFFECT_PARAM_FIELDS, SCREEN_EFFECT_TYPES, SHAPE_KINDS,
+    TEXT_SOURCE_TYPES, Source, SourceType,
 )
 from app.models.source_registry import source_registry
 from app.dialogs.color_editor_dialog import ColorEditorDialog
@@ -132,6 +134,55 @@ class SourceInspector(QScrollArea):
     animation_preview_requested = Signal(str)
     font_preview_requested = Signal(object, str)
     custom_motion_requested = Signal(str, str)
+
+    _SCREEN_EFFECT_LABELS: dict[str, tuple[str, str]] = {
+        "side_flash": ("측면 플래시", "Side Flash"),
+        "vignette": ("비네트", "Vignette"),
+        "chromatic_aberration": ("색수차", "Chromatic Aberration"),
+        "film_grain": ("필름 그레인", "Film Grain"),
+        "crt_scanlines": ("CRT 스캔라인", "CRT Scanlines"),
+        "dreamy_bloom": ("드림 글로우", "Dreamy Glow"),
+        "vhs_retro": ("VHS 레트로", "VHS Retro"),
+    }
+
+    _SCREEN_EFFECT_PARAM_LABELS: dict[str, dict[str, tuple[str, str]]] = {
+        "vignette": {
+            "screen_effect_intensity": ("강도", "Intensity"),
+            "screen_effect_size": ("범위", "Radius"),
+            "screen_effect_softness": ("부드러움", "Softness"),
+            "screen_effect_speed": ("호흡 속도", "Pulse speed"),
+        },
+        "chromatic_aberration": {
+            "screen_effect_intensity": ("강도", "Intensity"),
+            "screen_effect_size": ("가장자리 집중", "Edge bias"),
+            "screen_effect_softness": ("부드러움", "Softness"),
+            "screen_effect_speed": ("움직임", "Drift speed"),
+        },
+        "film_grain": {
+            "screen_effect_intensity": ("입자 강도", "Grain strength"),
+            "screen_effect_size": ("입자 크기", "Grain size"),
+            "screen_effect_softness": ("색 바램", "Matte fade"),
+            "screen_effect_speed": ("깜빡임 속도", "Flicker speed"),
+        },
+        "crt_scanlines": {
+            "screen_effect_intensity": ("라인 강도", "Line strength"),
+            "screen_effect_size": ("라인 간격", "Line spacing"),
+            "screen_effect_softness": ("곡률 음영", "Curvature vignette"),
+            "screen_effect_speed": ("흐름·깜빡임", "Roll & flicker"),
+        },
+        "dreamy_bloom": {
+            "screen_effect_intensity": ("글로우 강도", "Glow strength"),
+            "screen_effect_size": ("퍼짐 범위", "Spread"),
+            "screen_effect_softness": ("반응 민감도", "Sensitivity"),
+            "screen_effect_speed": ("호흡 속도", "Pulse speed"),
+        },
+        "vhs_retro": {
+            "screen_effect_intensity": ("왜곡 강도", "Distortion"),
+            "screen_effect_size": ("트래킹 노이즈", "Tracking noise"),
+            "screen_effect_softness": ("색 번짐", "Chroma bleed"),
+            "screen_effect_speed": ("테이프 속도", "Tape speed"),
+        },
+    }
 
     _ANIMATION_LABELS = {
         "none": ("없음", "None"), "fade": ("페이드", "Fade"),
@@ -377,6 +428,10 @@ class SourceInspector(QScrollArea):
                              ("Current album cover", "album_art")):
             self.background_mode_combo.addItem(label, value)
         self.background_ambient_check = QCheckBox()
+        self.background_ambient_style_combo = VisualPresetComboBox("ambient")
+        from app.preview.album_art import AMBIENT_STYLE_LABELS
+        for value, labels in AMBIENT_STYLE_LABELS.items():
+            self.background_ambient_style_combo.addItem(labels[1], value)
         self.background_ambient_blur_spin = self._spin(0, 80, 1)
         self.background_ambient_motion_spin = self._spin(0, 3, 0.1)
         self.background_bass_reactive_check = QCheckBox()
@@ -415,6 +470,12 @@ class SourceInspector(QScrollArea):
         for label, value in (("Line", "line"), ("Filled", "filled"), ("Mirror", "mirror")):
             self.waveform_style_combo.addItem(label, value)
         self.level_meter = LevelMeterSection(self._spin, self._color_button)
+        self.screen_effect_type_combo = QComboBox()
+        for effect_type in SCREEN_EFFECT_TYPES:
+            ko_name, en_name = self._SCREEN_EFFECT_LABELS[effect_type]
+            self.screen_effect_type_combo.addItem(ko_name if self.translator.is_korean else en_name, effect_type)
+        self.screen_effect_type_combo.currentIndexChanged.connect(self._on_screen_effect_type_changed)
+        self._add_labeled_row(content_form, "screen_effect_type", self.screen_effect_type_combo)
         self.flash_controls = {}
         for key in FLASH_FIELDS:
             spin = self._spin(0, 100, 1)
@@ -423,6 +484,14 @@ class SourceInspector(QScrollArea):
             self._add_labeled_row(content_form, key, spin)
             spin.valueChanged.connect(lambda value, field=key: self._update(field, int(value)))
             self.flash_controls[key] = spin
+        self.screen_effect_controls = {}
+        for key in SCREEN_EFFECT_PARAM_FIELDS:
+            spin = self._spin(0, 100, 1)
+            spin.setDecimals(0)
+            self._slider_spin_editor(spin)
+            self._add_labeled_row(content_form, key, spin)
+            spin.valueChanged.connect(lambda value, field=key: self._update(field, int(value)))
+            self.screen_effect_controls[key] = spin
         self.particle = ParticleSection(self._spin, self._color_button)
         self._add_labeled_row(content_form, "shape", self.shape_kind_combo)
         self._add_labeled_row(content_form, "progress_style", self.progress_style_combo)
@@ -437,6 +506,7 @@ class SourceInspector(QScrollArea):
         self._add_labeled_row(content_form, "image_fit", self.image_fit_combo)
         self._add_labeled_row(content_form, "background_mode", self.background_mode_combo)
         self._add_labeled_row(content_form, "background_ambient", self.background_ambient_check)
+        self._add_labeled_row(content_form, "background_ambient_style", self.background_ambient_style_combo)
         self._add_labeled_row(
             content_form, "background_ambient_blur", self.background_ambient_blur_spin,
         )
@@ -480,10 +550,10 @@ class SourceInspector(QScrollArea):
         )
         self._add_labeled_row(
             content_form, "subtitle_line_styles", self.lyrics_line_styles_button,
-            section="sub_layout",
+            section="sub_style",
         )
         self._add_labeled_row(content_form, "subtitle_translation_style",
-                              self.lyrics_translation_style_button, section="sub_layout")
+                              self.lyrics_translation_style_button, section="sub_style")
         self._add_labeled_row(content_form, "waveform_style", self.waveform_style_combo)
         self.level_meter.add_rows(self._add_labeled_row, content_form)
         self.particle.add_rows(self._add_labeled_row, content_form)
@@ -499,16 +569,19 @@ class SourceInspector(QScrollArea):
         self._slider_spin_editor(self.scale_spin, slider_maximum=3.0)
         for key, widget in (
             ("x", self.x_spin), ("y", self.y_spin), ("width", self.width_spin),
-            ("height", self.height_spin), ("rotation", self.rotation_spin),
-            ("scale", self.scale_spin),
+            ("height", self.height_spin),
         ):
-            self._add_labeled_row(transform, key, widget)
+            self._add_labeled_row(transform, key, widget, section="tf_geometry")
+        for key, widget in (
+            ("rotation", self.rotation_spin), ("scale", self.scale_spin),
+        ):
+            self._add_labeled_row(transform, key, widget, section="tf_transform")
         self.opacity_spin = self._spin(0, 1, 0.05)
         self.radius_spin = self._spin(0, 300, 1)
         self.outline_spin = self._spin(0, 40, 1)
         self.font_size_spin = self._spin(8, 120, 1)
         self._slider_spin_editor(self.opacity_spin)
-        self._add_labeled_row(transform, "opacity", self.opacity_spin)
+        self._add_labeled_row(transform, "opacity", self.opacity_spin, section="tf_transform")
         self._slider_spin_editor(self.radius_spin, slider_maximum=100)
         self._slider_spin_editor(self.font_size_spin)
         self.font_weight_combo = QComboBox()
@@ -550,9 +623,13 @@ class SourceInspector(QScrollArea):
         self.blur_spin = self._spin(0, 40, 1)
         self.brightness_spin = self._spin(-100, 100, 1)
         self.contrast_spin = self._spin(-100, 100, 1)
+        self.saturation_spin = self._spin(-100, 100, 1)
+        self.hue_shift_spin = self._spin(-180, 180, 1)
         self._slider_spin_editor(self.blur_spin)
         self._slider_spin_editor(self.brightness_spin)
         self._slider_spin_editor(self.contrast_spin)
+        self._slider_spin_editor(self.saturation_spin)
+        self._slider_spin_editor(self.hue_shift_spin)
         self.shadow_check = QCheckBox()
         self.shadow_color_button = self._color_button()
         self.shadow_opacity_spin = self._spin(0, 1, 0.05)
@@ -580,44 +657,51 @@ class SourceInspector(QScrollArea):
         self.z_spin.setRange(-100, 100)
         self.visible_check = QCheckBox()
         self.locked_check = QCheckBox()
+        self.timeline_start_spin = self._spin(0.0, 86400.0, 0.5)
+        self.timeline_duration_spin = self._spin(0.0, 86400.0, 0.5)
         for key, widget in (
-            ("font_size", self.font_size_spin), ("font_weight", self.font_weight_combo),
             ("font_family", font_row),
+            ("font_size", self.font_size_spin), ("font_weight", self.font_weight_combo),
             ("text_color", self.text_color_button),
-            ("text_stroke_color", self.text_stroke_color_button),
-            ("text_stroke_width", self.text_stroke_width_spin),
         ):
-            self._add_labeled_row(text_form, key, widget)
+            self._add_labeled_row(text_form, key, widget, section="text_font")
+        for key, widget in (
+            ("text_stroke_width", self.text_stroke_width_spin),
+            ("text_stroke_color", self.text_stroke_color_button),
+        ):
+            self._add_labeled_row(text_form, key, widget, section="text_detail")
         self.typography.add_rows(self._add_labeled_row, text_form, TypographySection.TEXT_KEYS)
         for key, widget in (
             ("shadow", self.shadow_check), ("shadow_color", self.shadow_color_button),
             ("shadow_opacity", self.shadow_opacity_spin), ("shadow_blur", self.shadow_blur_spin),
             ("shadow_x", self.shadow_x_spin), ("shadow_y", self.shadow_y_spin),
         ):
-            self._add_labeled_row(shape_form, key, widget)
+            self._add_labeled_row(shape_form, key, widget, section="design_shadow")
         self.typography.add_rows(self._add_labeled_row, shape_form, ("text_shadow_glyph",))
         self.motion.add_rows(self._add_labeled_row, shape_form, ("mask_shape",))
         self.motion.add_rows(self._add_labeled_row, shape_form, MotionSection.APPEARANCE_KEYS)
         self.decoration_presets_button = QPushButton()
         self._decoration_menu = QMenu(self.decoration_presets_button)
         self.decoration_presets_button.setMenu(self._decoration_menu)
-        shape_form.addRow(self.decoration_presets_button)
+        self._sections[("shape", "design_shape")].form.addRow(self.decoration_presets_button)
         for key, widget in (
-            ("border_radius", self.radius_spin), ("outline", self.outline_spin),
             ("fill_color", self.fill_color_button),
+            ("border_radius", self.radius_spin), ("outline", self.outline_spin),
             ("outline_color", self.outline_color_button),
             ("gradient", self.gradient_check),
             ("gradient_start", self.gradient_start_button),
             ("gradient_end", self.gradient_end_button),
             ("gradient_angle", self.gradient_angle_spin),
         ):
-            self._add_labeled_row(fill_form, key, widget)
+            self._add_labeled_row(fill_form, key, widget, section="design_fill")
         self.typography.add_rows(self._add_labeled_row, fill_form, ("text_gradient",))
         for key, widget in (
             ("blur", self.blur_spin), ("brightness", self.brightness_spin),
             ("contrast", self.contrast_spin),
+            ("saturation", self.saturation_spin),
+            ("hue_shift", self.hue_shift_spin),
         ):
-            self._add_labeled_row(filter_form, key, widget)
+            self._add_labeled_row(filter_form, key, widget, section="design_filter")
         self.lyrics.add_rows(self._add_labeled_row, animation_form, LyricsSection.TRANSITION_KEYS)
         self._sections[("animation", "sub_transition")].form.addRow(self.lyrics_animation_button)
         for key, widget in (
@@ -627,17 +711,19 @@ class SourceInspector(QScrollArea):
             ("animation_out_duration", self.animation_out_duration_spin),
             ("animation_fit_mix", self.animation_fit_mix_check),
         ):
-            self._add_labeled_row(animation_form, key, widget)
+            self._add_labeled_row(animation_form, key, widget, section="anim_edges")
             if key == "animation_in_duration":
-                animation_form.addRow("", self.animation_in_edit_button)
+                self._sections[("animation", "anim_edges")].form.addRow("", self.animation_in_edit_button)
             elif key == "animation_out_duration":
-                animation_form.addRow("", self.animation_out_edit_button)
+                self._sections[("animation", "anim_edges")].form.addRow("", self.animation_out_edit_button)
         self.motion.add_rows(self._add_labeled_row, animation_form, MotionSection.LOOP_KEYS)
         self.motion.add_rows(self._add_labeled_row, animation_form, MotionSection.REACTIVE_KEYS)
         animation_form.addRow("", self.animation_preview_button)
-        self._add_labeled_row(other_form, "layer", self.z_spin)
-        other_form.addRow(self.visible_check)
-        other_form.addRow(self.locked_check)
+        self._add_labeled_row(other_form, "layer", self.z_spin, section="adv_layer")
+        self._sections[("other", "adv_layer")].form.addRow(self.visible_check)
+        self._sections[("other", "adv_layer")].form.addRow(self.locked_check)
+        self._add_labeled_row(other_form, "timeline_start", self.timeline_start_spin, section="adv_timeline")
+        self._add_labeled_row(other_form, "timeline_duration", self.timeline_duration_spin, section="adv_timeline")
 
         self._editors = [
             self.name_edit, self.text_edit, self.expand_text_button,
@@ -653,6 +739,7 @@ class SourceInspector(QScrollArea):
             *self.typography.widgets.values(), self.gradient_angle_spin,
             *self.motion.widgets.values(), self.decoration_presets_button, self.visualizer_center_cover_button,
             self.background_mode_combo, self.background_ambient_check,
+            self.background_ambient_style_combo,
             self.background_ambient_blur_spin, self.background_ambient_motion_spin,
             self.background_bass_reactive_check, self.background_bass_strength_spin,
             self.background_track_transition_check,
@@ -669,7 +756,9 @@ class SourceInspector(QScrollArea):
             self.waveform_style_combo,
             *self.level_meter.widgets.values(),
             *self.particle.widgets.values(),
+            self.screen_effect_type_combo,
             *self.flash_controls.values(),
+            *self.screen_effect_controls.values(),
             self.width_spin, self.height_spin, self.rotation_spin, self.scale_spin,
             self.opacity_spin, self.radius_spin, self.outline_spin, self.font_size_spin,
             self.font_weight_combo,
@@ -678,13 +767,15 @@ class SourceInspector(QScrollArea):
             self.text_stroke_color_button, self.text_stroke_width_spin,
             self.gradient_check,
             self.gradient_start_button, self.gradient_end_button, self.z_spin,
-            self.blur_spin, self.brightness_spin, self.contrast_spin, self.shadow_check,
+            self.blur_spin, self.brightness_spin, self.contrast_spin,
+            self.saturation_spin, self.hue_shift_spin, self.shadow_check,
             self.shadow_color_button, self.shadow_opacity_spin, self.shadow_blur_spin,
             self.shadow_x_spin, self.shadow_y_spin,
             self.animation_in_combo, self.animation_in_duration_spin,
             self.animation_out_combo, self.animation_out_duration_spin,
             self.animation_fit_mix_check, self.animation_preview_button,
             self.visible_check, self.locked_check,
+            self.timeline_start_spin, self.timeline_duration_spin,
         ]
         self._editors.extend(self._linked_sliders.values())
         for form in self._content.findChildren(QFormLayout):
@@ -767,6 +858,11 @@ class SourceInspector(QScrollArea):
         """Return localized, user-facing guidance for one Inspector property."""
         korean = self.translator.is_korean
         common = {
+            "screen_effect_type": ("전체 화면에 적용할 효과 종류를 선택합니다. 여러 화면 효과 레이어를 추가해 중첩할 수 있습니다.", "Choose the full-screen effect. Add multiple Screen Effect layers to stack effects."),
+            "screen_effect_intensity": ("선택한 화면 효과의 전체 세기를 조절합니다.", "Adjust the overall strength of this screen effect."),
+            "screen_effect_size": ("효과의 범위, 입자 크기 또는 간격을 조절합니다.", "Adjust the range, grain size, or spacing of this effect."),
+            "screen_effect_softness": ("효과의 부드러움, 색 바램 또는 민감도를 조절합니다.", "Adjust softness, fade, or sensitivity for this effect."),
+            "screen_effect_speed": ("효과의 애니메이션 또는 흔들림 속도를 조절합니다.", "Adjust animation or flicker speed for this effect."),
             "flash_filter": ("어두운 색조와 대비를 조절합니다.", "Adjust the darker tone and contrast."),
             "flash_strength": ("화면이 흔들리는 폭을 조절합니다.", "Adjust camera movement."),
             "flash_glow": ("밝은 부분에서 퍼지는 빛의 세기를 조절합니다.", "Adjust the light from highlights."),
@@ -788,10 +884,11 @@ class SourceInspector(QScrollArea):
             "image_fit": ("원본 비율을 유지하며 채우기, 전체 이미지 맞추기 또는 영역에 늘이기 중 하나를 선택합니다.", "Chooses cover, contain, or stretch behavior for the image inside its source box."),
             "background_mode": ("단색·그라데이션, 지정 이미지 또는 현재 앨범 커버를 배경으로 사용합니다.", "Uses a color/gradient, selected image, or current album artwork as the background."),
             "background_ambient": ("앨범 커버를 확대하고 흐리게 처리해 캔버스를 채우는 앰비언트 배경을 만듭니다.", "Expands and blurs album artwork to create an ambient full-Canvas background."),
+            "background_ambient_style": ("앰비언트 배경의 표현 방식을 선택합니다. 수채 물감 번짐·오로라·프리즘·라바 등 다양한 분위기를 연출할 수 있습니다.", "Choose the ambient background style such as soft flow, ink diffusion, aurora, prism glow, or dreamy lava."),
             "background_ambient_blur": ("앨범 색상이 퍼지는 정도입니다. 값이 클수록 더 부드럽고 추상적으로 보입니다.", "Controls how broadly the album colors spread. Larger values look softer and more abstract."),
             "background_ambient_motion": ("앰비언트 색상 흐름의 속도입니다. 0이면 멈춥니다.", "Speed of the ambient color flow. Set to 0 to freeze it."),
-            "background_bass_reactive": ("현재 곡의 저음에 맞춰 배경을 부드럽게 확대합니다. 전체 미리보기와 내보내기에 적용됩니다.", "Gently zooms the background with the current track's bass in Full Preview and export."),
-            "background_bass_strength": ("베이스가 가장 강할 때 추가되는 확대 비율입니다.", "Extra zoom applied at the strongest bass hit."),
+            "background_bass_reactive": ("현재 곡의 저음에 맞춰 배경이 반응합니다. 부드러운 흐름은 배경을 은은하게 확대하고, 수채 물감 번짐 등에서는 특정 색이 파동처럼 커졌다 작아집니다.", "Reacts to the track's bass in Full Preview and export: softly zooms in Soft flow, or pulses color waves in Ink diffusion and other ambient styles."),
+            "background_bass_strength": ("베이스가 가장 강할 때 반응하는 강도입니다.", "Intensity of the background reaction at the strongest bass hit."),
             "background_track_transition": ("곡이 바뀔 때 이전 곡 배경에서 새 곡 배경으로 부드럽게 크로스페이드합니다. 편집 화면에는 나타나지 않고 미리보기와 내보내기에서만 적용됩니다.", "Cross-fades from the previous track's background to the new one at each track change. It appears only in preview and export, not on the editing canvas."),
             "background_track_transition_seconds": ("배경 크로스페이드가 진행되는 시간(초)입니다.", "How long the background cross-fade lasts, in seconds."),
             "progress_value": ("편집 화면에서 확인할 진행 비율입니다. 실제 미리보기와 내보내기에서는 재생 시간으로 자동 계산됩니다.", "Preview progress used while editing. Playback and export calculate it automatically from time."),
@@ -826,6 +923,8 @@ class SourceInspector(QScrollArea):
             "blur": ("이미지를 부드럽게 흐립니다. 높은 값은 미리보기와 렌더링 부하를 늘릴 수 있습니다.", "Softens the image. High values can increase preview and rendering cost."),
             "brightness": ("이미지를 어둡게 또는 밝게 보정합니다. 0은 원본 밝기입니다.", "Darkens or brightens the image. 0 preserves original brightness."),
             "contrast": ("밝고 어두운 영역의 차이를 줄이거나 강조합니다. 0은 원본 대비입니다.", "Reduces or emphasizes differences between light and dark areas. 0 preserves the original."),
+            "saturation": ("색의 선명도(채도)를 조절합니다. -100이면 흑백, 0이면 원본, 양수는 더 진한 색감이 됩니다.", "Adjusts color intensity (saturation). -100 is grayscale, 0 is original, and positive values are more vivid."),
+            "hue_shift": ("전체 색조(색감)를 색상환 기준으로 회전합니다. 0°는 원본 색감입니다.", "Rotates the overall color hue around the color wheel. 0° keeps the original tone."),
             "shadow": ("요소 뒤에 그림자를 표시해 배경과 분리된 깊이감을 만듭니다.", "Draws a shadow behind the source to separate it from the background."),
             "shadow_color": ("그림자에 사용할 색상입니다.", "Color used for the shadow."),
             "shadow_opacity": ("그림자의 불투명도입니다. 값이 작을수록 은은해집니다.", "Shadow opacity. Smaller values make it subtler."),
@@ -841,6 +940,8 @@ class SourceInspector(QScrollArea):
                 "With crossfade/AutoMix the Canvas moves to the next track in the middle of the overlap. When on, the exit plays over the overlap's first half and the entrance over its second half, so the transition follows the mix length. When off, the durations above are used.",
             ),
             "layer": ("요소의 쌓임 순서입니다. 값이 큰 요소가 값이 작은 요소 위에 표시됩니다.", "Stacking order. Sources with larger values are drawn above sources with smaller values."),
+            "timeline_start": ("전체 영상 타임라인에서 이 요소가 나타나기 시작하는 시각(초)입니다. 0이면 처음부터 표시합니다.", "Timeline start time (s) when this element begins appearing. Zero starts from the beginning."),
+            "timeline_duration": ("요소가 화면에 유지되는 시간(초)입니다. 0이면 영상 끝까지 계속 표시합니다.", "Duration (s) this element stays visible. Zero keeps it visible until the end."),
         }
         if key in common:
             return common[key][0 if korean else 1]
@@ -1028,11 +1129,20 @@ class SourceInspector(QScrollArea):
                 ("Sung lyric color" if karaoke else "Current line accent color")
             )
         special_type = next(iter(source_types)) if len(source_types) == 1 else None
+        if special_type is SourceType.SCREEN_EFFECT:
+            effect_types = {source.screen_effect_type for source in sources}
+            if len(effect_types) == 1:
+                effect_label = self._SCREEN_EFFECT_LABELS.get(
+                    next(iter(effect_types)), ("화면 효과", "Screen effect")
+                )
+                special_tab_text = effect_label[0 if self.translator.is_korean else 1]
+            else:
+                special_tab_text = "화면 효과" if self.translator.is_korean else "Screen effects"
+        else:
+            special_tab_text = CATEGORY_LABELS["special"][0 if self.translator.is_korean else 1]
         self.property_tabs.setTabText(
             self._tab_indices["special"],
-            ("측면 플래시" if self.translator.is_korean else "Side Flash")
-            if special_type is SourceType.SCREEN_EFFECT else
-            CATEGORY_LABELS["special"][0 if self.translator.is_korean else 1],
+            special_tab_text,
         )
         label = self._form_labels["text"]
         label.setText(
@@ -1141,11 +1251,42 @@ class SourceInspector(QScrollArea):
         bar.setVisible(not compact and bool(visible))
         self._content.resize(self.viewport().size())
 
+    def _on_screen_effect_type_changed(self, index: int) -> None:
+        if self._updating or index < 0:
+            return
+        effect_type = self.screen_effect_type_combo.itemData(index)
+        if not isinstance(effect_type, str) or effect_type not in SCREEN_EFFECT_TYPES:
+            return
+        changes: dict[str, object] = {"screen_effect_type": effect_type}
+        if effect_type != "side_flash":
+            defaults = SCREEN_EFFECT_DEFAULTS.get(effect_type)
+            if defaults is not None:
+                for field, value in zip(SCREEN_EFFECT_PARAM_FIELDS, defaults, strict=True):
+                    changes[field] = value
+        self._apply_updates(changes)
+
+    def _sync_screen_effect_visibility(self, source: Source | None) -> None:
+        is_effect = bool(source and source.is_screen_effect)
+        effect_type = source.screen_effect_type if is_effect and source is not None else "side_flash"
+        is_flash = is_effect and effect_type == "side_flash"
+        is_generic = is_effect and effect_type != "side_flash"
+        self._set_field_visible("screen_effect_type", is_effect)
+        for key in FLASH_FIELDS:
+            self._set_field_visible(key, is_flash)
+        for key in SCREEN_EFFECT_PARAM_FIELDS:
+            show_param = is_generic and not (effect_type == "chromatic_aberration" and key == "screen_effect_softness")
+            self._set_field_visible(key, show_param)
+        if is_generic:
+            param_labels = self._SCREEN_EFFECT_PARAM_LABELS.get(effect_type, {})
+            korean = self.translator.is_korean
+            for key in SCREEN_EFFECT_PARAM_FIELDS:
+                if key in self._form_labels and key in param_labels:
+                    self._form_labels[key].setText(param_labels[key][0 if korean else 1])
+
     def _update_source_specific_fields(self, source: Source | None) -> None:
         """Dispatch type-specific editing through the registered legacy adapter."""
         with self._batched_field_visibility():
-            for key in FLASH_FIELDS:
-                self._set_field_visible(key, bool(source and source.is_screen_effect))
+            self._sync_screen_effect_visibility(source)
             if source is None:
                 self._update_legacy_source_specific_fields(None)
                 return
@@ -1156,8 +1297,7 @@ class SourceInspector(QScrollArea):
 
     def _update_legacy_source_specific_fields(self, source: Source | None) -> None:
         source_type = source.source_type if source else None
-        for key in FLASH_FIELDS:
-            self._set_field_visible(key, source_type is SourceType.SCREEN_EFFECT)
+        self._sync_screen_effect_visibility(source)
         is_background = source_type is SourceType.BACKGROUND
         text_types = {
             SourceType.TEXT, SourceType.TIME, SourceType.LYRICS,
@@ -1224,6 +1364,7 @@ class SourceInspector(QScrollArea):
         ambient_background = (
             album_art_background and source is not None and source.background_ambient
         )
+        self._set_field_visible("background_ambient_style", ambient_background)
         self._set_field_visible("background_ambient_blur", ambient_background)
         self._set_field_visible("background_ambient_motion", ambient_background)
         self._set_field_visible("background_bass_reactive", ambient_background)
@@ -1443,6 +1584,11 @@ class SourceInspector(QScrollArea):
         self.image_fit_combo.currentIndexChanged.connect(lambda _index: self._update("image_fit_mode", self.image_fit_combo.currentData()))
         self.background_mode_combo.currentIndexChanged.connect(self._update_background_mode)
         self.background_ambient_check.toggled.connect(lambda value: self._update("background_ambient", value))
+        self.background_ambient_style_combo.currentIndexChanged.connect(
+            lambda _index: self._update(
+                "background_ambient_style", self.background_ambient_style_combo.currentData(),
+            )
+        )
         self.background_ambient_blur_spin.valueChanged.connect(
             lambda value: self._update("background_ambient_blur", value)
         )
@@ -1539,6 +1685,12 @@ class SourceInspector(QScrollArea):
         self.font_online_action.triggered.connect(lambda: self._online_font())
         self.font_family_combo.online_requested.connect(self._online_font)
         self.z_spin.valueChanged.connect(lambda _value: self._update("z_index", self.z_spin.value()))
+        self.timeline_start_spin.valueChanged.connect(
+            lambda _value: self._update("timeline_start", self.timeline_start_spin.value())
+        )
+        self.timeline_duration_spin.valueChanged.connect(
+            lambda _value: self._update("timeline_duration", self.timeline_duration_spin.value())
+        )
         self.animation_fit_mix_check.toggled.connect(
             lambda value: self._update("animation_fit_mix", value))
         self.visible_check.toggled.connect(lambda value: self._update("visible", value))
@@ -1565,7 +1717,11 @@ class SourceInspector(QScrollArea):
         self.gradient_end_button.clicked.connect(
             lambda: self._choose_gradient_color("end_color", self.gradient_end_button)
         )
-        for field, widget in (("blur", self.blur_spin), ("brightness", self.brightness_spin), ("contrast", self.contrast_spin)):
+        for field, widget in (
+            ("blur", self.blur_spin), ("brightness", self.brightness_spin),
+            ("contrast", self.contrast_spin), ("saturation", self.saturation_spin),
+            ("hue_shift", self.hue_shift_spin),
+        ):
             widget.valueChanged.connect(lambda _value, key=field, control=widget: self._update(key, control.value()))
         self.shadow_check.toggled.connect(lambda value: self._update_shadow("enabled", value))
         self.shadow_color_button.clicked.connect(self._choose_shadow_color)
@@ -2043,6 +2199,7 @@ class SourceInspector(QScrollArea):
             "progress_knob": ("진행 핸들", "Progress handle"),
             "visualizer_center_cover": ("앨범 커버 조합", "Album cover combo"),
             "blur": ("블러", "Blur"), "brightness": ("밝기", "Brightness"), "contrast": ("대비", "Contrast"),
+            "saturation": ("채도", "Saturation"), "hue_shift": ("색조 (색감)", "Hue shift"),
             "shadow": ("그림자", "Shadow"), "shadow_color": ("그림자 색", "Shadow color"),
             "shadow_opacity": ("그림자 투명도", "Shadow opacity"), "shadow_blur": ("그림자 흐림", "Shadow blur"),
             "shadow_x": ("그림자 X", "Shadow X"), "shadow_y": ("그림자 Y", "Shadow Y"),
@@ -2052,13 +2209,16 @@ class SourceInspector(QScrollArea):
             "animation_out_duration": ("종료 애니메이션 시간", "Exit duration"),
             "animation_fit_mix": ("믹스 전환 시간 자동", "Fit transition to mix"),
             "layer": ("레이어", "Layer"),
+            "timeline_start": ("표시 시작 시간 (초)", "Show from (s)"),
+            "timeline_duration": ("표시 지속 시간 (초)", "Show duration (s)"),
         }
         labels.update({
             "background_mode": ("배경 모드", "Background mode"),
             "background_ambient": ("앨범 커버 앰비언트 블러", "Album art ambient blur"),
+            "background_ambient_style": ("앰비언트 종류", "Ambient style"),
             "background_ambient_blur": ("앰비언트 블러", "Ambient blur"),
             "background_ambient_motion": ("앰비언트 흐름", "Ambient flow"),
-            "background_bass_reactive": ("베이스 반응 확대", "Bass-reactive zoom"),
+            "background_bass_reactive": ("베이스 반응", "Bass reaction"),
             "background_bass_strength": ("베이스 반응 강도", "Bass response strength"),
             "background_track_transition": ("곡 전환 시 배경 크로스페이드", "Cross-fade background on track change"),
             "background_track_transition_seconds": ("전환 길이(초)", "Transition length (s)"),
@@ -2072,6 +2232,11 @@ class SourceInspector(QScrollArea):
         labels.update(TrackListSection.LABELS)
         labels.update(NowPlayingSection.LABELS)
         labels.update(AlbumDiscSection.LABELS)
+        labels["screen_effect_type"] = ("효과 종류", "Effect type")
+        labels.update(zip(SCREEN_EFFECT_PARAM_FIELDS, (
+            ("강도", "Intensity"), ("범위", "Size"),
+            ("부드러움", "Softness"), ("속도", "Speed"),
+        ), strict=True))
         labels.update(zip(FLASH_FIELDS, (
             ("필터", "Filter"), ("강도", "Strength"), ("글로우", "Glow"),
             ("범위", "Range"), ("굵기", "Thickness"), ("속도", "Speed"), ("질감", "Texture"),
@@ -2082,12 +2247,29 @@ class SourceInspector(QScrollArea):
         korean = self.translator.is_korean
         for key, label in self._form_labels.items():
             label.setText(labels[key][0 if korean else 1])
+        for index in range(self.screen_effect_type_combo.count()):
+            effect_type = self.screen_effect_type_combo.itemData(index)
+            if effect_type in self._SCREEN_EFFECT_LABELS:
+                pair = self._SCREEN_EFFECT_LABELS[effect_type]
+                self.screen_effect_type_combo.setItemText(index, pair[0 if korean else 1])
         tab_labels = CATEGORY_LABELS
         for category, pair in tab_labels.items():
             self.property_tabs.setTabText(
                 self._tab_indices[category], pair[0 if korean else 1],
             )
         section_titles = {
+            "tf_geometry": ("위치 · 크기", "Position · Size"),
+            "tf_transform": ("회전 · 비율 · 투명도", "Rotation · Scale · Opacity"),
+            "text_font": ("글꼴 · 색상", "Font · Color"),
+            "text_detail": ("세부 서식 · 외곽선", "Details · Outline"),
+            "design_fill": ("배경 · 채우기 · 테두리", "Background · Fill · Border"),
+            "design_shadow": ("그림자", "Shadow"),
+            "design_shape": ("모양 · 반전", "Mask · Flip"),
+            "design_filter": ("색상 보정 · 흐림", "Color · Blur"),
+            "anim_edges": ("등장 · 퇴장 애니메이션", "Entrance · Exit"),
+            "anim_loop": ("반복 모션", "Loop motion"),
+            "adv_layer": ("레이어 · 잠금", "Layer · Lock"),
+            "adv_timeline": ("표시 구간 (타임라인)", "Display window (timeline)"),
             **VisualizerSection.SECTION_TITLES,
             **TrackListSection.SECTION_TITLES,
             **LevelMeterSection.SECTION_TITLES,
@@ -2102,6 +2284,16 @@ class SourceInspector(QScrollArea):
             group.set_title(pair[0 if korean else 1])
         self.visible_check.setText("표시" if korean else "Visible")
         self.locked_check.setText("잠금" if korean else "Locked")
+        self.hue_shift_spin.setSuffix("°")
+        self.timeline_start_spin.setSuffix(" 초" if korean else " s")
+        self.timeline_start_spin.setSpecialValueText("처음부터" if korean else "From start")
+        self.timeline_duration_spin.setSuffix(" 초" if korean else " s")
+        self.timeline_duration_spin.setSpecialValueText("끝까지" if korean else "Until end")
+        from app.preview.album_art import AMBIENT_STYLE_LABELS
+        for index in range(self.background_ambient_style_combo.count()):
+            key = self.background_ambient_style_combo.itemData(index)
+            if key in AMBIENT_STYLE_LABELS:
+                self.background_ambient_style_combo.setItemText(index, AMBIENT_STYLE_LABELS[key][0 if korean else 1])
         self.file_button.setText("찾아보기" if korean else "Browse")
         self.clear_file_button.setText("제거" if korean else "Clear")
         self._update_video_settings_button(
@@ -2447,7 +2639,12 @@ class SourceInspector(QScrollArea):
         self._update_source_specific_fields(source)
         self._updating = True
         try:
+            effect_index = self.screen_effect_type_combo.findData(source.screen_effect_type)
+            if effect_index >= 0:
+                self.screen_effect_type_combo.setCurrentIndex(effect_index)
             for key, spin in self.flash_controls.items():
+                spin.setValue(getattr(source, key))
+            for key, spin in self.screen_effect_controls.items():
                 spin.setValue(getattr(source, key))
             self.name_edit.setText(source.name)
             self.text_edit.setText(source.text)
@@ -2495,6 +2692,9 @@ class SourceInspector(QScrollArea):
             self.image_fit_combo.setCurrentIndex(max(0, self.image_fit_combo.findData(source.image_fit_mode)))
             self.background_mode_combo.setCurrentIndex(max(0, self.background_mode_combo.findData(source.background_mode)))
             self.background_ambient_check.setChecked(source.background_ambient)
+            self.background_ambient_style_combo.setCurrentIndex(
+                max(0, self.background_ambient_style_combo.findData(source.background_ambient_style))
+            )
             self.background_ambient_blur_spin.setValue(source.background_ambient_blur)
             self.background_ambient_motion_spin.setValue(source.background_ambient_motion)
             self.background_bass_reactive_check.setChecked(source.background_bass_reactive)
@@ -2539,6 +2739,8 @@ class SourceInspector(QScrollArea):
             self.blur_spin.setValue(source.blur)
             self.brightness_spin.setValue(source.brightness)
             self.contrast_spin.setValue(source.contrast)
+            self.saturation_spin.setValue(source.saturation)
+            self.hue_shift_spin.setValue(source.hue_shift)
             self.shadow_check.setChecked(source.shadow.enabled)
             self._set_color_button(self.shadow_color_button, source.shadow.color)
             self.shadow_opacity_spin.setValue(source.shadow.opacity)
@@ -2561,6 +2763,8 @@ class SourceInspector(QScrollArea):
             self.animation_out_duration_spin.setValue(source.animation_out_duration)
             self.animation_fit_mix_check.setChecked(source.animation_fit_mix)
             self.z_spin.setValue(source.z_index)
+            self.timeline_start_spin.setValue(source.timeline_start)
+            self.timeline_duration_spin.setValue(source.timeline_duration)
             self.visible_check.setChecked(source.visible)
             self.locked_check.setChecked(source.locked)
         finally:

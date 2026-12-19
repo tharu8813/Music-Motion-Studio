@@ -123,6 +123,7 @@ class MixedPropertyPresentation:
             "title_feat_mode": self.inspector.title_feat_mode_combo,
             "image_fit_mode": self.inspector.image_fit_combo,
             "background_mode": self.inspector.background_mode_combo,
+            "background_ambient_style": self.inspector.background_ambient_style_combo,
             "progress_mode": self.inspector.progress_mode_combo,
             "progress_knob": self.inspector.progress_knob_combo,
             "album_frame_style": self.inspector.album_frame_combo,
@@ -147,6 +148,8 @@ class MixedPropertyPresentation:
             "background_bass_strength": self.inspector.background_bass_strength_spin,
             "blur": self.inspector.blur_spin, "brightness": self.inspector.brightness_spin,
             "contrast": self.inspector.contrast_spin,
+            "saturation": self.inspector.saturation_spin,
+            "hue_shift": self.inspector.hue_shift_spin,
             "text_stroke_width": self.inspector.text_stroke_width_spin,
             "animation_in_duration": self.inspector.animation_in_duration_spin,
             "animation_out_duration": self.inspector.animation_out_duration_spin,
@@ -155,6 +158,8 @@ class MixedPropertyPresentation:
             "shadow.offset_x": self.inspector.shadow_x_spin,
             "shadow.offset_y": self.inspector.shadow_y_spin,
             "gradient.angle": self.inspector.gradient_angle_spin,
+            "timeline_start": self.inspector.timeline_start_spin,
+            "timeline_duration": self.inspector.timeline_duration_spin,
         })
         add("check", {
             "background_ambient": self.inspector.background_ambient_check,

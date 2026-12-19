@@ -12,6 +12,16 @@ LYRIC_EFFECT_LABELS = {
     "bounce": ("바운스", "Bounce"), "none": ("없음", "None"),
 }
 
+LYRIC_OVERLAP_MODE_LABELS = {
+    "stack": ("함께 강조", "Highlight together"),
+    "center": ("함께 강조 · 중앙 포커스", "Center between cues"),
+    "hold_camera": ("강조만 적용 · 카메라 유지", "Highlight only · hold camera"),
+    "skip": ("현재 건너뛰고 전환", "Skip to next"),
+    "wait": ("현재 끝난 뒤 전환", "Wait for current"),
+    "sub_line": ("아래 작은 줄로 대기 후 전환", "Dock below & promote"),
+    "duet": ("좌우 분할 (듀엣)", "Duet split"),
+}
+
 LYRIC_CUE_ENTRANCE_LABELS = {
     "fade": ("페이드 인", "Fade in"),
     "slide_up": ("위로 슬라이드", "Slide up"),

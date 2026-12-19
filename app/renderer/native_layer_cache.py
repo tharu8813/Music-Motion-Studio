@@ -609,11 +609,18 @@ class NativeRasterCache:
             self.background_fallback_frames += 1
             return None
         motion = max(0.0, min(3.0, source.background_ambient_motion))
+        ambient_style = source.background_ambient_style
+        ambient_bass_pulse = (
+            max(0.0, min(1.0, float(bass))) * (source.background_bass_strength / 0.06)
+            if source.background_bass_reactive and ambient_style != "flow" else 0.0
+        )
         result = create_cached_ambient_field(
             sample.track.file_path, max(1, round(source.width)), max(1, round(source.height)),
             source.background_ambient_blur, sample.track.cover_path,
             phase=max(0.0, sample.timeline_seconds), motion=motion,
             brightness=source.brightness, contrast=source.contrast,
+            saturation=source.saturation, hue_shift=source.hue_shift,
+            style=ambient_style, bass_pulse=ambient_bass_pulse,
         )
         if result is None:
             self.background_fallback_frames += 1
@@ -641,7 +648,10 @@ class NativeRasterCache:
         else:
             texture = cached[1]
         artboard = scene.artboard_rect
-        level = max(0.0, min(1.0, float(bass))) if source.background_bass_reactive else 0.0
+        level = (
+            max(0.0, min(1.0, float(bass)))
+            if source.background_bass_reactive and ambient_style == "flow" else 0.0
+        )
         bass_scale = 1.0 + level * source.background_bass_strength
         # Apply the same pose CanvasSnapshot applies, then read Qt's own
         # item-to-scene mapping (it scales about the item's centre origin).

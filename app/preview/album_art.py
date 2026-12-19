@@ -5,13 +5,14 @@ from __future__ import annotations
 from base64 import b64decode
 from collections import Counter
 from functools import lru_cache
-from math import sin
+from math import cos, pi, sin
 import os
 from pathlib import Path
 from stat import S_ISREG
 
 from mutagen import File as MutagenFile
 from mutagen import MutagenError
+import numpy as np
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
 from PySide6.QtGui import (
     QBrush, QColor, QImage, QImageReader, QPainter, QPixmap, QRadialGradient,
@@ -215,56 +216,225 @@ _PaletteEntry = tuple[tuple[int, int, int], float]
 _Palette = tuple[_PaletteEntry, ...]
 
 
-def _render_ambient_field(palette: _Palette, width: int, height: int,
-                          blur_radius: float, phase: float) -> QImage:
-    """Paint the drifting, palette-weighted colour field for one instant.
+AMBIENT_STYLE_LABELS = {
+    "flow": ("부드러운 흐름", "Soft flow"),
+    "ink": ("수채 물감 번짐", "Ink diffusion"),
+    "aurora": ("오로라 물결", "Aurora waves"),
+    "prism": ("빛 번짐 · 프리즘", "Prism glow"),
+    "lava": ("몽환적 라바", "Dreamy lava"),
+}
 
-    Each dominant colour is a soft radial blob whose centre follows a slow,
-    non-repeating Lissajous path, so the field reads as a flowing current
-    rather than orbiting dots. Blob strength tracks the colour's image share.
+
+@lru_cache(maxsize=32)
+def _ambient_grid(width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
+    """Cached normalized coordinate grids (u in [-1, 1], v in [-1, 1], aspect-corrected)."""
+    aspect = width / max(1.0, float(height))
+    xs = np.linspace(-aspect, aspect, width, dtype=np.float32)
+    ys = np.linspace(-1.0, 1.0, height, dtype=np.float32)
+    return np.meshgrid(xs, ys)
+
+
+def _palette_rgb_float(palette: _Palette) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Return (deep_base_rgb, [refined_accent_rgb...]) in 0..1 float32."""
+    base_q = QColor(*palette[0][0])
+    hue = base_q.hue() if base_q.hue() >= 0 else 215
+    base_q.setHsv(hue, min(255, int(base_q.saturation() * 0.90 + 10)), max(18, int(base_q.value() * 0.34)))
+    base = np.array([base_q.redF(), base_q.greenF(), base_q.blueF()], dtype=np.float32)
+    accents: list[np.ndarray] = []
+    for rgb, _w in palette[1:]:
+        c = QColor(*rgb)
+        h = c.hue() if c.hue() >= 0 else hue
+        # Keep colors rich yet understated so foreground lyrics stay comfortable to read.
+        c.setHsv(h, min(235, int(c.saturation() * 0.86 + 6)), min(230, max(80, int(c.value() * 0.88))))
+        accents.append(np.array([c.redF(), c.greenF(), c.blueF()], dtype=np.float32))
+    while len(accents) < 3:
+        accents.append(accents[-1] if accents else np.array([0.42, 0.58, 0.84], dtype=np.float32))
+    return base, accents
+
+
+def _render_ambient_field(palette: _Palette, width: int, height: int,
+                          blur_radius: float, phase: float, *,
+                          style: str = "flow", bass_pulse: float = 0.0) -> QImage:
+    """Paint a procedural, shader-style ambient background field for one instant.
+
+    Five genuinely distinct looks (no generic radial circles):
+    - ``flow``: silky domain-warped Apple Music-style color folds.
+    - ``ink``: 2-pass fluid curl-warped watercolor marbling with wet pigment edges
+      and an organic bass-driven pigment ripple wave.
+    - ``aurora``: shimmering northern-lights curtains with vertical light rays.
+    - ``prism``: diagonal chromatic light shafts & shimmering refraction caustics.
+    - ``lava``: implicit metaball liquid blobs that stretch and fuse organically.
     """
     if not palette or width <= 0 or height <= 0:
         return QImage()
-    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
-    base = QColor(*palette[0][0])
-    hue = base.hue() if base.hue() >= 0 else 215
-    base.setHsv(hue, min(255, base.saturation() + 22),
-                max(22, int(base.value() * 0.42)))
-    image.fill(base)
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    t = phase * _AMBIENT_FLOW_SPEED
-    softness = max(0.0, min(1.0, blur_radius / 80.0))
-    reach = max(width, height) * (0.42 + 0.38 * softness)
-    for index, (rgb, weight) in enumerate(palette[1:], start=1):
-        fx = 0.10 + 0.037 * index
-        fy = 0.083 + 0.041 * index
-        px = index * 1.7
-        py = index * 2.9 + 0.6
-        cx = width * (0.5 + 0.30 * sin(t * fx + px) + 0.12 * sin(t * fx * 2.3 + px * 1.6))
-        cy = height * (0.5 + 0.30 * sin(t * fy + py) + 0.12 * sin(t * fy * 1.9 + py * 1.3))
-        blob_radius = max(1.0, reach * (0.82 + 0.22 * sin(t * 0.31 + index)))
-        glow = QRadialGradient(cx, cy, blob_radius)
-        vivid = QColor(*rgb)
-        alpha = max(70, min(225, round(130 + 180 * weight)))
-        vivid.setAlpha(alpha)
-        glow.setColorAt(0.0, vivid)
-        glow.setColorAt(
-            0.35 + 0.4 * softness,
-            QColor(vivid.red(), vivid.green(), vivid.blue(), round(alpha * 0.4)),
+    u, v = _ambient_grid(width, height)
+    base, accents = _palette_rgb_float(palette)
+    c1, c2, c3 = accents[0], accents[1], accents[2]
+    t = float(phase) * _AMBIENT_FLOW_SPEED
+    softness = max(0.0, min(1.0, float(blur_radius) / 80.0))
+    pulse = max(0.0, min(3.5, float(bass_pulse)))
+
+    if style == "ink":
+        # Two-pass fluid domain warping (ink swirling & feathering in water).
+        wx = u + 0.42 * np.sin(v * 2.3 + t * 0.45) + 0.22 * np.cos((u - v) * 3.1 - t * 0.35)
+        wy = v + 0.42 * np.cos(u * 2.1 - t * 0.40) + 0.22 * np.sin((u + v) * 2.9 + t * 0.30)
+        # Second pass: fine swirling eddies and capillary ink filaments.
+        fx = wx + 0.34 * np.sin(wy * 4.2 - t * 0.55) + 0.14 * np.cos(wx * 6.5 + wy * 4.8 + t * 0.65)
+        fy = wy + 0.34 * np.cos(wx * 3.9 + t * 0.50) + 0.14 * np.sin(wy * 6.1 - wx * 4.4 - t * 0.60)
+        sharpness = 2.6 - 1.5 * softness
+
+        # Organic ink plumes (not circular: driven by warped stream functions).
+        p1 = 0.5 + 0.5 * np.sin(fx * 1.9 + fy * 1.4 + t * 0.28)
+        p2 = 0.5 + 0.5 * np.cos(fx * 1.6 - fy * 2.2 - t * 0.24 + 1.2)
+        p3 = 0.5 + 0.5 * np.sin((fx + fy) * 2.4 - t * 0.32 + 2.4)
+        # Watercolor pigment pooling: slightly darker/richer rim along wet boundaries.
+        m1 = np.clip((p1 - 0.28) * sharpness, 0.0, 1.0)
+        m2 = np.clip((p2 - 0.32) * sharpness, 0.0, 1.0)
+        m3 = np.clip((p3 - 0.40) * sharpness, 0.0, 1.0)
+        rim1 = np.exp(-((p1 - 0.52) / (0.09 + 0.08 * softness)) ** 2) * (0.45 - 0.20 * softness)
+        rim2 = np.exp(-((p2 - 0.54) / (0.09 + 0.08 * softness)) ** 2) * (0.38 - 0.16 * softness)
+
+        rgb = (
+            base * 0.72
+            + (c1 - base * 0.5) * (m1 * 0.78 + rim1)[:, :, None]
+            + (c2 - base * 0.4) * (m2 * 0.66 + rim2)[:, :, None]
+            + (c3 - base * 0.3) * (m3 * 0.54)[:, :, None]
         )
-        glow.setColorAt(1.0, QColor(vivid.red(), vivid.green(), vivid.blue(), 0))
-        painter.fillRect(0, 0, width, height, QBrush(glow))
-    shade = QColor("#05070C")
-    shade.setAlpha(40)
-    painter.fillRect(0, 0, width, height, shade)
-    painter.end()
+
+        # Bass reaction: featured pigment expands outward like an organic water-ink ripple wave!
+        # Smoothly blend across accent colors on a continuous cycle so there is never a hard flash.
+        if pulse > 0.01:
+            color_cycle = (max(0.0, float(phase)) * 0.08) % 3.0
+            idx_a = int(color_cycle) % 3
+            idx_b = (idx_a + 1) % 3
+            frac = color_cycle - int(color_cycle)
+            blend = 0.5 - 0.5 * cos(pi * frac)
+            wave_color = accents[idx_a] * (1.0 - blend) + accents[idx_b] * blend
+            cx = 0.44 * sin(t * 0.21) + 0.14 * cos(t * 0.13 + 0.7)
+            cy = 0.32 * cos(t * 0.18 + 0.4) + 0.12 * sin(t * 0.11)
+            # Measure distance in warped fluid space so the ripple feathers organically!
+            dist = np.sqrt((wx - cx) ** 2 + (wy - cy) ** 2)
+            p_clamped = min(2.2, pulse)
+            wave_r = 0.22 + 0.76 * min(1.4, p_clamped)
+            ring_w = 0.15 + 0.14 * softness
+            ripple = np.exp(-((dist - wave_r) / ring_w) ** 2) * min(0.85, p_clamped * 0.72)
+            core_swell = np.exp(-((dist / (0.34 + 0.44 * p_clamped)) ** 2)) * min(0.62, p_clamped * 0.38)
+            rgb = rgb * (1.0 - 0.18 * core_swell[:, :, None]) + wave_color * (ripple * 0.80 + core_swell * 0.58)[:, :, None]
+
+    elif style == "aurora":
+        # Shimmering northern-lights curtains with vertical light rays.
+        sky = base * (0.38 + 0.32 * np.clip(0.5 - v * 0.5, 0.0, 1.0))[:, :, None]
+        rgb = sky.copy()
+        curtain_specs = (
+            (c1, -0.18, 0.24, 1.8, 0.38, 1.0),
+            (c2, 0.12, 0.20, 2.3, -0.31, 0.82),
+            (c3, -0.36, 0.18, 1.4, 0.26, 0.65),
+        )
+        for idx, (col, y0, amp, freq, spd, weight) in enumerate(curtain_specs):
+            boost = (1.0 + 0.55 * min(1.8, pulse)) if idx == 0 else (1.0 + 0.20 * min(1.8, pulse))
+            crest = y0 + amp * np.sin(u * freq + t * spd + idx * 1.7) + 0.11 * np.cos(u * (freq * 2.1) - t * spd * 1.4)
+            dy = v - crest
+            # Asymmetric curtain: crisp glowing lower edge, feathery upward veil.
+            thickness = (0.14 + 0.24 * softness) * boost
+            below = np.exp(-((np.minimum(dy, 0.0) / (thickness * 1.9)) ** 2))
+            above = np.exp(-((np.maximum(dy, 0.0) / (thickness * 0.45)) ** 2))
+            curtain = np.where(dy < 0.0, below, above)
+            # Fine shimmering vertical light rays along the curtain.
+            ray_freq = 12.0 + idx * 4.5
+            rays = 0.52 + 0.48 * np.sin(u * ray_freq + np.sin(v * 3.0 + t * 0.6) * 1.6 + t * (0.9 + idx * 0.3))
+            rays = rays ** (1.6 - 0.8 * softness)
+            intensity = curtain * rays * weight * (0.85 + 0.35 * min(1.5, pulse) if idx == 0 else 0.78)
+            rgb = rgb + col * intensity[:, :, None]
+
+    elif style == "prism":
+        # Diagonal chromatic light beams & shimmering caustic interference bands.
+        rgb = np.broadcast_to(base * 0.28, (height, width, 3)).copy()
+        beam_specs = (
+            (c1, 0.62, 0.78, 2.6, 0.42, 0.0),
+            (c2, 0.78, -0.62, 3.1, -0.36, 1.3),
+            (c3, 0.42, 0.91, 2.1, 0.30, 2.5),
+        )
+        for idx, (col, dx, dy, freq, spd, phase0) in enumerate(beam_specs):
+            coord = u * dx + v * dy
+            ortho = -u * dy + v * dx
+            # Caustic refraction ripple perpendicular to the beam.
+            caustic = np.sin(coord * freq + 0.55 * np.sin(ortho * 2.4 + t * spd) + t * spd + phase0)
+            sharp = 5.5 - 3.6 * softness
+            shaft = np.clip(0.5 + 0.5 * caustic, 0.0, 1.0) ** sharp
+            # Secondary spectral dispersion edge.
+            dispersion = np.clip(0.5 + 0.5 * np.sin(coord * (freq * 1.85) - t * spd * 1.3 + phase0), 0.0, 1.0) ** (sharp + 1.5)
+            flare = (1.0 + 0.75 * min(1.8, pulse)) if idx == 0 else (1.0 + 0.22 * min(1.8, pulse))
+            # Screen-like luminous addition for true optical prism feel.
+            light = col * np.clip((shaft * 0.85 + dispersion * 0.45) * flare, 0.0, 1.4)[:, :, None]
+            rgb = 1.0 - (1.0 - np.clip(rgb, 0.0, 1.0)) * (1.0 - np.clip(light, 0.0, 1.0))
+
+    elif style == "lava":
+        # True implicit metaball iso-surface: organic liquid blobs that stretch and fuse.
+        rgb = np.broadcast_to(base * 0.32, (height, width, 3)).copy()
+        # Subtle liquid distortion so blobs feel viscous.
+        lu = u + 0.09 * np.sin(v * 3.0 + t * 0.5)
+        lv = v + 0.09 * np.cos(u * 2.8 - t * 0.45)
+        blob_defs = (
+            (c1, 0.58 * sin(t * 0.32), 0.46 * sin(t * 0.41 + 0.4), 0.42 * (1.0 + 0.36 * min(1.8, pulse))),
+            (c1, -0.52 * cos(t * 0.27 + 1.1), -0.44 * sin(t * 0.36 + 1.8), 0.34 * (1.0 + 0.22 * min(1.8, pulse))),
+            (c2, 0.65 * cos(t * 0.24 + 2.3), 0.48 * cos(t * 0.31 + 0.9), 0.38 * (1.0 + 0.14 * min(1.8, pulse))),
+            (c2, -0.44 * sin(t * 0.29 + 3.2), 0.42 * sin(t * 0.26 + 2.7), 0.31),
+            (c3, 0.48 * sin(t * 0.21 + 4.1), -0.50 * cos(t * 0.33 + 1.5), 0.35),
+        )
+        total_field = np.zeros((height, width), dtype=np.float32)
+        weighted_col = np.zeros((height, width, 3), dtype=np.float32)
+        for col, bx, by, br in blob_defs:
+            d2 = (lu - bx) ** 2 + (lv - by) ** 2 + 0.035
+            f = (br * br) / d2
+            total_field += f
+            weighted_col += col * f[:, :, None]
+        norm_col = weighted_col / np.maximum(total_field[:, :, None], 1e-4)
+        # Smoothstep iso-surface threshold: crisp molten blobs at blur=0, soft glowing lava at blur=80.
+        edge_lo = 0.72 - 0.42 * softness
+        edge_hi = 1.18 + 0.45 * softness
+        mask = np.clip((total_field - edge_lo) / max(0.05, edge_hi - edge_lo), 0.0, 1.0)
+        mask = mask * mask * (3.0 - 2.0 * mask)
+        # Hot inner core glow inside fused metaballs.
+        core = np.clip((total_field - 1.55) / 1.4, 0.0, 1.0) * (0.28 + 0.22 * min(1.5, pulse))
+        lava_rgb = norm_col * (0.95 + core[:, :, None]) + core[:, :, None] * 0.25
+        rgb = rgb * (1.0 - mask[:, :, None]) + lava_rgb * mask[:, :, None]
+
+    else:
+        # "flow": Silky multi-octave domain-warped Apple Music-style color folds.
+        wx = u + 0.58 * np.sin(v * 2.1 + t * 0.38) + 0.28 * np.cos(u * 2.6 - t * 0.28)
+        wy = v + 0.58 * np.cos(u * 1.9 - t * 0.34) + 0.28 * np.sin(v * 2.4 + t * 0.26)
+        w1 = 0.5 + 0.5 * np.sin(wx * 2.1 + wy * 1.4 + t * 0.22)
+        w2 = 0.5 + 0.5 * np.cos(wx * 1.6 - wy * 2.2 - t * 0.19 + 1.4)
+        w3 = 0.5 + 0.5 * np.sin((wx - wy) * 1.9 + t * 0.25 + 2.8)
+        contrast_pow = 3.4 - 2.5 * softness
+        w1 = w1 ** contrast_pow
+        w2 = w2 ** contrast_pow
+        w3 = w3 ** contrast_pow
+        w_sum = 0.32 + w1 + w2 + w3
+        rgb = (
+            base * 0.32
+            + c1 * w1[:, :, None]
+            + c2 * w2[:, :, None]
+            + c3 * w3[:, :, None]
+        ) / w_sum[:, :, None]
+
+    # Subtle cinematic vignette & shade so foreground lyrics stay legible.
+    vignette = 1.0 - 0.16 * np.clip((u * 0.55) ** 2 + (v * 0.70) ** 2, 0.0, 1.2)
+    rgb = np.clip(rgb * vignette[:, :, None] * 0.86, 0.0, 1.0)
+
+    rgba = np.empty((height, width, 4), dtype=np.uint8)
+    rgba[:, :, :3] = (rgb * 255.0 + 0.5).astype(np.uint8)
+    rgba[:, :, 3] = 255
+    image = QImage(rgba.data, width, height, width * 4, QImage.Format.Format_RGBA8888).copy()
+    if blur_radius > 0.0:
+        image = apply_color_filters(image, blur=blur_radius * 0.42)
     return image
 
 
 def _ambient_field_request(audio_path: str | Path, width: int, height: int,
                            blur_radius: float, cover_path: str | Path,
-                           phase: float, motion: float):
+                           phase: float, motion: float,
+                           style: str = "flow", bass_pulse: float = 0.0):
     """Resolve the cached-field arguments shared by preview and GPU export."""
     audio = Path(audio_path)
     override = Path(cover_path) if cover_path else None
@@ -299,7 +469,12 @@ def _ambient_field_request(audio_path: str | Path, width: int, height: int,
         max(0.0, float(phase)) * max(0.0, min(3.0, float(motion)))
         * AMBIENT_FLOW_HZ
     )
-    return palette, small_w, small_h, round(max(0.0, blur_radius) * 10), phase_step, width, height
+    style_key = style if style in AMBIENT_STYLE_LABELS else "flow"
+    bass_step = round(max(0.0, min(3.5, float(bass_pulse))) * 32)
+    return (
+        palette, small_w, small_h, round(max(0.0, blur_radius) * 10),
+        phase_step, style_key, bass_step, width, height,
+    )
 
 
 def create_cached_ambient_background(audio_path: str | Path, width: int, height: int,
@@ -308,20 +483,27 @@ def create_cached_ambient_background(audio_path: str | Path, width: int, height:
                                      phase: float = 0.0, *,
                                      motion: float = 1.0,
                                      brightness: float = 0.0,
-                                     contrast: float = 0.0) -> QPixmap:
+                                     contrast: float = 0.0,
+                                     saturation: float = 0.0,
+                                     hue_shift: float = 0.0,
+                                     style: str = "flow",
+                                     bass_pulse: float = 0.0) -> QPixmap:
     """Return the ambient backdrop for one instant, reusing cached work.
 
     Palette extraction is cached per artwork; the drifting field is cached per
     quantised ``phase`` step so paused playback and repeated frames are free.
-    ``brightness``/``contrast`` (the source's image filters) are applied to the
+    ``brightness``/``contrast``/``saturation``/``hue_shift`` are applied to the
     small field before the upscale: the same look for a fraction of the pixels.
     """
     request = _ambient_field_request(
         audio_path, width, height, blur_radius, cover_path, phase, motion,
+        style=style, bass_pulse=bass_pulse,
     )
     if request is None:
         return QPixmap()
-    scaled = _cached_ambient_scaled(*request, float(brightness), float(contrast))
+    scaled = _cached_ambient_scaled(
+        *request, float(brightness), float(contrast), float(saturation), float(hue_shift),
+    )
     return QPixmap.fromImage(scaled) if not scaled.isNull() else QPixmap()
 
 
@@ -331,7 +513,11 @@ def create_cached_ambient_field(audio_path: str | Path, width: int, height: int,
                                 phase: float = 0.0, *,
                                 motion: float = 1.0,
                                 brightness: float = 0.0,
-                                contrast: float = 0.0) -> tuple[QImage, tuple] | None:
+                                contrast: float = 0.0,
+                                saturation: float = 0.0,
+                                hue_shift: float = 0.0,
+                                style: str = "flow",
+                                bass_pulse: float = 0.0) -> tuple[QImage, tuple] | None:
     """Return the small filtered colour field before its full-size upscale.
 
     The native GPU exporter uploads only this field and lets the compositor
@@ -340,32 +526,42 @@ def create_cached_ambient_field(audio_path: str | Path, width: int, height: int,
     """
     request = _ambient_field_request(
         audio_path, width, height, blur_radius, cover_path, phase, motion,
+        style=style, bass_pulse=bass_pulse,
     )
     if request is None:
         return None
-    field = _cached_ambient_filtered_field(*request[:5], float(brightness), float(contrast))
-    return (field, (*request[:5], float(brightness), float(contrast))) if not field.isNull() else None
+    tone = (float(brightness), float(contrast), float(saturation), float(hue_shift))
+    field = _cached_ambient_filtered_field(*request[:7], *tone)
+    return (field, (*request[:7], *tone)) if not field.isNull() else None
 
 
 @lru_cache(maxsize=4)
 def _cached_ambient_filtered_field(
     palette: _Palette, small_width: int, small_height: int,
     blur_radius_tenths: int, phase_step: int,
+    style: str = "flow", bass_step: int = 0,
     brightness: float = 0.0, contrast: float = 0.0,
+    saturation: float = 0.0, hue_shift: float = 0.0,
 ) -> QImage:
     field = _cached_ambient_field(
         palette, small_width, small_height, blur_radius_tenths, phase_step,
+        style, bass_step,
     )
-    if field.isNull() or not (brightness or contrast):
+    if field.isNull() or not (brightness or contrast or saturation or hue_shift):
         return field
-    return apply_color_filters(field, brightness=brightness, contrast=contrast)
+    return apply_color_filters(
+        field, brightness=brightness, contrast=contrast,
+        saturation=max(0.0, 1.0 + saturation / 100.0), hue_shift=hue_shift,
+    )
 
 
 @lru_cache(maxsize=4)
 def _cached_ambient_scaled(
     palette: _Palette, small_width: int, small_height: int,
-    blur_radius_tenths: int, phase_step: int, width: int, height: int,
+    blur_radius_tenths: int, phase_step: int,
+    style: str, bass_step: int, width: int, height: int,
     brightness: float = 0.0, contrast: float = 0.0,
+    saturation: float = 0.0, hue_shift: float = 0.0,
 ) -> QImage:
     """Cache the full-size ambient frame.
 
@@ -376,11 +572,15 @@ def _cached_ambient_scaled(
     """
     field = _cached_ambient_field(
         palette, small_width, small_height, blur_radius_tenths, phase_step,
+        style, bass_step,
     )
     if field.isNull():
         return QImage()
-    if brightness or contrast:
-        field = apply_color_filters(field, brightness=brightness, contrast=contrast)
+    if brightness or contrast or saturation or hue_shift:
+        field = apply_color_filters(
+            field, brightness=brightness, contrast=contrast,
+            saturation=max(0.0, 1.0 + saturation / 100.0), hue_shift=hue_shift,
+        )
     return field.scaled(
         width, height, Qt.AspectRatioMode.IgnoreAspectRatio,
         Qt.TransformationMode.SmoothTransformation,
@@ -489,11 +689,13 @@ def _cached_ambient_palette(source_path: str, direct_image: bool,
 
 @lru_cache(maxsize=192)
 def _cached_ambient_field(palette: _Palette, small_width: int, small_height: int,
-                          blur_radius_tenths: int, phase_step: int) -> QImage:
+                          blur_radius_tenths: int, phase_step: int,
+                          style: str = "flow", bass_step: int = 0) -> QImage:
     """Cache the small drifting colour field per quantised phase step."""
     return _render_ambient_field(
         palette, small_width, small_height, blur_radius_tenths / 10.0,
         phase_step / AMBIENT_FLOW_HZ,
+        style=style, bass_pulse=bass_step / 32.0,
     )
 
 

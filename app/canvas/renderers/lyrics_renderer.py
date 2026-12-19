@@ -141,7 +141,7 @@ def lyric_wrapped_rows(item, text: str, style_index: int = 0) -> tuple[tuple[str
 
 
 @lru_cache(maxsize=128)
-def _wrapped_row_layout(original_layout, origins, height, line_spacing, style_indices=(), cue_spacing=None):
+def _wrapped_row_layout(original_layout, origins, height, line_spacing, style_indices=(), cue_spacing=None, cue_ids=()):
     """Compact wraps and original-to-translation gaps within the same cue.
 
     Positions use normal lyric-row units, including fractional units for
@@ -156,7 +156,12 @@ def _wrapped_row_layout(original_layout, origins, height, line_spacing, style_in
     for index in range(1, len(origins)):
         previous, current = origins[index - 1], origins[index]
         step = continuation_step if current == previous else 1.0
-        if original_layout[current][0] != original_layout[previous][0]:
+        different_cue = (
+            original_layout[current][0] != original_layout[previous][0]
+            or (cue_ids and current < len(cue_ids) and previous < len(cue_ids)
+                and cue_ids[current] != cue_ids[previous])
+        )
+        if different_cue:
             step = 1 + 2 * padding
         elif (current != previous
                 and current < len(style_indices) and previous < len(style_indices)
@@ -252,8 +257,9 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
     # Expand display rows without changing the cue data or its original indices.
     original_layout = layout
     original_style_indices = item._subtitle_line_style_indices
+    overlap_cue_ids = item._subtitle_overlap_cue_ids if len(item._subtitle_overlap_cue_ids) == len(lines) else ()
     compact_layout = (source.subtitle_auto_wrap or any(index < 0 for index in original_style_indices)
-        or not horizontal and source.subtitle_cue_spacing != source.subtitle_line_spacing)
+        or not horizontal and (source.subtitle_cue_spacing != source.subtitle_line_spacing or bool(overlap_cue_ids)))
     block_extent = float(len(lines))
     if compact_layout and lines:
         expanded, origins, offsets, boundaries = [], [], [], [0]
@@ -266,7 +272,8 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
             boundaries.append(len(expanded))
         wrapped_layout, centers, block_extent = _wrapped_row_layout(
             original_layout, tuple(origins), height, source.subtitle_line_spacing, original_style_indices,
-            source.subtitle_line_spacing if horizontal else source.subtitle_cue_spacing)
+            source.subtitle_line_spacing if horizontal else source.subtitle_cue_spacing,
+            overlap_cue_ids)
         if has_current:
             count = boundaries[min(len(lines), current + count)] - boundaries[current]
             current = boundaries[current]
@@ -286,17 +293,17 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
     if prior_rows:
         first = max(0, original_anchor)
         prior_rows = boundaries[min(len(boundaries) - 1, first + prior_rows)] - boundaries[first]
-    overlap_shift = prior_rows * height / 2
+    overlap_shift = prior_rows * height / 2 - item._subtitle_overlap_camera_shift * height
     axis = rect.width() if horizontal else rect.height()
     anchor_extent = layout[anchor][2] if anchored else (
         layout[current][2] if compact_layout and has_current else anchor_count)
+    scroll_anchor_extent = max(1.0, anchor_extent - item._subtitle_overlap_docked_extent)
     def anchor_at(extent):
         guard = min(axis / 2, step / 2 if horizontal else height * extent / 2)
         return max(guard, min(axis - guard, axis * source.subtitle_anchor))
 
-    anchor_position = anchor_at(anchor_extent)
-    if not horizontal:
-        anchor_position -= overlap_shift
+    base_anchor_position = anchor_at(anchor_extent)
+    anchor_position = base_anchor_position - (0.0 if horizontal else overlap_shift)
     alignment = _ALIGNMENTS.get(source.text_alignment, Qt.AlignmentFlag.AlignHCenter)
     flags = alignment | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine
     pixel_ratio = device_pixel_ratio(painter)
@@ -322,8 +329,11 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
     if strip_window is not None and previous_count:
         # A tall wrapped cue can push the anchor away from an edge. That
         # adjustment belongs to the shared scroll, including its first frame.
-        anchor_position = anchor_at(previous_extent) * (1 - t) + anchor_position * t
-    strip_scroll = (previous_extent + anchor_extent) / 2 * (1 - t) if previous_count else 0.0
+        anchor_position = (
+            anchor_at(previous_extent) * (1 - t) + base_anchor_position * t
+            - (0.0 if horizontal else overlap_shift)
+        )
+    strip_scroll = (previous_extent + scroll_anchor_extent) / 2 * (1 - t) if previous_count else 0.0
     current_extent = layout[current][2] if has_current else count
     untimed = not item._subtitle_cue_layout and not has_current and intro is None
     intro_y = rect.center().y() if horizontal else rect.top() + anchor_position
@@ -401,10 +411,19 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
     recorder = getattr(item, "_export_text_quads", None)
     for index, line in enumerate(lines):
         slot, inner, total = layout[index]
-        p = stagger_progress(source, item._subtitle_transition_raw, slot, anchor_slot + 1, cascade_last) if (
-            transitioning and effect == "cascade" and slot > anchor_slot
-        ) else t
         original_index = origins[index]
+        overlap_blend = item._subtitle_overlap_row_blends.get(original_index)
+        is_overlap_entering = overlap_blend is not None and overlap_blend[0] == "next"
+        is_overlap_exiting = overlap_blend is not None and overlap_blend[0] == "previous"
+        if transitioning and effect == "cascade" and slot > anchor_slot:
+            p = stagger_progress(source, item._subtitle_transition_raw, slot, anchor_slot + 1, cascade_last)
+        elif transitioning and effect == "cascade" and is_overlap_entering:
+            # Docked cue was just in anchor_slot + 1 on the previous frame; blend smoothly
+            # from its staggered scroll position into the anchor scroll to avoid any jump.
+            stagger_p = stagger_progress(source, item._subtitle_transition_raw, anchor_slot + 1, anchor_slot + 1, cascade_last)
+            p = stagger_p + (t - stagger_p) * overlap_blend[1]
+        else:
+            p = t
         line_index = original_style_indices[original_index] if original_index < len(original_style_indices) else original_index
         overrides = lyric_line_overrides(source, line_index)
         karaoke_line = line_index >= 0 and (not source.subtitle_karaoke_lines or line_index in source.subtitle_karaoke_lines)
@@ -427,12 +446,15 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
                 span = (anchor_position if sign > 0 else axis - anchor_position) / height
                 distance = centers[anchor_slot] - centers[slot] - strip_scroll
             previous = context_style_at_distance(previous, active, distance, span, source.subtitle_previous_distance_fade)
-        if slot > anchor_slot or (slot == anchor_slot and previous_count):
+        if slot > anchor_slot or (slot == anchor_slot and previous_count) or is_overlap_entering:
             span = source.subtitle_next_lines if source.subtitle_next_lines >= 0 else last_slot - anchor_slot
-            distance = slot - anchor_slot + (1.0 - p if previous_count else 0.0)
+            distance = (1.0 if is_overlap_entering else slot - anchor_slot) + (1.0 - p if previous_count else 0.0)
             if strip_window is not None and source.subtitle_next_lines < 0:
                 span = (axis - anchor_position if sign > 0 else anchor_position) / height
-                distance = centers[slot] - centers[anchor_slot] + strip_scroll
+                if is_overlap_entering:
+                    distance = 1.0 + (strip_scroll if previous_count else 0.0)
+                else:
+                    distance = centers[slot] - centers[anchor_slot] + strip_scroll
             upcoming = context_style_at_distance(upcoming, active, distance, span, source.subtitle_next_distance_fade)
         is_current = has_current and current <= index < current + count
         original_inner = original_layout[original_index][1]
@@ -440,7 +462,16 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
                            and original_inner < len(item._subtitle_word_reveal))
         karaoke_alpha = float(active["opacity"]) * item._subtitle_emphasis if karaoke_current else 0.0
         was_current = 0 <= boundary - previous_count <= index < boundary
-        if is_current:
+        if overlap_blend is not None:
+            from_role, blend = overlap_blend
+            if from_role == "current":
+                start = end = active
+                blend = 1.0
+            elif from_role == "next":
+                start, end = upcoming, active
+            else:
+                start, end = previous, active
+        elif is_current:
             start, end = (upcoming, active) if transitioning else (previous, active)
             blend = p if transitioning else item._subtitle_emphasis
         elif was_current:
@@ -513,9 +544,17 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
             alpha *= p
         if index < leaving:
             alpha *= 1.0 - p
+        pose_p = (
+            p if transitioning else
+            overlap_blend[1] if is_overlap_entering else
+            (1.0 - overlap_blend[1]) if is_overlap_exiting else p
+        )
         offset, extra_scale, glow, reveal, opacity = cue_effect_pose(
-            source, p, blend, current=is_current, previous=was_current,
-            incoming_visible=item._subtitle_incoming_visible, transitioning=transitioning,
+            source, pose_p, blend,
+            current=(is_current and not (transitioning and is_overlap_entering)) or (is_overlap_entering and not transitioning),
+            previous=was_current or is_overlap_exiting,
+            incoming_visible=item._subtitle_incoming_visible,
+            transitioning=transitioning or is_overlap_entering or is_overlap_exiting,
         )
         if intro is None or not intro.exiting:
             offset *= 1 - waiting_amount
@@ -530,7 +569,10 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
             if not old_visible and not new_visible:
                 continue
         row_pose = item._subtitle_row_fades.get(original_index)
+        overlap_pose = item._subtitle_overlap_row_poses.get(original_index)
         row_fade = row_pose.opacity if row_pose is not None else 1.0
+        if overlap_pose is not None:
+            row_fade *= overlap_pose.opacity
         if was_current and transitioning and source.subtitle_fade_out:
             # A faded cue must not flash back as the strip begins scrolling.
             row_fade *= p if source.subtitle_context_lines else 0.0
@@ -539,6 +581,9 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
         if row_pose is not None:
             blur += row_pose.blur
             extra_scale *= row_pose.scale
+        if overlap_pose is not None:
+            blur += overlap_pose.blur
+            extra_scale *= overlap_pose.scale
         cue_release, timed_words = item._subtitle_timed_words.get(original_index, (None, ()))
         if max(alpha, karaoke_alpha) <= _VISIBLE and (
             cue_release is None or not was_current
@@ -547,9 +592,9 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
 
         scroll = source.subtitle_scroll_offset
         if compact_layout and transitioning and not horizontal:
-            scroll = (previous_extent + anchor_extent) / 2 * height * (1 - t) if previous_count else 0.0
+            scroll = (previous_extent + scroll_anchor_extent) / 2 * height * (1 - t) if previous_count else 0.0
         if transitioning and effect == "cascade":
-            scroll = (previous_extent + anchor_extent) / 2 * height * (1.0 - p) if previous_count else 0.0
+            scroll = (previous_extent + scroll_anchor_extent) / 2 * height * (1.0 - p) if previous_count else 0.0
         if horizontal:
             scroll = (step * (1.0 - p) if previous_count else 0.0) if transitioning else 0.0
         if intro is not None and intro.exiting:
@@ -644,6 +689,8 @@ def _paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
             painter.translate(-center)
         if row_pose is not None and (row_pose.dx or row_pose.dy):
             painter.translate(row_pose.dx, row_pose.dy)
+        if overlap_pose is not None and (overlap_pose.dx or overlap_pose.dy):
+            painter.translate(overlap_pose.dx, overlap_pose.dy)
         scale = size / font_size * extra_scale * fit
         pivot = QPointF(pivot_x, row.center().y())
         painter.translate(pivot)

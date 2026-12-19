@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 
 from app.animation.lyrics import (
     INTRO_EXIT_LABELS, INTRO_STYLE_LABELS, LYRIC_CUE_ENTRANCE_LABELS,
-    LYRIC_CUE_EXIT_LABELS, LYRIC_EFFECT_LABELS, role_style,
+    LYRIC_CUE_EXIT_LABELS, LYRIC_EFFECT_LABELS, LYRIC_OVERLAP_MODE_LABELS, role_style,
 )
 from app.canvas.live_canvas import CanvasScene
 from app.canvas.renderers.lyrics_renderer import _grapheme_boundaries
@@ -33,6 +33,7 @@ from app.utils.i18n import Translator
 class LyricsAnimationDialog(QDialog):
     HELP = {
         "subtitle_animation": ("가사 줄이 바뀔 때의 효과입니다. 없음은 즉시 전환하고, 순차 이동은 다음 가사에만 시차를 적용합니다.", "Effect when cues change. None switches instantly; staggered flow delays only upcoming cues."),
+        "subtitle_overlap_mode": ("현재 가사와 다음 가사의 타이밍이 겹칠 때 강조·카메라·전환 동작을 선택합니다. 애니메이션은 설정한 전환 애니메이션을 기준으로 동작합니다.", "Choose how overlapping lyric timings are highlighted and animated. Motion follows the configured lyric transition animation."),
         "subtitle_fade_in_animation": ("전환 효과가 없음일 때 현재 가사가 시작되며 나타나는 애니메이션 종류입니다.", "Entrance animation style for each current cue when transition effect is None."),
         "subtitle_fade_in": ("가사 시작 시점부터 나타나는 애니메이션 시간입니다. 0초로 설정하면 꺼집니다.", "Duration of the cue entrance animation. Set to zero to disable."),
         "subtitle_fade_out_animation": ("전환 효과가 없음일 때 현재 가사가 끝나며 사라지는 애니메이션 종류입니다.", "Exit animation style for each current cue when transition effect is None."),
@@ -84,6 +85,7 @@ class LyricsAnimationDialog(QDialog):
         "subtitle_karaoke_lift", "subtitle_karaoke_lift_unit",
     )
     DIRECT_SETTINGS = (
+        "subtitle_overlap_mode",
         "subtitle_fade_in_animation", "subtitle_fade_in",
         "subtitle_fade_out_animation", "subtitle_fade_out",
         "subtitle_previous_blur", "subtitle_karaoke_edge_blur", "subtitle_karaoke_blur_mode",
@@ -137,6 +139,8 @@ class LyricsAnimationDialog(QDialog):
         motion_panel = self._category(motion_page, "motion", "줄 전환 직접 설정", "Customize cue transitions",
                                       "가사 줄이 바뀔 때의 효과와 이동 방향을 조절합니다.",
                                       "Adjust the effect and direction as lyric cues change.")
+        overlap_group = self._group(motion_page, "겹치는 가사", "Overlapping lyrics")
+        self._combo(overlap_group, "subtitle_overlap_mode", "겹침 처리 방식", "Overlap handling", LYRIC_OVERLAP_MODE_LABELS)
         motion_page.addStretch()
         motion = self._group(motion_panel, "효과와 방향", "Effect and direction")
         self._combo(motion, "subtitle_animation", "전환 효과", "Effect", LYRIC_EFFECT_LABELS)
@@ -305,6 +309,12 @@ class LyricsAnimationDialog(QDialog):
             "Add a second sample line to compare inner and cue gaps. Actual lyrics are unchanged."))
         self.preview_multiline.toggled.connect(self._changed)
         playback.addWidget(self.preview_multiline)
+        self.preview_overlap = QCheckBox(self._tr("겹침 예시", "Overlap sample"))
+        self.preview_overlap.setChecked(False)
+        self.preview_overlap.setToolTip(self._tr("미리보기 예시 가사의 타이밍을 의도적으로 겹쳐 겹침 처리 방식을 바로 비교합니다.",
+            "Intentionally overlap sample lyric cues so you can compare overlap handling modes live."))
+        self.preview_overlap.toggled.connect(self._changed)
+        playback.addWidget(self.preview_overlap)
         playback.addStretch()
         preview_column.addLayout(playback)
         self.preview_intro = QWidget()
@@ -387,6 +397,9 @@ class LyricsAnimationDialog(QDialog):
         self.preview_unit.currentIndexChanged.connect(self._changed)
         self.preview_character_duration.valueChanged.connect(self._changed)
         self.preview_word_duration.valueChanged.connect(self._changed)
+        self.controls["subtitle_overlap_mode"].currentIndexChanged.connect(
+            lambda _index: (not self._loading) and self.preview_overlap.setChecked(True)
+        )
         self._loading = False
         self._load_role()
         self._changed()
@@ -501,10 +514,11 @@ class LyricsAnimationDialog(QDialog):
     def _combo(self, form, key, ko, en, labels):
         combo = VisualPresetComboBox({
             "subtitle_animation": "lyric",
+            "subtitle_overlap_mode": "lyric_overlap",
             "subtitle_intro_style": "intro",
             "subtitle_intro_exit": "intro_exit",
         }[key]) if key in {
-            "subtitle_animation", "subtitle_intro_style", "subtitle_intro_exit"
+            "subtitle_animation", "subtitle_overlap_mode", "subtitle_intro_style", "subtitle_intro_exit"
         } else QComboBox()
         for value, pair in labels.items():
             combo.addItem(pair[0 if self._korean else 1], value)
@@ -690,6 +704,7 @@ class LyricsAnimationDialog(QDialog):
         self.preview_intro.setVisible(intro)
         self.preview_timing.setVisible(timed)
         self.preview_multiline.setVisible(not intro)
+        self.preview_overlap.setVisible(not intro)
         by_character = self.preview_unit.currentData() == "character"
         self.preview_timing_form.setRowVisible(self.preview_character_duration, by_character)
         self.preview_timing_form.setRowVisible(self.preview_word_duration, not by_character)
@@ -717,9 +732,10 @@ class LyricsAnimationDialog(QDialog):
         unit = self.preview_unit.currentData()
         duration = (self.preview_character_duration if unit == "character" else self.preview_word_duration).value()
         multiline = self.preview_multiline.isChecked()
+        overlap_sample = self.preview_overlap.isChecked()
         interval = max(1.8, self._preview_source.subtitle_animation_duration + 0.5,
                        self._preview_source.subtitle_fade_in + self._preview_source.subtitle_fade_out + 0.5)
-        key = (timed, unit, duration, multiline, interval)
+        key = (timed, unit, duration, multiline, overlap_sample, interval)
         if key == self._sample_key:
             return self._sample_track, self._sample_interval
         second = self._tr("같은 묶음의 두 번째 줄", "Second line in the same cue")
@@ -741,7 +757,11 @@ class LyricsAnimationDialog(QDialog):
         cues = []
         for index, (text, lines) in enumerate(zip(texts, spans)):
             start = index * interval
-            cue = {"start": start, "end": (index + 1) * interval, "text": text}
+            end = (index + 1) * interval
+            if overlap_sample and index % 2 == 1 and index + 1 < len(texts):
+                # Extend alternating cues across the next cue's start so overlap modes are unmistakable.
+                end += interval * 0.55
+            cue = {"start": start, "end": end, "text": text}
             if timed:
                 cue.update(format="ttml", words=[
                     {"start": start + number * duration, "end": start + (number + 1) * duration,

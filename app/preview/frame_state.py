@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from app.animation.curves import ease_in_out_cubic
 from app.animation.lyrics import LyricCueAnimationPose, lyric_cue_animation_pose, lyric_progress
 from app.models.playlist import PlaylistTrack
-from app.models.source import Source
+from app.models.source import SUBTITLE_OVERLAP_MODES, Source
 from app.services.lyrics_service import LyricsService
 from app.services.lyrics_translation_service import approved_translation, display_cue
 
@@ -184,6 +184,57 @@ class LyricsCueState:
     blur_restore_cue_indices: tuple[int, ...] = ()
     blur_restore_progress: float = 1.0
     before_first: bool = False
+    overlap_mode: str = "stack"
+    overlap_progress: float = 1.0
+    overlap_exit_cue_index: int | None = None
+    overlap_exit_progress: float = 1.0
+    docked_cue_indices: tuple[int, ...] = ()
+    promote_progress: float = 1.0
+    promote_from_dock: float = 1.0
+
+
+def _wait_mode_schedule(cues: Sequence[dict[str, object]]) -> list[tuple[int, float, float]]:
+    """Resolve non-overlapping (index, effective_start, effective_end) intervals for wait mode."""
+    schedule: list[tuple[int, float, float]] = []
+    busy_until = float("-inf")
+    for index, cue in enumerate(cues):
+        start = float(cue.get("start", 0.0))
+        end = float(cue.get("end", start + 8.0))
+        effective_start = max(start, busy_until)
+        if effective_start < end - 0.0005:
+            schedule.append((index, effective_start, end))
+            busy_until = end
+    return schedule
+
+
+def _recent_ended_overlap(
+    cues: Sequence[dict[str, object]],
+    cue_index: int,
+    latest_started: int,
+    lyric_elapsed: float,
+    duration: float,
+    *,
+    earlier_only: bool = False,
+) -> tuple[int | None, float | None]:
+    """Return the most recently ended cue that overlapped ``cue_index`` within ``duration``."""
+    cue = cues[cue_index]
+    entry = float(cue.get("start", 0.0))
+    end = float(cue.get("end", entry + 8.0))
+    best_index: int | None = None
+    best_end: float | None = None
+    stop = cue_index if earlier_only else min(len(cues), latest_started + 1)
+    for index in range(stop):
+        if index == cue_index:
+            continue
+        other = cues[index]
+        other_start = float(other.get("start", 0.0))
+        other_end = float(other.get("end", other_start + 8.0))
+        if max(entry, other_start) < min(end, other_end) - 0.0005:
+            if other_end <= lyric_elapsed + 0.0005 and lyric_elapsed < other_end + duration:
+                if best_end is None or other_end > best_end:
+                    best_end = other_end
+                    best_index = index
+    return best_index, best_end
 
 
 def resolve_lyrics_cue_state(
@@ -194,8 +245,10 @@ def resolve_lyrics_cue_state(
     subtitle_animation: str,
     subtitle_animation_duration: float,
     *, whole_lines: bool = False,
+    overlap_mode: str = "stack",
 ) -> LyricsCueState:
-    """Resolve shared preview/export clocks, including overlapping TTML cues."""
+    """Resolve shared preview/export clocks, including overlapping lyric cues."""
+    mode = overlap_mode if overlap_mode in SUBTITLE_OVERLAP_MODES else "stack"
     effective_offset = lyrics_timing_offset_seconds + subtitle_timing_offset
     lyric_elapsed = elapsed_seconds + effective_offset
     active_cue_index, cue_index = LyricsService.cue_indices(track.lyrics, lyric_elapsed)
@@ -204,15 +257,98 @@ def resolve_lyrics_cue_state(
     latest_started = cue_index
     active_indices: tuple[int, ...] = ()
     held_indices: tuple[int, ...] = ()
+    docked_indices: tuple[int, ...] = ()
+    overlap_progress = 1.0
+    overlap_exit_cue_index: int | None = None
+    overlap_exit_progress = 1.0
+    promote_progress = 1.0
+    promote_from_dock = 1.0
+    custom_transition_start: float | None = None
+    next_cascade_boundary: float | None = None
+    duration = max(0.05, subtitle_animation_duration)
     realtime_ttml = whole_lines and lyric_cue is not None and lyric_cue.get("format") == "ttml"
-    if realtime_ttml:
-        active_indices = LyricsService.active_cue_indices(
+    raw_active: tuple[int, ...] = ()
+    if lyric_cue is not None and not before_first:
+        raw_active = LyricsService.active_cue_indices(
             track.lyrics, lyric_elapsed, latest_started=latest_started,
         )
-        if active_indices:
+
+    if mode == "wait" and track.lyrics:
+        schedule = _wait_mode_schedule(track.lyrics)
+        active_entry = None
+        active_pos = -1
+        last_entry = None
+        for pos, (entry_idx, eff_start, eff_end) in enumerate(schedule):
+            if eff_start - 0.0005 <= lyric_elapsed < eff_end - 0.0005:
+                active_entry = (entry_idx, eff_start, eff_end)
+                active_pos = pos
+                break
+            if eff_start <= lyric_elapsed + 0.0005:
+                last_entry = (entry_idx, eff_start, eff_end)
+        if active_entry is not None:
+            cue_index = active_cue_index = latest_started = active_entry[0]
+            lyric_cue = track.lyrics[cue_index]
+            before_first = False
+            custom_transition_start = active_entry[1]
+            if active_pos + 1 < len(schedule):
+                next_cascade_boundary = schedule[active_pos + 1][1]
+            if realtime_ttml or len(raw_active) > 1:
+                active_indices = (cue_index,)
+        elif last_entry is not None:
+            cue_index = latest_started = last_entry[0]
+            active_cue_index = None
+            lyric_cue = track.lyrics[cue_index]
+            before_first = False
+            if realtime_ttml:
+                held_indices = (cue_index,)
+        elif schedule:
+            cue_index = latest_started = schedule[0][0]
+            active_cue_index = None
+            lyric_cue = track.lyrics[cue_index]
+            before_first = True
+    elif mode == "skip":
+        if active_cue_index is not None and (realtime_ttml or len(raw_active) > 1):
+            active_indices = (active_cue_index,)
+        elif realtime_ttml and lyric_cue is not None and lyric_elapsed + .0005 >= float(lyric_cue["end"]):
+            held_indices = (latest_started,)
+            cue_index = latest_started
+            lyric_cue = track.lyrics[cue_index]
+    elif realtime_ttml or len(raw_active) > 1 or mode in {"center", "hold_camera", "sub_line", "duet"}:
+        if raw_active:
+            active_indices = raw_active
             cue_index = active_cue_index = active_indices[0]
             lyric_cue = track.lyrics[cue_index]
-        elif lyric_elapsed + .0005 >= float(lyric_cue["end"]):
+            if len(active_indices) > 1:
+                newest_start = float(track.lyrics[active_indices[-1]].get("start", lyric_elapsed))
+                if subtitle_animation != "none":
+                    overlap_progress = max(0.0, min(1.0, (lyric_elapsed - newest_start) / duration))
+                if mode in {"sub_line", "hold_camera"}:
+                    docked_indices = active_indices[1:]
+            elif mode in {"sub_line", "hold_camera"} and subtitle_animation != "none":
+                ended_idx, ended_at = _recent_ended_overlap(
+                    track.lyrics, cue_index, latest_started, lyric_elapsed, duration, earlier_only=True,
+                )
+                if ended_idx is not None and ended_at is not None:
+                    cue_entry = float(lyric_cue.get("start", ended_at))
+                    promote_from_dock = max(0.0, min(1.0, (ended_at - cue_entry) / duration))
+                    promote_progress = max(0.0, min(1.0, (lyric_elapsed - ended_at) / duration))
+                    custom_transition_start = ended_at
+                else:
+                    # A shorter docked cue ended before the primary cue; fade it out smoothly.
+                    ended_idx, ended_at = _recent_ended_overlap(
+                        track.lyrics, cue_index, latest_started, lyric_elapsed, duration, earlier_only=False,
+                    )
+                    if ended_idx is not None and ended_at is not None:
+                        overlap_exit_cue_index = ended_idx
+                        overlap_exit_progress = max(0.0, min(1.0, (lyric_elapsed - ended_at) / duration))
+            elif mode in {"stack", "center", "duet"} and subtitle_animation != "none":
+                ended_idx, ended_at = _recent_ended_overlap(
+                    track.lyrics, cue_index, latest_started, lyric_elapsed, duration, earlier_only=False,
+                )
+                if ended_idx is not None and ended_at is not None:
+                    overlap_exit_cue_index = ended_idx
+                    overlap_exit_progress = max(0.0, min(1.0, (lyric_elapsed - ended_at) / duration))
+        elif realtime_ttml and lyric_cue is not None and lyric_elapsed + .0005 >= float(lyric_cue["end"]):
             # Keep the last lyric that actually finished, rather than jumping
             # back to a later-starting phrase that had already ended earlier.
             held_indices = LyricsService.last_ending_cue_indices(
@@ -220,18 +356,35 @@ def resolve_lyrics_cue_state(
             )
             cue_index = held_indices[0]
             lyric_cue = track.lyrics[cue_index]
+    elif mode == "stack" and len(raw_active) == 1:
+        surviving = raw_active[0]
+        if active_cue_index != surviving:
+            cue_index = active_cue_index = surviving
+            active_indices = raw_active
+            lyric_cue = track.lyrics[cue_index]
+        if subtitle_animation != "none":
+            ended_idx, ended_at = _recent_ended_overlap(
+                track.lyrics, surviving, latest_started, lyric_elapsed, duration, earlier_only=False,
+            )
+            if ended_idx is not None and ended_at is not None:
+                overlap_exit_cue_index = ended_idx
+                overlap_exit_progress = max(0.0, min(1.0, (lyric_elapsed - ended_at) / duration))
     continuous = whole_lines and lyric_cue is not None and lyric_cue.get("format") != "ttml"
-    if continuous and not before_first:
+    if continuous and not before_first and mode not in {"wait"}:
         active_cue_index = cue_index
+    # In sub_line and hold_camera, the primary cue keeps the camera while newer
+    # overlapping cues dock below it, so its own entrance transition must finish
+    # smoothly instead of being cut off when a docked cue begins.
+    dock_preserves_entrance = mode in {"sub_line", "hold_camera"} and bool(docked_indices)
     transitioning = (
         cue_index is not None
         and active_cue_index == cue_index
         and lyric_cue is not None
         and subtitle_animation != "none"
-        and len(active_indices) <= 1
+        and (len(active_indices) <= 1 or dock_preserves_entrance)
     )
-    duration = max(0.05, subtitle_animation_duration)
-    if transitioning and realtime_ttml and len(active_indices) == 1:
+    if (transitioning and (realtime_ttml or len(raw_active) == 1) and len(active_indices) == 1
+            and mode not in {"skip", "wait"} and custom_transition_start is None):
         entry = float(lyric_cue["start"])
         # During a grouped overlap the entrance motion is suppressed.
         # When one line ends, the surviving line must not jump backwards
@@ -249,15 +402,23 @@ def resolve_lyrics_cue_state(
                     transitioning = False
                     break
     motion_duration = duration
-    if subtitle_animation == "cascade" and lyric_cue is not None and cue_index is not None:
-        start = float(lyric_cue.get("start", lyric_elapsed))
-        if cue_index + 1 < len(track.lyrics):
-            next_start = float(track.lyrics[cue_index + 1]["start"])
-            if next_start > start:
-                # Finish this scroll before a newer cue takes over (including
-                # the lyric resolver's half-millisecond boundary tolerance).
-                motion_duration = min(duration, max(.0005, next_start - start - .0005))
-        if (not transitioning and active_cue_index is None and not before_first
+    if subtitle_animation != "none" and lyric_cue is not None and cue_index is not None:
+        start = custom_transition_start if custom_transition_start is not None else float(lyric_cue.get("start", lyric_elapsed))
+        boundary_next = next_cascade_boundary
+        if boundary_next is None and cue_index + 1 < len(track.lyrics):
+            boundary_next = float(track.lyrics[cue_index + 1]["start"])
+            if mode in {"sub_line", "hold_camera"}:
+                # Camera stays on this cue until it ends; an overlapping next cue
+                # docks below without taking over the camera early.
+                cue_end = float(lyric_cue.get("end", start + 8.0))
+                boundary_next = max(boundary_next, cue_end)
+        if boundary_next is not None and boundary_next > start:
+            # Finish this transition before a newer cue takes over the camera
+            # (including the lyric resolver's half-millisecond boundary tolerance)
+            # so rapid consecutive or overlapping cues never snap mid-flight.
+            motion_duration = min(duration, max(.0005, boundary_next - start - .0005))
+        if (subtitle_animation == "cascade"
+                and not transitioning and active_cue_index is None and not before_first
                 and cue_index > 0 and cue_index == latest_started
                 and len(held_indices) <= 1
                 and start <= lyric_elapsed < start + motion_duration
@@ -268,12 +429,18 @@ def resolve_lyrics_cue_state(
             # Continue the same visual clock without keeping the cue active
             # or changing any word timing. Do not restart overlapping groups.
             transitioning = True
+    if promote_progress < 1.0 and custom_transition_start is not None and motion_duration > 0:
+        promote_progress = max(0.0, min(1.0, (lyric_elapsed - custom_transition_start) / motion_duration))
     transition_progress = 1.0
     cue_start_seconds: float | None = None
     release_progress: float | None = None
     previous_emphasis = 1.0
     if transitioning:
-        cue_start_seconds = float(lyric_cue.get("start", lyric_elapsed)) - effective_offset
+        effective_start = (
+            custom_transition_start if custom_transition_start is not None
+            else float(lyric_cue.get("start", lyric_elapsed))
+        )
+        cue_start_seconds = effective_start - effective_offset
         if continuous and cue_index == 0 and cue_start_seconds <= 0:
             cue_start_seconds = -duration  # Cues already started at track entry remain fully visible.
         transition_progress = max(0.0, min(1.0, (
@@ -282,7 +449,7 @@ def resolve_lyrics_cue_state(
         if cue_index > 0 and not continuous:
             previous = track.lyrics[cue_index - 1]
             previous_start = float(previous.get("start", 0.0))
-            gap = float(lyric_cue.get("start", 0.0)) - float(previous.get("end", previous_start + 8.0))
+            gap = effective_start - float(previous.get("end", previous_start + 8.0))
             previous_emphasis = 1.0 - ease_in_out_cubic(gap / duration)
     if (
         lyric_cue is not None and active_cue_index is None
@@ -304,7 +471,10 @@ def resolve_lyrics_cue_state(
     )
     if realtime_ttml and (active_indices or held_cascade) and subtitle_animation != "none":
         first_active = active_indices[0] if active_indices else held_indices[0]
-        entry = float(track.lyrics[first_active]["start"])
+        entry = (
+            custom_transition_start if custom_transition_start is not None
+            else float(track.lyrics[first_active]["start"])
+        )
         age = lyric_elapsed - entry
         restore_duration = (
             motion_duration if subtitle_animation == "cascade" and transitioning
@@ -334,6 +504,13 @@ def resolve_lyrics_cue_state(
         blur_restore_cue_indices=blur_restore_indices,
         blur_restore_progress=blur_restore_progress,
         before_first=before_first,
+        overlap_mode=mode,
+        overlap_progress=overlap_progress,
+        overlap_exit_cue_index=overlap_exit_cue_index,
+        overlap_exit_progress=overlap_exit_progress,
+        docked_cue_indices=docked_indices,
+        promote_progress=promote_progress,
+        promote_from_dock=promote_from_dock,
     )
 
 

@@ -197,6 +197,18 @@ def _adjust_rgb_tiles(pixels: np.ndarray, brightness: float, contrast: float,
         target[:] = rgb
 
 
+def _hue_rotation_matrix(degrees: float) -> np.ndarray:
+    """3x3 RGB hue-rotation matrix preserving perceived luminance."""
+    rad = np.deg2rad(float(degrees))
+    c = float(np.cos(rad))
+    s = float(np.sin(rad))
+    return np.array([
+        [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928],
+        [0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283],
+        [0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072],
+    ], dtype=np.float32)
+
+
 @timed("video.cpu_color_blur_seconds")
 def apply_color_filters(
     image: QImage,
@@ -204,23 +216,26 @@ def apply_color_filters(
     brightness: float = 0.0,
     contrast: float = 0.0,
     saturation: float = 1.0,
+    hue_shift: float = 0.0,
     grayscale: bool = False,
     blur: float = 0.0,
 ) -> QImage:
     """Return an RGBA8888 copy of *image* with vectorized brightness, contrast,
-    saturation and box-blur applied. Shared by the live-video preview and the
-    static image/background element filters so both look identical."""
+    saturation, hue shift, and box-blur applied. Shared by the live-video
+    preview and the static image/background element filters so both look identical."""
     result = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    has_hue = abs(float(hue_shift)) > 1e-4
     if (
         brightness == 0.0
         and contrast == 0.0
         and saturation == 1.0
+        and not has_hue
         and not grayscale
         and blur <= 0.0
     ):
         return result
 
-    if (brightness != 0.0 or contrast != 0.0) and saturation == 1.0 and not grayscale:
+    if (brightness != 0.0 or contrast != 0.0) and saturation == 1.0 and not grayscale and not has_hue:
         # Per-channel only: the same float math on 256 levels, then one lookup per
         # channel -- identical bytes, about three times faster than per pixel.
         table = _brightness_contrast_lut(float(brightness), float(contrast))
@@ -229,6 +244,14 @@ def apply_color_filters(
             pixels[:, :, channel] = table[pixels[:, :, channel]]
     elif brightness != 0.0 or contrast != 0.0 or saturation != 1.0 or grayscale:
         _adjust_rgb_tiles(_rgb_pixels(result), brightness, contrast, saturation, grayscale)
+
+    if has_hue:
+        pixels = _rgb_pixels(result)
+        mat = _hue_rotation_matrix(hue_shift)
+        rgb = pixels[:, :, :3].astype(np.float32)
+        rotated = np.einsum("hwc,dc->hwd", rgb, mat)
+        np.clip(rotated, 0.0, 255.0, out=rotated)
+        pixels[:, :, :3] = rotated.astype(np.uint8)
 
     radius = box_blur_radius(blur)
     if radius:
