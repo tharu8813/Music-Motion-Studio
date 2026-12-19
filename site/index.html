@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Music Motion Studio — 음악에 모션과 가사를 입히는 플레이리스트 영상 스튜디오</title>
+  <meta name="description" content="좋아하는 음악에 실시간 가사, 오디오 비주얼라이저, AutoMix 자동 전환을 더해 나만의 플레이리스트 영상을 만드는 무료 Windows 스튜디오." />
+  <meta name="theme-color" content="#07090a" />
+  <meta property="og:title" content="Music Motion Studio" />
+  <meta property="og:description" content="음악, 이미지, 영상, 가사, AutoMix까지 하나로 완성하는 무료 Windows 플레이리스트 영상 제작 스튜디오." />
+  <meta property="og:image" content="assets/screenshots/workspace.png" />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="assets/app_icon.svg" />
+  <link rel="apple-touch-icon" href="assets/app_icon.png" />
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 20h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.35 1.08 2.92.83.09-.65.35-1.08.63-1.33-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02a9.5 9.5 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" fill="currentColor"/></symbol>
+  </svg>
+
+  <a class="skip-link" href="#main">본문으로 건너뛰기</a>
+  <div class="progress" aria-hidden="true"><i id="progressBar"></i></div>
+
+  <header class="site-header" id="siteHeader">
+    <div class="nav-shell">
+      <a href="#top" class="brand" aria-label="Music Motion Studio 홈">
+        <img src="assets/app_icon.svg" alt="" width="30" height="30" />
+        <span>Music Motion Studio</span>
+      </a>
+      <nav class="nav-links" aria-label="주요 섹션">
+        <a href="#features">기능</a>
+        <a href="#lyrics">가사</a>
+        <a href="#workflow">작업 화면</a>
+        <a href="#automix">AutoMix</a>
+        <a href="#showcase">예시 영상</a>
+        <a href="#download">설치</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="icon-btn" href="https://github.com/tharu8813/Music-Motion-Studio" target="_blank" rel="noopener noreferrer" aria-label="GitHub 저장소 열기"><svg class="ico" aria-hidden="true"><use href="#i-github"/></svg></a>
+        <a class="btn btn--primary btn--sm" href="https://github.com/tharu8813/Music-Motion-Studio/releases/latest" target="_blank" rel="noopener noreferrer"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg><span>무료 다운로드</span></a>
+        <button type="button" class="icon-btn menu-btn" id="menuBtn" aria-label="메뉴 열기" aria-expanded="false" aria-controls="drawer"><svg class="ico" aria-hidden="true"><use href="#i-menu"/></svg></button>
+      </div>
+    </div>
+    <nav class="drawer" id="drawer" aria-label="모바일 메뉴" hidden>
+      <a href="#features">기능</a><a href="#lyrics">가사</a><a href="#workflow">작업 화면</a><a href="#automix">AutoMix</a><a href="#showcase">예시 영상</a><a href="#download">설치</a>
+      <a class="btn btn--primary" href="https://github.com/tharu8813/Music-Motion-Studio/releases/latest" target="_blank" rel="noopener noreferrer">Windows용 무료 다운로드</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <!-- SCENE 1 · HERO (pinned): kinetic title -> studio window flies in -->
+    <section class="hero" id="top">
+      <canvas class="hero__viz" id="heroViz" aria-hidden="true"></canvas>
+      <div class="hero__vignette" aria-hidden="true"></div>
+
+      <div class="hero__stage" id="heroStage">
+        <div class="hero__copy" id="heroCopy">
+          <p class="eyebrow" id="heroEyebrow">Windows 64-bit · v1.5.1.0 · 무료</p>
+          <h1 class="kinetic" aria-label="Music Motion Studio">
+            <span class="kinetic__line" data-split>MUSIC</span>
+            <span class="kinetic__line kinetic__line--outline" data-split>MOTION</span>
+            <span class="kinetic__line kinetic__line--small" data-split>STUDIO</span>
+          </h1>
+          <p class="hero__tag" id="heroTag">좋아하는 음악에 <strong>움직이는 화면</strong>을 입히다</p>
+          <div class="cta-row" id="heroCta">
+            <a class="btn btn--primary btn--lg" href="https://github.com/tharu8813/Music-Motion-Studio/releases/latest" target="_blank" rel="noopener noreferrer"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg><span>Windows용 무료 다운로드</span></a>
+            <a class="btn btn--ghost btn--lg" href="#showcase"><svg class="ico" aria-hidden="true"><use href="#i-play"/></svg><span>예시 영상 보기</span></a>
+          </div>
+          <div class="scroll-cue" id="scrollCue" aria-hidden="true"><span>SCROLL</span><i></i></div>
+        </div>
+
+        <div class="hero__window" id="heroWindow">
+          <div class="window">
+            <div class="window__bar">
+              <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="window__title">Music Motion Studio — Late Night Drive.pvsproj</span>
+              <span class="window__meta">1920 × 1080 · 60 FPS</span>
+            </div>
+            <img src="assets/screenshots/workspace.png" width="1500" height="940" fetchpriority="high"
+                 alt="Music Motion Studio 실제 편집 화면: 가운데 캔버스, 왼쪽 요소 및 레이어, 오른쪽 속성 패널, 하단 플레이리스트" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TICKER -->
+    <section class="ticker" aria-hidden="true">
+      <div class="ticker__row" data-dir="-1"><span>LYRICS ✦ VISUALIZER ✦ AUTOMIX ✦ KEYFRAMES ✦ MOTIONCORE ✦ LYRICS ✦ VISUALIZER ✦ AUTOMIX ✦ KEYFRAMES ✦ MOTIONCORE ✦</span></div>
+      <div class="ticker__row ticker__row--outline" data-dir="1"><span>4K ✦ 60 FPS ✦ NO WATERMARK ✦ GPU ✦ WARP ✦ 4K ✦ 60 FPS ✦ NO WATERMARK ✦ GPU ✦ WARP ✦</span></div>
+    </section>
+
+    <!-- SCENE 2 · MANIFESTO -->
+    <section class="manifesto" aria-label="소개">
+      <p class="manifesto__text" id="manifestoText">복잡한 영상 편집기 없이도 음악을 끌어다 놓으면 <mark>앨범 커버, 실시간 가사,</mark> 비주얼라이저와 곡 전환이 하나의 <mark>완성된 작품으로</mark> 이어집니다.</p>
+    </section>
+
+    <!-- SCENE 3 · FEATURES (horizontal scroll) -->
+    <section class="hs" id="features" aria-labelledby="featuresTitle">
+      <div class="hs__pin">
+        <header class="hs__head">
+          <p class="eyebrow">Features</p>
+          <h2 id="featuresTitle">플레이리스트 영상을 위한<br />모든 도구</h2>
+          <p class="hs__hint" aria-hidden="true">SCROLL →</p>
+        </header>
+        <div class="hs__track" id="hsTrack">
+          <article class="panel-card panel-card--shot">
+            <span class="panel-card__no">01</span>
+            <h3>실시간 가사 · 자막 모션</h3>
+            <p>LRC·SRT·VTT·TTML 불러오기부터 단어·음절 시간이 담긴 가사의 실시간 강조, 빛 효과, 위로 떠오르기, 다중 곡 가사 번역까지 지원합니다.</p>
+            <figure><img src="assets/screenshots/lyrics.png" loading="lazy" alt="자막 전환 및 실시간 가사 효과 설정 화면" /></figure>
+          </article>
+
+          <article class="panel-card panel-card--viz">
+            <span class="panel-card__no">02</span>
+            <h3>소리에 반응하는 비주얼</h3>
+            <p>막대·원형 비주얼라이저, 파형, 레벨 미터, 파티클은 물론 배경·이미지·텍스트·앨범 커버까지 음악 비트에 맞춰 움직입니다.</p>
+            <div class="eq" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+          </article>
+
+          <article class="panel-card panel-card--chips">
+            <span class="panel-card__no">03</span>
+            <h3>프리셋과 온라인 글꼴</h3>
+            <p>오로라, 카세트, 바이닐, 네온 나이트 등 프리셋으로 바로 시작하고, 앱 안에서 오픈소스 글꼴을 미리 보고 내려받아 적용하세요.</p>
+            <ul class="chips"><li>오로라</li><li>카세트</li><li>바이닐</li><li>미드나잇</li><li>시네마 자막</li><li>네온 나이트</li></ul>
+          </article>
+
+          <article class="panel-card panel-card--flash">
+            <span class="panel-card__no">04</span>
+            <h3>측면 플래시와 화면 효과</h3>
+            <p>화면 가장자리에서 빛이 번쩍이는 측면 플래시와 글로우 필터로 클라이맥스에 시네마틱한 에너지를 더합니다.</p>
+            <div class="flash" aria-hidden="true"><i></i><i></i><span>SIDE FLASH</span></div>
+          </article>
+
+          <article class="panel-card panel-card--shot">
+            <span class="panel-card__no">05</span>
+            <h3>키프레임 사용자 지정 모션</h3>
+            <p>곡 시작·전환·퇴장 타이밍에 맞춰 위치, 크기, 회전, 투명도를 직접 키프레임으로 설계하고 반복 재생으로 확인하세요.</p>
+            <figure><img src="assets/screenshots/motion.png" loading="lazy" alt="사용자 지정 키프레임 애니메이션 편집기" /></figure>
+          </article>
+
+          <article class="panel-card panel-card--rights">
+            <span class="panel-card__no">06</span>
+            <h3>워터마크 없음<br />수익화 허용</h3>
+            <p>완성한 영상은 유튜브 공개 업로드, 광고, 후원 등에 자유롭게 쓸 수 있습니다. 강제 워터마크나 출처 표기 의무는 없으며, 사용하는 음원·이미지 권한은 별도로 확인하세요.</p>
+            <div class="big-zero" aria-hidden="true">0</div>
+          </article>
+        </div>
+        <div class="hs__bar" aria-hidden="true"><i id="hsBar"></i></div>
+      </div>
+    </section>
+
+    <!-- SCENE 4 · LYRICS (scrub karaoke) -->
+    <section class="lyrics" id="lyrics" aria-labelledby="lyricsTitle">
+      <div class="lyrics__pin">
+        <div class="lyrics__bg" aria-hidden="true"></div>
+        <div class="lyrics__meta">
+          <p class="eyebrow">Real-time Lyrics</p>
+          <h2 id="lyricsTitle">가사가 음악을 따라<br />한 글자씩 차오릅니다</h2>
+          <p class="lead">LRC · SRT · VTT · TTML 가사를 지원합니다. 단어·음절 시간이 담긴 가사는 글자별로 강조되고, 빛 효과와 함께 위로 떠오릅니다.</p>
+        </div>
+        <div class="lyrics__stage" id="lyricStage" aria-label="가사 연출 예시">
+          <div class="lyrics__lines" id="lyricLines">
+            <p data-line>음악이 움직이기 시작하면</p>
+            <p data-line>화면도 같은 박자로 숨을 쉬고</p>
+            <p data-line>한 글자씩 빛이 차오르는 순간</p>
+            <p data-line>플레이리스트는 영상이 됩니다</p>
+          </div>
+        </div>
+        <div class="lyrics__time" aria-hidden="true"><span id="lyricClock">00:00</span><i><b id="lyricBar"></b></i></div>
+      </div>
+    </section>
+
+    <!-- SCENE 5 · WORKFLOW (pinned crossfade) -->
+    <section class="wf" id="workflow" aria-labelledby="wfTitle">
+      <div class="wf__pin">
+        <div class="wf__left">
+          <p class="eyebrow">Workflow</p>
+          <h2 id="wfTitle">생각한 그대로,<br />하나의 작업 공간에서</h2>
+          <ol class="wf__steps" id="wfSteps">
+            <li class="is-active"><b>01</b><div><strong>레이어 캔버스와 실시간 속성</strong><span>이미지, 영상, 텍스트, 도형 등 18종 요소를 쌓고 슬라이더로 바로 조절합니다.</span></div></li>
+            <li><b>02</b><div><strong>무간격 오디오 실시간 미리보기</strong><span>곡이 바뀌며 앨범 커버·트랙 정보·파형이 전환되는 모습을 내보내기 전에 확인합니다.</span></div></li>
+            <li><b>03</b><div><strong>실시간 가사와 키프레임 모션</strong><span>가사 채움 빛 효과, 줄별 스타일, 곡 시작·퇴장 모션을 미리보기로 보며 조정합니다.</span></div></li>
+            <li><b>04</b><div><strong>MotionCore 내보내기</strong><span>GPU·CPU(WARP) 합성, 해상도, FPS, 인코더를 고르고 영상·오디오·자막을 출력합니다.</span></div></li>
+          </ol>
+        </div>
+        <div class="wf__stage" id="wfStage">
+          <figure class="wf__img is-active"><img src="assets/screenshots/workspace.png" loading="lazy" alt="캔버스 편집기 전체 화면" /><figcaption>캔버스 작업 공간 — 요소 · 레이어 · 속성 · 플레이리스트</figcaption></figure>
+          <figure class="wf__img"><img src="assets/screenshots/preview.png" loading="lazy" alt="실시간 미리보기 화면" /><figcaption>실시간 미리보기 — 무간격 재생 타임라인과 트랙 목록</figcaption></figure>
+          <figure class="wf__img"><img src="assets/screenshots/lyrics.png" loading="lazy" alt="실시간 가사 자막 전환 설정 화면" /><figcaption>자막 전환 설정 — 단어·음절 실시간 강조와 글로우 효과</figcaption></figure>
+          <figure class="wf__img"><img src="assets/screenshots/export.png" loading="lazy" alt="MotionCore 내보내기 설정 화면" /><figcaption>내보내기 설정 — MotionCore · GPU / CPU(WARP) · 가로·세로 4K</figcaption></figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 6 · AUTOMIX (pinned waveform crossfade) -->
+    <section class="mix" id="automix" aria-labelledby="mixTitle">
+      <div class="mix__pin">
+        <div class="mix__head">
+          <p class="eyebrow">AutoMix · 베타</p>
+          <h2 id="mixTitle">DJ처럼 자연스럽게<br />곡과 곡을 잇는 AutoMix</h2>
+          <p class="lead">곡의 BPM, 조성, 보컬 구간과 에너지를 PC 안에서 직접 분석해 가장 자연스러운 전환 지점과 EQ 믹스를 추천합니다.</p>
+        </div>
+        <div class="mix__stage">
+          <canvas id="mixCanvas" aria-label="두 곡의 파형이 겹치며 전환되는 AutoMix 연출 예시" role="img"></canvas>
+          <div class="mix__labels" aria-hidden="true"><span>TRACK A</span><span>TRACK B</span></div>
+          <div class="mix__bands" aria-hidden="true">
+            <div><small>고음</small><i data-band="hi"></i></div>
+            <div><small>중음</small><i data-band="mid"></i></div>
+            <div><small>저음</small><i data-band="lo"></i></div>
+          </div>
+        </div>
+        <ul class="mix__phases" id="mixPhases">
+          <li class="is-active"><b>ANALYZE</b>BPM · Key · 보컬 구간 분석</li>
+          <li><b>BASS SWAP</b>저음을 교대해 충돌 없이 겹치기</li>
+          <li><b>VOCAL SAFE</b>보컬 구간이 겹치지 않게 보호</li>
+          <li><b>ECHO OUT</b>이전 곡을 에코로 자연스럽게 마무리</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="mix-demo">
+      <div class="wrap">
+        <p class="mix-demo__lead">두 곡의 파형을 보며 겹침 길이를 직접 고치고, 자동 결과와 내 편집을 A/B로 비교해 보세요.</p>
+        <div class="automix" data-reveal>
+          <figure class="panel">
+            <figcaption class="panel__head"><i class="dot"></i>AutoMix 고급 대역 레인 · 실제 편집 화면</figcaption>
+            <img src="assets/screenshots/automix.png" loading="lazy" alt="AutoMix 실제 편집 화면: 두 곡의 파형, 마디 눈금, 고음/중음/저음 EQ 대역 레인, A/B 비교" />
+          </figure>
+          <div class="panel">
+            <div class="panel__head"><i class="dot dot--live"></i>AutoMix 활용 예시 영상</div>
+            <div class="yt" id="automixPlayer" data-yt data-manual-sound="true" data-id="k2-e5Nhj7RY" data-start="317" data-title="AutoMix 활용 예시 영상">
+              <button type="button" class="yt__play" aria-label="AutoMix 활용 예시 영상 소리 켜고 재생">
+                <img src="https://i.ytimg.com/vi/k2-e5Nhj7RY/hqdefault.jpg" loading="lazy" alt="" />
+                <span class="yt__sound yt__sound--cta">소리 켜기</span>
+              </button>
+            </div>
+            <div class="mix-tracks">
+              <div class="mix-tracks__head">
+                <span>트랙 전환 타임라인</span>
+                <small>클릭 시 2초 전부터 재생</small>
+              </div>
+              <ul class="mix-tracks__list" id="automixTracks">
+                <li><button type="button" class="mix-track" data-sec="0"><time>00:00</time><span>bbno$ &amp; Ironmouse - 1-800</span></button></li>
+                <li><button type="button" class="mix-track" data-sec="205"><time>03:25</time><span>bbno$ - ADD</span></button></li>
+                <li><button type="button" class="mix-track is-active" data-sec="319"><time>05:19</time><span>bbno$ - check</span></button></li>
+                <li><button type="button" class="mix-track" data-sec="429"><time>07:09</time><span>bbno$ - Hot Topic</span></button></li>
+                <li><button type="button" class="mix-track" data-sec="535"><time>08:55</time><span>bbno$ - it boy</span></button></li>
+                <li><button type="button" class="mix-track" data-sec="671"><time>11:11</time><span>bbno$ - two</span></button></li>
+                <li><button type="button" class="mix-track" data-sec="800"><time>13:20</time><span>bbno$ - bing bong</span></button></li>
+                <li><button type="button" class="mix-track" data-sec="926"><time>15:26</time><span>bbno$ - piccolo</span></button></li>
+                <li><button type="button" class="mix-track" data-sec="1022"><time>17:02</time><span>bbno$ - come to brazil</span></button></li>
+              </ul>
+            </div>
+            <p class="panel__note">소리 켜기 또는 원하는 곡을 누르면 전환 구간부터 소리와 함께 재생됩니다. <a href="https://www.youtube.com/watch?v=k2-e5Nhj7RY&t=317s" target="_blank" rel="noopener noreferrer">YouTube에서 보기</a></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 7 · EXPORT counters -->
+    <section class="exp" id="export" aria-labelledby="expTitle">
+      <div class="exp__pin">
+        <p class="eyebrow">MotionCore Export</p>
+        <h2 id="expTitle" class="sr-only">MotionCore 렌더링 엔진 · 4K 고속 내보내기</h2>
+        <div class="exp__nums" aria-hidden="true">
+          <div><strong id="expRes">1920×1080</strong><small>RESOLUTION</small></div>
+          <div><strong id="expFps">30</strong><small>FPS</small></div>
+        </div>
+        <div class="exp__bar" aria-hidden="true"><i id="expBar"></i><span id="expPct">0%</span></div>
+        <p class="exp__copy">통합 렌더링 엔진 <b>MotionCore</b>가 GPU 가속과 CPU(WARP) 대체 합성을 모두 지원합니다. 가로·세로 <b>4K</b>와 최대 <b>60 FPS</b>로 긴 플레이리스트 영상도 선명하게 완성합니다.</p>
+        <figure class="exp__shot" id="expShot"><img src="assets/screenshots/export.png" loading="lazy" alt="내보내기 설정 화면: MotionCore 렌더링 엔진, 합성 방식, 해상도 및 FPS 설정" /></figure>
+      </div>
+    </section>
+
+    <!-- SHOWCASE -->
+    <section class="section" id="showcase">
+      <div class="wrap">
+        <header class="section-head" data-reveal>
+          <p class="eyebrow">Showcase</p>
+          <h2>실제로 만들어진 예시 영상</h2>
+          <p class="lead">Music Motion Studio로 제작한 6편의 플레이리스트 영상입니다. 영상은 음소거 상태로 자동 재생되며, 원하는 영상을 고르면 메인 화면에서 바뀝니다.</p>
+        </header>
+        <div class="theater" data-reveal>
+          <div class="theater__main">
+            <div class="yt" id="theaterPlayer" data-yt data-id="q8chmcx9geE" data-start="5911" data-title="플레이리스트 하이라이트 #1">
+              <button type="button" class="yt__play" aria-label="선택한 예시 영상 재생"><img src="https://i.ytimg.com/vi/q8chmcx9geE/hqdefault.jpg" alt="" /><span class="yt__btn"><svg class="ico" aria-hidden="true"><use href="#i-play"/></svg></span></button>
+            </div>
+            <div class="theater__info">
+              <div><strong id="theaterTitle">플레이리스트 하이라이트 #1</strong><span id="theaterTag">가사 · 비주얼라이저 · 1:38:31 구간부터</span></div>
+              <a id="theaterLink" class="link-arrow" href="https://www.youtube.com/watch?v=q8chmcx9geE&t=5911s" target="_blank" rel="noopener noreferrer">YouTube 원본 <svg class="ico" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+            </div>
+          </div>
+          <ul class="theater__list">
+            <li><button type="button" class="pick is-selected" aria-pressed="true" data-id="q8chmcx9geE" data-start="5911" data-title="플레이리스트 하이라이트 #1" data-tag="가사 · 비주얼라이저 · 1:38:31 구간부터"><img src="https://i.ytimg.com/vi/q8chmcx9geE/mqdefault.jpg" loading="lazy" alt="" /><span><small>01</small>장시간 플레이리스트 · 1:38:31 시작</span></button></li>
+            <li><button type="button" class="pick" aria-pressed="false" data-id="SRX0vz9dyik" data-start="1080" data-title="플레이리스트 하이라이트 #2" data-tag="감성 레이아웃 · 18:00 구간부터"><img src="https://i.ytimg.com/vi/SRX0vz9dyik/mqdefault.jpg" loading="lazy" alt="" /><span><small>02</small>감성 무드 구성 · 18:00 시작</span></button></li>
+            <li><button type="button" class="pick" aria-pressed="false" data-id="hQPWMsx6Jbc" data-start="1549" data-title="플레이리스트 하이라이트 #3" data-tag="동적 자막 · 비주얼 · 25:49 구간부터"><img src="https://i.ytimg.com/vi/hQPWMsx6Jbc/mqdefault.jpg" loading="lazy" alt="" /><span><small>03</small>동적 자막 연출 · 25:49 시작</span></button></li>
+            <li><button type="button" class="pick" aria-pressed="false" data-id="5ojcppJimFY" data-start="" data-title="플레이리스트 하이라이트 #4" data-tag="오디오 비주얼라이저 · 배경 모션"><img src="https://i.ytimg.com/vi/5ojcppJimFY/mqdefault.jpg" loading="lazy" alt="" /><span><small>04</small>비주얼라이저 · 배경 모션</span></button></li>
+            <li><button type="button" class="pick" aria-pressed="false" data-id="y5JRrK9U8G0" data-start="" data-title="플레이리스트 하이라이트 #5" data-tag="트랙 정보 · 앨범 커버 연출"><img src="https://i.ytimg.com/vi/y5JRrK9U8G0/mqdefault.jpg" loading="lazy" alt="" /><span><small>05</small>트랙 정보 · 커버 아트워크</span></button></li>
+            <li><button type="button" class="pick" aria-pressed="false" data-id="k2-e5Nhj7RY" data-start="316" data-title="AutoMix 활용 플레이리스트" data-tag="AutoMix 자동 전환 · 5:16 구간부터"><img src="https://i.ytimg.com/vi/k2-e5Nhj7RY/mqdefault.jpg" loading="lazy" alt="" /><span><small>AutoMix</small>곡과 곡이 이어지는 믹스</span></button></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="formats" aria-label="지원 파일 형식">
+      <div class="wrap">
+        <p class="eyebrow">지원 형식</p>
+        <ul>
+          <li><b>오디오</b>MP3 · FLAC · WAV · M4A · AAC · OGG</li>
+          <li><b>가사</b>LRC · SRT · VTT · TTML</li>
+          <li><b>영상·이미지</b>MP4 · MOV · MKV · WebM · AVI · M4V · JPG · PNG · WebP · SVG</li>
+          <li><b>플레이리스트·프로젝트</b>M3U · M3U8 · .PVSPROJ</li>
+          <li><b>내보내기 출력</b>MP4 · MOV · MKV · 오디오 단독(MP3·M4A·WAV·FLAC·OGG) · 자막 단독(LRC·SRT)</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- DOWNLOAD -->
+    <section class="section download-sec" id="download">
+      <div class="wrap">
+        <div class="download" data-reveal>
+          <h2 class="download__title">지금 바로 내 플레이리스트를<br />영상으로 완성해 보세요</h2>
+          <p class="lead">Windows 64비트 설치 파일 하나로 시작할 수 있습니다. 이전 이름인 Playlist Canvas의 <code>.pvsproj</code> 프로젝트와 프리셋도 그대로 이어서 열 수 있습니다.</p>
+          <div class="cta-row">
+            <a class="btn btn--primary btn--lg" href="https://github.com/tharu8813/Music-Motion-Studio/releases/latest" target="_blank" rel="noopener noreferrer"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg><span>Windows용 무료 다운로드</span></a>
+            <a class="btn btn--ghost btn--lg" href="https://github.com/tharu8813/Music-Motion-Studio" target="_blank" rel="noopener noreferrer"><svg class="ico" aria-hidden="true"><use href="#i-github"/></svg><span>GitHub 저장소</span></a>
+          </div>
+          <ol class="steps">
+            <li><b>01</b><h3>설치 파일 다운로드</h3><p>최신 릴리즈의 <code>setup.exe</code>를 받아 실행합니다.</p></li>
+            <li><b>02</b><h3>앱에서 FFmpeg 설치</h3><p><strong>도구 → 설정 → FFmpeg</strong>에서 권장 버전을 한 번의 클릭으로 설치합니다.</p></li>
+            <li><b>03</b><h3>프리셋으로 바로 제작</h3><p>음악과 가사를 추가하고, 미리보기로 확인한 뒤 MP4·MOV·MKV로 내보냅니다.</p></li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section--alt" id="faq">
+      <div class="wrap wrap--narrow">
+        <header class="section-head" data-reveal><p class="eyebrow">FAQ</p><h2>자주 묻는 질문</h2></header>
+        <div class="faq" data-reveal>
+          <details><summary>정말 무료인가요? 영상에 워터마크가 들어가나요?</summary><p>무료로 사용할 수 있고, 내보낸 영상에 강제 워터마크가 들어가지 않습니다. 유튜브 공개 업로드, 광고, 후원 등 수익화에도 쓸 수 있으며 출처 표기 의무도 없습니다. 단, 영상에 사용하는 음악·이미지·영상의 이용 권한은 별도로 확인해야 하며, 프로그램 자체와 수정본의 상업적 판매·유료 배포는 허용되지 않습니다.</p></details>
+          <details><summary>어떤 환경에서 쓸 수 있나요?</summary><p>Windows 64비트용 프로그램입니다. 설치 시 관리자 권한이 필요하며, 앱은 한국어와 English를 지원합니다. 별도의 개발 도구 설치는 필요하지 않습니다.</p></details>
+          <details><summary>그래픽카드가 없어도 영상을 만들 수 있나요?</summary><p>네. 통합 렌더링 엔진 <strong>MotionCore</strong>는 사용 가능한 GPU를 우선 활용하고, GPU 가속을 쓸 수 없는 환경에서는 <strong>CPU(WARP)</strong> 합성으로 자동 전환해 영상을 완성합니다.</p></details>
+          <details><summary>FFmpeg는 따로 설치해야 하나요?</summary><p>오디오 처리, AutoMix, MP4·MOV·MKV 저장에 FFmpeg와 FFprobe가 사용됩니다. 앱 안의 <strong>도구 → 설정 → FFmpeg</strong>에서 권장 버전을 클릭 한 번으로 설치할 수 있습니다.</p></details>
+          <details><summary>AutoMix는 정식 기능인가요?</summary><p>AutoMix는 현재 <strong>베타</strong> 기능입니다. BPM·조성·보컬 구간 분석은 PC 안에서 진행되며 결과를 저장해 재사용합니다. 첫 분석에는 시간이 걸리고 곡에 따라 결과가 달라질 수 있으므로 내보내기 전에 전체 믹스를 확인해 보세요. 간단히 곡을 겹치려면 <strong>크로스페이드</strong>, 순서대로 재생하려면 <strong>전환 없음</strong>도 선택할 수 있습니다.</p></details>
+          <details><summary>예전 Playlist Canvas 프로젝트를 열 수 있나요?</summary><p>이전 이름인 Playlist Canvas의 <code>.pvsproj</code> 프로젝트와 프리셋을 그대로 이어서 열 수 있습니다.</p></details>
+          <details><summary>문제가 생기거나 기능을 제안하고 싶어요.</summary><p><a href="https://github.com/tharu8813/Music-Motion-Studio/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>에 남겨 주세요. 버전별 변경 내용은 <a href="https://github.com/tharu8813/Music-Motion-Studio/releases/latest" target="_blank" rel="noopener noreferrer">릴리즈 노트</a>에서 확인할 수 있습니다.</p></details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer">
+      <div class="footer__brand"><img src="assets/app_icon.svg" alt="" width="28" height="28" /><div><strong>Music Motion Studio</strong><p>Windows 64-bit · 한국어 / English · Vibe Coding Project</p></div></div>
+      <nav class="footer__links" aria-label="외부 링크">
+        <a href="https://github.com/tharu8813/Music-Motion-Studio/releases/latest" target="_blank" rel="noopener noreferrer">릴리즈 노트</a>
+        <a href="https://github.com/tharu8813/Music-Motion-Studio/issues" target="_blank" rel="noopener noreferrer">문제 신고 · 제안</a>
+        <a href="https://github.com/tharu8813/Music-Motion-Studio/blob/main/LICENSE.txt" target="_blank" rel="noopener noreferrer">라이선스</a>
+        <a href="https://github.com/tharu8813/Music-Motion-Studio" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.7/dist/gsap.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.7/dist/ScrollTrigger.min.js" defer></script>
+  <script src="app.js" defer></script>
+</body>
+</html>
