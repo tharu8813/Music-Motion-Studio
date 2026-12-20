@@ -406,6 +406,35 @@ class NowPlayingExitStateTests(unittest.TestCase):
             resolve_now_playing_duration(3.0, "before_lyrics", track_offset, lyric_timing_offset=0.5),
             4.5,
         )
+        # Custom min_duration, max_duration, and lyric_lead bounds.
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(
+                3.0, "before_lyrics", track_immediate,
+                min_duration=1.5, max_duration=10.0, lyric_lead=3.0,
+            ),
+            1.5,
+        )
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(
+                3.0, "before_lyrics", track_late,
+                min_duration=1.5, max_duration=10.0, lyric_lead=3.0,
+            ),
+            10.0,
+        )
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(
+                3.0, "before_lyrics", track_mid,
+                min_duration=1.0, max_duration=10.0, lyric_lead=1.5,
+            ),
+            5.0,
+        )
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(
+                1.0, "before_lyrics", track_instrumental,
+                min_duration=2.0, max_duration=10.0, lyric_lead=2.0,
+            ),
+            2.0,
+        )
 
 
 class TimelineWindowPhaseTests(unittest.TestCase):

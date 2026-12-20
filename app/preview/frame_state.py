@@ -794,19 +794,26 @@ def resolve_now_playing_duration(
     track: PlaylistTrack | None = None,
     *,
     lyric_timing_offset: float = 0.0,
+    min_duration: float = 0.0,
+    max_duration: float = NOW_PLAYING_BEFORE_LYRICS_MAX_SECONDS,
+    lyric_lead: float = NOW_PLAYING_BEFORE_LYRICS_LEAD_SECONDS,
 ) -> float:
     """Resolve the effective display duration (in seconds) for a NOW_PLAYING card.
 
     - ``"fixed"``: returns ``now_playing_duration`` verbatim.
-    - ``"before_lyrics"``: plays until 2 seconds before the first lyric cue
-      starts, capped at 8 seconds. If the track has no lyrics, falls back to
-      ``min(8.0, max(0.0, now_playing_duration))``.
+    - ``"before_lyrics"``: plays until ``lyric_lead`` seconds before the first
+      lyric cue starts, clamped to ``[min_duration, max_duration]``. If the
+      track has no lyrics, falls back to ``now_playing_duration`` clamped to
+      ``[min_duration, max_duration]``.
     """
     fixed = max(0.0, float(now_playing_duration))
     if mode != "before_lyrics":
         return fixed
+    lo = max(0.0, float(min_duration))
+    hi = max(lo, float(max_duration))
+    lead = max(0.0, float(lyric_lead))
     if track is None or not track.lyrics:
-        return min(NOW_PLAYING_BEFORE_LYRICS_MAX_SECONDS, fixed)
+        return max(lo, min(hi, fixed))
     track_offset = float(getattr(track, "lyrics_timing_offset_seconds", 0.0) or 0.0)
     total_offset = track_offset + float(lyric_timing_offset)
     starts = [
@@ -815,11 +822,11 @@ def resolve_now_playing_duration(
         if isinstance(cue, dict) and "start" in cue
     ]
     if not starts:
-        return min(NOW_PLAYING_BEFORE_LYRICS_MAX_SECONDS, fixed)
+        return max(lo, min(hi, fixed))
     positive_starts = [s for s in starts if s > 0.0]
     first_lyric_start = min(positive_starts) if positive_starts else min(starts)
-    target = first_lyric_start - NOW_PLAYING_BEFORE_LYRICS_LEAD_SECONDS
-    return max(0.0, min(NOW_PLAYING_BEFORE_LYRICS_MAX_SECONDS, target))
+    target = first_lyric_start - lead
+    return max(lo, min(hi, target))
 
 
 def resolve_now_playing_exit_state(

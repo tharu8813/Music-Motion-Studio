@@ -278,14 +278,22 @@ class ElementDesignCollectionTests(unittest.TestCase):
                 recolored_img = self.render(source)
                 self.assertNotEqual(no_num_img, recolored_img)
 
-        # Verify CanvasSnapshot applies before_lyrics mode (first lyric at 7.0s -> visible until 5.0s).
+        # Verify CanvasSnapshot applies custom min/max/lead in before_lyrics mode
+        # (first lyric at 7.0s, lead=1.5s -> 5.5s, capped by max=4.0s -> visible at 3.5s, hidden at 4.5s).
         scene = CanvasScene()
         card = Source(
             SourceType.NOW_PLAYING, "Karaoke", width=640, height=360,
             now_playing_style="karaoke",
             now_playing_duration_mode="before_lyrics",
             now_playing_duration=2.0,
+            now_playing_min_duration=1.0,
+            now_playing_max_duration=4.0,
+            now_playing_lyric_lead=1.5,
         )
+        restored_card = Source.from_dict(card.to_dict())
+        self.assertEqual(restored_card.now_playing_min_duration, 1.0)
+        self.assertEqual(restored_card.now_playing_max_duration, 4.0)
+        self.assertEqual(restored_card.now_playing_lyric_lead, 1.5)
         item = SourceItem(card)
         scene.addItem(item)
         track = PlaylistTrack(
@@ -293,7 +301,7 @@ class ElementDesignCollectionTests(unittest.TestCase):
             lyrics=[{"start": 7.0, "end": 10.0, "text": "First line"}],
         )
         visibility: list[bool] = []
-        for elapsed in (4.5, 5.5):
+        for elapsed in (3.5, 4.5):
             CanvasSnapshot.capture_track(
                 scene, track, 1, 1, elapsed,
                 elapsed_seconds=elapsed,

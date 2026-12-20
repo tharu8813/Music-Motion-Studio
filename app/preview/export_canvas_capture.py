@@ -350,6 +350,9 @@ class ExportCanvasCapturer:
                 source.now_playing_duration_mode,
                 sample.track,
                 lyric_timing_offset=lyric_offset,
+                min_duration=source.now_playing_min_duration,
+                max_duration=source.now_playing_max_duration,
+                lyric_lead=source.now_playing_lyric_lead,
             )
             exit_state = resolve_now_playing_exit_state(
                 screen_elapsed, effective_duration, source.now_playing_exit_duration,

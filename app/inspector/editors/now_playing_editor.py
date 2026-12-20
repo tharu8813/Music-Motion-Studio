@@ -35,6 +35,9 @@ class NowPlayingSection(FieldSection):
         ("now_playing_show_pitch", None),
         ("now_playing_duration_mode", None),
         ("now_playing_duration", None),
+        ("now_playing_min_duration", None),
+        ("now_playing_max_duration", None),
+        ("now_playing_lyric_lead", None),
         ("now_playing_padding", "np_text"),
         ("now_playing_line_gap", "np_text"),
         ("now_playing_label_scale", "np_text"),
@@ -57,6 +60,9 @@ class NowPlayingSection(FieldSection):
         "now_playing_show_pitch": ("현재 음정 표시", "Show key / pitch"),
         "now_playing_duration_mode": ("표시 시간 기준", "Duration mode"),
         "now_playing_duration": ("표시 시간", "Display seconds"),
+        "now_playing_min_duration": ("최소 표시 시간", "Min duration"),
+        "now_playing_max_duration": ("최대 표시 시간", "Max duration"),
+        "now_playing_lyric_lead": ("가사 전 대기 시간", "Lead before lyrics"),
         "now_playing_padding": ("내부 여백", "Inner padding"),
         "now_playing_line_gap": ("줄 간격", "Line gap"),
         "now_playing_label_scale": ("상단 문구 크기 비율", "Heading scale"),
@@ -86,12 +92,24 @@ class NowPlayingSection(FieldSection):
         "show_track_number": ("노래방 카드 상단에 곡 번호(001 등) 배지를 표시합니다.", "Shows the track number badge (e.g. 001) on karaoke cards."),
         "show_pitch": ("노래방 카드 하단에 현재 음정(원키 / ±반음) 배지를 표시합니다.", "Shows the current key/pitch badge on karaoke cards."),
         "duration_mode": (
-            "고정 초 단위로 표시할지, 첫 가사 시작 2초 전까지(최대 8초) 자동으로 표시할지 선택합니다.",
-            "Choose fixed seconds or automatically show until 2 seconds before the first lyric (max 8 seconds).",
+            "고정 초 단위로 표시할지, 첫 가사 시작 전까지 자동으로 표시할지 선택합니다.",
+            "Choose fixed seconds or automatically fit the card before the first lyric starts.",
         ),
         "duration": (
-            "카드가 화면에 유지되는 시간(초)입니다. '가사 2초 전까지' 모드에서는 가사가 없는 곡의 기본 표시 시간(최대 8초)으로 사용됩니다.",
+            "카드가 화면에 유지되는 시간(초)입니다. '가사 시작 전 자동' 모드에서는 가사가 없는 곡의 기본 표시 시간으로 사용됩니다.",
             "How long the card remains on screen in seconds (also used as fallback when a track has no lyrics).",
+        ),
+        "min_duration": (
+            "가사가 빨리 시작하더라도 카드를 최소한 유지할 시간(초)입니다. 0이면 가사와 겹칠 때 카드를 숨깁니다.",
+            "Minimum time in seconds to keep the card visible even if lyrics start early. Set 0 to hide when overlapping.",
+        ),
+        "max_duration": (
+            "첫 가사가 늦게 시작해도 카드가 유지될 최대 시간(초)입니다.",
+            "Maximum time in seconds the card stays visible when the first lyric starts late.",
+        ),
+        "lyric_lead": (
+            "첫 가사가 나오기 몇 초 전에 카드를 마칠지 설정합니다.",
+            "How many seconds before the first lyric cue the card should finish.",
         ),
         "padding": ("카드 테두리와 내부 텍스트 사이의 여백입니다.", "Inner padding between the card edge and its text."),
         "line_gap": ("상단 문구, 제목, 보조 문구 사이의 세로 간격입니다.", "Vertical spacing between heading, title, and subtitle lines."),
@@ -134,7 +152,7 @@ class NowPlayingSection(FieldSection):
         duration_mode = QComboBox()
         for label, value in (
             ("Fixed seconds", "fixed"),
-            ("2s before lyrics (max 8s)", "before_lyrics"),
+            ("Auto (before lyrics)", "before_lyrics"),
         ):
             duration_mode.addItem(label, value)
         self.widgets: dict[str, QWidget] = {
@@ -146,6 +164,9 @@ class NowPlayingSection(FieldSection):
             "now_playing_show_pitch": QCheckBox(),
             "now_playing_duration_mode": duration_mode,
             "now_playing_duration": spin(0.5, 15, 0.25),
+            "now_playing_min_duration": spin(0.0, 30.0, 0.25),
+            "now_playing_max_duration": spin(0.5, 60.0, 0.25),
+            "now_playing_lyric_lead": spin(0.0, 15.0, 0.25),
             "now_playing_padding": spin(0.0, 80.0, 1.0),
             "now_playing_line_gap": spin(0.0, 48.0, 1.0),
             "now_playing_label_scale": spin(0.20, 2.0, 0.05),
@@ -193,8 +214,8 @@ class NowPlayingSection(FieldSection):
              if korean else ("Fade", "Slide up", "Slide down", "Zoom", "Equalizer shutters", "Record rings")),
             ("now_playing_align", ("왼쪽", "가운데", "오른쪽") if korean else ("Left", "Center", "Right")),
             ("now_playing_duration_mode",
-             ("고정 시간 (초)", "가사 2초 전까지 (최대 8초)") if korean
-             else ("Fixed seconds", "2s before lyrics (max 8s)")),
+             ("고정 시간 (초)", "가사 시작 전 자동") if korean
+             else ("Fixed seconds", "Auto (before lyrics)")),
         ):
             for index, label in enumerate(labels):
                 self.widgets[key].setItemText(index, label)
@@ -213,9 +234,13 @@ def edit(inspector: "SourceInspector", source: Source) -> None:
     with editing(inspector, source):
         show_fields(inspector, _OWN_FIELD_KEYS)
         is_karaoke = source.now_playing_style in KARAOKE_STYLES
+        is_before_lyrics = source.now_playing_duration_mode == "before_lyrics"
         inspector._set_field_visible("now_playing_show_cover", not is_karaoke)
         inspector._set_field_visible("now_playing_show_track_number", is_karaoke)
         inspector._set_field_visible("now_playing_show_pitch", is_karaoke)
+        inspector._set_field_visible("now_playing_min_duration", is_before_lyrics)
+        inspector._set_field_visible("now_playing_max_duration", is_before_lyrics)
+        inspector._set_field_visible("now_playing_lyric_lead", is_before_lyrics)
         inspector._set_field_visible(
             "title_feat_max_artists", source.title_feat_mode == "ellipsis",
         )

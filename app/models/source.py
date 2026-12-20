@@ -375,6 +375,9 @@ class Source:
     now_playing_style: str = "card"
     now_playing_duration_mode: str = "fixed"
     now_playing_duration: float = 3.0
+    now_playing_min_duration: float = 0.0
+    now_playing_max_duration: float = 8.0
+    now_playing_lyric_lead: float = 2.0
     now_playing_exit_animation: str = "fade"
     now_playing_exit_duration: float = 0.35
     # Small heading above the title; supports %token% expansion, empty hides it.
@@ -801,6 +804,9 @@ class Source:
             if not isinstance(getattr(source, flag), bool):
                 raise ValueError(f"Source '{source.name}' has an invalid {flag}.")
         for name, (minimum, maximum) in (
+            ("now_playing_min_duration", (0.0, 30.0)),
+            ("now_playing_max_duration", (0.5, 60.0)),
+            ("now_playing_lyric_lead", (0.0, 15.0)),
             ("now_playing_padding", (0.0, 80.0)),
             ("now_playing_line_gap", (0.0, 48.0)),
             ("now_playing_label_scale", (0.2, 2.0)),
