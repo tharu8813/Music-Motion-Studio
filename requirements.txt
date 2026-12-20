@@ -16,7 +16,8 @@ librosa>=1.0,<2.0
 # (vocal activity) exported to ONNX and run by onnxruntime
 # (app/automix/analysis/beat_this_onnx.py; the model files are in the
 # repository). Without it AutoMix falls back to the librosa analyzer above.
-onnxruntime>=1.20,<2.0
+onnxruntime-directml>=1.20,<2.0; sys_platform == "win32"
+onnxruntime>=1.20,<2.0; sys_platform != "win32"
 
 # The PyTorch packages (beat-this, openunmix, demucs) are NOT listed here:
 # torch is commonly 500 MB+. Install them separately only for tooling such as

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QRadioButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from app.dialogs.track_audio_options import TrackAudioOptions, render_changes
+from app.dialogs.track_audio_options import ProjectAudioOptions, render_changes
 from app.dialogs.help_dialog import install_help_shortcut
 from app.models.audio_effects import AUDIO_EFFECTS
 from app.models.project import MAX_CROSSFADE_SECONDS, MIN_CROSSFADE_SECONDS, ProjectSettings
@@ -72,6 +72,23 @@ class ProjectAudioSettingsDialog(QDialog):
         }[settings.transition_mode].setChecked(True)
         for radio in (self.transition_none_radio, self.transition_crossfade_radio, self.transition_automix_radio):
             radio.toggled.connect(self._update_transition_help)
+
+        divider = QFrame()
+        divider.setFrameShape(QFrame.Shape.HLine)
+        divider.setFrameShadow(QFrame.Shadow.Sunken)
+        transition_layout.addWidget(divider)
+
+        self.mr_section_label = QLabel()
+        self.mr_section_label.setObjectName("sectionTitle")
+        transition_layout.addWidget(self.mr_section_label)
+
+        self.audio_hint = QLabel(objectName="mutedLabel", wordWrap=True)
+        transition_layout.addWidget(self.audio_hint)
+
+        self.ffmpeg_executable = ffmpeg_executable
+        self.audio_changes = {}
+        self.project_audio_options = ProjectAudioOptions(tracks, translator.is_korean)
+        transition_layout.addWidget(self.project_audio_options)
         transition_layout.addStretch(1)
 
         self.effects_help = QLabel(objectName="mutedLabel", wordWrap=True)
@@ -111,24 +128,6 @@ class ProjectAudioSettingsDialog(QDialog):
             self.effect_controls[effect.key] = enabled, description, spins
         effects_layout.addStretch(1)
 
-        self.ffmpeg_executable = ffmpeg_executable
-        self.audio_changes = {}
-        self.track_options = []
-        if tracks:
-            page = self._add_page()
-            self.audio_hint = QLabel()
-            self.audio_hint.setWordWrap(True)
-            page.addWidget(self.audio_hint)
-            for i, track in enumerate(tracks, 1):
-                heading = QLabel(f"{i}. {track.title}")
-                heading.setTextFormat(Qt.TextFormat.PlainText)
-                heading.setWordWrap(True)
-                page.addWidget(heading)
-                control = TrackAudioOptions(track, translator.is_korean)
-                page.addWidget(control)
-                self.track_options.append(control)
-            page.addStretch(1)
-
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
         )
@@ -159,15 +158,24 @@ class ProjectAudioSettingsDialog(QDialog):
         title = "프로젝트 오디오 설정" if korean else "Project audio settings"
         self.setWindowTitle(title)
         self.title_label.setText(title)
-        if self.track_options:
-            self.tabs.setTabText(2, "곡별 MR · 키" if korean else "MR & key")
-            self.audio_hint.setText(
-                "저장할 때 원본을 보존하고 변환본을 만듭니다. 고음질 모델은 처음에 약 67 MB를 내려받습니다. "
-                "남자키와 여자키는 원곡 기준이며 반음 단위로 조절할 수 있습니다." if korean else
-                "Save creates separate audio files. High quality downloads about 67 MB once. "
-                "Key presets shift the original by a fixed number of semitones.")
         self.tabs.setTabText(0, "곡 전환 방식" if korean else "Track transitions")
         self.tabs.setTabText(1, "오디오 효과" if korean else "Audio effects")
+        self.mr_section_label.setText("프로젝트 전체 MR" if korean else "Project-wide MR")
+        self.project_audio_options.retranslate(korean)
+        if self.project_audio_options.tracks:
+            self.audio_hint.setText(
+                "저장할 때 프로젝트의 모든 곡에 MR 설정을 일괄 적용하며 원본은 보존됩니다. "
+                "곡별 MR과 키 조절은 곡 정보/설정에서 따로 바꿀 수 있습니다. "
+                "고음질 모델은 처음에 약 67 MB를 내려받습니다." if korean else
+                "Save applies the MR setting to every track in the project while keeping originals intact. "
+                "Per-track MR and key shift can be adjusted in Track details. High quality downloads about 67 MB once."
+            )
+        else:
+            self.audio_hint.setText(
+                "플레이리스트에 곡을 추가하면 프로젝트 전체의 MR을 한 번에 설정할 수 있습니다."
+                if korean else
+                "Add tracks to the playlist to apply MR settings across the whole project."
+            )
         self.transition_none_radio.setText("없음 (즉시 전환, 기본값)" if korean else "None (instant cut, default)")
         self.transition_crossfade_radio.setText(
             "크로스페이드 (지정한 초만큼 서서히 전환)" if korean else "Crossfade (fade over a set number of seconds)"
@@ -237,7 +245,7 @@ class ProjectAudioSettingsDialog(QDialog):
                     or any(values[p.key] != p.default for p in effect.parameters)):
                 effects[effect.key] = {"enabled": enabled.isChecked(), **values}
         self.selected_settings.audio_effects = effects
-        changes = render_changes(self, self.track_options, self.ffmpeg_executable, self.translator.is_korean)
+        changes = render_changes(self, [self.project_audio_options], self.ffmpeg_executable, self.translator.is_korean)
         if changes is not None:
             self.audio_changes = changes
             self.accept()

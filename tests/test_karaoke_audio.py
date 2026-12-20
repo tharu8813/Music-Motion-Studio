@@ -19,27 +19,105 @@ class KaraokeAudioTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_presets_and_batch_apply_leave_original_untouched(self):
+    def test_presets_and_project_wide_apply_leave_original_untouched(self):
+        from app.dialogs.track_audio_options import TrackAudioOptions
+
         service = PlaylistService()
-        tracks = [PlaylistTrack("a.wav", "A"), PlaylistTrack("b.wav", "B")]
+        tracks = [PlaylistTrack("a.wav", "A", pitch_semitones=-2), PlaylistTrack("b.wav", "B")]
         service.add_tracks(tracks)
         dialog = ProjectAudioSettingsDialog(ProjectSettings(), Translator(), tracks=tracks)
-        first, second = dialog.track_options
-        first.model.setCurrentIndex(1)
-        first.key.setCurrentIndex(1)
-        second.key.setCurrentIndex(2)
-        self.assertEqual((first.pitch.value(), second.pitch.value()), (-5, 5))
-        second.pitch.setValue(3)
-        self.assertIsNone(second.key.currentData())
+        self.assertEqual(dialog.tabs.count(), 2)
+        self.assertTrue(dialog.tabs.widget(0).isAncestorOf(dialog.project_audio_options))
+        controls = dialog.project_audio_options
+        self.assertEqual(
+            [controls.model.itemText(i) for i in range(controls.model.count())],
+            ["원곡", "MR 기본 · Open-Unmix", "MR 고음질 · UVR HQ 3"],
+        )
+        self.assertFalse(hasattr(controls, "key"))
+        self.assertFalse(hasattr(controls, "pitch"))
+        controls.model.setCurrentIndex(controls.model.findData("umx"))
         with patch("app.dialogs.track_audio_options.prepare_audio", side_effect=["a.flac", "b.flac"]):
             dialog._accept()
         self.assertEqual(tracks[0].playback_path, "a.wav")
         service.apply_audio_changes(dialog.audio_changes)
         service.duplicate([tracks[0].id])
         a, duplicate, b = service.tracks
-        self.assertEqual((a.mr_model, a.pitch_semitones, b.pitch_semitones), ("umx", -5, 3))
+        self.assertEqual((a.mr_model, a.pitch_semitones, b.mr_model, b.pitch_semitones), ("umx", -2, "umx", 0))
         self.assertEqual((duplicate.file_path, duplicate.playback_path), ("a.wav", "a.flac"))
         dialog.deleteLater()
+
+        track_control = TrackAudioOptions(tracks[1], True)
+        track_control.key.setCurrentIndex(track_control.key.findData(-5))
+        self.assertEqual(track_control.pitch.value(), -5)
+        track_control.pitch.setValue(3)
+        self.assertIsNone(track_control.key.currentData())
+        track_control.deleteLater()
+
+    def test_mixed_track_settings_are_preserved_unless_overridden(self):
+        tracks = [
+            PlaylistTrack("a.wav", "A", mr_model="umx", pitch_semitones=-5),
+            PlaylistTrack("b.wav", "B", mr_model="original", pitch_semitones=0),
+        ]
+        dialog = ProjectAudioSettingsDialog(ProjectSettings(), Translator(), tracks=tracks)
+        controls = dialog.project_audio_options
+        self.assertEqual(controls.model.currentData(), controls.MIXED)
+        self.assertEqual(controls.model.currentText(), "곡별 설정 유지 (혼합)")
+        self.assertEqual(controls.requests(), [])
+
+        controls.model.setCurrentIndex(controls.model.findData("hq3"))
+        self.assertEqual(controls.requests(), [(tracks[0], "hq3", -5), (tracks[1], "hq3", 0)])
+        dialog.deleteLater()
+
+    def test_onnx_provider_selection_prefers_gpu_and_falls_back_to_cpu(self):
+        from types import SimpleNamespace
+        from app.services import karaoke_audio
+
+        self.assertEqual(
+            karaoke_audio._preferred_providers(SimpleNamespace(get_available_providers=lambda: ["CPUExecutionProvider"])),
+            ("CPUExecutionProvider",),
+        )
+        self.assertEqual(
+            karaoke_audio._preferred_providers(
+                SimpleNamespace(get_available_providers=lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+            ),
+            ("DmlExecutionProvider", "CPUExecutionProvider"),
+        )
+        self.assertEqual(
+            karaoke_audio._preferred_providers(
+                SimpleNamespace(
+                    get_available_providers=lambda: ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+                )
+            ),
+            ("CUDAExecutionProvider", "CPUExecutionProvider"),
+        )
+
+    def test_audio_progress_dialog_displays_device_stage_and_eta(self):
+        from app.dialogs.track_audio_options import _AudioProgress, _format_stage_text, _format_target_summary
+
+        dialog = _AudioProgress(None, total_tracks=3, korean=True)
+        self.addCleanup(dialog.deleteLater)
+        self.assertFalse(dialog.track_bar.isHidden())
+        dialog.started_at -= 10.0
+        dialog.update_progress({
+            "overall": 150,
+            "track_percent": 50,
+            "completed": 1,
+            "cached_count": 1,
+            "track_text": "2 / 3  Test Song",
+            "target_text": _format_target_summary("hq3", -5, True),
+            "stage_text": _format_stage_text({"stage": "separating", "chunk": 4, "chunks": 10}, True),
+            "provider": "DmlExecutionProvider",
+        })
+        self.assertEqual(dialog.device_badge.text(), "GPU 가속 (DirectML)")
+        self.assertEqual(dialog.percent_label.text(), "50%")
+        self.assertIn("1 / 3곡 완료", dialog.overall_label.text())
+        self.assertIn("4/10 구간", dialog.stage_label.text())
+        self.assertIn("남은 시간", dialog.eta_label.text())
+        self.assertIn("캐시 재사용 1곡", dialog.extra_label.text())
+        dialog.reject()
+        self.assertTrue(dialog.cancel.is_set())
+        self.assertFalse(dialog.button.isEnabled())
+        self.assertEqual(dialog.button.text(), "취소 중…")
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
     def test_saved_pitch_survives_project_package_and_audio_export(self):
@@ -54,15 +132,16 @@ class KaraokeAudioTests(unittest.TestCase):
             service = PlaylistService()
             track = PlaylistTrack(str(audio), "Tone", duration_seconds=3)
             service.add_tracks([track])
-            dialog = ProjectAudioSettingsDialog(ProjectSettings(), Translator(), tracks=[track],
-                                                ffmpeg_executable=shutil.which("ffmpeg"))
-            dialog.track_options[0].key.setCurrentIndex(2)
+            from app.dialogs.track_audio_options import TrackAudioOptions, render_changes
+
+            control = TrackAudioOptions(track, True)
+            control.key.setCurrentIndex(control.key.findData(5))
             with patch("app.services.karaoke_audio.audio_dir", return_value=root), patch(
                     "app.dialogs.track_audio_options.QMessageBox.warning",
                     side_effect=lambda parent, title, message: self.fail(message)):
-                dialog._accept()
-            service.apply_audio_changes(dialog.audio_changes)
-            dialog.deleteLater()
+                changes = render_changes(None, [control], shutil.which("ffmpeg"), True)
+            service.apply_audio_changes(changes)
+            control.deleteLater()
             path = ProjectService.save(root / "test.pvsproj", ProjectDocument(playlist=[track]))
             audio.unlink()
             Path(track.processed_audio_path).unlink()
