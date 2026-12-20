@@ -237,6 +237,8 @@ class LyricsAnimationDialog(QDialog):
             self._spin(role_form, f"subtitle_{side}_distance_fade", "가까운 가사 선명하게", "Sharpen nearby cues", 0, 1, 0.05)
 
         intro_page = self._page(self.general_tabs, "대기 표시", "Waiting indicator")
+        if self._draft.subtitle_design == "karaoke":
+            self.general_tabs.setTabEnabled(1, False)
         intro_panel = self._category(intro_page, "intro", "대기 표시 직접 설정", "Customize waiting indicator",
                                      "첫 가사 전이나 보컬이 없는 간주에 대기 애니메이션을 표시합니다.",
                                      "Show a waiting animation before the first lyric or during instrumental gaps.")

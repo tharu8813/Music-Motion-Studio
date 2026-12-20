@@ -54,6 +54,7 @@ from app.inspector.editors import (
 )
 from app.inspector.editors.audio_level_meter_editor import LevelMeterSection
 from app.inspector.editors.audio_visualizer_editor import VisualizerSection
+from app.animation.now_playing import KARAOKE_STYLES
 from app.animation.curves import ANIMATION_CHOICES
 from app.inspector.editors.base import MotionSection, TypographySection, shows_mask
 from app.inspector.editors.lyrics_editor import LyricsSection
@@ -209,13 +210,15 @@ class SourceInspector(QScrollArea):
 
     def __init__(self, store: SourceStore, translator: Translator,
                  parent: QWidget | None = None,
-                 tracks_provider: Callable[[], list] | None = None) -> None:
+                 tracks_provider: Callable[[], list] | None = None,
+                 artboard_size: Callable[[], tuple[float, float]] | None = None) -> None:
         super().__init__(parent)
         self.store = store
         self.property_binding = SelectionPropertyBinding(store)
         self.mixed_presentation = MixedPropertyPresentation(self)
         self.translator = translator
         self._tracks_provider = tracks_provider
+        self._artboard_size = artboard_size
         self._updating = False
         self._applying_batch = False
         self._source_id: str | None = None
@@ -402,6 +405,19 @@ class SourceInspector(QScrollArea):
             ("Clip", "clip"),
         ):
             self.text_overflow_combo.addItem(label, value)
+        self.text_cycle_enabled_check = QCheckBox()
+        self.text_cycle_interval_spin = self._spin(0.5, 120.0, 0.5)
+        self.text_cycle_interval_spin.setSuffix(" s")
+        self.text_cycle_transition_combo = QComboBox()
+        for label, value in (
+            ("None", "none"),
+            ("Fade", "fade"),
+            ("Slide up", "slide_up"),
+            ("Slide down", "slide_down"),
+        ):
+            self.text_cycle_transition_combo.addItem(label, value)
+        self.text_cycle_transition_duration_spin = self._spin(0.05, 2.0, 0.05)
+        self.text_cycle_transition_duration_spin.setSuffix(" s")
         self.time_format_combo = QComboBox()
         for label, value in (
             ("Automatic", "HH:mm"), ("Minutes:seconds", "mm:ss"),
@@ -456,7 +472,7 @@ class SourceInspector(QScrollArea):
             self.album_frame_combo.addItem(label, value)
         self.album_disc = AlbumDiscSection(self._spin, self._color_button)
         self.track_list = TrackListSection(self._spin, self._color_button)
-        self.now_playing = NowPlayingSection(self._spin)
+        self.now_playing = NowPlayingSection(self._spin, self._color_button)
         self.lyrics = LyricsSection(self._spin, self._color_button)
         self.lyrics_line_styles_button = QPushButton()
         self.lyrics_translation_style_button = QPushButton()
@@ -498,6 +514,12 @@ class SourceInspector(QScrollArea):
         self.visualizer.add_rows(self._add_labeled_row, content_form, VisualizerSection.EARLY_KEYS)
         self._add_labeled_row(text_form, "text_alignment", self.text_alignment_combo)
         self._add_labeled_row(text_form, "text_overflow", self.text_overflow_combo)
+        self._add_labeled_row(text_form, "text_cycle_enabled", self.text_cycle_enabled_check)
+        self._add_labeled_row(text_form, "text_cycle_interval", self.text_cycle_interval_spin)
+        self._add_labeled_row(text_form, "text_cycle_transition", self.text_cycle_transition_combo)
+        self._add_labeled_row(
+            text_form, "text_cycle_transition_duration", self.text_cycle_transition_duration_spin,
+        )
         self._add_labeled_row(text_form, "time_format", self.time_format_combo)
         self._add_labeled_row(text_form, "title_feat_mode", self.title_feat_mode_combo)
         self._add_labeled_row(
@@ -732,6 +754,8 @@ class SourceInspector(QScrollArea):
             *(self.visualizer.widgets[key] for key in VisualizerSection.EARLY_KEYS),
             self.x_spin, self.y_spin,
             self.text_alignment_combo, self.text_overflow_combo,
+            self.text_cycle_enabled_check, self.text_cycle_interval_spin,
+            self.text_cycle_transition_combo, self.text_cycle_transition_duration_spin,
             self.time_format_combo,
             self.title_feat_mode_combo, self.title_feat_max_artists_spin,
             self.image_fit_combo, self.progress_value_spin,
@@ -878,6 +902,10 @@ class SourceInspector(QScrollArea):
             "progress_style": ("진행 바의 모서리와 채움 형태를 미리 정의된 디자인으로 변경합니다.", "Changes the progress bar's corners and fill treatment using a preset design."),
             "text_alignment": ("요소 영역 안에서 텍스트를 왼쪽, 가운데 또는 오른쪽으로 정렬합니다.", "Aligns text left, center, or right inside the source box."),
             "text_overflow": ("영역보다 긴 문장을 줄바꿈할지, 말줄임표로 줄일지, 영역 밖을 자를지 정합니다.", "Chooses whether long text wraps, ends with an ellipsis, or is clipped to the source box."),
+            "text_cycle_enabled": ("여러 줄로 입력한 문구를 일정 시간마다 한 줄씩 번갈아 표시합니다. 빈 토큰 줄은 자동으로 건너뜁니다.", "Cycles through each non-empty line at a fixed interval. Lines whose tokens all resolve empty are skipped."),
+            "text_cycle_interval": ("한 줄이 화면에 유지되는 시간(초)입니다.", "Seconds each line stays on screen before advancing."),
+            "text_cycle_transition": ("다음 줄로 바뀔 때 적용할 전환 효과입니다.", "Transition effect used when switching to the next line."),
+            "text_cycle_transition_duration": ("줄이 바뀌는 전환 애니메이션의 길이(초)입니다.", "Duration of the line-switch transition animation in seconds."),
             "time_format": ("시간 토큰의 표시 형식입니다. 자동은 한 시간 미만에서 분:초, 한 시간부터 시:분:초로 바꿉니다.", "Controls the time tokens. Auto shows minutes:seconds below an hour and hours:minutes:seconds above it."),
             "title_feat_mode": ("곡 제목에 포함된 피처링 목록(feat. …)을 줄여서 표시하는 방식입니다.", "Shortens or removes featuring credits (feat. …) when displaying track titles."),
             "title_feat_max_artists": ("말줄임표(...) 앞에 표시할 피처링 아티스트 수입니다.", "Number of featured artists to show before the ellipsis (...)."),
@@ -1345,6 +1373,15 @@ class SourceInspector(QScrollArea):
         self._set_field_visible(
             "text_overflow", source_type in {SourceType.TEXT, SourceType.TRACK_LIST}
         )
+        is_text_source = source_type is SourceType.TEXT
+        cycling_enabled = is_text_source and source is not None and source.text_cycle_enabled
+        self._set_field_visible("text_cycle_enabled", is_text_source)
+        self._set_field_visible("text_cycle_interval", cycling_enabled)
+        self._set_field_visible("text_cycle_transition", cycling_enabled)
+        self._set_field_visible(
+            "text_cycle_transition_duration",
+            cycling_enabled and source is not None and source.text_cycle_transition != "none",
+        )
         self._set_field_visible("time_format", source_type is SourceType.TIME)
         has_title_feat = source_type in {
             SourceType.TEXT, SourceType.TRACK_LIST, SourceType.NOW_PLAYING,
@@ -1574,6 +1611,16 @@ class SourceInspector(QScrollArea):
                 "text_overflow", self.text_overflow_combo.currentData()
             )
         )
+        self.text_cycle_enabled_check.toggled.connect(self._update_text_cycle_enabled)
+        self.text_cycle_interval_spin.valueChanged.connect(
+            lambda value: self._update("text_cycle_interval", float(value))
+        )
+        self.text_cycle_transition_combo.currentIndexChanged.connect(
+            self._update_text_cycle_transition
+        )
+        self.text_cycle_transition_duration_spin.valueChanged.connect(
+            lambda value: self._update("text_cycle_transition_duration", float(value))
+        )
         self.time_format_combo.currentIndexChanged.connect(
             lambda _index: self._update("time_format", self.time_format_combo.currentData())
         )
@@ -1621,7 +1668,11 @@ class SourceInspector(QScrollArea):
             self._update, choose_color=self._choose_color,
             apply_mixed_checkbox=self._apply_mixed_checkbox,
         )
-        self.now_playing.connect(self._update)
+        self.now_playing.connect(
+            self._update,
+            choose_color=self._choose_color,
+            apply_mixed_checkbox=self._apply_mixed_checkbox,
+        )
         self.motion.connect(self._update, choose_color=self._choose_color,
                             apply_mixed_checkbox=self._apply_mixed_checkbox)
         self.motion.widgets["loop_motion"].currentIndexChanged.connect(
@@ -1807,6 +1858,9 @@ class SourceInspector(QScrollArea):
         source_ids = tuple(self._source_ids)
         if not source_ids:
             return
+        if changes.get("now_playing_style") in KARAOKE_STYLES and self._artboard_size:
+            width, height = self._artboard_size()
+            changes = dict(changes, x=0., y=0., width=width, height=height, scale=1., rotation=0.)
         self._applying_batch = True
         try:
             self.property_binding.apply(source_ids, changes)
@@ -1842,6 +1896,20 @@ class SourceInspector(QScrollArea):
         if self._updating:
             return
         self._update("title_feat_mode", self.title_feat_mode_combo.currentData())
+        self._update_common_visibility(self._selected_sources())
+
+    def _update_text_cycle_enabled(self, checked: bool) -> None:
+        """Toggle line cycling and refresh dependent cycling controls."""
+        if self._updating:
+            return
+        self._update("text_cycle_enabled", bool(checked))
+        self._update_common_visibility(self._selected_sources())
+
+    def _update_text_cycle_transition(self, _index: int) -> None:
+        """Apply the line-cycle transition style and toggle duration visibility."""
+        if self._updating:
+            return
+        self._update("text_cycle_transition", self.text_cycle_transition_combo.currentData())
         self._update_common_visibility(self._selected_sources())
 
     def _update_background_mode(self, _index: int) -> None:
@@ -1980,8 +2048,10 @@ class SourceInspector(QScrollArea):
         if source is None:
             return
         korean = self.translator.is_korean
+        raw_color = str(getattr(source, field))
+        initial_color = QColor(raw_color) if raw_color else QColor(source.outline_color)
         dialog = ColorEditorDialog(
-            QColor(str(getattr(source, field))),
+            initial_color,
             source,
             self.translator,
             "색상 편집" if korean else "Edit color",
@@ -2176,6 +2246,10 @@ class SourceInspector(QScrollArea):
             "shape": ("도형", "Shape"), "progress_style": ("진행 바 스타일", "Progress style"),
             "text_alignment": ("텍스트 정렬", "Text alignment"),
             "text_overflow": ("긴 텍스트 처리", "Long text handling"),
+            "text_cycle_enabled": ("줄 순환 표시", "Cycle lines"),
+            "text_cycle_interval": ("순환 간격", "Cycle interval"),
+            "text_cycle_transition": ("순환 전환 효과", "Cycle transition"),
+            "text_cycle_transition_duration": ("전환 시간", "Transition duration"),
             "time_format": ("시간 표시 형식", "Time display format"),
             "title_feat_mode": ("피처링 표시", "Featuring display"),
             "title_feat_max_artists": ("피처링 표시 인원", "Max featured artists"),
@@ -2323,6 +2397,14 @@ class SourceInspector(QScrollArea):
         )
         for index, label in enumerate(overflow_labels):
             self.text_overflow_combo.setItemText(index, label)
+        self.text_cycle_enabled_check.setText(
+            "줄바꿈 항목을 일정 시간마다 번갈아 표시" if korean else "Alternate lines on an interval"
+        )
+        for index, label in enumerate(
+            ("즉시 전환", "페이드", "위로 밀기", "아래로 밀기") if korean
+            else ("None", "Fade", "Slide up", "Slide down")
+        ):
+            self.text_cycle_transition_combo.setItemText(index, label)
         for index, label in enumerate(
             ("자동", "분:초", "시:분:초") if korean
             else ("Automatic", "Minutes:seconds", "Hours:minutes:seconds")
@@ -2597,14 +2679,34 @@ class SourceInspector(QScrollArea):
         sources = self._selected_sources()
         lyrics = [source for source in sources if source.source_type is SourceType.LYRICS]
         active = {key for source in lyrics
-                  for key in source.subtitle_advanced_categories}
+                  for key in source.subtitle_advanced_categories
+                  if key != 'intro' or source.subtitle_design != 'karaoke'}
         self._lyrics_locked_fields = {field for key in active for field in LyricsSection.ADVANCED_BASIC_FIELDS[key]}
-        for field in {field for fields in LyricsSection.ADVANCED_BASIC_FIELDS.values() for field in fields}:
-            widget = self._field_widgets[field]
-            enabled = bool(sources) and field not in self._lyrics_locked_fields
+        karaoke_design = bool(lyrics) and any(source.subtitle_design == "karaoke" for source in lyrics)
+        karaoke_font = bool(lyrics) and any(source.uses_karaoke_palette for source in lyrics)
+        karaoke_locked: set[str] = set()
+        if karaoke_design:
+            karaoke_locked.update(LyricsSection.KARAOKE_DESIGN_DISABLED_FIELDS)
+            if all(round(source.subtitle_break_count) == 0 for source in lyrics):
+                karaoke_locked.add("subtitle_break_countdown_style")
+        if karaoke_font:
+            karaoke_locked.update(LyricsSection.KARAOKE_FONT_DISABLED_FIELDS)
+        all_locked = self._lyrics_locked_fields | karaoke_locked
+        managed_fields = (
+            {field for fields in LyricsSection.ADVANCED_BASIC_FIELDS.values() for field in fields}
+            | set(LyricsSection.KARAOKE_DESIGN_DISABLED_FIELDS)
+            | set(LyricsSection.KARAOKE_FONT_DISABLED_FIELDS)
+            | {"subtitle_break_countdown_style"}
+        )
+        for field in managed_fields:
+            widget = self._field_widgets.get(field)
+            host = self._field_hosts.get(field)
+            if widget is None or host is None:
+                continue
+            enabled = bool(sources) and field not in all_locked
             if field == "subtitle_animation_duration":
                 enabled = enabled and all(source.subtitle_animation != "none" for source in lyrics)
-            self._field_hosts[field].setEnabled(enabled)
+            host.setEnabled(enabled)
             widget.setEnabled(enabled)
             slider = self._linked_sliders.get(widget)
             if slider is not None:
@@ -2614,12 +2716,24 @@ class SourceInspector(QScrollArea):
         names = {"motion": ("줄 전환", "Cue transitions"), "layout": ("가사 배치", "Lyric layout"),
                  "styles": ("가사 모양", "Cue appearance"), "intro": ("대기 표시", "Waiting indicator")}
         labels = ", ".join(names[key][0 if korean else 1] for key in names if key in active)
-        self.lyrics_mode_note.setText(
-            (f"직접 설정 적용 중 · {labels}\n관련 항목은 자막 전환 설정에서 조절할 수 있습니다."
-             if active else "기본 설정 · 속성 패널의 자막 설정을 적용합니다.") if korean else
-            (f"Custom settings active · {labels}\nEdit these sections in Subtitle transition settings."
-             if active else "Basic settings · subtitle settings follow Properties.")
-        )
+        if karaoke_design:
+            mode_note = (
+                "노래방 디자인 적용 중 · 일부 배치·전환 및 노래방 글꼴 옵션은 비활성화됩니다."
+                if karaoke_font else
+                "노래방 디자인(클래식 글꼴) 적용 중 · 일부 배치·전환 옵션은 비활성화됩니다."
+            ) if korean else (
+                "Karaoke design active · inapplicable layout, transition, and karaoke font options are disabled."
+                if karaoke_font else
+                "Karaoke design (Classic font) active · inapplicable layout and transition options are disabled."
+            )
+            self.lyrics_mode_note.setText(mode_note)
+        else:
+            self.lyrics_mode_note.setText(
+                (f"직접 설정 적용 중 · {labels}\n관련 항목은 자막 전환 설정에서 조절할 수 있습니다."
+                 if active else "기본 설정 · 속성 패널의 자막 설정을 적용합니다.") if korean else
+                (f"Custom settings active · {labels}\nEdit these sections in Subtitle transition settings."
+                 if active else "Basic settings · subtitle settings follow Properties.")
+            )
         self._install_property_tooltips()
 
     def _clear_mixed_visuals(self) -> None:
@@ -2682,6 +2796,14 @@ class SourceInspector(QScrollArea):
             self.text_overflow_combo.setCurrentIndex(
                 max(0, self.text_overflow_combo.findData(source.text_overflow))
             )
+            self.text_cycle_enabled_check.setChecked(bool(source.text_cycle_enabled))
+            self.text_cycle_interval_spin.setValue(float(source.text_cycle_interval))
+            self.text_cycle_transition_combo.setCurrentIndex(
+                max(0, self.text_cycle_transition_combo.findData(source.text_cycle_transition))
+            )
+            self.text_cycle_transition_duration_spin.setValue(
+                float(source.text_cycle_transition_duration)
+            )
             self.time_format_combo.setCurrentIndex(
                 max(0, self.time_format_combo.findData(source.time_format))
             )
@@ -2710,7 +2832,7 @@ class SourceInspector(QScrollArea):
             self.album_frame_combo.setCurrentIndex(max(0, self.album_frame_combo.findData(source.album_frame_style)))
             self.album_disc.fill(source, set_color=self._set_color_button)
             self.track_list.fill(source, set_color=self._set_color_button)
-            self.now_playing.fill(source)
+            self.now_playing.fill(source, set_color=self._set_color_button)
             self.lyrics.fill(source, set_color=self._set_color_button)
             line_style_count = sum(bool(style) for style in source.subtitle_line_styles)
             self.lyrics_line_styles_button.setText(

@@ -103,6 +103,8 @@ def _interlude_exit_duration(track: PlaylistTrack, source: Source,
 def resolve_lyrics_intro_state(track: PlaylistTrack, source: Source, elapsed: float,
                               instrumental_spans=()) -> LyricsIntroState | None:
     """First-cue wait or a measured instrumental interlude, on the audio clock."""
+    if source.subtitle_design == "karaoke":
+        return None
     if not (source.subtitle_intro_enabled or source.subtitle_intro_midtrack):
         return None
     first_cue = next((cue for cue in track.lyrics if str(cue.get("text", "")).strip()), None)
@@ -719,12 +721,7 @@ def resolve_lyrics_overlapping_word_ranges(
             result.extend(None for _ in LyricsService.decode_line_breaks(
                 cue.get("text", "")).strip().splitlines() if _.strip())
         else:
-            words = cue.get("words", [])
-            has_overlap = any(
-                float(right["start"]) < float(left["end"])
-                for left, right in zip(words, words[1:])
-            )
-            if has_overlap:
+            if LyricsService.has_overlapping_words(cue):
                 result.extend(LyricsService.word_highlight_ranges(
                     cue, clock, line_positions=tuple(source.subtitle_karaoke_lines)))
             elif word_reveal is not None and indices == (cue_state.cue_index,):
@@ -787,6 +784,44 @@ class NowPlayingExitState:
     exit_progress: float | None
 
 
+NOW_PLAYING_BEFORE_LYRICS_LEAD_SECONDS = 2.0
+NOW_PLAYING_BEFORE_LYRICS_MAX_SECONDS = 8.0
+
+
+def resolve_now_playing_duration(
+    now_playing_duration: float,
+    mode: str = "fixed",
+    track: PlaylistTrack | None = None,
+    *,
+    lyric_timing_offset: float = 0.0,
+) -> float:
+    """Resolve the effective display duration (in seconds) for a NOW_PLAYING card.
+
+    - ``"fixed"``: returns ``now_playing_duration`` verbatim.
+    - ``"before_lyrics"``: plays until 2 seconds before the first lyric cue
+      starts, capped at 8 seconds. If the track has no lyrics, falls back to
+      ``min(8.0, max(0.0, now_playing_duration))``.
+    """
+    fixed = max(0.0, float(now_playing_duration))
+    if mode != "before_lyrics":
+        return fixed
+    if track is None or not track.lyrics:
+        return min(NOW_PLAYING_BEFORE_LYRICS_MAX_SECONDS, fixed)
+    track_offset = float(getattr(track, "lyrics_timing_offset_seconds", 0.0) or 0.0)
+    total_offset = track_offset + float(lyric_timing_offset)
+    starts = [
+        float(cue["start"]) - total_offset
+        for cue in track.lyrics
+        if isinstance(cue, dict) and "start" in cue
+    ]
+    if not starts:
+        return min(NOW_PLAYING_BEFORE_LYRICS_MAX_SECONDS, fixed)
+    positive_starts = [s for s in starts if s > 0.0]
+    first_lyric_start = min(positive_starts) if positive_starts else min(starts)
+    target = first_lyric_start - NOW_PLAYING_BEFORE_LYRICS_LEAD_SECONDS
+    return max(0.0, min(NOW_PLAYING_BEFORE_LYRICS_MAX_SECONDS, target))
+
+
 def resolve_now_playing_exit_state(
     elapsed_seconds: float,
     now_playing_duration: float,
@@ -795,6 +830,8 @@ def resolve_now_playing_exit_state(
     """Resolve the NOW_PLAYING source's visibility/exit-progress state at
     elapsed_seconds. Pulled out of CanvasSnapshot.capture_track's inline
     now-playing branch verbatim; behavior is unchanged."""
+    if now_playing_duration <= 0.0:
+        return NowPlayingExitState(visible=False, exit_progress=None)
     visible = elapsed_seconds <= now_playing_duration
     if not visible:
         return NowPlayingExitState(visible=False, exit_progress=None)

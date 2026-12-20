@@ -17,6 +17,8 @@ from time import monotonic, perf_counter
 from dataclasses import replace
 from weakref import WeakSet
 
+from app.utils.temp_cleanup import PreviewTemporaryDirectory
+
 import numpy as np
 
 from PySide6.QtCore import (
@@ -269,7 +271,7 @@ class ExportPreviewDialog(QDialog):
                or uses_gapless_playlist(self.tracks)
                or any(track.audio_filter for track in self.tracks) or bool(self.overlays))
               and self._preview_proxy_ffmpeg is not None and self.tracks):
-            self._blended_audio_temp_dir = TemporaryDirectory(prefix="playlist-preview-audio-", ignore_cleanup_errors=True)
+            self._blended_audio_temp_dir = PreviewTemporaryDirectory(prefix="playlist-preview-audio-", ignore_cleanup_errors=True)
             self._blended_audio_controller = PreviewAudioController(
                 FFmpegRenderer(self._preview_proxy_ffmpeg), self,
             )
@@ -307,6 +309,7 @@ class ExportPreviewDialog(QDialog):
         self._dynamic_region_buffers: dict[frozenset[str], QImage] = {}
         self._foreground_bands: list[tuple[float, QImage]] = []
         self._video_z_band_key: tuple[object, ...] | None = None
+        self._video_z_bands_cache: tuple[tuple[int, frozenset[str]], tuple[tuple[float | None, float | None], ...]] | None = None
         self._video_z_band_layers: list[tuple[float, int, GpuPreviewLayer]] = []
         # GPU audio Z-band compositor: stable track-local raster bands survive
         # across frames; only genuinely animated bands are recaptured.
@@ -370,6 +373,8 @@ class ExportPreviewDialog(QDialog):
         self._video_probe_worker: VideoDurationProbeWorker | None = None
         self._last_video_prefetch_track_index = -1
         self._video_proxy_paths: dict[str, str] = {}
+        self._video_proxy_key_cache: dict[str, str] = {}
+        self._video_proxy_checked_paths: set[str] = set()
         self._video_proxy_queue: list[str] = []
         self._video_proxy_total = 0  # queued this run, for the status-bar progress
         self._video_proxy_queued: set[str] = set()
@@ -735,7 +740,7 @@ class ExportPreviewDialog(QDialog):
         self._waveform_worker: TimelineWaveformWorker | None = None
         self._waveform_loading_started = False
         if self._preview_proxy_ffmpeg is not None:
-            waveform_tracks = [(index, str(track.file_path)) for index, track in enumerate(self.tracks)]
+            waveform_tracks = [(index, str(track.playback_path)) for index, track in enumerate(self.tracks)]
             if waveform_tracks:
                 self._waveform_worker = TimelineWaveformWorker(
                     self._preview_proxy_ffmpeg, waveform_tracks, self,
@@ -1066,6 +1071,7 @@ class ExportPreviewDialog(QDialog):
         self._video_proxy_queue.clear()
         self._video_proxy_queued.clear()
         self._video_proxy_paths.clear()
+        self._video_proxy_checked_paths.clear()
         self._video_proxy_failures.clear()
         self._video_proxy_total = 0
         self._preview_proxy_cache = self._new_video_proxy_cache()
@@ -1163,7 +1169,7 @@ class ExportPreviewDialog(QDialog):
             controller.level_ready.connect(self._on_playback_level)
             self._progressive = True
         if self._blended_audio_temp_dir is None:
-            self._blended_audio_temp_dir = TemporaryDirectory(
+            self._blended_audio_temp_dir = PreviewTemporaryDirectory(
                 prefix="playlist-preview-audio-", ignore_cleanup_errors=True,
             )
         self._remix_count += 1
@@ -1545,6 +1551,7 @@ class ExportPreviewDialog(QDialog):
         self._dynamic_region_plans.clear()
         self._dynamic_region_buffers.clear()
         self._video_z_band_key = None
+        self._video_z_bands_cache = None
         self._video_z_band_layers.clear()
         self._gpu_static_band_cache.clear()
         self._gpu_static_band_cache_key = None
@@ -1714,9 +1721,19 @@ class ExportPreviewDialog(QDialog):
         except OSError:
             return str(Path(path))
 
+    def _cached_video_proxy_key(self, path: str) -> str:
+        cache = getattr(self, "_video_proxy_key_cache", None)
+        if cache is None:
+            return self._video_proxy_key(path)
+        key = cache.get(path)
+        if key is None:
+            key = self._video_proxy_key(path)
+            cache[path] = key
+        return key
+
     def _preview_video_path(self, original_path: str) -> str | None:
         """Return a ready proxy, or hold the poster while one is being built."""
-        key = self._video_proxy_key(original_path)
+        key = self._cached_video_proxy_key(original_path)
         resolved = self._video_proxy_paths.get(key)
         if resolved is not None:
             return resolved
@@ -1734,12 +1751,19 @@ class ExportPreviewDialog(QDialog):
         cache = self._preview_proxy_cache
         if cache is None or self._preview_proxy_ffmpeg is None or self._closing:
             return
+        checked = getattr(self, "_video_proxy_checked_paths", None)
         changed = False
         for path in paths:
-            source = Path(path)
-            if not path or not source.is_file():
+            if not path or (checked is not None and path in checked):
                 continue
-            key = self._video_proxy_key(path)
+            source = Path(path)
+            if not source.is_file():
+                if checked is not None:
+                    checked.add(path)
+                continue
+            key = self._cached_video_proxy_key(path)
+            if checked is not None:
+                checked.add(path)
             if (
                 key in self._video_proxy_paths
                 or key in self._video_proxy_failures
@@ -1922,7 +1946,7 @@ class ExportPreviewDialog(QDialog):
             if (
                 source.source_type is SourceType.LYRICS
                 and effective.subtitle_animation == "none" and not effective.uses_lyric_fades
-                and not effective.subtitle_karaoke_enabled
+                and effective.subtitle_design != "karaoke" and not effective.subtitle_karaoke_enabled
                 and not effective.subtitle_intro_enabled
                 and effective.subtitle_next_lines == 0
                 and effective.subtitle_context_lines == 0
@@ -1963,8 +1987,11 @@ class ExportPreviewDialog(QDialog):
                 animated_source_ids.add(source.id)
         self._cached_audio_dynamic_ids = frozenset(audio_dynamic_ids)
         self._bass_reactive = bass_reactive
-        self._tempo_sync = any(item.source.uses_tempo_sync and item.source.loop_motion_amount > 0
-                               for item in source_items)
+        self._tempo_sync = any(
+            (item.source.uses_tempo_sync and item.source.loop_motion_amount > 0)
+            or (item.source.source_type is SourceType.LYRICS and item.source.subtitle_design == "karaoke")
+            for item in source_items
+        )
         if (bass_reactive or self._tempo_sync) and self.visualizer_renderer is None:
             self.visualizer_renderer = PythonVisualizerRenderer(
                 self._visualizer_ffmpeg_executable
@@ -2284,12 +2311,18 @@ class ExportPreviewDialog(QDialog):
         hidden_source_ids: frozenset[str], direct_video_ids: frozenset[str],
     ) -> None:
         """Cache static Canvas bands surrounding direct video texture layers."""
-        z_bands = CanvasSnapshot.z_bands(self.scene, set(direct_video_ids))
+        z_bands_lookup = (self._source_partition_revision, direct_video_ids)
+        z_bands_cache = getattr(self, "_video_z_bands_cache", None)
+        if z_bands_cache is not None and z_bands_cache[0] == z_bands_lookup:
+            z_bands = z_bands_cache[1]
+        else:
+            z_bands = tuple(CanvasSnapshot.z_bands(self.scene, set(direct_video_ids)))
+            self._video_z_bands_cache = (z_bands_lookup, z_bands)
         cache_key = (
             track.id,
             hidden_source_ids,
             direct_video_ids,
-            tuple(z_bands),
+            z_bands,
             self._active_render_scale,
         )
         if (
@@ -3426,7 +3459,7 @@ class ExportPreviewDialog(QDialog):
         if (not isinstance(worker, AudioAnalysisWorker) or worker is not self._analysis_worker
                 or worker.track.id != track_id or not worker.prepared_mix):
             return
-        path = Path(worker.track.file_path)
+        path = Path(worker.track.playback_path)
         if (self._closing or fps != self.preview_fps
                 or path != self._final_overlay_mix_path()):
             return
@@ -3440,7 +3473,7 @@ class ExportPreviewDialog(QDialog):
         if (not isinstance(worker, AudioAnalysisWorker) or worker is not self._analysis_worker
                 or not worker.prepared_mix):
             return
-        path = Path(worker.track.file_path)
+        path = Path(worker.track.playback_path)
         if self._closing or path != self._final_overlay_mix_path():
             return
         self._mixed_overlay_failed_path = path
@@ -3475,7 +3508,7 @@ class ExportPreviewDialog(QDialog):
                 self._track_levels.pop(track.id)
                 cached = None
         needs_levels = bool(self.overlays or self._bass_reactive)
-        needs_tempo = self._tempo_sync
+        needs_tempo = self._tempo_sync and track.track_analysis() is None
         if self.visualizer_renderer is None or (not needs_levels and not needs_tempo):
             return
         if not track.file_path and (not isinstance(cached, dict) or "levels" not in cached):
@@ -3505,7 +3538,11 @@ class ExportPreviewDialog(QDialog):
 
     def _track_tempo(self, track: PlaylistTrack) -> TrackTempo | None:
         analysis = self._track_levels.get(track.id)
-        return analysis.get("tempo") if isinstance(analysis, dict) else None
+        if isinstance(analysis, dict) and "tempo" in analysis:
+            return analysis.get("tempo")
+        from app.services.track_tempo_service import track_tempo_from_track
+
+        return track_tempo_from_track(track)
 
     def _music_reaction_levels(self, track: PlaylistTrack, elapsed: float) -> dict[str, float]:
         if not self._bass_reactive:
@@ -3876,7 +3913,7 @@ class ExportPreviewDialog(QDialog):
             target_index = index
             # Until the mix lands, the raw file plays: its volume applies here, its EQ cannot.
             self._active_track_gain = 10 ** (track.volume_db / 20)
-            url = QUrl.fromLocalFile(str(Path(track.file_path).resolve()))
+            url = QUrl.fromLocalFile(str(Path(track.playback_path).resolve()))
             target_ms = round(elapsed * 1000)
 
         if target_index != self._active_track_index:
@@ -4171,6 +4208,7 @@ class ExportPreviewDialog(QDialog):
         self._foreground_bands.clear()
         self._dynamic_region_buffers.clear()
         self._video_z_band_key = None
+        self._video_z_bands_cache = None
         self._video_z_band_layers.clear()
         self._gpu_static_band_cache.clear()
         self._gpu_static_band_cache_key = None

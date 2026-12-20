@@ -61,7 +61,9 @@ from app.services.video_encoder_service import (
     NVIDIA_H264_ENCODER,
     VideoEncoderAdvisor,
 )
+from app.presets.element_templates import ElementTemplateService
 from app.presets.preset_service import PresetService
+from app.preview.text_template import TEXT_TEMPLATE_TOKEN_NAMES
 from tests.main_window_base import MainWindowTestCase, accept_ffmpeg_export
 
 
@@ -449,7 +451,7 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
     def test_source_sidebar_groups_rich_cards_and_filters_whole_sections(self) -> None:
         self.assertEqual(
             set(self.window._source_category_sections),
-            {"basic", "playback", "audio", "scene"},
+            {"basic", "playback", "audio", "scene", "templates"},
         )
         image_button = self.window._source_buttons[SourceType.IMAGE]
         self.assertTrue(image_button.title_label.text())
@@ -475,14 +477,17 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
             not section.isHidden()
             for section in self.window._source_category_sections.values()
         ))
-        self.assertIn(str(len(SourceType)), self.window.source_result_label.text())
+        self.assertIn(
+            str(len(SourceType) + len(ElementTemplateService.all())),
+            self.window.source_result_label.text(),
+        )
 
     def test_source_palette_category_tabs_and_search_interplay(self) -> None:
         window = self.window
         tab_bar = window.source_tab_bar
         self.assertEqual(
             [tab_bar.tabText(i) for i in range(tab_bar.count())],
-            ["전체", "기본", "재생", "오디오", "장면"],
+            ["전체", "기본", "재생", "오디오", "장면", "템플릿"],
         )
 
         # A category tab shows only its own section.
@@ -1197,7 +1202,7 @@ class MainWindowWorkspaceTests(MainWindowTestCase):
         self.assertEqual(editor.text(), "%%")
         self.assertEqual(editor.cursorPosition(), 1)
         self.assertTrue(editor.token_popup.isVisible())
-        self.assertEqual(editor.token_popup.list.count(), 12)
+        self.assertEqual(editor.token_popup.list.count(), len(TEXT_TEMPLATE_TOKEN_NAMES))
         self.assertEqual(editor.token_popup.current_token(), "title")
         self.assertIn("%title%", editor.token_popup.description.text())
 

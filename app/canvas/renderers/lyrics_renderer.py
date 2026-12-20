@@ -198,13 +198,265 @@ def lyric_cue_extent(item, cue) -> float:
     return _wrapped_row_layout(layout, origins, height, source.subtitle_line_spacing, tuple(positions), cue_spacing)[2]
 
 
+def _karaoke_countdown_colors(source, is_start: bool) -> tuple[QColor, QColor, QColor, QColor]:
+    """Return (fill, border, text, shadow) colors harmonized with the lyric palette."""
+    if source.uses_karaoke_palette:
+        if is_start:
+            return QColor("#FFB800"), QColor("#FFFFFF"), QColor("#0F1D3A"), QColor("#06359D")
+        return QColor("#0064EC"), QColor("#FFFFFF"), QColor("#FFFFFF"), QColor("#06359D")
+    accent = QColor(source.subtitle_accent_color) if source.subtitle_accent_enabled else QColor("#2D7FF9")
+    if not accent.isValid():
+        accent = QColor("#2D7FF9")
+    if is_start:
+        return QColor("#FFB800"), QColor("#FFFFFF"), QColor("#141926"), QColor(0, 0, 0, 140)
+    return accent, QColor("#FFFFFF"), QColor("#FFFFFF"), QColor(0, 0, 0, 140)
+
+
+def _paint_karaoke_countdown(
+    item, painter: QPainter, anchor_x: float, bottom_y: float,
+    max_width: float, badge_height: float, label: str,
+) -> None:
+    source = item.source
+    style_name = getattr(source, "subtitle_break_countdown_style", "circle")
+    is_start = not label.isdigit()
+    fill, border, text_color, shadow = _karaoke_countdown_colors(source, is_start)
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    offset = int(getattr(source, "subtitle_break_countdown_font_size_offset", 0) or 0)
+    if offset != 0:
+        font_size = max(6, min(int(round(source.font_size + offset)), max(6, int(round(badge_height * 0.82)))))
+    else:
+        font_size = max(10, int(round(badge_height * (0.50 if is_start else 0.58))))
+    font = item._lyric_font(font_size, 800, False, "")
+    painter.setFont(font)
+    metrics = painter.fontMetrics()
+    text_width = metrics.horizontalAdvance(label)
+    top_y = bottom_y - badge_height
+
+    if style_name == "text":
+        box = QRectF(anchor_x, top_y, min(max_width, text_width + badge_height * 0.4), badge_height)
+        align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine
+        painter.setPen(shadow)
+        painter.drawText(box.translated(1.5, 2.0), align, label)
+        painter.setPen(QColor("#FFD43B") if is_start else QColor("#FFFFFF"))
+        painter.drawText(box, align, label)
+        painter.restore()
+        return
+
+    if style_name == "dots":
+        total = max(1, min(12, round(source.subtitle_break_count)))
+        remaining = total if is_start else max(0, min(total, int(label)))
+        dot_d = max(8.0, badge_height * 0.48)
+        spacing = dot_d * 0.42
+        cy = top_y + badge_height / 2.0
+        cursor = anchor_x
+        for idx in range(total):
+            lit = idx < remaining
+            dot_rect = QRectF(cursor, cy - dot_d / 2.0, dot_d, dot_d)
+            if lit:
+                glow = QColor(fill)
+                glow.setAlpha(95)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(glow)
+                painter.drawEllipse(dot_rect.adjusted(-2.5, -2.5, 2.5, 2.5))
+                painter.setBrush(fill)
+                painter.setPen(QPen(border, max(1.2, dot_d * 0.12)))
+                painter.drawEllipse(dot_rect)
+            else:
+                dim_fill = QColor(255, 255, 255, 45)
+                dim_border = QColor(255, 255, 255, 130)
+                painter.setBrush(dim_fill)
+                painter.setPen(QPen(dim_border, max(1.0, dot_d * 0.10)))
+                painter.drawEllipse(dot_rect)
+            cursor += dot_d + spacing
+        label_x = cursor + spacing * 0.5
+        if is_start:
+            pill_w = min(max(badge_height * 1.4, text_width + badge_height * 0.7), max(24.0, max_width - (label_x - anchor_x)))
+            pill_rect = QRectF(label_x, top_y + badge_height * 0.08, pill_w, badge_height * 0.84)
+            painter.setBrush(fill)
+            painter.setPen(QPen(border, max(1.2, badge_height * 0.06)))
+            painter.drawRoundedRect(pill_rect, pill_rect.height() / 2.0, pill_rect.height() / 2.0)
+            painter.setPen(text_color)
+            painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine, label)
+        else:
+            num_rect = QRectF(label_x, top_y, min(max(badge_height, text_width + 8.0), max(16.0, max_width - (label_x - anchor_x))), badge_height)
+            align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine
+            painter.setPen(shadow)
+            painter.drawText(num_rect.translated(1.0, 1.5), align, label)
+            painter.setPen(QColor("#FFFFFF"))
+            painter.drawText(num_rect, align, label)
+        painter.restore()
+        return
+
+    # Shared badge geometry for "circle", "pill", and "ring".
+    if style_name == "pill" or is_start:
+        pad_x = badge_height * (0.42 if style_name == "pill" else 0.36)
+        badge_w = min(max_width, max(badge_height * (1.35 if style_name == "pill" else 1.2), text_width + 2.0 * pad_x))
+    else:
+        badge_w = min(max_width, max(badge_height, text_width + badge_height * 0.45))
+    badge_rect = QRectF(anchor_x, top_y, badge_w, badge_height)
+    radius = badge_height / 2.0
+    stroke_w = max(1.5, badge_height * 0.075)
+
+    if style_name == "ring":
+        halo = QColor(fill)
+        halo.setAlpha(85)
+        painter.setPen(QPen(halo, stroke_w * 2.4))
+        painter.setBrush(QColor(10, 16, 32, 165))
+        painter.drawRoundedRect(badge_rect, radius, radius)
+        painter.setPen(QPen(fill if not is_start else QColor("#FFD43B"), stroke_w))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(badge_rect, radius, radius)
+        painter.setPen(QColor("#FFD43B") if is_start else QColor("#FFFFFF"))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine, label)
+        painter.restore()
+        return
+
+    if style_name == "pill":
+        pill_fill = QColor(fill)
+        pill_fill.setAlpha(225 if is_start else 210)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 85))
+        painter.drawRoundedRect(badge_rect.translated(1.0, 2.0), radius, radius)
+        painter.setBrush(pill_fill)
+        painter.setPen(QPen(border, stroke_w))
+        painter.drawRoundedRect(badge_rect, radius, radius)
+        painter.setPen(text_color)
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine, label)
+        painter.restore()
+        return
+
+    # Default: "circle" (crisp filled circle for digits, rounded capsule for "시작!").
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(0, 0, 0, 95))
+    painter.drawRoundedRect(badge_rect.translated(1.5, 2.5), radius, radius)
+    painter.setBrush(fill)
+    painter.setPen(QPen(border, stroke_w))
+    painter.drawRoundedRect(badge_rect, radius, radius)
+    painter.setPen(text_color)
+    painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine, label)
+    painter.restore()
+
+
+def _paint_karaoke(item, painter, rect):
+    source = item.source
+    rows = item._karaoke_rows
+    if rows is None:
+        return
+    countdown_label = None
+    if rows and rows[0][3] == "count":
+        countdown_label = rows[0][1]
+        rows = rows[1:]
+    if not rows:
+        lines = lyric_display_lines(item._render_text() or source.subtitle_fallback)
+        current = max(0, min(len(lines) - 1, source.subtitle_current_line))
+        first = min(current, max(0, len(lines) - 2))
+        rows = tuple((i % 2, lines[i], 0, "current" if i == current else "previous" if i < current else "next",
+                      len(lines[i]) if i <= current else 0, None)
+                     for i in range(first, min(first + 2, len(lines))))
+
+    painter.save()
+    painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    placed = []
+    for side, text, index, role, reveal, highlights in rows:
+        overrides = lyric_line_overrides(source, index)
+        highlight = index >= 0 and (not source.subtitle_karaoke_lines or index in source.subtitle_karaoke_lines)
+        style = _display_line_style(source, role, overrides, index, highlight)
+        preset = source.uses_karaoke_palette
+        size = source.font_size if preset else style["size"]
+        font = item._lyric_font(max(1, round(size)), 800 if preset else style["font_weight"],
+                                False if preset else style["italic"], str(overrides.get("font_family", "")))
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        pad = max(2, size * .13)
+        width = metrics.horizontalAdvance(text) + 2 * pad
+        height = metrics.height() + 2 * pad
+        scale = min(1., rect.width() * .85 / width, rect.height() * .48 / height)
+        x = rect.right() - rect.width() * .04 - width * scale if side else rect.left() + rect.width() * .04
+        y = rect.center().y() + (1 if side else -1) * min(rect.height() * .25, height * scale * .55)
+        top = y - height * scale / 2
+        placed.append((side, text, index, role, reveal, highlights, style, preset, size, font, width, height, scale, x, top, highlight))
+
+    left_anchor_x = rect.left() + rect.width() * .04
+    left_row = next((entry for entry in placed if entry[0] == 0), None)
+    left_top = left_row[14] if left_row is not None else (
+        min((entry[14] for entry in placed), default=rect.center().y())
+    )
+    if left_row is not None:
+        left_anchor_x = left_row[13]
+
+    if countdown_label is not None:
+        countdown_offset = int(getattr(source, "subtitle_break_countdown_font_size_offset", 0) or 0)
+        base_badge = source.font_size * .92 if countdown_offset == 0 else max(10.0, (source.font_size + countdown_offset) * 1.45)
+        badge_h = max(18.0, min(base_badge, rect.height() * .35 if countdown_offset != 0 else rect.height() * .24))
+        gap = max(6.0, badge_h * .18)
+        available = max(0.0, left_top - (rect.top() + 2.0))
+        if badge_h + gap > available:
+            gap = min(gap, max(2.0, available * 0.16))
+            badge_h = max(12.0, available - gap)
+        _paint_karaoke_countdown(
+            item, painter,
+            left_anchor_x,
+            left_top - gap,
+            max(24.0, rect.right() - left_anchor_x - rect.width() * .04),
+            badge_h,
+            countdown_label,
+        )
+
+    for side, text, index, role, reveal, highlights, style, preset, size, font, width, height, scale, x, top, highlight in placed:
+        painter.save()
+        painter.setFont(font)
+        painter.translate(x, top)
+        painter.scale(scale, scale)
+        row = QRectF(0, 0, width, height)
+        flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine
+        if preset:
+            _, (positions, path) = _word_geometry(item, painter, row, flags, text)
+            for sung, fill, border in ((False, "#FFFFFF", "#06359D"), (True, "#0064EC", "#FFFFFF")):
+                if sung:
+                    if highlights is not None:
+                        if not highlights:
+                            break
+                        clip = QPainterPath()
+                        clip.setFillRule(Qt.FillRule.WindingFill)
+                        for start, end in highlights:
+                            left = 0. if start <= 0 else _cursor_x(positions, start)
+                            right = width if end >= len(text) else _cursor_x(positions, end)
+                            clip.addRect(QRectF(min(left, right), 0, abs(right - left), height))
+                        painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
+                    elif reveal <= 0:
+                        break
+                    elif reveal < len(text):
+                        painter.setClipRect(QRectF(0, 0, _cursor_x(positions, reveal), height),
+                                            Qt.ClipOperation.IntersectClip)
+                pen = QPen(QColor(border), max(1.5, size * .18))
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.strokePath(path, pen)
+                painter.fillPath(path, QColor(fill))
+        else:
+            painter.setPen(QColor(style["color"]))
+            painter.setOpacity(painter.opacity() * style["opacity"])
+            item._draw_text(painter, row, flags, text)
+            if source.subtitle_karaoke_enabled and highlight and role == "current":
+                paint_word_reveal(item, painter, row, flags, text, reveal, highlight_ranges=highlights)
+        painter.restore()
+    painter.restore()
+
+
 def paint_lines(item: "SourceItem", painter: QPainter, rect: QRectF) -> None:
     # Text-only media cannot carry a clickable logo. Keep the documented
     # Papago text attribution visible with its translated result in both
     # preview and export; interactive review screens also provide the link.
-    attribution = -2 in item._subtitle_line_style_indices
+    attribution = (any(row[2] == -2 for row in (item._karaoke_rows or ()))
+                   if item.source.subtitle_design == "karaoke" else -2 in item._subtitle_line_style_indices)
     content = rect.adjusted(0, 0, 0, -20) if attribution and rect.height() > 40 else rect
-    _paint_lines(item, painter, content)
+    if item.source.subtitle_design == "karaoke":
+        _paint_karaoke(item, painter, content)
+    else:
+        _paint_lines(item, painter, content)
     if attribution:
         painter.save()
         painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)

@@ -24,7 +24,7 @@ DESIGN_FAMILIES = {
     "progress_style": (SourceType.PROGRESS_BAR, "progress", "rounded",
                        ("segments", "rail", "neon")),
     "now_playing_style": (SourceType.NOW_PLAYING, "now_playing", "card",
-                          ("outline", "accent", "gradient")),
+                          ("editorial", "outline", "accent", "broadcast", "pill", "gradient", "karaoke", "karaoke_album")),
     "track_list_style": (SourceType.TRACK_LIST, "track_list", "compact",
                           ("spotlight", "outline", "stripes")),
     "album_frame_style": (SourceType.ALBUM_COVER, "album_frame", "rounded",
@@ -70,6 +70,17 @@ class ElementDesignCollectionTests(unittest.TestCase):
         elif kind is SourceType.ALBUM_COVER:
             params.update(width=160, height=160, image_fit_mode="cover")
         return Source(kind, "Design sample", **params)
+
+    def test_karaoke_selection_fits_current_artboard(self) -> None:
+        store = SourceStore()
+        inspector = SourceInspector(store, Translator(), artboard_size=lambda: size)
+        self.addCleanup(inspector.deleteLater)
+        source = self.source(SourceType.NOW_PLAYING)
+        store.add(source)
+        combo = inspector.now_playing.widgets["now_playing_style"]
+        for variant, size in (("karaoke", (1920, 1080)), ("karaoke_album", (720, 1280))):
+            combo.setCurrentIndex(combo.findData(variant))
+            self.assertEqual((source.x, source.y, source.width, source.height), (0, 0, *size))
 
     def test_all_new_designs_are_selectable_and_round_trip_without_schema_changes(self) -> None:
         store = SourceStore()
@@ -164,6 +175,133 @@ class ElementDesignCollectionTests(unittest.TestCase):
                 self.assertGreater(image.pixelColor(80, 80).alpha(), 0)
                 self.assertEqual(image.pixelColor(0, 0).alpha(), 0)
                 self.assertEqual(Source.from_dict(source.to_dict()).album_frame_style, style)
+
+    def test_now_playing_custom_templates_cover_and_text_controls(self) -> None:
+        from unittest.mock import patch
+        from app.canvas.live_canvas import CanvasScene
+        from app.models.playlist import PlaylistTrack
+        from app.preview.canvas_snapshot import CanvasSnapshot
+
+        source = Source(
+            SourceType.NOW_PLAYING, "NP", width=460, height=140,
+            fill_color="#12151C", outline_color="#F4F5F7",
+            text="%track_padded%. %title%\n%artist% · %album%",
+            now_playing_label="TRACK %track_padded% / %track_total%",
+            now_playing_style="editorial",
+            now_playing_show_cover=True,
+            now_playing_padding=18.0,
+            now_playing_line_gap=8.0,
+            now_playing_label_scale=0.55,
+            now_playing_subtitle_scale=0.72,
+            now_playing_label_tracking=2.4,
+            now_playing_label_color="#94A3B8",
+            now_playing_subtitle_color="#CBD5E1",
+            now_playing_accent_color="#E2E8F0",
+            now_playing_title_wrap=False,
+        )
+        restored = Source.from_dict(source.to_dict())
+        self.assertEqual(restored.now_playing_style, "editorial")
+        self.assertTrue(restored.now_playing_show_cover)
+        self.assertEqual(restored.now_playing_label_color, "#94A3B8")
+        self.assertEqual(restored.now_playing_subtitle_color, "#CBD5E1")
+        self.assertEqual(restored.now_playing_accent_color, "#E2E8F0")
+        self.assertFalse(restored.now_playing_title_wrap)
+
+        scene = CanvasScene()
+        item = SourceItem(source)
+        scene.addItem(item)
+        track = PlaylistTrack("song.mp3", "Midnight Drive", "Luna", "Nightfall", duration_seconds=180.0)
+        cover = QPixmap(64, 64)
+        cover.fill(QColor("#336699"))
+        captured: dict[str, object] = {}
+
+        def observe():
+            captured["text"] = source.text
+            captured["label"] = source.now_playing_label
+            captured["has_cover"] = item.karaoke_cover is not None and not item.karaoke_cover.isNull()
+            return None
+
+        with patch("app.preview.canvas_snapshot.extract_track_cover", return_value=cover):
+            CanvasSnapshot.capture_track(
+                scene, track, 2, 10, 0.5,
+                playlist_duration_seconds=600.0,
+                playlist_tracks=[track],
+                render_prepared_band=observe,
+            )
+
+        self.assertEqual(captured["text"], "02. Midnight Drive\nLuna · Nightfall")
+        self.assertEqual(captured["label"], "TRACK 02 / 10")
+        self.assertTrue(captured["has_cover"])
+        # Original templates and cover state are restored after capture.
+        self.assertEqual(source.text, "%track_padded%. %title%\n%artist% · %album%")
+        self.assertEqual(source.now_playing_label, "TRACK %track_padded% / %track_total%")
+        self.assertIsNone(item.karaoke_cover)
+
+        # Visual styling changes must visibly affect the rendered card.
+        base_img = self.render(source)
+        source.now_playing_show_cover = False
+        no_cover_img = self.render(source)
+        self.assertNotEqual(base_img, no_cover_img)
+        source.now_playing_subtitle_color = "#F59E0B"
+        colored_img = self.render(source)
+        self.assertNotEqual(no_cover_img, colored_img)
+
+    def test_karaoke_cards_honor_custom_colors_toggles_and_before_lyrics_mode(self) -> None:
+        from app.canvas.live_canvas import CanvasScene
+        from app.models.playlist import PlaylistTrack
+        from app.preview.canvas_snapshot import CanvasSnapshot
+
+        for style in ("karaoke", "karaoke_album"):
+            with self.subTest(style=style):
+                source = Source(
+                    SourceType.NOW_PLAYING, "Karaoke", width=300, height=170,
+                    fill_color="#141821", outline_color="#F8FAFC",
+                    text="%title%\n%artist%",
+                    now_playing_style=style,
+                    now_playing_duration_mode="before_lyrics",
+                    now_playing_duration=3.0,
+                    now_playing_accent_color="#F5C451",
+                )
+                restored = Source.from_dict(source.to_dict())
+                self.assertEqual(restored.now_playing_duration_mode, "before_lyrics")
+                self.assertTrue(restored.now_playing_show_track_number)
+                self.assertTrue(restored.now_playing_show_pitch)
+
+                base_img = self.render(source)
+                source.now_playing_show_pitch = False
+                no_pitch_img = self.render(source)
+                self.assertNotEqual(base_img, no_pitch_img)
+                source.now_playing_show_track_number = False
+                no_num_img = self.render(source)
+                self.assertNotEqual(no_pitch_img, no_num_img)
+                source.fill_color = "#3A1C2E"
+                recolored_img = self.render(source)
+                self.assertNotEqual(no_num_img, recolored_img)
+
+        # Verify CanvasSnapshot applies before_lyrics mode (first lyric at 7.0s -> visible until 5.0s).
+        scene = CanvasScene()
+        card = Source(
+            SourceType.NOW_PLAYING, "Karaoke", width=640, height=360,
+            now_playing_style="karaoke",
+            now_playing_duration_mode="before_lyrics",
+            now_playing_duration=2.0,
+        )
+        item = SourceItem(card)
+        scene.addItem(item)
+        track = PlaylistTrack(
+            "song.mp3", "Title", "Artist", duration_seconds=180.0,
+            lyrics=[{"start": 7.0, "end": 10.0, "text": "First line"}],
+        )
+        visibility: list[bool] = []
+        for elapsed in (4.5, 5.5):
+            CanvasSnapshot.capture_track(
+                scene, track, 1, 1, elapsed,
+                elapsed_seconds=elapsed,
+                playlist_duration_seconds=180.0,
+                playlist_tracks=[track],
+                render_prepared_band=lambda: visibility.append(item.isVisible()) or None,
+            )
+        self.assertEqual(visibility, [True, False])
 
 
 if __name__ == "__main__":

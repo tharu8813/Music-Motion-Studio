@@ -174,7 +174,7 @@ class PreviewProxyWorker(QThread):
             temporary = self.cache.temporary_path(target)
             errors: list[str] = []
             for codec_arguments in (
-                ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(self.cache.spec.crf),
+                ["-c:v", "libx264", "-preset", "ultrafast", "-crf", str(self.cache.spec.crf),
                  "-enc_time_base:v", "demux"],
                 # MPEG-4 Part 2 limits the time-base denominator to 65535.
                 ["-c:v", "mpeg4", "-q:v", "5", "-enc_time_base:v", "1:60000"],
@@ -186,12 +186,12 @@ class PreviewProxyWorker(QThread):
                     "-map", "0:v:0", "-an", "-sn", "-dn",
                     "-vf", self._scale_filter(),
                     "-fps_mode", "passthrough",
-                    "-filter_threads", "1", "-threads", "2",
+                    "-filter_threads", "0", "-threads", "0",
                     *codec_arguments,
                     "-pix_fmt", "yuv420p", "-g", str(self._gop_size()),
                     "-keyint_min", str(self._gop_size()),
                     "-sc_threshold", "0", "-map_metadata", "-1",
-                    "-movflags", "+faststart", "-y", str(temporary),
+                    "-y", str(temporary),
                 ])
                 if (
                     result.returncode == 0 and temporary.is_file()

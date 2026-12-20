@@ -127,7 +127,7 @@ class _WindowWorker(QThread):
                 return
             window = render_window(self._plan, self._index, gain)
             prepared = AutoMixAudioPipeline(self._executable).render(
-                window.plan, {track.id: track.file_path for track in self._tracks}, self._directory,
+                window.plan, {track.id: track.playback_path for track in self._tracks}, self._directory,
                 cancel_event=self._cancel, container="flac", resting_dsp=window.resting_dsp,
                 track_filters={track.id: track.audio_filter for track in self._tracks},
                 # Each clip on its own, as the full mix renders it: a tempo ramp
@@ -196,7 +196,7 @@ class TransitionAuditionController(QObject):
         window = render_window(plan, index, 1.0)
         by_id = {track.id: track for track in tracks}
         sources = [by_id.get(clip.track_id) for clip in window.plan.clips]
-        key = (repr(window), tuple((file_identity(track.file_path), track.audio_filter) if track else None
+        key = (repr(window), tuple((file_identity(track.playback_path), track.audio_filter) if track else None
                                   for track in sources))
         cached = self._cache.get(key)
         if cached is not None and Path(cached[0]).is_file():
@@ -225,7 +225,7 @@ class TransitionAuditionController(QObject):
         """Waveforms for ``tracks`` not loaded yet, one worker at a time (memoized per file)."""
         if self._executable is None or self._closed:
             return
-        wanted = [(track.id, track.file_path) for track in tracks if track.id not in self._loaded_peaks]
+        wanted = [(track.id, track.playback_path) for track in tracks if track.id not in self._loaded_peaks]
         if not wanted:
             return
         self._loaded_peaks.update(track_id for track_id, _path in wanted)

@@ -667,6 +667,23 @@ class KaraokeTests(unittest.TestCase):
         all_lines = CanvasSnapshot.capture_track(scene, track, 1, 1, 0, elapsed_seconds=4.9, transparent=True)
         self.assertGreater(self.red_pixels(all_lines), self.red_pixels(selected))
 
+    def test_karaoke_design_sweeps_linearly_when_ttml_has_no_word_timings(self):
+        from types import SimpleNamespace
+        from app.preview.canvas_snapshot import _karaoke_rows
+
+        scene, item, track = self.scene(
+            "Hello world",
+            subtitle_design="karaoke",
+        )
+        track.lyrics = [{"start": 1.0, "end": 5.0, "text": "Hello world", "format": "ttml", "words": []}]
+        state = SimpleNamespace(cue_index=0, latest_started_cue_index=0, before_first=False)
+
+        early = _karaoke_rows(track, item.source, 2.0, state)
+        late = _karaoke_rows(track, item.source, 4.0, state)
+
+        self.assertAlmostEqual(early[0][4], len("Hello world") * 0.25, places=3)
+        self.assertAlmostEqual(late[0][4], len("Hello world") * 0.75, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

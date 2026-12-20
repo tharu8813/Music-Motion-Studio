@@ -132,6 +132,12 @@ class LyricsService:
             result.append(revealed)
         return tuple(result)
 
+    @staticmethod
+    def has_overlapping_words(cue: dict) -> bool:
+        words = cue.get("words", [])
+        return any(float(right["start"]) < float(left["end"])
+                   for left, right in zip(words, words[1:]))
+
     @classmethod
     def word_highlight_ranges(cls, cue: dict[str, object], elapsed: float, *,
                               line_positions: tuple[int, ...] | None = None

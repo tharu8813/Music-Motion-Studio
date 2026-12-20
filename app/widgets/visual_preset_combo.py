@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.animation.curves import animation_pose, loop_pose, music_reactive_pose
+from app.animation.now_playing import MASK_EXITS, MOTION_STYLES, clip_exit, paint_art
 from app.canvas.renderers.base import linear_gradient
 from app.animation.lyrics import cue_effect_pose, intro_exit_pose, lyric_progress, stagger_progress
 from app.models.source import Source, SourceType
@@ -41,7 +42,7 @@ from app.utils.waveform_paint import paint_waveform
 
 _ANIMATED_KINDS = frozenset({
     "entrance", "exit", "loop", "reactive", "lyric", "lyric_overlap", "intro", "intro_exit",
-    "visualizer", "particle", "ambient",
+    "visualizer", "particle", "ambient", "now_playing",
 })
 _SELECTABLE = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 _TILE_WIDTH = 144
@@ -370,7 +371,15 @@ def _preview_icon(
     t = demo_progress if demo_progress is not None else (seconds % period) / period
     color = _preview_color(kind, source, accent)
 
-    if kind == "lyric":
+    if kind == "exit" and key in MASK_EXITS:
+        p.save()
+        rect = QRectF(12, 9, 88, 54)
+        clip_exit(p, rect, key, t)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(accent)
+        p.drawRoundedRect(rect, 7, 7)
+        p.restore()
+    elif kind == "lyric":
         _paint_lyric_thumbnail(p, key, t, source, color)
     elif kind == "lyric_overlap":
         _paint_lyric_overlap_thumbnail(p, key, t, source, color)
@@ -455,7 +464,7 @@ def _preview_icon(
             p.drawRoundedRect(QRectF(left, full.top(), width, full.height()),
                               width / 2, width / 2)
     elif kind == "album_frame" and key == "cd":
-        paint_cd_cover(p, QRectF(32, 10, 52, 52), None, angle=-30.0, label="TITLE · ARTIST")
+        paint_cd_cover(p, QRectF(32, 10, 52, 52), None, angle=-30.0, label="TITLE 쨌 ARTIST")
     elif kind == "album_frame":
         # Album covers use paint_image_content's clip and surface rules.
         # The picture is a deliberately generic test tile, not a fake cover.
@@ -653,8 +662,17 @@ def _preview_icon(
             p.drawEllipse(QRectF(-24 + i * 24, -4, 8, 8))
         p.restore()
     elif kind == "now_playing":
-        rect = QRectF(12, 9, 88, 54)
+        rect = QRectF(12, 11, 88, 50)
+        if key == "pill":
+            rect = QRectF(10, 19, 92, 34)
+        elif key == "broadcast":
+            rect = QRectF(10, 16, 92, 40)
         text = QColor(source.outline_color) if source else QColor("#F8FAFC")
+        accent_color = (
+            QColor(source.now_playing_accent_color)
+            if (source is not None and source.now_playing_accent_color)
+            else None
+        )
         p.setPen(Qt.PenStyle.NoPen)
         if source is not None and source.gradient.enabled and not source.text_gradient:
             custom = linear_gradient(rect, source.gradient.angle)
@@ -666,11 +684,87 @@ def _preview_icon(
         text = paint_now_playing_surface(
             p, rect, key, color, text,
             source.border_radius if source else 7,
+            accent=accent_color,
         )
-        p.setPen(QPen(text, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(24, 24, 50, 24)
-        p.setPen(QPen(text, 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(24, 40, 81, 40)
+        start = 24
+        if key == "karaoke_album":
+            plate = QRectF(7, 17, 98, 38)
+            p.setBrush(QColor("#11151E"))
+            p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+            p.drawRoundedRect(plate, 5, 5)
+            # Clean leading accent + square cover tile on the left.
+            bar_c = accent_color if accent_color is not None else QColor("#E2E8F0")
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bar_c)
+            p.drawRoundedRect(QRectF(7, 22, 2.2, 28), 1.1, 1.1)
+            tile = QRectF(13, 21, 30, 30)
+            p.setBrush(QColor("#1E2532"))
+            p.setPen(QPen(QColor(255, 255, 255, 45), 0.9))
+            p.drawRoundedRect(tile, 3, 3)
+            # Mini disc glyph inside cover tile.
+            p.setPen(QPen(QColor(255, 255, 255, 70), 0.9))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QRectF(21, 29, 14, 14))
+            # Eyebrow badge + title + sweeping divider + metadata.
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(bar_c.red(), bar_c.green(), bar_c.blue(), 48))
+            p.drawRoundedRect(QRectF(49, 22, 13, 5), 2, 2)
+            p.setPen(QPen(QColor("#F8FAFC"), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(49, 34, 96, 34)
+            p.setPen(QPen(QColor(255, 255, 255, 50), 1.0))
+            p.drawLine(QPointF(49, 41), QPointF(49 + 47 * max(0.25, t), 41))
+            p.setPen(QPen(QColor(248, 250, 252, 155), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(49, 47, 77, 47)
+            p.end()
+            return QIcon(pix)
+        if key == "karaoke":
+            plate = QRectF(11, 14, 90, 44)
+            p.setBrush(QColor("#11151E"))
+            p.setPen(QPen(QColor(255, 255, 255, 44), 1.0))
+            p.drawRoundedRect(plate, 5, 5)
+            bar_c = accent_color if accent_color is not None else QColor("#E2E8F0")
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bar_c)
+            top_w = 24 * max(0.3, t)
+            p.drawRoundedRect(QRectF(56 - top_w / 2.0, 14, top_w, 2.0), 1.0, 1.0)
+            # Centered track pill + title + subtle divider + footer.
+            p.setBrush(QColor(bar_c.red(), bar_c.green(), bar_c.blue(), 48))
+            p.drawRoundedRect(QRectF(49, 21, 14, 5), 2, 2)
+            p.setPen(QPen(QColor("#F8FAFC"), 3.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(25, 34, 87, 34)
+            p.setPen(QPen(QColor(255, 255, 255, 48), 1.0))
+            div_w = 64 * max(0.25, t)
+            p.drawLine(QPointF(56 - div_w / 2.0, 42), QPointF(56 + div_w / 2.0, 42))
+            p.setPen(QPen(QColor(248, 250, 252, 155), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(34, 49, 78, 49)
+            p.end()
+            return QIcon(pix)
+        elif key in MOTION_STYLES:
+            start = int(paint_art(p, rect, key, seconds, text, accent=accent_color).left())
+        elif key == "pill":
+            # Tiny cover circle on the left of the pill preview.
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(text.red(), text.green(), text.blue(), 60))
+            p.drawEllipse(QRectF(16, 25, 22, 22))
+            start = 44
+        elif key in {"accent", "broadcast"}:
+            start = 25
+        elif key == "editorial":
+            start = 16
+        muted_text = QColor(text)
+        muted_text.setAlpha(150)
+        if key == "pill":
+            p.setPen(QPen(text, 3.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(start, 32, 90, 32)
+            p.setPen(QPen(muted_text, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(start, 41, 74, 41)
+        else:
+            p.setPen(QPen(muted_text, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(start, 24, min(88, start + 22), 24)
+            p.setPen(QPen(text, 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(start, 37, 88, 37)
+            p.setPen(QPen(muted_text, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(start, 48, min(84, start + 38), 48)
     elif kind == "track_list":
         rect = QRectF(12, 8, 88, 57)
         p.setPen(Qt.PenStyle.NoPen)
@@ -724,6 +818,121 @@ def _preview_icon(
                 c.setAlphaF(.4)
             p.setPen(QPen(c, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(25, int(row.center().y()), 79 if current else 66, int(row.center().y()))
+    elif kind == "lyrics_design":
+        font = QFont("Segoe UI")
+        font.setBold(True)
+        if key == "karaoke":
+            # Mini countdown badge above the upper-left lyric line.
+            badge = QRectF(14, 10, 14, 14)
+            p.setBrush(QColor("#0064EC"))
+            p.setPen(QPen(QColor("#FFFFFF"), 1.3))
+            p.drawEllipse(badge)
+            font.setPixelSize(9)
+            p.setFont(font)
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(badge, Qt.AlignmentFlag.AlignCenter, "3")
+            # Upper-left sung/unsung karaoke line
+            p.setPen(QPen(QColor("#0064EC"), 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(15, 34, 44, 34)
+            p.setPen(QPen(QColor("#FFFFFF"), 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(46, 34, 72, 34)
+            # Lower-right next karaoke line
+            p.setPen(QPen(QColor("#D0DCF0"), 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(44, 52, 97, 52)
+        else:
+            # Classic centered 3-line stacked lyrics
+            for y, half_w, alpha, thick in ((19, 26, 0.35, 3.0), (36, 36, 1.0, 4.5), (53, 28, 0.45, 3.0)):
+                line_color = QColor(accent if alpha == 1.0 else "#FFFFFF")
+                line_color.setAlphaF(alpha)
+                p.setPen(QPen(line_color, thick, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(int(56 - half_w), y, int(56 + half_w), y)
+    elif kind == "lyrics_font_design":
+        font = QFont("Segoe UI")
+        font.setPixelSize(20)
+        font.setWeight(QFont.Weight.ExtraBold if key == "karaoke" else QFont.Weight.DemiBold)
+        p.setFont(font)
+        sample_text = "가사 Aa"
+        metrics = QFontMetricsF(font)
+        tw = metrics.horizontalAdvance(sample_text)
+        tx = (112.0 - tw) / 2.0
+        ty = 36.0 + metrics.ascent() * 0.36
+        if key == "karaoke":
+            path = QPainterPath()
+            path.addText(QPointF(tx, ty), font, sample_text)
+            for sung, fill_hex, border_hex in ((False, "#FFFFFF", "#06359D"), (True, "#0064EC", "#FFFFFF")):
+                p.save()
+                if sung:
+                    p.setClipRect(QRectF(0, 0, 58, 72))
+                pen = QPen(QColor(border_hex), 3.6)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.strokePath(path, pen)
+                p.fillPath(path, QColor(fill_hex))
+                p.restore()
+        else:
+            text_col = QColor(source.outline_color) if source and QColor(source.outline_color).isValid() else QColor("#FFFFFF")
+            p.setPen(QColor(0, 0, 0, 110))
+            p.drawText(QPointF(tx + 1.0, ty + 1.5), sample_text)
+            p.setPen(text_col)
+            p.drawText(QPointF(tx, ty), sample_text)
+    elif kind == "karaoke_countdown":
+        # Mini left-aligned lyric line at bottom to show above-left placement
+        p.setPen(QPen(QColor(255, 255, 255, 190), 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(14, 54, 78, 54)
+        p.setPen(QPen(QColor(255, 255, 255, 95), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(46, 63, 98, 63)
+        font = QFont("Segoe UI")
+        font.setPixelSize(13)
+        font.setBold(True)
+        p.setFont(font)
+        fill = QColor("#0064EC")
+        gold = QColor("#FFB800")
+        if key == "text":
+            box = QRectF(14, 16, 48, 24)
+            p.setPen(QColor("#06359D"))
+            p.drawText(box.translated(1, 1.5), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "3")
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(box, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "3")
+        elif key == "dots":
+            for i in range(3):
+                dot = QRectF(14 + i * 16, 22, 11, 11)
+                p.setBrush(fill if i < 2 else QColor(255, 255, 255, 45))
+                p.setPen(QPen(QColor("#FFFFFF") if i < 2 else QColor(255, 255, 255, 120), 1.2))
+                p.drawEllipse(dot)
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(QRectF(66, 16, 24, 24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "2")
+        elif key == "pill":
+            pill = QRectF(14, 18, 44, 22)
+            p.setBrush(QColor(0, 100, 236, 215))
+            p.setPen(QPen(QColor("#FFFFFF"), 1.6))
+            p.drawRoundedRect(pill, 11, 11)
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, "3")
+        elif key == "ring":
+            ring = QRectF(14, 17, 24, 24)
+            p.setPen(QPen(QColor(0, 100, 236, 95), 4.0))
+            p.setBrush(QColor(10, 16, 32, 170))
+            p.drawEllipse(ring)
+            p.setPen(QPen(fill, 1.8))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(ring)
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(ring, Qt.AlignmentFlag.AlignCenter, "3")
+        else:
+            # circle
+            circle = QRectF(14, 17, 24, 24)
+            p.setBrush(fill)
+            p.setPen(QPen(QColor("#FFFFFF"), 1.6))
+            p.drawEllipse(circle)
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(circle, Qt.AlignmentFlag.AlignCenter, "3")
+            start_pill = QRectF(44, 19, 40, 20)
+            p.setBrush(gold)
+            p.setPen(QPen(QColor("#FFFFFF"), 1.3))
+            p.drawRoundedRect(start_pill, 10, 10)
+            font.setPixelSize(10)
+            p.setFont(font)
+            p.setPen(QColor("#0F1D3A"))
+            p.drawText(start_pill, Qt.AlignmentFlag.AlignCenter, "시작!")
     else:
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(accent)

@@ -12,7 +12,7 @@ from app.utils.native_staging_owner import (
 )
 
 from app.utils.temp_cleanup import (
-    find_stale_native_temp_dirs, inspect_stale_native_jobs, sweep_stale_temp_dirs,
+    PreviewTemporaryDirectory, find_stale_native_temp_dirs, inspect_stale_native_jobs, sweep_stale_temp_dirs,
 )
 
 
@@ -24,7 +24,8 @@ class SweepStaleTempDirsTests(unittest.TestCase):
             for name in ("playlist-video-frames-a", "playlist-preview-audio-b", "other-c"):
                 folder = root / name
                 folder.mkdir()
-                (folder / "x.nut").write_bytes(b"0")
+                (folder / "x.nut").touch()
+                os.utime(folder / "x.nut", (old, old))
                 os.utime(folder, (old, old))
             (root / "playlist-video-live").mkdir()  # fresh: may belong to a running export
 
@@ -34,8 +35,79 @@ class SweepStaleTempDirsTests(unittest.TestCase):
                 ["other-c", "playlist-video-live"],
             )
 
+    def test_preview_lease_and_restart(self):
+        for prefix in ("playlist-preview-audio-", "playlist-gapless-cache-"):
+            with TemporaryDirectory() as raw, patch("tempfile.tempdir", raw):
+                root = Path(raw)
+                with PreviewTemporaryDirectory(prefix=prefix) as folder:
+                    audio = Path(folder) / "audio.flac"
+                    audio.write_bytes(b"live")
+                    orphan = root / (prefix + "orphan")
+                    orphan.mkdir()
+                    (orphan / ".preview-cache").touch()
+                    self.assertEqual(sweep_stale_temp_dirs(root=root), 1)
+                    self.assertEqual(sweep_stale_temp_dirs(root=root, max_age_days=0), 0)
+                    self.assertFalse(orphan.exists())
+                    self.assertEqual(audio.read_bytes(), b"live")
+                self.assertFalse(Path(folder).exists())
+
+    def test_legacy_export_media_survives_even_if_old(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            for name in ("playlist-video-frames-old", "playlist-audio-old"):
+                folder = root / name
+                folder.mkdir()
+                (folder / "media.part").write_bytes(b"recover")
+            self.assertEqual(sweep_stale_temp_dirs(root=root, max_age_days=0), 0)
+            self.assertEqual(len(list(root.glob("*/media.part"))), 2)
+
+    def test_recent_audio_protects_legacy_folder(self):
+        with TemporaryDirectory() as raw:
+            folder = Path(raw) / "playlist-gapless-cache-old"
+            folder.mkdir()
+            (folder / "audio.flac").touch()
+            old = time.time() - 3 * 86400
+            os.utime(folder, (old, old))
+            self.assertEqual(sweep_stale_temp_dirs(root=Path(raw)), 0)
+
 
 class NativeStagingInventoryTests(unittest.TestCase):
+    def test_only_empty_inactive_jobs_are_removed_as_a_group(self):
+        with TemporaryDirectory() as raw, patch(
+            "app.utils.native_staging_owner._windows_process_identity",
+            return_value=(12345, "exited"),
+        ) as identity:
+            root = Path(raw)
+            job = "b" * 32
+            audio, video, stream = [
+                root / ("mms-native-" + kind + "-abcdefgh")
+                for kind in ("audio", "complete", "stream")
+            ]
+            for folder in (audio, video, stream):
+                folder.mkdir()
+                record_native_staging_process(folder, job_id=job)
+            record_native_staging_process(stream, worker_pid=321, job_id=job)
+            part = video / "complete.h264.part"
+            part.write_bytes(b"recoverable")
+            self.assertEqual(sweep_stale_temp_dirs(root=root, max_age_days=0), 0)
+            self.assertEqual(part.read_bytes(), b"recoverable")
+            part.write_bytes(b"")
+            (audio / "playlist_audio.m4a").write_bytes(b"audio")
+            self.assertEqual(sweep_stale_temp_dirs(root=root, max_age_days=0), 0)
+            (audio / "playlist_audio.m4a").unlink()
+            unknown = audio / "unknown.txt"
+            unknown.touch()
+            self.assertEqual(sweep_stale_temp_dirs(root=root, max_age_days=0), 0)
+            unknown.unlink()
+            identity.return_value = (12345, "running")
+            self.assertEqual(sweep_stale_temp_dirs(root=root, max_age_days=0), 0)
+            identity.return_value = (None, "unknown")
+            self.assertEqual(sweep_stale_temp_dirs(root=root, max_age_days=0), 0)
+            identity.return_value = (12345, "exited")
+            self.assertEqual(sweep_stale_temp_dirs(root=root), 0)
+            self.assertEqual(sweep_stale_temp_dirs(root=root, max_age_days=0), 3)
+            self.assertFalse(list(root.iterdir()))
+
     def test_old_candidates_are_logged_but_never_removed(self):
         with TemporaryDirectory() as raw:
             root = Path(raw)

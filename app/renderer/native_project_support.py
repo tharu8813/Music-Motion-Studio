@@ -103,7 +103,7 @@ def validate_project_for_gpu_capture(
         raise TimelineValidationError(transition_reason)
     if project.settings.transition_mode in {"crossfade", "automix"}:
         tracks = [t for t in project.playlist if t.enabled and t.duration_seconds > 0]
-        if not tracks or any(not t.file_path or not Path(t.file_path).is_file() for t in tracks):
+        if not tracks or any(not t.playback_path or not Path(t.playback_path).is_file() for t in tracks):
             raise TimelineValidationError("Mixed export requires accessible track audio")
         # Both policies preserve explicit gaps. The visual owner during a gap
         # is not implemented by frame_window yet.

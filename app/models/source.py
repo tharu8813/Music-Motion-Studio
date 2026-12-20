@@ -118,6 +118,7 @@ SUBTITLE_CUE_EXIT_ANIMATIONS = (
     "fade", "slide_up", "slide_down", "slide_left", "slide_right",
     "zoom_in", "zoom_out", "blur", "wipe_left",
 )
+TEXT_CYCLE_TRANSITIONS = ("none", "fade", "slide_up", "slide_down")
 TEXT_CASES = ("none", "upper", "lower", "capitalize", "small_caps")
 BACKGROUND_AMBIENT_STYLES = ("flow", "ink", "aurora", "prism", "lava")
 PROGRESS_KNOBS = ("auto", "none", "circle", "bar")
@@ -207,6 +208,10 @@ class Source:
     font_weight: int = 600
     text_alignment: str = "center"
     text_overflow: str = "wrap"
+    text_cycle_enabled: bool = False
+    text_cycle_interval: float = 4.0
+    text_cycle_transition: str = "slide_up"
+    text_cycle_transition_duration: float = 0.35
     subtitle_auto_shrink: bool = True
     subtitle_auto_wrap: bool = False
     subtitle_wrap_to_source: bool = True
@@ -276,6 +281,14 @@ class Source:
     subtitle_fallback: str = "Lyrics are not available for this track."
     subtitle_animation: str = "glow"
     subtitle_animation_duration: float = 0.36
+    subtitle_break_gap: float = 6.0
+    subtitle_break_hold: float = 1.0
+    subtitle_break_preview: float = 4.0
+    subtitle_break_count: float = 3.0
+    subtitle_break_countdown_style: str = "circle"
+    subtitle_break_countdown_font_size_offset: int = 0
+    subtitle_design: str = "classic"
+    subtitle_font_design: str = "karaoke"
     subtitle_overlap_mode: str = "stack"
     subtitle_fade_in: float = 0.0
     subtitle_fade_out: float = 0.0
@@ -360,12 +373,25 @@ class Source:
     track_list_show_dividers: bool = False
     track_list_current_row: int = -1
     now_playing_style: str = "card"
+    now_playing_duration_mode: str = "fixed"
     now_playing_duration: float = 3.0
     now_playing_exit_animation: str = "fade"
     now_playing_exit_duration: float = 0.35
-    # Small heading above the title; empty hides it.
+    # Small heading above the title; supports %token% expansion, empty hides it.
     now_playing_label: str = "NOW PLAYING"
     now_playing_align: str = "left"
+    now_playing_show_cover: bool = False
+    now_playing_padding: float = 20.0
+    now_playing_line_gap: float = 6.0
+    now_playing_label_scale: float = 0.50
+    now_playing_subtitle_scale: float = 0.68
+    now_playing_label_tracking: float = 1.6
+    now_playing_label_color: str = ""
+    now_playing_subtitle_color: str = ""
+    now_playing_accent_color: str = ""
+    now_playing_title_wrap: bool = True
+    now_playing_show_track_number: bool = True
+    now_playing_show_pitch: bool = True
     album_frame_style: str = "rounded"
     # "cd" frame: disc revolutions per minute while the track plays.
     album_disc_rpm: float = 15.0
@@ -528,6 +554,10 @@ class Source:
         return ("fill_color",)
 
     @property
+    def uses_karaoke_palette(self) -> bool:
+        return self.subtitle_design == "karaoke" and self.subtitle_font_design == "karaoke"
+
+    @property
     def uses_character_karaoke_glow(self) -> bool:
         return self.subtitle_karaoke_enabled and self.subtitle_karaoke_glow_enabled and self.subtitle_karaoke_glow_strength > 0
 
@@ -614,6 +644,8 @@ class Source:
                 source_data[name] = CustomMotion.from_dict(source_data[name], entering)
         # Retired model selector: keep projects saved with either choice readable.
         source_data.pop("subtitle_karaoke_analysis_model", None)
+        # Retired manual karaoke tempo: track analysis BPM is now used automatically.
+        source_data.pop("subtitle_break_bpm", None)
         source_data["source_type"] = SourceType(source_data["source_type"])
         if "subtitle_advanced_enabled" in source_data:
             # The former master switch gated the category switches. Preserve
@@ -731,7 +763,8 @@ class Source:
                 f"Source '{source.name}' text stroke width must be between 0 and 12."
             )
         for name, allowed in (
-            ("text_case", TEXT_CASES), ("progress_knob", PROGRESS_KNOBS),
+            ("text_case", TEXT_CASES), ("text_cycle_transition", TEXT_CYCLE_TRANSITIONS),
+            ("progress_knob", PROGRESS_KNOBS),
             ("background_ambient_style", BACKGROUND_AMBIENT_STYLES),
             ("title_feat_mode", TITLE_FEAT_MODES),
             ("loop_motion", LOOP_MOTIONS), ("mask_shape", MASK_SHAPES),
@@ -739,8 +772,12 @@ class Source:
             ("music_reactive_band", MUSIC_REACTIVE_BANDS),
             ("music_reactive_curve", MUSIC_REACTIVE_CURVES),
             ("now_playing_align", ("left", "center", "right")),
+            ("now_playing_duration_mode", ("fixed", "before_lyrics")),
             ("album_disc_surface", ("artwork", "silver")),
             ("subtitle_flow_direction", ("up", "down", "left", "right")),
+            ("subtitle_design", ("classic", "karaoke")),
+            ("subtitle_break_countdown_style", ("circle", "dots", "pill", "ring", "text")),
+            ("subtitle_font_design", ("karaoke", "classic")),
             ("subtitle_overlap_mode", SUBTITLE_OVERLAP_MODES),
             ("subtitle_motion_easing", ("auto", "linear", "ease_in", "ease_out", "smooth")),
             ("subtitle_stagger_order", ("near_first", "far_first")),
@@ -755,6 +792,38 @@ class Source:
                 raise ValueError(f"Source '{source.name}' has an invalid {name}.")
         if not isinstance(source.album_disc_label, str) or not isinstance(source.album_disc_clockwise, bool):
             raise ValueError(f"Source '{source.name}' has an invalid CD label or direction.")
+        for flag in (
+            "now_playing_show_cover",
+            "now_playing_title_wrap",
+            "now_playing_show_track_number",
+            "now_playing_show_pitch",
+        ):
+            if not isinstance(getattr(source, flag), bool):
+                raise ValueError(f"Source '{source.name}' has an invalid {flag}.")
+        for name, (minimum, maximum) in (
+            ("now_playing_padding", (0.0, 80.0)),
+            ("now_playing_line_gap", (0.0, 48.0)),
+            ("now_playing_label_scale", (0.2, 2.0)),
+            ("now_playing_subtitle_scale", (0.2, 2.0)),
+            ("now_playing_label_tracking", (-4.0, 20.0)),
+        ):
+            value = float(getattr(source, name))
+            if not minimum <= value <= maximum:
+                raise ValueError(
+                    f"Source '{source.name}' value for '{name}' must be between "
+                    f"{minimum:g} and {maximum:g}."
+                )
+        for color_field in (
+            "now_playing_label_color",
+            "now_playing_subtitle_color",
+            "now_playing_accent_color",
+        ):
+            color_value = getattr(source, color_field)
+            if color_value and (
+                not isinstance(color_value, str)
+                or fullmatch(r"#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?", color_value) is None
+            ):
+                raise ValueError(f"Source '{source.name}' has an invalid {color_field}.")
         for name in ("album_disc_label_color", "album_disc_ring_color", "album_disc_sleeve_color"):
             value = getattr(source, name)
             if not isinstance(value, str) or fullmatch(r"#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?", value) is None:
@@ -770,7 +839,8 @@ class Source:
             raise ValueError(f"Source '{source.name}' has invalid karaoke line positions.")
         for name in ("subtitle_intro_enabled", "subtitle_intro_midtrack", "subtitle_karaoke_enabled",
                      "subtitle_karaoke_glow_enabled",
-                     "subtitle_auto_shrink", "subtitle_auto_wrap", "subtitle_wrap_to_source"):
+                     "subtitle_auto_shrink", "subtitle_auto_wrap", "subtitle_wrap_to_source",
+                     "text_cycle_enabled"):
             if not isinstance(getattr(source, name), bool):
                 raise ValueError(f"Source '{source.name}' has an invalid {name}.")
         if (not isinstance(source.subtitle_cue_spacing, (int, float)) or isinstance(source.subtitle_cue_spacing, bool)
@@ -781,10 +851,17 @@ class Source:
             "frame_inset": (0.0, 200.0),
             "text_letter_spacing": (-10.0, 60.0),
             "text_line_gap": (-40.0, 200.0),
+            "text_cycle_interval": (0.5, 120.0),
+            "text_cycle_transition_duration": (0.05, 2.0),
             "subtitle_current_scale": (1.0, 2.0),
             "subtitle_line_spacing": (0.0, 120.0),
             "subtitle_wrap_width": (16.0, 100_000.0),
             "subtitle_karaoke_pending_brightness": (0.0, 1.0),
+            "subtitle_break_gap": (0.0, 120.0),
+            "subtitle_break_hold": (0.0, 30.0),
+            "subtitle_break_preview": (0.0, 32.0),
+            "subtitle_break_count": (0.0, 12.0),
+            "subtitle_break_countdown_font_size_offset": (-40, 80),
             "subtitle_karaoke_offset": (-5.0, 5.0),
             "subtitle_karaoke_glow_strength": (0.0, 1.0),
             "subtitle_karaoke_glow_fade_in": (0.0, 3.0),

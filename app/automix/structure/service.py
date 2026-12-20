@@ -160,6 +160,10 @@ class StructureAnalysisService:
     ) -> tuple[str, TrackStructureAnalysis | None, str | None]:
         representative = group[0]
         path_key = canonical_media_path(representative.file_path)
+        if self.cache is not None and representative.structure_analysis is not None:
+            saved = representative.track_structure()
+            if saved is not None:
+                return path_key, saved, None
         if self.cache is not None:
             cached_fields = self.cache.load(representative.file_path)
             if cached_fields is not None:

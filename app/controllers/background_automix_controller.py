@@ -48,19 +48,53 @@ class BackgroundAutoMixController(QObject):
         self.activity_timer.stop()
 
     def start_if_useful(self) -> None:
-        """Kick off background AutoMix analysis when it can produce something useful.
+        """Kick off background track analysis whenever unanalyzed tracks exist.
 
+        Runs automatically for all transition modes so BPM, beats, vocals, and
+        structure stay synchronized across AutoMix, tempo sync, and karaoke lyrics.
         FFmpeg is available as a fallback for sources the local decoder cannot read.
         """
         if self.window.safe_mode:
             # Avoid automatic heavy decoders after an interrupted prior session.
             # Manual track analysis remains explicitly available to the user.
             return
-        if self.window.project_settings.transition_mode != "automix":
-            return
-        tracks = [track for track in self.window.playlist_service.tracks if track.enabled]
+        tracks = self._tracks_needing_analysis()
         if not tracks:
             return
+        self._start_analysis(tracks)
+
+    def analyze_all_tracks(self, *, show_immediately: bool = True) -> bool:
+        """Analyze every playlist track with an audio path (e.g. legacy project migration)."""
+        self.analysis_timer.stop()
+        tracks = [track for track in self.window.playlist_service.tracks if track.file_path]
+        if not tracks:
+            return False
+        self._start_analysis(tracks)
+        if show_immediately:
+            self.activity_timer.stop()
+            self.update_activity(show=True)
+        return True
+
+    def _tracks_needing_analysis(self) -> list:
+        tracks = [track for track in self.window.playlist_service.tracks if track.file_path]
+        if not tracks:
+            return []
+        try:
+            from app.automix.structure.sonara import sonara_available
+            needs_structure = sonara_available()
+        except Exception:  # noqa: BLE001
+            needs_structure = False
+        analyses = self.window.automix_analyses
+        structures = self.window.automix_structures
+        pending = []
+        for track in tracks:
+            has_rhythm = track.analysis is not None or track.id in analyses
+            has_structure = (not needs_structure) or track.structure_analysis is not None or track.id in structures
+            if not (has_rhythm and has_structure):
+                pending.append(track)
+        return pending
+
+    def _start_analysis(self, tracks: list) -> None:
         try:
             ffmpeg_executable = FFmpegRenderer(
                 self.window.settings_service.current.ffmpeg_path or None
@@ -71,13 +105,8 @@ class BackgroundAutoMixController(QObject):
         # same policy FFmpegRenderer._render_automix_audio_segments uses for
         # Preview/Export, so this playlist-badge analysis and the render path
         # can never disagree on which analyzer produced a given result.
-        # enable_structure_analysis=True: Sonara (optional, ~2 MB, no
-        # heavyweight ML runtime unlike Beat This!) runs after rhythm
-        # analysis in the same background worker when installed; when it
-        # is not, this is a no-op (see _AutoMixAnalysisWorker._run_structure_analysis) --
-        # this Commit B phase only collects structure data (intro/outro/
-        # sections/energy curve) for a future planner, it does not yet
-        # change AutoMix's actual transition choices.
+        # enable_structure_analysis=True: Sonara runs after rhythm analysis in
+        # the same background worker when installed; when absent it is a no-op.
         self.analysis.start(
             tracks, ffmpeg_executable, provider_id="auto", enable_structure_analysis=True,
         )
@@ -116,9 +145,9 @@ class BackgroundAutoMixController(QObject):
         total = sum(count for _completed, count in stages.values())
         self.window.activity_progress.update(
             key, done / total if total else None,
-            detail=("편집은 계속할 수 있습니다. 결과는 저장되어 미리보기와 내보내기에서 다시 쓰입니다."
-                    if korean else "You can keep editing; results are cached for Preview and Export."),
-            label="AutoMix 곡 분석" if korean else "AutoMix track analysis",
+            detail=("편집은 계속할 수 있습니다. 분석 결과는 곡과 함께 저장되어 미리보기와 내보내기에서 바로 쓰입니다."
+                    if korean else "You can keep editing; results are saved with each track for Preview and Export."),
+            label="곡 자동 분석" if korean else "Automatic track analysis",
             steps=steps,
         )
 

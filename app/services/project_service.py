@@ -15,7 +15,6 @@ import shutil
 import stat
 from tempfile import NamedTemporaryFile, gettempdir
 import threading
-import time
 import zipfile
 import zlib
 
@@ -23,6 +22,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QLockFile
 from PySide6.QtGui import QImage
 
 from app.models.project import ProjectDocument
+from app.services.project_cache import CACHE_BUDGET, prune_project_cache, remember_source
 from app.services.project_persistence_service import PROJECT_SUFFIX, is_project_path
 
 
@@ -74,7 +74,7 @@ class ProjectService:
 
     MANIFEST_NAME = "project.json"
     THUMBNAIL_NAME = "thumbnail.png"
-    MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+    MAX_MANIFEST_BYTES = 64 * 1024 * 1024
     MAX_THUMBNAIL_BYTES = 32 * 1024 * 1024
     MAX_ASSETS = 20_000
     _ASSET_HASH_PREFIX = re.compile(r"^(?:[0-9a-fA-F]{12}_)+")
@@ -304,6 +304,8 @@ class ProjectService:
             redundant_lyrics: set[str] = set()
             for track in packaged.playlist:
                 track.file_path = register(track.file_path)
+                if track.processed_audio_path:
+                    track.processed_audio_path = register(track.processed_audio_path)
                 if track.lyrics and track.lyrics_path and not Path(track.lyrics_path).expanduser().is_file():
                     redundant_lyrics.add(track.lyrics_path.casefold())
                     track.lyrics_path = ""
@@ -413,7 +415,6 @@ class ProjectService:
             f"{target}:{target.stat().st_mtime_ns}:{target.stat().st_size}".encode("utf-8")
         ).hexdigest()[:20]
         cache_root = cls._lease_cache_root(Path(gettempdir()) / "PlaylistCanvas" / "project-cache" / fingerprint)
-        cls.cleanup_cache(keep={cache_root.name})
         cache_root.mkdir(parents=True, exist_ok=True)
         cache_root.touch()
         with zipfile.ZipFile(target, "r") as archive:
@@ -461,7 +462,9 @@ class ProjectService:
             missing_bytes = sum(info.file_size for info in asset_infos
                                 if PurePosixPath(info.filename).as_posix() not in reusable)
             if missing_bytes > max(0, shutil.disk_usage(cache_root).free - 512 * 1024 * 1024):
-                raise OSError("Not enough temporary disk space to open this project safely.")
+                cls.cleanup_cache(keep={cache_root.name})
+                if missing_bytes > max(0, shutil.disk_usage(cache_root).free - 512 * 1024 * 1024):
+                    raise OSError("Not enough temporary disk space to open this project safely.")
             extracted_bytes = 0
             for info in asset_infos:
                 archive_path = PurePosixPath(info.filename).as_posix()
@@ -501,6 +504,9 @@ class ProjectService:
             if thumbnail_info is not None:
                 thumbnail_cache.write_bytes(archive.read(thumbnail_info))
 
+        remember_source(cache_root, target)
+        cls.cleanup_cache(keep={cache_root.name})
+
         def resolved(raw_path: str) -> str:
             return cls._resolve_package_asset(raw_path, extracted_assets)
 
@@ -536,6 +542,8 @@ class ProjectService:
             source.video_paths = [resolve(path) for path in source.video_paths]
         for track in document.playlist:
             track.file_path = resolve(track.file_path)
+            if track.processed_audio_path:
+                track.processed_audio_path = resolve(track.processed_audio_path)
             track.lyrics_path = resolve(track.lyrics_path)
             track.cover_path = resolve(track.cover_path)
             track.video_paths = [resolve(path) for path in track.video_paths]
@@ -608,31 +616,10 @@ class ProjectService:
             cls._cache_locks.clear()
 
     @classmethod
-    def cleanup_cache(cls, max_age_days: int = 30,
-                      keep: set[str] | None = None) -> None:
-        """Remove stale extracted project packages from the application temp cache."""
-        cutoff = time.time() - max(1, max_age_days) * 86_400
-        retained = keep or set()
-        roots = (
-            Path(gettempdir()) / "PlaylistCanvas" / "project-cache",
-            Path(gettempdir()) / "PlaylistVideoStudio" / "project-cache",
-        )
-        for root in roots:
-            if not root.is_dir():
-                continue
-            for entry in root.iterdir():
-                if entry.name in retained or not entry.is_dir():
-                    continue
-                lease = QLockFile(str(entry.with_suffix(".lock")))
-                lease.setStaleLockTime(0)
-                try:
-                    if entry.stat().st_mtime < cutoff and lease.tryLock(0):
-                        shutil.rmtree(entry)
-                except OSError:
-                    # A cache may still be in use by another running editor window.
-                    continue
-                finally:
-                    lease.unlock()
+    def cleanup_cache(cls, max_age_days: int = 30, keep: set[str] | None = None,
+                      max_bytes: int = CACHE_BUDGET) -> None:
+        """Apply a shared soft limit, retaining leased and unrecoverable media."""
+        prune_project_cache(Path(gettempdir()), cls, keep or set(), max_age_days, max_bytes)
 
     @staticmethod
     def _thumbnail_bytes(image: QImage | None) -> bytes:

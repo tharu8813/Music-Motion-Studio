@@ -127,6 +127,11 @@ class SourceItem(QGraphicsObject):
     def __init__(self, source: Source) -> None:
         super().__init__()
         self.source = source
+        self.karaoke_cover: QPixmap | None = None
+        self.karaoke_info: tuple[int, int] = (1, 0)
+        self.now_playing_frame: tuple[float, float] | None = None
+        self.now_playing_resolved_duration: float | None = None
+        self._text_cycle_transition: tuple[str, str, float, str] | None = None
         self._preview_family = ""
         self._resizing = False
         self._resize_origin_scene = QPointF()
@@ -241,6 +246,7 @@ class SourceItem(QGraphicsObject):
         self._disc_label: str | None = None
         self._music_preview_current_line: int | None = None
         self._subtitle_cue_layout: tuple[tuple[int, int, int], ...] = ()
+        self._karaoke_rows = ()
         self._subtitle_anchor_line = -1
         self._subtitle_anchor_line_count = 1
         self._subtitle_previous_line_count = 0
@@ -1787,6 +1793,12 @@ class SourceItem(QGraphicsObject):
         text = self.source.text
         if self.source.source_type not in self._SAMPLE_TEXT_TYPES:
             return text
+        if (
+            self.source.source_type is SourceType.TEXT
+            and self.source.text_cycle_enabled
+            and "\n" in text
+        ):
+            text = next((line for line in text.splitlines() if line.strip()), "")
         template = text
         if self.source.source_type is SourceType.TIME and "%" not in text:
             template = "%track_current_time%"

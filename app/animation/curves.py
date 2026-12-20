@@ -235,17 +235,25 @@ def loop_pose(
 class TrackTempo:
     period: float
     beats: tuple[float, ...] = ()
+    phase_offset: float = 0.0
 
     def beat_at(self, seconds: float) -> float:
         """Interpolate between detected beats, extending the tempo past either end."""
         if not self.beats:
-            return seconds / self.period
+            return seconds / self.period + self.phase_offset
         index = bisect_right(self.beats, seconds) - 1
         if index < 0:
-            return (seconds - self.beats[0]) / self.period
+            return (seconds - self.beats[0]) / self.period + self.phase_offset
         start = self.beats[index]
-        interval = self.beats[index + 1] - start if index + 1 < len(self.beats) else self.period
-        return index + (seconds - start) / interval
+        if index + 1 < len(self.beats):
+            raw_interval = self.beats[index + 1] - start
+            # Guard against missed beats in quiet gaps so tempo never slows to half speed.
+            if raw_interval > 1.5 * self.period:
+                return index + (seconds - start) / self.period + self.phase_offset
+            interval = raw_interval
+        else:
+            interval = self.period
+        return index + (seconds - start) / interval + self.phase_offset
 
 
 SAMPLE_TEMPO = TrackTempo(0.5)

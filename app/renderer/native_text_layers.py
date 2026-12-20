@@ -31,8 +31,10 @@ def supports_gpu_text(source):
         and QColor(source.fill_color).alpha() == 0 and source.outline_width == 0
         and not (source.shadow.enabled and not source.text_shadow_glyph)
         and not (source.flip_horizontal or source.flip_vertical or source.keyframes.animated)
+        and source.subtitle_design != "karaoke"
         and not source.uses_personal_color
         and not source.uses_karaoke_character_effects
+        and not source.text_cycle_enabled
     )
 
 

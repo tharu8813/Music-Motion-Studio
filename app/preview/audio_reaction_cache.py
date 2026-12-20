@@ -63,10 +63,10 @@ class AudioReactionCache:
 
     @staticmethod
     def key(track):
-        if not track.file_path:
+        if not track.playback_path:
             return None
         try:
-            path = Path(track.file_path).resolve()
+            path = Path(track.playback_path).resolve()
             stat = path.stat()
             return track.id, str(path), stat.st_size, stat.st_mtime_ns
         except OSError:

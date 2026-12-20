@@ -54,7 +54,7 @@ def request_instrumental_analysis(track: PlaylistTrack, source: Source) -> Futur
     """Nonblocking and deduplicated for every preview/export capture of a track."""
     global _executor
     source = source.resolved_lyrics()
-    if not source.subtitle_intro_midtrack:
+    if source.subtitle_design == "karaoke" or not source.subtitle_intro_midtrack:
         return None
     windows = lyric_instrumental_windows(track, source)
     if source.subtitle_karaoke_enabled:

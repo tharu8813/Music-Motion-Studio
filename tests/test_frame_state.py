@@ -14,6 +14,7 @@ from app.models.playlist import PlaylistTrack
 from app.models.source import Source, SourceType
 from app.preview.frame_state import (
     LyricsCueState, lyrics_display_groups, resolve_lyrics_cue_state,
+    resolve_now_playing_duration,
     resolve_now_playing_exit_state, resolve_timeline_window_phase,
 )
 
@@ -353,6 +354,58 @@ class NowPlayingExitStateTests(unittest.TestCase):
         state = resolve_now_playing_exit_state(5.0, 5.0, 0.0)
         self.assertTrue(state.visible)
         self.assertIsNone(state.exit_progress)
+
+    def test_zero_total_duration_is_hidden(self) -> None:
+        state = resolve_now_playing_exit_state(0.0, 0.0, 0.35)
+        self.assertFalse(state.visible)
+        self.assertIsNone(state.exit_progress)
+
+    def test_before_lyrics_duration_stops_two_seconds_before_first_cue_up_to_eight(self) -> None:
+        track_mid = PlaylistTrack(
+            "a.mp3", "Song", duration_seconds=180.0,
+            lyrics=[{"start": 6.5, "end": 9.0, "text": "Hello"}],
+        )
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(3.0, "before_lyrics", track_mid), 4.5,
+        )
+        # Fixed mode ignores lyrics and returns the configured seconds.
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(3.0, "fixed", track_mid), 3.0,
+        )
+        # Capped at 8 seconds when the first lyric is far away.
+        track_late = PlaylistTrack(
+            "b.mp3", "Song", duration_seconds=180.0,
+            lyrics=[{"start": 16.0, "end": 20.0, "text": "Late"}],
+        )
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(3.0, "before_lyrics", track_late), 8.0,
+        )
+        # Lyrics starting within 2s yield 0s (card does not collide with lyrics).
+        track_immediate = PlaylistTrack(
+            "c.mp3", "Song", duration_seconds=180.0,
+            lyrics=[{"start": 1.2, "end": 3.0, "text": "Immediate"}],
+        )
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(3.0, "before_lyrics", track_immediate), 0.0,
+        )
+        # Track without lyrics falls back to configured duration (capped at 8s).
+        track_instrumental = PlaylistTrack("d.mp3", "Inst", duration_seconds=180.0)
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(4.0, "before_lyrics", track_instrumental), 4.0,
+        )
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(12.0, "before_lyrics", track_instrumental), 8.0,
+        )
+        # Respects track + lyric source timing offsets.
+        track_offset = PlaylistTrack(
+            "e.mp3", "Offset", duration_seconds=180.0,
+            lyrics=[{"start": 8.0, "end": 10.0, "text": "Shifted"}],
+            lyrics_timing_offset_seconds=1.0,
+        )
+        self.assertAlmostEqual(
+            resolve_now_playing_duration(3.0, "before_lyrics", track_offset, lyric_timing_offset=0.5),
+            4.5,
+        )
 
 
 class TimelineWindowPhaseTests(unittest.TestCase):

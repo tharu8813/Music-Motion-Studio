@@ -1070,7 +1070,7 @@ class ExportOrchestrator:
             window._schedule_history()
         sequential_subtitles = is_subtitle_export(output) and window.project_settings.transition_mode == "none"
         if sequential_subtitles and (not uses_gapless_playlist(active_tracks)
-                                     or not all(Path(track.file_path).is_file() for track in active_tracks)):
+                                     or not all(Path(track.playback_path).is_file() for track in active_tracks)):
             self.export_subtitles(active_tracks, output)
             return
         try:

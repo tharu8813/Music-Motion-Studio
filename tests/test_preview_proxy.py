@@ -134,7 +134,7 @@ class PreviewProxyTests(unittest.TestCase):
             encode = commands[1]
             self.assertIn("-an", encode)
             self.assertIn("-threads", encode)
-            self.assertEqual(encode[encode.index("-threads") + 1], "2")
+            self.assertEqual(encode[encode.index("-threads") + 1], "0")
             video_filter = encode[encode.index("-vf") + 1]
             self.assertIn("min(1280,iw)", video_filter)
             self.assertIn("min(720,ih)", video_filter)

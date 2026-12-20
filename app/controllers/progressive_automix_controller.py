@@ -155,7 +155,7 @@ def playlist_gain(executable: Path, tracks: list[PlaylistTrack], cancel_event: t
     enabled = [track for track in tracks if track.enabled]
     # Deduplicate before the pool starts. Its cache alone cannot prevent two
     # simultaneous cold scans of a file used by several playlist entries.
-    paths = list(dict.fromkeys(track.file_path for track in enabled))
+    paths = list(dict.fromkeys(track.playback_path for track in enabled))
     with ThreadPoolExecutor(max_workers=LEVEL_WORKERS, thread_name_prefix="preview-levels",
                             initializer=lower_thread_if_background) as pool:
         measured = dict(zip(paths, pool.map(lambda path: track_level(executable, path, cancel_event), paths)))
@@ -164,7 +164,7 @@ def playlist_gain(executable: Path, tracks: list[PlaylistTrack], cancel_event: t
     # ponytail: the track's own volume shifts its level; its EQ is not measured.
     levels = {}
     for track in enabled:
-        loudness, peak = measured[track.file_path]
+        loudness, peak = measured[track.playback_path]
         levels[track.id] = loudness + track.volume_db, peak + track.volume_db
     return preview_gain(levels, {track.id: track.duration_seconds for track in enabled})
 
@@ -292,7 +292,7 @@ class _PartialRenderWorker(QThread):
                     return  # cancelled
             render, covered_until = render_prefix(self._plan, self._track_count, gain)
             prepared = AutoMixAudioPipeline(self._executable).render(
-                render, {track.id: track.file_path for track in self._tracks}, self._directory,
+                render, {track.id: track.playback_path for track in self._tracks}, self._directory,
                 cancel_event=self._cancel_event, container="flac",
                 progress=lambda _stage, _fraction, message: self.progress.emit(self._generation, message),
                 track_filters={track.id: track.audio_filter for track in self._tracks},

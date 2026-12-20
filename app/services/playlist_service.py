@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
@@ -209,7 +210,11 @@ class PlaylistService(QObject):
                     enabled=track.enabled, lyrics_path=track.lyrics_path,
                     lyrics=[cue.copy() for cue in track.lyrics],
                     lyrics_timing_offset_seconds=track.lyrics_timing_offset_seconds,
+                    mr_model=track.mr_model, pitch_semitones=track.pitch_semitones,
+                    processed_audio_path=track.processed_audio_path,
                     volume_db=track.volume_db, eq_db=list(track.eq_db), bass_db=track.bass_db,
+                    analysis=deepcopy(track.analysis),
+                    structure_analysis=deepcopy(track.structure_analysis),
                 ))
         changed = len(result) != len(self._tracks)
         self._tracks = result
@@ -236,6 +241,42 @@ class PlaylistService(QObject):
                 changed = True
         if changed:
             self.playlist_changed.emit()
+
+    def apply_audio_changes(self, changes: dict) -> None:
+        if not changes:
+            return
+        for track in self._tracks:
+            if settings := changes.get(track.id):
+                track.mr_model = settings["mr_model"]
+                track.pitch_semitones = settings["pitch_semitones"]
+                track.processed_audio_path = settings["processed_audio_path"]
+        self.playlist_changed.emit()
+
+    def set_track_analyses(self, analyses: Mapping[str, object]) -> bool:
+        """Persist TrackAnalysis objects onto matching tracks without re-triggering analysis."""
+        changed = False
+        for track in self._tracks:
+            analysis = analyses.get(track.id)
+            if analysis is None:
+                continue
+            fields = analysis.to_cache_fields() if hasattr(analysis, "to_cache_fields") else analysis
+            if isinstance(fields, dict) and track.analysis != fields:
+                track.analysis = fields
+                changed = True
+        return changed
+
+    def set_track_structures(self, structures: Mapping[str, object]) -> bool:
+        """Persist TrackStructureAnalysis objects onto matching tracks without re-triggering analysis."""
+        changed = False
+        for track in self._tracks:
+            structure = structures.get(track.id)
+            if structure is None:
+                continue
+            fields = structure.to_cache_fields() if hasattr(structure, "to_cache_fields") else structure
+            if isinstance(fields, dict) and track.structure_analysis != fields:
+                track.structure_analysis = fields
+                changed = True
+        return changed
 
     def update_track(self, track_id: str, **changes: object) -> None:
         """Update editable track details and notify all playlist views."""

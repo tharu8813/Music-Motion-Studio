@@ -136,6 +136,10 @@ from app.services.update_service import (
     UpdateError,
     verify_setup_file,
 )
+from app.presets.element_templates import (
+    ELEMENT_TEMPLATE_PARENT,
+    ElementTemplateService,
+)
 from app.presets.preset_service import PresetDefinition
 from app.presets.user_preset_service import UserPresetError, UserPresetService
 from app.preview.canvas_snapshot import CanvasSnapshot
@@ -1560,6 +1564,8 @@ class MainWindow(QMainWindow):
         top_splitter.addWidget(center)
         self.inspector = SourceInspector(
             self.store, self.translator,
+            artboard_size=lambda: (self.canvas.scene_model.artboard_rect.width(),
+                                   self.canvas.scene_model.artboard_rect.height()),
             tracks_provider=lambda: self.playlist_service.tracks,
         )
         self.inspector.setSizePolicy(
@@ -1805,7 +1811,7 @@ class MainWindow(QMainWindow):
         # Category tabs. "all" shows every stacked section; a category tab shows
         # only its own. A search spans everything and pins the bar to "all";
         # clicking any tab during a search clears the query first.
-        self._source_tab_categories = ("all", "basic", "playback", "audio", "scene")
+        self._source_tab_categories = ("all", "basic", "playback", "audio", "scene", "templates")
         self._active_source_category = "all"
         self._source_tab_syncing = False
         self.source_tab_bar = QTabBar()
@@ -1880,6 +1886,9 @@ class MainWindow(QMainWindow):
         self._source_category_sections: dict[str, QWidget] = {}
         self._source_category_titles: dict[str, QLabel] = {}
         self._source_type_categories: dict[SourceType, str] = {}
+        self._element_template_buttons: dict[str, SourceTemplateButton] = {}
+        self._element_template_cards: dict[str, QWidget] = {}
+        self._element_template_search_terms: dict[str, str] = {}
         for category, category_types in source_categories:
             section = QWidget()
             section.setObjectName("sourceCategorySection")
@@ -1898,6 +1907,35 @@ class MainWindow(QMainWindow):
                     source_type, description_keys, variant_parents,
                     section_layout,
                 )
+        templates_section = QWidget()
+        templates_section.setObjectName("sourceCategorySection")
+        templates_layout = QVBoxLayout(templates_section)
+        templates_layout.setContentsMargins(0, 0, 0, 0)
+        templates_layout.setSpacing(5)
+        templates_label = QLabel()
+        templates_label.setObjectName("sourceCategoryTitle")
+        templates_layout.addWidget(templates_label)
+        self._source_category_sections["templates"] = templates_section
+        self._source_category_titles["templates"] = templates_label
+        cards_layout.addWidget(templates_section)
+        for template in ElementTemplateService.all():
+            template_button = SourceTemplateButton(
+                template.identifier, ELEMENT_TEMPLATE_PARENT,
+            )
+            icon = source_icon(template.icon_key)
+            template_button.set_card_icon(
+                icon if icon is not None else self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
+            )
+            template_button.clicked.connect(
+                lambda checked=False, tid=template.identifier: self._add_element_template(tid)
+            )
+            self._element_template_buttons[template.identifier] = template_button
+            self._element_template_cards[template.identifier] = template_button
+            self._element_template_search_terms[template.identifier] = (
+                f"{template.identifier} {template.name_ko} {template.name_en} "
+                f"{template.description_ko} {template.description_en}"
+            ).lower()
+            templates_layout.addWidget(template_button)
         cards_layout.addStretch(1)
         self.source_cards_scroll.setWidget(cards_widget)
         layout.addWidget(self.source_cards_scroll, 1)
@@ -2032,12 +2070,27 @@ class MainWindow(QMainWindow):
                 container.setVisible((in_tab and expanded and not normalized) or (
                     bool(normalized) and any(child_matches.values())
                 ))
+        for template_id, button in self._element_template_buttons.items():
+            in_tab = active_category in {"all", "templates"}
+            searchable = (
+                f"{self._element_template_search_terms.get(template_id, '')} "
+                f"{button.property('paletteText') or ''}"
+            ).lower()
+            matched = in_tab and (not normalized or normalized in searchable)
+            button.setVisible(matched)
+            if matched:
+                matched_count += 1
         for category, section in self._source_category_sections.items():
-            section.setVisible(any(
-                not group.isHidden()
-                for source_type, group in self._source_card_groups.items()
-                if self._source_type_categories.get(source_type) == category
-            ))
+            if category == "templates":
+                section.setVisible(any(
+                    not card.isHidden() for card in self._element_template_cards.values()
+                ))
+            else:
+                section.setVisible(any(
+                    not group.isHidden()
+                    for source_type, group in self._source_card_groups.items()
+                    if self._source_type_categories.get(source_type) == category
+                ))
         korean = self.translator.is_korean
         self.source_result_label.setText(
             f"{matched_count}개 결과" if korean and normalized else
@@ -2159,7 +2212,7 @@ class MainWindow(QMainWindow):
         if source_type is SourceType.TRACK_LIST:
             dimensions = (460.0, 260.0)
         if source_type is SourceType.NOW_PLAYING:
-            dimensions = (440.0, 170.0)
+            dimensions = (460.0, 140.0)
         if source_type is SourceType.BACKGROUND:
             dimensions = (1280.0, 720.0)
         default_text = name
@@ -2170,7 +2223,7 @@ class MainWindow(QMainWindow):
         elif source_type is SourceType.TRACK_LIST:
             default_text = "▶ 01. Current track\n  02. Next track"
         elif source_type is SourceType.NOW_PLAYING:
-            default_text = "NOW PLAYING\nTrack title\nArtist"
+            default_text = "%title%\n%artist%"
         artboard = self.canvas.scene_model.artboard_rect
         if source_type is SourceType.SCREEN_EFFECT:
             name = self._source_type_label(source_type)
@@ -2192,8 +2245,12 @@ class MainWindow(QMainWindow):
             x=default_x,
             y=default_y,
             width=dimensions[0], height=dimensions[1],
-            border_radius=12 if source_type is not SourceType.PROGRESS_BAR else 8,
-            fill_color="#1685D1" if source_type is not SourceType.BACKGROUND else "#263042",
+            border_radius=14 if source_type is SourceType.NOW_PLAYING else (12 if source_type is not SourceType.PROGRESS_BAR else 8),
+            fill_color=(
+                "#12151C"
+                if source_type is SourceType.NOW_PLAYING
+                else ("#263042" if source_type is SourceType.BACKGROUND else "#1685D1")
+            ),
             text=default_text,
             z_index=count,
             locked=False,
@@ -2215,10 +2272,52 @@ class MainWindow(QMainWindow):
             source.text = ""
         self.store.add(source)
 
+    def _add_element_template(
+        self, template_id: str, position: object | None = None,
+    ) -> None:
+        """Insert a multi-source element template as a grouped set of layers."""
+        artboard = self.canvas.scene_model.artboard_rect
+        drop_point = (
+            (float(position.x()), float(position.y()))
+            if position is not None and hasattr(position, "x") and hasattr(position, "y")
+            else None
+        )
+        base_z = max(
+            (source.z_index for source in self.store.sources() if not source.is_screen_effect),
+            default=-1,
+        ) + 1
+        try:
+            group_name, sources = ElementTemplateService.build(
+                template_id,
+                artboard.width(),
+                artboard.height(),
+                base_z=base_z,
+                position=drop_point,
+                korean=self.translator.is_korean,
+            )
+        except KeyError:
+            return
+        if not sources:
+            return
+        for source in sources:
+            self.store.add(source)
+        ids = [source.id for source in sources]
+        self.store.add_group(group_name, ids)
+        self.store.select_many(ids, ids[0])
+        self.statusBar().showMessage(
+            f"'{group_name}' 요소 템플릿({len(sources)}개 요소)을 추가했습니다."
+            if self.translator.is_korean
+            else f"Added '{group_name}' template ({len(sources)} sources).",
+            3000,
+        )
+
     def _handle_source_template_drop(
         self, source_type_value: str, parent_type_value: str, position: object,
     ) -> None:
         """Create a palette template centered at its Canvas drop point."""
+        if parent_type_value == ELEMENT_TEMPLATE_PARENT:
+            self._add_element_template(source_type_value, position)
+            return
         try:
             source_type = SourceType(source_type_value)
             parent_type = SourceType(parent_type_value)
@@ -2233,20 +2332,52 @@ class MainWindow(QMainWindow):
         self.background_automix.start_if_useful()
 
     def _automix_analyses_received(self, analyses: dict[str, TrackAnalysis]) -> None:
-        """Merge a completed background analysis pass into the session cache."""
+        """Merge a completed analysis pass into session state and persisted tracks."""
         self.automix_analyses.update(analyses)
+        persisted = self.playlist_service.set_track_analyses(analyses)
         self.playlist_editor.set_analyses(dict(self.automix_analyses))
         self._refresh_keyframe_timing()
+        if self._inline_preview is not None:
+            self._inline_preview._schedule_refresh()
+        if persisted and self.project_session.tracking_changes and getattr(self, "_project_open", True):
+            self.project_session.mark_changed()
+            self._update_project_status()
+            self._autosave_debounce_timer.start()
 
     def _automix_structures_received(self, structures: dict[str, TrackStructureAnalysis]) -> None:
-        """Merge a completed background structure-analysis pass into the session cache.
-
-        Session-only, in-memory data (same as automix_analyses) -- no UI
-        currently reads this; it exists so a future planner (Commit C) has
-        somewhere to find it without re-running analysis.
-        """
+        """Merge a completed structure-analysis pass into session state and persisted tracks."""
         self.automix_structures.update(structures)
+        persisted = self.playlist_service.set_track_structures(structures)
         self._refresh_keyframe_timing()
+        if persisted and self.project_session.tracking_changes and getattr(self, "_project_open", True):
+            self.project_session.mark_changed()
+            self._update_project_status()
+            self._autosave_debounce_timer.start()
+
+    def _sync_playlist_analyses(self) -> None:
+        """Keep session analysis maps synchronized with the live playlist tracks."""
+        tracks = self.playlist_service.tracks
+        valid_ids = {track.id for track in tracks}
+        self.automix_analyses = {
+            track_id: analysis
+            for track_id, analysis in self.automix_analyses.items()
+            if track_id in valid_ids
+        }
+        self.automix_structures = {
+            track_id: structure
+            for track_id, structure in self.automix_structures.items()
+            if track_id in valid_ids
+        }
+        for track in tracks:
+            if track.id not in self.automix_analyses:
+                saved = track.track_analysis()
+                if saved is not None:
+                    self.automix_analyses[track.id] = saved
+            if track.id not in self.automix_structures:
+                saved_structure = track.track_structure()
+                if saved_structure is not None:
+                    self.automix_structures[track.id] = saved_structure
+        self.playlist_editor.set_analyses(dict(self.automix_analyses))
 
     def _show_track_details(self, track_id: str) -> None:
         """Open track metadata and timed-lyrics editing for a playlist card."""
@@ -2286,6 +2417,7 @@ class MainWindow(QMainWindow):
                 volume_db=dialog.selected_volume_db,
                 eq_db=dialog.selected_eq_db,
                 bass_db=dialog.selected_bass_db,
+                **dialog.audio_changes,
             )
 
     def _edit_translation_style_from_review(self, parent) -> None:
@@ -3512,7 +3644,7 @@ class MainWindow(QMainWindow):
             compiled_plan = None
             tracks = [track for track in self.playlist_service.tracks if track.enabled]
             mixed_timing = self.project_settings.transition_mode != "none"
-            gapless_timing = uses_gapless_playlist(tracks) and all(Path(track.file_path).is_file() for track in tracks)
+            gapless_timing = uses_gapless_playlist(tracks) and all(Path(track.playback_path).is_file() for track in tracks)
             renderer = None
             if mixed_timing or gapless_timing:
                 try:
@@ -3825,6 +3957,7 @@ class MainWindow(QMainWindow):
         self.store.groups_changed.connect(self._schedule_history)
         self.playlist_service.playlist_changed.connect(self._schedule_history)
         self.playlist_service.playlist_changed.connect(self._synchronize_content_library)
+        self.playlist_service.playlist_changed.connect(self._sync_playlist_analyses)
         self.project_content_service.changed.connect(self._schedule_history)
         # Canvas zoom is view state, not document state: it must not mark the
         # project unsaved or land on the undo stack. Its value is still captured
@@ -4182,9 +4315,17 @@ class MainWindow(QMainWindow):
             self._update_project_status()
 
     def _show_project_audio_settings(self) -> None:
-        dialog = ProjectAudioSettingsDialog(self.project_settings, self.translator, self)
-        if dialog.exec() == dialog.DialogCode.Accepted and dialog.selected_settings != self.project_settings:
+        try:
+            executable = FFmpegRenderer.find_executable(self.settings_service.current.ffmpeg_path or None)
+        except FFmpegNotFoundError:
+            executable = None
+        dialog = ProjectAudioSettingsDialog(self.project_settings, self.translator, self,
+                                            tracks=self.playlist_service.tracks, ffmpeg_executable=executable)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        if dialog.audio_changes or dialog.selected_settings != self.project_settings:
             self.project_settings = dialog.selected_settings
+            self.playlist_service.apply_audio_changes(dialog.audio_changes)
             self._schedule_history()
             self._update_project_status()
             self._maybe_start_automix_analysis()
@@ -4626,6 +4767,7 @@ class MainWindow(QMainWindow):
             "playback": "재생 정보" if korean else "PLAYBACK",
             "audio": "오디오 효과" if korean else "AUDIO EFFECTS",
             "scene": "장면 꾸미기" if korean else "SCENE",
+            "templates": "요소 템플릿 (그룹)" if korean else "ELEMENT TEMPLATES",
         }
         for category, label in self._source_category_titles.items():
             label.setText(category_titles[category])
@@ -4635,6 +4777,7 @@ class MainWindow(QMainWindow):
             "playback": "재생" if korean else "Playback",
             "audio": "오디오" if korean else "Audio",
             "scene": "장면" if korean else "Scene",
+            "templates": "템플릿" if korean else "Templates",
         }
         for index, category in enumerate(self._source_tab_categories):
             self.source_tab_bar.setTabText(index, tab_titles[category])
@@ -4650,6 +4793,15 @@ class MainWindow(QMainWindow):
                 variant=is_variant,
             )
             self._update_source_button_help(source_type, button, label)
+        for template in ElementTemplateService.all():
+            button = self._element_template_buttons.get(template.identifier)
+            if button is None:
+                continue
+            title = template.display_name(korean)
+            desc = template.display_description(korean)
+            button.set_card_text(title, desc, variant=False)
+            button.setToolTip(f"{title}\n{desc}")
+            button.setAccessibleName(f"{title}: {desc}")
         for parent_type, toggle in self._source_variant_toggles.items():
             expanded = toggle.isChecked()
             toggle.setText("▾" if expanded else "▸")

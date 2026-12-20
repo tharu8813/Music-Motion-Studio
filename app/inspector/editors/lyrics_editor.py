@@ -47,8 +47,50 @@ class LyricsSection(FieldSection):
         "styles": ("subtitle_previous_opacity", "subtitle_current_scale"),
         "intro": (),
     }
+    KARAOKE_DESIGN_DISABLED_FIELDS = (
+        "subtitle_context_lines",
+        "subtitle_next_lines",
+        "subtitle_line_spacing",
+        "subtitle_cue_spacing",
+        "subtitle_auto_shrink",
+        "subtitle_auto_wrap",
+        "subtitle_wrap_to_source",
+        "subtitle_wrap_width",
+        "text_alignment",
+        "text_line_gap",
+        "subtitle_animation",
+        "subtitle_animation_duration",
+        "subtitle_overlap_mode",
+        "subtitle_fade_in_animation",
+        "subtitle_fade_in",
+        "subtitle_fade_out_animation",
+        "subtitle_fade_out",
+    )
+    KARAOKE_FONT_DISABLED_FIELDS = (
+        "font_weight",
+        "text_color",
+        "text_stroke_width",
+        "text_stroke_color",
+        "text_italic",
+        "text_gradient",
+        "subtitle_current_scale",
+        "subtitle_previous_opacity",
+        "subtitle_accent_enabled",
+        "subtitle_accent_color",
+        "subtitle_karaoke_pending_mode",
+        "subtitle_karaoke_pending_color",
+        "subtitle_karaoke_pending_brightness",
+    )
 
     ROWS = (
+        ("subtitle_design", "sub_layout"),
+        ("subtitle_font_design", "sub_layout"),
+        ("subtitle_break_gap", "sub_layout"),
+        ("subtitle_break_hold", "sub_layout"),
+        ("subtitle_break_preview", "sub_layout"),
+        ("subtitle_break_count", "sub_layout"),
+        ("subtitle_break_countdown_style", "sub_layout"),
+        ("subtitle_break_countdown_font_size_offset", "sub_layout"),
         ("subtitle_context_lines", "sub_layout"),
         ("subtitle_next_lines", "sub_layout"),
         ("subtitle_line_spacing", "sub_layout"),
@@ -80,6 +122,14 @@ class LyricsSection(FieldSection):
     )
 
     LABELS = {
+        "subtitle_break_gap": ("최소 간주 길이 (초)", "Minimum break (s)"),
+        "subtitle_break_hold": ("이전 가사 유지 (초)", "Hold lyrics (s)"),
+        "subtitle_break_preview": ("카운트 전 가사 표시 (박)", "Lead-in before count (beats)"),
+        "subtitle_break_count": ("카운트다운 (박, 0은 끔)", "Countdown (beats, 0 = off)"),
+        "subtitle_break_countdown_style": ("카운트다운 디자인", "Countdown design"),
+        "subtitle_break_countdown_font_size_offset": ("카운트다운 글자 크기 (±)", "Countdown font size (±)"),
+        "subtitle_design": ("가사 디자인", "Lyrics design"),
+        "subtitle_font_design": ("글꼴 디자인", "Font design"),
         "subtitle_auto_shrink": ("글꼴 크기 자동 감소", "Automatically reduce font size"),
         "subtitle_auto_wrap": ("자동 줄바꿈", "Automatic word wrap"),
         "subtitle_wrap_to_source": ("줄바꿈 기준", "Wrap width basis"),
@@ -123,6 +173,16 @@ class LyricsSection(FieldSection):
     }
 
     HELP = {
+        "break_gap": ("이전 가사 종료와 다음 가사 시작 사이의 최소 간격입니다. 유지와 예고를 모두 넣을 수 있어야 합니다.", "Minimum gap between timed lyrics. The hold and lead-in must also fit."),
+        "break_hold": ("간주에서 이전 가사가 끝난 뒤 화면에 남겨 둘 시간입니다.", "Keep the previous lyrics visible for this long after they end."),
+        "break_preview": ("첫 가사나 간주 뒤 가사를 카운트보다 몇 박 먼저 보여줄지 정합니다.", "Show upcoming lyrics this many beats before the count at the opening and after breaks."),
+        "break_count": ("한 박에 숫자 하나씩 센 뒤 노래 직전 한 박에 시작!을 표시합니다. 0이면 둘 다 끕니다.", "One number per beat, then 시작! on the last beat before singing. Zero disables both."),
+        "break_countdown_style": ("왼쪽 가사 위에 표시되는 3, 2, 1, 시작! 카운트다운의 모양을 선택합니다.", "Choose the style of the 3, 2, 1, 시작! countdown shown above the left lyric line."),
+        "break_countdown_font_size_offset": ("현재 가사 글자 크기에 더하거나 뺄 카운트다운 글자 크기입니다. 0이면 기본 비율을 사용합니다.", "Offset added to the current lyric font size for the countdown text. Zero uses the default ratio."),
+        "design": ("노래방은 위쪽 왼쪽과 아래쪽 오른쪽에 두 줄을 번갈아 표시합니다. 긴 줄은 자동으로 줄입니다.",
+                   "Karaoke alternates between upper left and lower right. Long lines shrink to fit."),
+        "font_design": ("노래방은 글자와 테두리 색이 바뀝니다. 단어 시간이 없으면 줄 전체 시간에 맞추며, 실시간 가사를 켜면 한 줄을 한 번에 강조합니다. 클래식은 기존 글꼴 설정을 사용합니다.",
+                        "Karaoke swaps fill and outline using word or line timing. Real-time lyrics highlights untimed lines at once. Classic uses your text settings."),
         "auto_shrink": ("요소 너비보다 긴 줄의 글꼴 크기를 자동으로 줄입니다. 줄바꿈과 함께 사용할 수 있습니다.", "Shrink lines that exceed the element width. Can be combined with word wrapping."),
         "auto_wrap": ("단어 사이에서 줄을 나눕니다. 한 단어를 글자별로 나누지 않으며, 원래 줄바꿈과 가사 시간은 유지합니다.", "Wrap at spaces without splitting words. Original line breaks and lyric timings are preserved."),
         "wrap_to_source": ("요소 너비를 사용하거나 별도의 줄바꿈 너비를 지정합니다. 가로 이동에서는 각 가사의 표시 영역 너비를 사용합니다.", "Use the element width or a custom wrap width. Horizontal flow uses each cue's available width."),
@@ -193,7 +253,29 @@ class LyricsSection(FieldSection):
         lines.textEdited.connect(self._mark_lines_edited)
         fallback = QLineEdit()
         fallback.setMaxLength(200)
+        design = VisualPresetComboBox("lyrics_design")
+        font_design = VisualPresetComboBox("lyrics_font_design")
+        countdown_style = VisualPresetComboBox("karaoke_countdown")
+        for combo in (design, font_design):
+            combo.addItem("Classic", "classic")
+            combo.addItem("Karaoke", "karaoke")
+        for value, text in (
+            ("circle", "Circle badge"),
+            ("dots", "Karaoke dots"),
+            ("pill", "Pill badge"),
+            ("ring", "Neon ring"),
+            ("text", "Text"),
+        ):
+            countdown_style.addItem(text, value)
         self.widgets: dict[str, QWidget] = {
+            "subtitle_design": design,
+            "subtitle_font_design": font_design,
+            "subtitle_break_gap": spin(0, 120, 0.1),
+            "subtitle_break_hold": spin(0, 30, 0.1),
+            "subtitle_break_preview": spin(0, 32, 1),
+            "subtitle_break_count": spin(0, 12, 1),
+            "subtitle_break_countdown_style": countdown_style,
+            "subtitle_break_countdown_font_size_offset": spin(-40, 80, 1),
             "subtitle_context_lines": context_lines,
             "subtitle_next_lines": next_lines,
             "subtitle_line_spacing": spin(0, 120, 1),
@@ -255,6 +337,13 @@ class LyricsSection(FieldSection):
         shows_previous = source.subtitle_context_lines != 0
         cue_anim = source.resolved_lyrics().subtitle_animation == "none"
         return {
+            "subtitle_break_gap": source.subtitle_design == "karaoke",
+            "subtitle_break_hold": source.subtitle_design == "karaoke",
+            "subtitle_break_preview": source.subtitle_design == "karaoke",
+            "subtitle_break_count": source.subtitle_design == "karaoke",
+            "subtitle_break_countdown_style": source.subtitle_design == "karaoke",
+            "subtitle_break_countdown_font_size_offset": source.subtitle_design == "karaoke",
+            "subtitle_font_design": source.subtitle_design == "karaoke",
             "subtitle_fade_in_animation": cue_anim,
             "subtitle_fade_in": cue_anim,
             "subtitle_fade_out_animation": cue_anim,
@@ -274,6 +363,21 @@ class LyricsSection(FieldSection):
     def retranslate(self, korean: bool) -> None:
         for key in ("subtitle_auto_shrink", "subtitle_auto_wrap"):
             self.widgets[key].setText("사용" if korean else "Enabled")
+        for key in ("subtitle_break_preview", "subtitle_break_count"):
+            self.widgets[key].setDecimals(0)
+        for key in ("subtitle_design", "subtitle_font_design"):
+            self.widgets[key].setItemText(0, "클래식" if korean else "Classic")
+            self.widgets[key].setItemText(1, "노래방" if korean else "Karaoke")
+        countdown_labels = {
+            "circle": ("원형 배지", "Circle badge"),
+            "dots": ("노래방 도트", "Karaoke dots"),
+            "pill": ("캡슐 배지", "Pill badge"),
+            "ring": ("네온 링", "Neon ring"),
+            "text": ("텍스트", "Text"),
+        }
+        countdown_combo = self.widgets["subtitle_break_countdown_style"]
+        for index in range(countdown_combo.count()):
+            countdown_combo.setItemText(index, countdown_labels[countdown_combo.itemData(index)][0 if korean else 1])
         basis = self.widgets["subtitle_wrap_to_source"]
         basis.setItemText(0, "요소 너비" if korean else "Element width")
         basis.setItemText(1, "직접 지정" if korean else "Custom width")

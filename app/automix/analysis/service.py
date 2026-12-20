@@ -165,6 +165,11 @@ class AnalysisService:
                     step_progress(track.id, step, fraction)
 
         if self.cache is not None:
+            if representative.analysis is not None:
+                saved = representative.track_analysis()
+                if saved is not None:
+                    report(1.0, STEP_CACHED)
+                    return path_key, saved, None
             cached_fields = self.cache.load(representative.file_path)
             if cached_fields is not None:
                 cached = TrackAnalysis.from_cache_fields(

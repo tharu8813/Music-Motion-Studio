@@ -82,7 +82,7 @@ class AudioAnalysisWorker(QThread):
             # file is analyzed again (e.g. after reopening Preview).
             from app.preview.audio_reaction_cache import MIXED_ANALYSIS_CACHE
 
-            mix_path = Path(self.track.file_path)
+            mix_path = Path(self.track.playback_path)
             needs_stereo = any(getattr(o, "kind", "") == "level_meter" for o in self.overlays)
             needs_spectrum = any(
                 getattr(o, "kind", "visualizer") not in {"particles", "level_meter", "waveform"}
@@ -116,7 +116,7 @@ class AudioAnalysisWorker(QThread):
                 waveform = np.zeros((1, max(32, self.bands)), dtype=np.float32)
             return self._processed_analysis(levels, waveform, raw_meter)
         needs_meter = any(overlay.kind == "level_meter" for overlay in self.overlays)
-        path = Path(self.track.file_path)
+        path = Path(self.track.playback_path)
         channels = 2 if needs_meter else 1
         # Canvas reactions must see the same mono PCM as both export
         # engines. Keep native decoding for non-reactive previews and stereo

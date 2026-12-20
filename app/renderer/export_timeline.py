@@ -10,11 +10,20 @@ from itertools import pairwise
 from math import ceil, floor
 from typing import Sequence
 
+from app.services.karaoke_break import break_events, resolve_karaoke_beats, resolve_karaoke_bpm
+from app.animation.now_playing import MOTION_STYLES
 from app.animation.track_edges import bound_edge_durations, maximum_edge_durations
 from app.models.playlist import PlaylistTrack
 from app.models.source import Source, SourceType
 from app.preview.album_art import AMBIENT_FLOW_HZ
-from app.preview.frame_state import MixJunction, mix_phase_durations, segment_junction, lyric_instrumental_windows, lyric_fade_window
+from app.preview.frame_state import (
+    MixJunction,
+    mix_phase_durations,
+    segment_junction,
+    lyric_instrumental_windows,
+    lyric_fade_window,
+    resolve_now_playing_duration,
+)
 from app.timeline.compiler import compile_playlist
 from app.timeline.render_plan import CompiledRenderPlan, visual_segments
 
@@ -112,7 +121,7 @@ class ExportTimelinePlanner:
             return
         animated_lyrics = any(
             s.source_type is SourceType.LYRICS and (
-                s.subtitle_animation != "none" or s.subtitle_karaoke_enabled or s.uses_lyric_fades
+                s.subtitle_animation != "none" or s.subtitle_design == "karaoke" or s.subtitle_karaoke_enabled or s.uses_lyric_fades
                 or s.subtitle_intro_enabled or s.subtitle_intro_midtrack
             ) for s in sources
         )
@@ -312,7 +321,11 @@ class ExportTimelinePlanner:
             dense: list[tuple[float, float]] = []
             if segment.mixed_in:
                 dense.append((start, start + mix_intro))
-                dense.extend(ExportTimelinePlanner._screen_clock_ranges(sources, start))
+                dense.extend(
+                    ExportTimelinePlanner._screen_clock_ranges(
+                        sources, start, track=segment.track,
+                    )
+                )
             if segment.mixed_out:
                 dense.append((end - mix_outro, end))
             dense = sorted((max(start, a), min(end, b)) for a, b in dense)
@@ -419,7 +432,7 @@ class ExportTimelinePlanner:
     @staticmethod
     def _can_retime_lyric_band(sources: Sequence[Source]) -> bool:
         if not any(source.source_type is SourceType.LYRICS and (
-                source.subtitle_animation != "none" or source.subtitle_karaoke_enabled or source.uses_lyric_fades
+                source.subtitle_animation != "none" or source.subtitle_design == "karaoke" or source.subtitle_karaoke_enabled or source.uses_lyric_fades
                 or source.subtitle_intro_enabled or source.subtitle_intro_midtrack)
                 for source in sources):
             return False
@@ -452,16 +465,33 @@ class ExportTimelinePlanner:
 
     @staticmethod
     def _screen_clock_ranges(
-        sources: Sequence[Source], handover: float,
+        sources: Sequence[Source],
+        handover: float,
+        *,
+        track: PlaylistTrack | None = None,
     ) -> list[tuple[float, float]]:
         """Timeline ranges after a mix handover whose visuals follow the screen
         clock (seconds since the handover): Now Playing's exit and the album-art
         background cross-fade."""
+        lyric_offset = next(
+            (s.subtitle_timing_offset for s in sources if s.source_type is SourceType.LYRICS),
+            0.0,
+        )
         ranges = []
         for source in sources:
             if source.source_type is SourceType.NOW_PLAYING:
-                exit_start = max(0.0, source.now_playing_duration - source.now_playing_exit_duration)
-                ranges.append((handover + exit_start, handover + source.now_playing_duration))
+                effective_duration = resolve_now_playing_duration(
+                    source.now_playing_duration,
+                    source.now_playing_duration_mode,
+                    track,
+                    lyric_timing_offset=lyric_offset,
+                )
+                if effective_duration <= 0.0:
+                    continue
+                exit_start = max(0.0, effective_duration - source.now_playing_exit_duration)
+                if source.now_playing_style in MOTION_STYLES:
+                    exit_start = 0.0
+                ranges.append((handover + exit_start, handover + effective_duration))
             elif (source.source_type is SourceType.BACKGROUND
                   and source.background_mode == "album_art"
                   and source.background_track_transition):
@@ -659,12 +689,12 @@ class ExportTimelinePlanner:
                                 ranges.append(ExportTimelinePlanner._lyric_frame_range(
                                     a, b, start, animation_fps,
                                 ))
-                intervals = list(lyric_instrumental_windows(track, source)) if source.subtitle_intro_midtrack else []
+                intervals = list(lyric_instrumental_windows(track, source)) if source.subtitle_design != "karaoke" and source.subtitle_intro_midtrack else []
                 cues = [cue for cue in track.lyrics if str(cue.get("text", "")).strip()]
-                if source.subtitle_karaoke_enabled:
+                if source.subtitle_karaoke_enabled or source.uses_karaoke_palette:
                     offset = track_offset + source.subtitle_timing_offset + source.subtitle_karaoke_offset
                     for cue in cues:
-                        if cue.get("format") != "ttml" or not cue.get("words"):
+                        if source.subtitle_design != "karaoke" and not source.uses_karaoke_palette and (cue.get("format") != "ttml" or not cue.get("words")):
                             continue
                         start_time = float(cue["start"]) - offset
                         end_time = float(cue["end"]) - offset
@@ -672,7 +702,23 @@ class ExportTimelinePlanner:
                             cue_end = float(cue["end"]) - track_offset - source.subtitle_timing_offset
                             end_time = max(end_time, cue_end) + source.subtitle_karaoke_glow_fade_out
                         intervals.append((start_time, end_time))
-                if source.subtitle_intro_enabled and cues:
+                if source.subtitle_design == "karaoke":
+                    karaoke_bpm = resolve_karaoke_bpm(track=track)
+                    karaoke_beats = resolve_karaoke_beats(
+                        track=track,
+                        timing_offset=track_offset + source.subtitle_timing_offset,
+                    )
+                    previous_end = None
+                    for cue in cues:
+                        for event, _ in break_events(
+                            source, previous_end, float(cue["start"]),
+                            bpm=karaoke_bpm, beats=karaoke_beats,
+                        ):
+                            point = event - track_offset - source.subtitle_timing_offset
+                            if intro < point < intro + stable:
+                                sample_points.add(point)
+                        previous_end = float(cue["end"])
+                elif source.subtitle_intro_enabled and cues:
                     intervals.append((0.0, float(cues[0]["start"]) - track_offset - source.subtitle_timing_offset))
                 # The horizontal staged entrance runs BEFORE a cue starts.
                 # The normal start/end animation schedule below cannot sample
@@ -732,21 +778,36 @@ class ExportTimelinePlanner:
                             if intro < point < intro + stable:
                                 sample_points.add(point)
 
+        lyric_offset = next(
+            (s.subtitle_timing_offset for s in sources if s.source_type is SourceType.LYRICS),
+            0.0,
+        )
         for source in (
             item for item in sources
             if item.source_type is SourceType.NOW_PLAYING
         ):
+            effective_duration = resolve_now_playing_duration(
+                source.now_playing_duration,
+                source.now_playing_duration_mode,
+                track,
+                lyric_timing_offset=lyric_offset,
+            )
+            if effective_duration <= 0.0:
+                continue
             exit_start = max(
                 0.0,
-                source.now_playing_duration - source.now_playing_exit_duration,
+                effective_duration - source.now_playing_exit_duration,
             )
+            span = min(source.now_playing_exit_duration, effective_duration)
+            if source.now_playing_style in MOTION_STYLES:
+                exit_start, span = 0.0, effective_duration
             steps = max(
-                1, round(source.now_playing_exit_duration * animation_fps),
+                1, round(span * animation_fps),
             )
             for step in range(steps + 1):
                 point = (
                     exit_start
-                    + source.now_playing_exit_duration * step / steps
+                    + span * step / steps
                 )
                 if intro < point < intro + stable:
                     sample_points.add(point)

@@ -10,7 +10,7 @@ from threading import Event
 from app.animation.curves import TrackTempo
 from app.automix.models import TrackAnalysis
 from app.models.playlist import PlaylistTrack
-from app.models.source import Source
+from app.models.source import Source, SourceType
 from app.utils.subprocess_utils import lower_thread_if_background
 
 
@@ -20,8 +20,21 @@ def track_tempo(analysis: TrackAnalysis) -> TrackTempo | None:
     # Existing analysis files permit equal timestamps. Drop duplicates before
     # interpolating so every beat interval has positive length.
     beats = tuple(dict.fromkeys(analysis.beats))
-    period = median(b - a for a, b in zip(beats, beats[1:])) if len(beats) > 1 else 60.0 / analysis.bpm
-    return TrackTempo(period, beats) if isfinite(period) and 0.2 <= period <= 3.0 else None
+    period = 60.0 / analysis.bpm
+    phase_offset = 0.0
+    if beats and analysis.downbeats:
+        meter = analysis.meter_numerator or 4
+        first_downbeat = analysis.downbeats[0]
+        nearest_idx = min(range(len(beats)), key=lambda i: abs(beats[i] - first_downbeat))
+        if abs(beats[nearest_idx] - first_downbeat) <= 0.25 * period:
+            phase_offset = float((-nearest_idx) % meter)
+    return TrackTempo(period, beats, phase_offset) if isfinite(period) and 0.2 <= period <= 3.0 else None
+
+
+def track_tempo_from_track(track: PlaylistTrack) -> TrackTempo | None:
+    """Resolve TrackTempo directly from a track's persisted analysis if available."""
+    analysis = track.track_analysis()
+    return track_tempo(analysis) if analysis is not None else None
 
 
 def analyze_track_tempos(
@@ -33,13 +46,34 @@ def analyze_track_tempos(
     eligible = [track for track in tracks if track.enabled and track.file_path and track.duration_seconds > 0]
     if not eligible or cancel_event.is_set():
         return {}
+    tempos: dict[str, TrackTempo] = {}
+    missing: list[PlaylistTrack] = []
+    for track in eligible:
+        saved = track.track_analysis()
+        if saved is not None:
+            if (tempo := track_tempo(saved)) is not None:
+                tempos[track.id] = tempo
+        else:
+            missing.append(track)
+    if not missing or cancel_event.is_set():
+        return tempos
     result = AnalysisService(create_analysis_provider("auto", ffmpeg)).analyze_tracks(
-        eligible, cancel_event=cancel_event,
+        missing, cancel_event=cancel_event,
     )
-    return {
-        track_id: tempo for track_id, analysis in result.analyses.items()
-        if (tempo := track_tempo(analysis)) is not None
-    }
+    for track_id, analysis in result.analyses.items():
+        if (tempo := track_tempo(analysis)) is not None:
+            tempos[track_id] = tempo
+    return tempos
+
+
+def _sources_need_tempo(sources: Sequence[Source]) -> bool:
+    return any(
+        source.visible and (
+            (source.uses_tempo_sync and source.loop_motion_amount > 0)
+            or (source.source_type is SourceType.LYRICS and source.subtitle_design == "karaoke")
+        )
+        for source in sources
+    )
 
 
 def prepare_track_tempos(
@@ -51,8 +85,14 @@ def prepare_track_tempos(
 
     if cancel_event.is_set():
         raise RenderCancelledError("Tempo analysis was cancelled.")
-    if not any(source.visible and source.uses_tempo_sync and source.loop_motion_amount > 0 for source in sources):
+    if not _sources_need_tempo(sources):
         return {}
+    eligible = [track for track in tracks if track.enabled and track.file_path and track.duration_seconds > 0]
+    if eligible and all(track.track_analysis() is not None for track in eligible):
+        return {
+            track.id: tempo for track in eligible
+            if (tempo := track_tempo_from_track(track)) is not None
+        }
     if on_start is not None:
         on_start()
     if pump_ui is None:

@@ -46,6 +46,7 @@ from app.automix.analysis.key import key_to_camelot
 from app.automix.models import TrackAnalysis
 from app.automix.structure.models import TrackStructureAnalysis
 from app.dialogs.help_dialog import install_help_shortcut
+from app.dialogs.track_audio_options import TrackAudioOptions, render_changes
 from app.models.playlist import (
     BASS_LIMIT_DB, EQ_BANDS_HZ, EQ_LIMIT_DB, VOLUME_RANGE_DB,
     PlaylistTrack, expanded_eq_gains, track_audio_filter,
@@ -120,6 +121,8 @@ class TrackDetailsDialog(QDialog):
             self, lambda dialog: ("track", _TAB_HELP_TOPICS[max(0, dialog.tabs.currentIndex())]), translator,
         )
         self.track = track
+        self._audition_path = track.playback_path
+        self._audition_settings = (track.mr_model, track.pitch_semitones)
         self.translation_style_callback = None
         self._translation_draft_staged = False
         # EQ preview: the player swaps to a copy of the track rendered with the
@@ -175,9 +178,9 @@ class TrackDetailsDialog(QDialog):
         self._karaoke_timer.setInterval(33)
         self._karaoke_timer.timeout.connect(self._update_live_lyrics)
         self._timed_ttml = False
-        self._audio_available = Path(track.file_path).is_file()
+        self._audio_available = Path(track.playback_path).is_file()
         if self._audio_available:
-            self.media_player.setSource(QUrl.fromLocalFile(str(Path(track.file_path).resolve())))
+            self.media_player.setSource(QUrl.fromLocalFile(str(Path(track.playback_path).resolve())))
         self._file_facts = audio_file_facts(track.file_path)
         self.setMinimumSize(780, 540)
         self.resize(880, 640)  # fits small laptop screens; the Analysis tab scrolls
@@ -737,6 +740,9 @@ class TrackDetailsDialog(QDialog):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
+        self.audio_changes = {}
+        self.track_audio_options = TrackAudioOptions(self.track, self.translator.is_korean)
+        layout.addWidget(self.track_audio_options)
         self.track_volume_group = QGroupBox()
         volume_row = QHBoxLayout(self.track_volume_group)
         self.track_volume_slider = self._db_slider(
@@ -848,6 +854,8 @@ class TrackDetailsDialog(QDialog):
         self._eq_timer.start()
 
     def _reset_audio(self) -> None:
+        self.track_audio_options.model.setCurrentIndex(0)
+        self.track_audio_options.key.setCurrentIndex(0)
         for slider in (self.track_volume_slider, self.bass_slider, *self.eq_sliders):
             slider.setValue(0)
 
@@ -868,9 +876,26 @@ class TrackDetailsDialog(QDialog):
             return self._eq_clip_offset_ms + self._pending_resume[0]
         return self._eq_clip_offset_ms + self.media_player.position()
 
+    def _start_changed_audition(self) -> bool:
+        control = self.track_audio_options
+        settings = (control.model.currentData(), control.pitch.value())
+        if settings == self._audition_settings:
+            return False
+        self.media_player.pause()
+        changes = render_changes(self, [control], self.ffmpeg_executable, self.translator.is_korean)
+        if changes is not None:
+            self._audition_settings = settings
+            self._audition_path = ((changes[self.track.id]["processed_audio_path"] or self.track.file_path)
+                                   if changes else self.track.playback_path)
+            self._resume_after_preview_seek = True
+            self._update_audio_source(force_start_ms=self._current_audio_position_ms())
+        return True
+
     def _preview_from_current_position(self) -> None:
         """Audition the edited sound from the playhead, avoiding a full-track export."""
         if not self._audio_available:
+            return
+        if self._start_changed_audition():
             return
         if not self._wanted_filter():
             self.media_player.play()
@@ -910,7 +935,7 @@ class TrackDetailsDialog(QDialog):
         if force_start_ms is not None:
             self._eq_requested_position_ms = force_start_ms
         if not wanted:
-            self._swap_source(Path(self.track.file_path), "")
+            self._swap_source(Path(self._audition_path), "")
             self._set_eq_state("original")
         else:
             if self._eq_dir is None:
@@ -931,7 +956,7 @@ class TrackDetailsDialog(QDialog):
         try:
             try:
                 self._eq_preview.render(
-                    Path(self.track.file_path), output, audio_filter, start_ms / 1000 if segment else 0,
+                    Path(self._audition_path), output, audio_filter, start_ms / 1000 if segment else 0,
                     EQ_PREVIEW_SECONDS if segment else None, cancel,
                 )
                 error = ""
@@ -963,7 +988,7 @@ class TrackDetailsDialog(QDialog):
         if segment:
             command.extend(("-ss", f"{start_ms / 1000:.3f}"))
         command.extend((
-            "-i", self.track.file_path, "-vn", "-map", "0:a:0",
+            "-i", self._audition_path, "-vn", "-map", "0:a:0",
             "-af", f"{audio_filter},{EQ_PREVIEW_LIMITER}",
         ))
         if segment:
@@ -981,7 +1006,7 @@ class TrackDetailsDialog(QDialog):
             return
         if error:
             if self.ffmpeg_executable is None:
-                self._swap_source(Path(self.track.file_path), "")
+                self._swap_source(Path(self._audition_path), "")
             else:
                 self._eq_requested_position_ms = None
                 self._resume_after_preview_seek = False
@@ -1484,7 +1509,7 @@ class TrackDetailsDialog(QDialog):
         if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self._resume_after_preview_seek = False
             self.media_player.pause()
-        else:
+        elif not self._start_changed_audition():
             self.media_player.play()
 
     def _set_volume(self, value: int) -> None:
@@ -1855,6 +1880,10 @@ class TrackDetailsDialog(QDialog):
             )
             self.title_edit.setFocus()
             return
+        changes = render_changes(self, [self.track_audio_options], self.ffmpeg_executable, korean)
+        if changes is None:
+            return
+        self.audio_changes = changes.get(self.track.id, {})
         self.selected_title = title
         self.selected_artist = self.artist_edit.text().strip()
         self.selected_album = self.album_edit.text().strip()

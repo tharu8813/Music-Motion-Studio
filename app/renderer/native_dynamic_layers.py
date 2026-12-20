@@ -209,7 +209,7 @@ def analyze_reactive_canvas_tracks(
     for track in tracks:
         if cancel.is_set():
             raise RenderCancelledError("Rendering was cancelled.")
-        path = Path(track.file_path).resolve()
+        path = Path(track.playback_path).resolve()
         if not path.is_file():
             raise ValueError(
                 f"Missing original track audio for music-reactive Canvas: {path}"

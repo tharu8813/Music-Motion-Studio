@@ -105,7 +105,7 @@ class _PreviewAudioWorker(QThread):
             self._output_directory.mkdir(parents=True, exist_ok=True)
             # Reuse any completed lossless preview mix (gapless, effects, crossfade,
             # or AutoMix) when the audio inputs and mix settings are unchanged.
-            # Export and transition audition retain their uncached pipeline.
+            # The renderer can also reuse the lossless result for AAC export.
             key = None
             if self._background and self._audio_codec == "flac":
                 key = preview_mix_key(

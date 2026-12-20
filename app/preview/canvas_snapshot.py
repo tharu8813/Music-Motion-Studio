@@ -44,14 +44,17 @@ from app.preview.frame_state import (
     MixJunction, album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_animations, resolve_lyrics_cue_state, resolve_lyrics_intro_state,
     resolve_lyrics_word_reveal, resolve_lyrics_overlapping_word_ranges, resolve_lyrics_timed_words,
     lyrics_display_groups, resolve_lyrics_prefetch_progress,
+    resolve_now_playing_duration,
     resolve_now_playing_exit_state,
 )
 from app.preview.text_template import (
     TEXT_TEMPLATE_TOKEN_NAMES,
     expand_track_template,
+    resolve_cycled_text,
 )
 from app.services.lyrics_service import LyricsService
 from app.services.lyrics_translation_service import display_cue
+from app.services.karaoke_break import break_events, resolve_karaoke_beats, resolve_karaoke_bpm
 from app.services.lyrics_intro_service import instrumental_spans
 from app.utils.title_format import format_display_title
 
@@ -93,6 +96,123 @@ def _lyric_cue_line_count(cue: dict[str, object], graphics_item: SourceItem | No
         return max(1, sum(len(lyric_wrapped_rows(graphics_item, line, positions[index]))
                           for index, line in enumerate(lines)))
     return max(1, len(lines))
+
+
+_KARAOKE_ANCHOR_CACHE: dict[tuple[object, ...], int] = {}
+
+
+def _karaoke_anchor_index(
+    lyrics, index: int, source, karaoke_bpm, karaoke_beats,
+) -> int:
+    if index <= 0:
+        return 0
+    key = (
+        id(lyrics),
+        len(lyrics),
+        index,
+        source.subtitle_break_gap,
+        source.subtitle_break_hold,
+        source.subtitle_break_preview,
+        source.subtitle_break_count,
+        karaoke_bpm,
+        id(karaoke_beats) if karaoke_beats is not None else 0,
+    )
+    cached = _KARAOKE_ANCHOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    anchor = 0
+    for pos in range(index, 0, -1):
+        if break_events(
+            source,
+            float(lyrics[pos - 1]["end"]),
+            float(lyrics[pos]["start"]),
+            bpm=karaoke_bpm,
+            beats=karaoke_beats,
+        ):
+            anchor = pos
+            break
+    if len(_KARAOKE_ANCHOR_CACHE) >= 256:
+        _KARAOKE_ANCHOR_CACHE.clear()
+    _KARAOKE_ANCHOR_CACHE[key] = anchor
+    return anchor
+
+
+def _karaoke_rows(track, source, elapsed, state, *, track_tempo=None):
+    """Keep each cue on its own alternating side, even after a seek."""
+    index = state.latest_started_cue_index
+    if index is None or index < 0:
+        index = state.cue_index or 0
+    if not track.lyrics:
+        return ()
+    lyric_time = elapsed + track.lyrics_timing_offset_seconds + source.subtitle_timing_offset
+    clock = max(0., lyric_time + source.subtitle_karaoke_offset)
+    rows = []
+    upcoming = 0 if state.before_first else index + 1
+    waiting = False
+    hide_next = False
+    timing_offset = track.lyrics_timing_offset_seconds + source.subtitle_timing_offset
+    karaoke_bpm = resolve_karaoke_bpm(track=track, track_tempo=track_tempo)
+    karaoke_beats = resolve_karaoke_beats(track=track, track_tempo=track_tempo, timing_offset=timing_offset)
+    if upcoming < len(track.lyrics):
+        start = float(track.lyrics[upcoming]["start"])
+        end = float(track.lyrics[index]["end"]) if upcoming else None
+        events = break_events(
+            source, end, start,
+            bpm=karaoke_bpm,
+            beats=karaoke_beats,
+        )
+        hide_next = bool(events) and lyric_time < events[0][0]
+        if events and events[0][0] <= lyric_time < start:
+            label = next(value for time, value in reversed(events) if time <= lyric_time)
+            if label is None:
+                return None  # Intentional blank, distinct from the editor fallback.
+            index = upcoming
+            waiting = True
+            if label:
+                rows.append((2, label, 0, "count", 0, None))
+    anchor_index = _karaoke_anchor_index(
+        track.lyrics, index, source, karaoke_bpm, karaoke_beats,
+    )
+    limit = len(rows) + 2
+    partner = index + 1
+    if partner >= len(track.lyrics):
+        partner = -1 if waiting or state.before_first else index - 1
+    for position in (index, -1 if hide_next else partner):
+        if position < 0:
+            break
+        cue = track.lyrics[position]
+        shown = display_cue(cue) if source.subtitle_translation_enabled else cue
+        lines = lyric_display_lines(LyricsService.decode_line_breaks(shown["text"]).strip())
+        styles = shown.get("display_line_positions", range(len(lines)))
+        timed, ranges = (), ()
+        if cue.get("format") == "ttml" and cue.get("words") and not waiting:
+            selected = tuple(source.subtitle_karaoke_lines)
+            timed = LyricsService.word_reveal(cue, clock, line_positions=selected)
+            if LyricsService.has_overlapping_words(cue):
+                ranges = LyricsService.word_highlight_ranges(cue, clock, line_positions=selected)
+        start, end = float(cue["start"]), float(cue["end"])
+        fraction = min(1., max(0., (clock - start) / max(.001, end - start)))
+        for inner, line in enumerate(lines):
+            side = inner if position == index and len(lines) > 1 else (position - anchor_index) % 2
+            if waiting:
+                reveal = 0
+            elif inner < len(timed):
+                reveal = timed[inner]
+            elif source.uses_karaoke_palette or source.subtitle_karaoke_enabled:
+                if position < index:
+                    reveal = len(line)
+                elif position > index or state.before_first:
+                    reveal = 0
+                else:
+                    reveal = fraction * len(line)
+            else:
+                reveal = len(line)
+            role = "previous" if position < index else "next" if position > index or state.before_first or waiting else "current"
+            highlights = ranges[inner] if inner < len(ranges) else None
+            rows.append((side, line, styles[inner], role, reveal, highlights))
+            if len(rows) == limit:
+                return tuple(rows)
+    return tuple(rows)
 
 
 def _effective_lyric_context(
@@ -653,6 +773,8 @@ class CanvasSnapshot:
         ):
             return False
         if source.source_type is SourceType.TEXT:
+            if source.text_cycle_enabled:
+                return False
             # Identical for the whole playlist only when every substituted token
             # is playlist-constant.  ``track_total`` and unknown tokens qualify;
             # title/artist/album/track/filename follow the current track and the
@@ -691,7 +813,7 @@ class CanvasSnapshot:
         ):
             return False
         if source.source_type is SourceType.TEXT:
-            return "%" not in source.text
+            return not source.text_cycle_enabled and "%" not in source.text
         if source.source_type is SourceType.BACKGROUND:
             return not (
                 source.background_ambient
@@ -920,7 +1042,9 @@ class CanvasSnapshot:
             if junction is not None and junction.visual_elapsed is not None
             else elapsed_seconds
         )
+        original_cards = []
         original_text: list[tuple[SourceItem, str]] = []
+        original_text_cycles: list[tuple[SourceItem, tuple[str, str, float, str] | None]] = []
         original_keyframe_opacity = []
         original_editor_poses = []
         original_editor_sources = []
@@ -934,7 +1058,7 @@ class CanvasSnapshot:
         original_discs: list[tuple[SourceItem, float, str | None]] = []
         original_backgrounds: list[tuple[SourceItem, QPixmap]] = []
         original_visibility: list[tuple[SourceItem, bool]] = []
-        original_subtitle_lines: list[tuple[SourceItem, int, int]] = []
+        original_subtitle_lines: list[tuple[SourceItem, int, int, tuple]] = []
         original_subtitle_offsets: list[tuple[SourceItem, float]] = []
         original_subtitle_transitions: list[tuple[SourceItem, float]] = []
         original_subtitle_style_indices: list[tuple[SourceItem, tuple[int, ...]]] = []
@@ -983,6 +1107,9 @@ class CanvasSnapshot:
                      and not item.source.content_path)
                     or (item.source.source_type is SourceType.BACKGROUND
                         and item.source.background_mode == "album_art")
+                    or (item.source.source_type is SourceType.NOW_PLAYING
+                        and (item.source.now_playing_style == "karaoke_album"
+                             or item.source.now_playing_show_cover))
                     or item.source.uses_personal_color
                 )
                 for item in source_items
@@ -1068,26 +1195,61 @@ class CanvasSnapshot:
                     keyframe_source(graphics_item, key_values)
                 )
             if (source.source_type is SourceType.TIME
-                    or (source.source_type is SourceType.TEXT and "%" in source.text)):
+                    or (source.source_type is SourceType.TEXT
+                        and ("%" in source.text or source.text_cycle_enabled))):
                 original_text.append((graphics_item, source.text))
                 template = (
                     source.text if "%" in source.text else "%current_time%"
-                )
-                source.text = expand_track_template(
-                    template, track, track_number, track_total,
-                    global_seconds - elapsed_seconds,
-                    elapsed_seconds, playlist_duration_seconds,
-                    time_format=source.time_format if source.source_type is SourceType.TIME else "HH:mm",
-                    title_feat_mode=source.title_feat_mode,
-                    title_feat_max_artists=source.title_feat_max_artists,
-                )
+                ) if source.source_type is SourceType.TIME else source.text
+                time_fmt = source.time_format if source.source_type is SourceType.TIME else "HH:mm"
+                if source.source_type is SourceType.TEXT and source.text_cycle_enabled:
+                    original_text_cycles.append(
+                        (graphics_item, graphics_item._text_cycle_transition)
+                    )
+                    cycle_state = resolve_cycled_text(
+                        template,
+                        screen_elapsed,
+                        source.text_cycle_interval,
+                        source.text_cycle_transition,
+                        source.text_cycle_transition_duration,
+                        lambda text_chunk, _tf=time_fmt: expand_track_template(
+                            text_chunk, track, track_number, track_total,
+                            global_seconds - elapsed_seconds,
+                            elapsed_seconds, playlist_duration_seconds,
+                            time_format=_tf,
+                            title_feat_mode=source.title_feat_mode,
+                            title_feat_max_artists=source.title_feat_max_artists,
+                            playlist_tracks=playlist_tracks,
+                        ),
+                    )
+                    source.text = cycle_state.text
+                    graphics_item._text_cycle_transition = (
+                        (
+                            cycle_state.previous_text,
+                            cycle_state.text,
+                            cycle_state.transition_progress,
+                            cycle_state.transition_style,
+                        )
+                        if cycle_state.transitioning and cycle_state.previous_text is not None
+                        else None
+                    )
+                else:
+                    source.text = expand_track_template(
+                        template, track, track_number, track_total,
+                        global_seconds - elapsed_seconds,
+                        elapsed_seconds, playlist_duration_seconds,
+                        time_format=time_fmt,
+                        title_feat_mode=source.title_feat_mode,
+                        title_feat_max_artists=source.title_feat_max_artists,
+                        playlist_tracks=playlist_tracks,
+                    )
                 graphics_item.update()
             if source.source_type is SourceType.LYRICS:
                 lyrics_started = monotonic() if state_detail_costs is not None else None
                 original_text.append((graphics_item, source.text))
                 original_subtitle_lines.append((
                     graphics_item, source.subtitle_current_line,
-                    source.subtitle_current_line_count,
+                    source.subtitle_current_line_count, graphics_item._karaoke_rows,
                 ))
                 original_subtitle_offsets.append((graphics_item, source.subtitle_scroll_offset))
                 original_subtitle_transitions.append((
@@ -1153,6 +1315,10 @@ class CanvasSnapshot:
                     whole_lines=source.subtitle_karaoke_enabled,
                     overlap_mode=source.subtitle_overlap_mode,
                 )
+                if source.subtitle_design == "karaoke":
+                    graphics_item._karaoke_rows = _karaoke_rows(
+                        track, source, elapsed_seconds, cue_state, track_tempo=track_tempo,
+                    )
                 active_cue_index = cue_state.active_cue_index
                 display_cues, cue_index = lyrics_display_groups(
                     track, cue_state, translations=source.subtitle_translation_enabled)
@@ -1619,17 +1785,70 @@ class CanvasSnapshot:
             if source.source_type is SourceType.NOW_PLAYING:
                 original_text.append((graphics_item, source.text))
                 original_visibility.append((graphics_item, graphics_item.isVisible()))
-                title = format_display_title(
-                    track.title or Path(track.file_path).stem,
-                    mode=source.title_feat_mode,
-                    max_artists=source.title_feat_max_artists,
+                raw_template = source.text.strip()
+                legacy_placeholders = {
+                    "",
+                    "Text",
+                    "NOW PLAYING\nTrack title\nArtist",
+                    "NOW PLAYING\n곡 제목\n아티스트",
+                }
+                if raw_template in legacy_placeholders:
+                    title = format_display_title(
+                        track.title or Path(track.file_path).stem,
+                        mode=source.title_feat_mode,
+                        max_artists=source.title_feat_max_artists,
+                    )
+                    artist = track.artist or "Unknown artist"
+                    album = f"\n{track.album}" if track.album else ""
+                    source.text = f"{title}\n{artist}{album}"
+                else:
+                    source.text = expand_track_template(
+                        source.text, track, track_number, track_total,
+                        global_seconds - elapsed_seconds,
+                        elapsed_seconds, playlist_duration_seconds,
+                        time_format=source.time_format,
+                        title_feat_mode=source.title_feat_mode,
+                        title_feat_max_artists=source.title_feat_max_artists,
+                        playlist_tracks=playlist_tracks,
+                    )
+                original_label = source.now_playing_label
+                if "%" in original_label:
+                    source.now_playing_label = expand_track_template(
+                        original_label, track, track_number, track_total,
+                        global_seconds - elapsed_seconds,
+                        elapsed_seconds, playlist_duration_seconds,
+                        time_format=source.time_format,
+                        title_feat_mode=source.title_feat_mode,
+                        title_feat_max_artists=source.title_feat_max_artists,
+                        playlist_tracks=playlist_tracks,
+                    )
+                lyric_offset = next(
+                    (
+                        item.source.subtitle_timing_offset
+                        for item in source_items
+                        if item.source.source_type is SourceType.LYRICS
+                        and item.source.id not in hidden_source_ids
+                    ),
+                    0.0,
                 )
-                artist = track.artist or "Unknown artist"
-                album = f"\n{track.album}" if track.album else ""
-                source.text = f"NOW PLAYING\n{title}\n{artist}{album}"
+                effective_duration = resolve_now_playing_duration(
+                    source.now_playing_duration,
+                    source.now_playing_duration_mode,
+                    track,
+                    lyric_timing_offset=lyric_offset,
+                )
                 exit_state = resolve_now_playing_exit_state(
-                    screen_elapsed, source.now_playing_duration, source.now_playing_exit_duration,
+                    screen_elapsed, effective_duration, source.now_playing_exit_duration,
                 )
+                original_cards.append((graphics_item, graphics_item.now_playing_frame,
+                                       graphics_item.now_playing_resolved_duration,
+                                       graphics_item.karaoke_info, graphics_item.karaoke_cover,
+                                       original_label))
+                if (source.now_playing_style == "karaoke_album" or source.now_playing_show_cover) and exit_state.visible:
+                    graphics_item.karaoke_cover = cover_for_capture()
+                graphics_item.karaoke_info = (track_number, track.pitch_semitones)
+                graphics_item.now_playing_resolved_duration = effective_duration
+                graphics_item.now_playing_frame = (screen_elapsed, exit_state.exit_progress or 0.0)
                 graphics_item.setVisible(exit_state.visible)
                 if exit_state.exit_progress is not None:
                     exit_progress = exit_state.exit_progress
@@ -1992,10 +2211,19 @@ class CanvasSnapshot:
                     graphics_item.source.gradient.start_color = gradient_colors[0]
                     graphics_item.source.gradient.end_color = gradient_colors[1]
                 graphics_item.update()
+            for graphics_item, frame, resolved_dur, info, cover, orig_label in original_cards:
+                graphics_item.karaoke_cover = cover
+                graphics_item.karaoke_info = info
+                graphics_item.now_playing_frame = frame
+                graphics_item.now_playing_resolved_duration = resolved_dur
+                graphics_item.source.now_playing_label = orig_label
+            for graphics_item, cycle_transition in original_text_cycles:
+                graphics_item._text_cycle_transition = cycle_transition
             for graphics_item, text in original_text:
                 graphics_item.source.text = text
                 graphics_item.update()
-            for graphics_item, current_line, line_count in original_subtitle_lines:
+            for graphics_item, current_line, line_count, rows in original_subtitle_lines:
+                graphics_item._karaoke_rows = rows
                 graphics_item.source.subtitle_current_line = current_line
                 graphics_item.source.subtitle_current_line_count = line_count
                 graphics_item.update()

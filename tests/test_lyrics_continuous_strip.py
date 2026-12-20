@@ -70,6 +70,87 @@ class LyricsContinuousStripTests(unittest.TestCase):
         self.assertIsNone(item._subtitle_strip_window)
         return rows, frame, windows[-1]
 
+    def test_karaoke_design_swaps_sides_and_restores_capture_state(self):
+        scene, item, track = self.scene(subtitle_design="karaoke", subtitle_font_design="classic",
+                                        subtitle_context_lines=0, subtitle_next_lines=0)
+        rows, _, _ = self.observe(scene, item, track, 3)
+        self.assertEqual(set(rows), {track.lyrics[1]["text"], "Short"})
+        top, bottom = rows["Short"][0], rows[track.lyrics[1]["text"]][0]
+        self.assertLess(top.bottom(), bottom.top())
+        self.assertLess(top.left(), bottom.left())
+        rows, _, _ = self.observe(scene, item, track, 8.5)
+        self.assertEqual(set(rows), {"Original", "Translation"})
+        rows, _, _ = self.observe(scene, item, track, 15)
+        self.assertEqual(set(rows), {track.lyrics[6]["text"], "End"})
+        self.assertEqual(item._karaoke_rows, ())
+
+    def test_karaoke_uses_word_clock_and_saves_both_designs(self):
+        scene, item, track = self.scene(subtitle_design="karaoke")
+        track.lyrics[0].update(format="ttml", words=[
+            {"start": 1., "end": 2., "text": "Opening", "offset": 0}])
+        early = self.observe(scene, item, track, .1)[1]
+        self.assertEqual(early, self.observe(scene, item, track, .8)[1])
+        self.assertNotEqual(early, self.observe(scene, item, track, 1.5)[1])
+        item.source.subtitle_font_design = "classic"
+        restored = Source.from_dict(item.source.to_dict())
+        self.assertEqual((restored.subtitle_design, restored.subtitle_font_design), ("karaoke", "classic"))
+
+    def test_karaoke_matches_realtime_for_overlapping_words_and_seeks(self):
+        from app.preview.canvas_snapshot import _karaoke_rows
+        from app.preview.frame_state import (
+            resolve_lyrics_cue_state, resolve_lyrics_overlapping_word_ranges, resolve_lyrics_word_reveal,
+        )
+        scene, item, track = self.scene(subtitle_design="karaoke", subtitle_karaoke_enabled=True,
+                                        subtitle_karaoke_offset=.1)
+        track.lyrics = [dict(start=0., end=3., text="하늘 바다", format="ttml", words=[
+            dict(start=0., end=2., offset=0, text="하늘"),
+            dict(start=1., end=3., offset=3, text="바다"),
+        ])]
+        for elapsed in (.9, 1.15, 2.25, .4):
+            state = resolve_lyrics_cue_state(track, elapsed, 0, 0, "none", 0, whole_lines=True)
+            row = _karaoke_rows(track, item.source, elapsed, state)[0]
+            self.assertEqual(row[4], resolve_lyrics_word_reveal(track, item.source, elapsed, state, None)[0])
+            ranges = resolve_lyrics_overlapping_word_ranges(track, item.source, elapsed, state, None)
+            self.assertEqual(row[5], ranges[0])
+            if elapsed == .9:
+                self.assertEqual(row[5], ((0., 1.),))
+        first = self.observe(scene, item, track, .9)[1]
+        self.assertNotEqual(first, self.observe(scene, item, track, 1.15)[1])
+        self.assertEqual(first, self.observe(scene, item, track, .9)[1])
+
+    def test_karaoke_realtime_untimed_line_does_not_estimate_words(self):
+        scene, item, track = self.scene(subtitle_design="karaoke", subtitle_karaoke_enabled=True)
+        self.assertEqual(self.observe(scene, item, track, .2)[1], self.observe(scene, item, track, 1.6)[1])
+
+    def test_karaoke_break_and_opening(self):
+        scene, item, track = self.scene(subtitle_design="karaoke", subtitle_font_design="classic")
+        track.lyrics = [
+            {"start": 5, "end": 7, "text": "First"},
+            {"start": 17, "end": 19, "text": "Second"},
+            {"start": 19, "end": 21, "text": "Third"},
+        ]
+        def capture(time):
+            return self.observe(scene, item, track, time)[:2]
+
+        self.assertFalse(capture(.5)[0])
+        self.assertEqual(set(capture(7.5)[0]), {"First"})
+        self.assertFalse(capture(8)[0])
+        self.assertEqual(set(capture(13)[0]), {"Second", "Third"})
+        frames = [capture(t)[1] for t in (15, 15.5, 16, 16.5)]
+        for left, right in zip(frames, frames[1:]):
+            self.assertNotEqual(left, right)
+        self.assertEqual(frames[0], capture(15)[1])
+        item.source.subtitle_break_count = 0
+        self.assertFalse(capture(14)[0])
+        self.assertEqual(capture(15)[1], capture(16.5)[1])
+
+    def test_karaoke_fill_changes_with_time_and_seeks(self):
+        scene, item, track = self.scene(subtitle_design="karaoke")
+        early = self.observe(scene, item, track, .3)[1]
+        late = self.observe(scene, item, track, 1.8)[1]
+        self.assertNotEqual(early, late)
+        self.assertEqual(early, self.observe(scene, item, track, .3)[1])
+
     def test_held_cue_extent_uses_first_matching_row_and_stops(self):
         def rows():
             yield (0, 0, 1.0)

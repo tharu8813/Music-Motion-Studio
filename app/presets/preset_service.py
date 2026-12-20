@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from app.models.source import Gradient, Shadow, Source, SourceType
+from app.presets.element_templates import build_karaoke_top_bar
 
 
 @dataclass(frozen=True, slots=True)
@@ -573,6 +574,34 @@ def karaoke() -> list[Source]:
     ]
 
 
+def karaoke_bar() -> list[Source]:
+    """Coin-karaoke stage with a cycling top info bar, karaoke intro card, and lyrics."""
+    return [
+        replace(_background("#081633", mode="album_art", ambient=True), brightness=-32),
+        *build_karaoke_top_bar(1280.0, 720.0, base_z=1),
+        replace(
+            _now_playing(60, 468, 1160, 210, "#0A142B", 4, style="karaoke_album", seconds=7.5, exit_style="fade"),
+            font_size=26,
+            now_playing_label="NOW PLAYING",
+        ),
+        replace(
+            _lyrics(90, 430, 1100, 220, "#FFFFFF", 5),
+            font_size=38,
+            font_weight=800,
+            subtitle_design="karaoke",
+            subtitle_font_design="karaoke",
+            subtitle_karaoke_enabled=True,
+            subtitle_accent_enabled=True,
+            subtitle_accent_color="#56D4FF",
+            subtitle_current_line=0,
+            text_stroke_width=3.0,
+            text_stroke_color="#0A1B4A",
+            text_shadow_glyph=True,
+            shadow=Shadow(True, "#000000", 10, 0, 3, 0.65),
+        ),
+    ]
+
+
 def cinema() -> list[Source]:
     """Letterboxed film frame with outlined subtitles on the lower edge."""
     return [
@@ -714,6 +743,7 @@ class PresetService:
         PresetDefinition("vinyl", "바이닐", "Vinyl", "원형 비주얼라이저 안에서 도는 원형 앨범 커버", "A spinning circular cover inside a radial visualizer ring", vinyl),
         PresetDefinition("frost", "프로스트", "Frost", "프로스트 글래스 위의 가사와 스테레오 레벨미터, 곡 시작 알림", "Lyrics on frosted glass with a stereo meter and a track-start toast", frost),
         PresetDefinition("karaoke", "실시간 가사", "Real-time lyrics", "크게 빛나는 가사, TTML 단어별 노란 강조와 앨범 아트 배경", "Big glowing lyrics, yellow TTML word highlighting and album art background", karaoke),
+        PresetDefinition("karaoke_bar", "노래방 정보바", "Karaoke Bar", "상단 현재곡·예약곡 순환 바, 남은 곡·남은 분 표시와 노래방 스타일 가사", "Top cycling current/upcoming track bar, remaining tracks & minutes badge and karaoke lyrics", karaoke_bar),
         PresetDefinition("flow", "플로우", "Flow", "떠 있는 커버와 오른쪽을 채우는 스트리밍 앱 스타일 가사", "Streaming-app lyrics view beside a floating cover", flow),
         PresetDefinition("cinema", "시네마 자막", "Cinema", "레터박스 영화 화면과 테두리 있는 하단 자막", "Letterboxed film frame with outlined subtitles", cinema),
         PresetDefinition("poster", "리릭 포스터", "Lyric Poster", "아치형 커버와 세리프 타이포, 왼쪽 정렬 가사의 에디토리얼 레이아웃", "Editorial layout with an arched cover, serif type and left-aligned lyrics", poster),

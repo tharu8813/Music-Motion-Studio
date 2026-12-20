@@ -55,7 +55,7 @@ class LiveMixPlayer(QObject):
                 self.clips[index] = clip
                 self.pending[index] = True
                 player = self.players[index]
-                url = QUrl.fromLocalFile(str(Path(self.tracks[clip.track_id].file_path).resolve()))
+                url = QUrl.fromLocalFile(str(Path(self.tracks[clip.track_id].playback_path).resolve()))
                 if player.source() != url:
                     player.setSource(url)
             if seek:

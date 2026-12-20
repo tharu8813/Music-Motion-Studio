@@ -2473,6 +2473,63 @@ class FunctionalRegressionTests(unittest.TestCase):
         self.assertGreater(ink_height(30.0), ink_height(0.0) + 40)
         self.assertLess(ink_height(-6.0), ink_height(0.0))
 
+    def test_karaoke_cover_changes_with_track(self) -> None:
+        from PySide6.QtGui import QPixmap
+        scene = CanvasScene()
+        item = SourceItem(Source(SourceType.NOW_PLAYING, "NP", width=1280, height=720,
+                                 now_playing_style="karaoke_album"))
+        scene.addItem(item)
+        def capture(*args, **kwargs):
+            self.assertEqual(item.karaoke_cover.toImage().pixelColor(0, 0), QColor(color))
+            return QImage(1, 1, QImage.Format.Format_ARGB32)
+
+        for index, color in enumerate(("red", "blue"), 1):
+            cover = QPixmap(50, 40)
+            cover.fill(QColor(color))
+            track = PlaylistTrack(f"{index}.wav", color, duration_seconds=10.)
+            with patch("app.preview.canvas_snapshot.extract_track_cover", return_value=cover), \
+                    patch.object(CanvasSnapshot, "capture", side_effect=capture):
+                CanvasSnapshot.capture_track(scene, track, index, 2, 0., elapsed_seconds=.5)
+            self.assertIsNone(item.karaoke_cover)
+
+    def test_now_playing_motion_is_seekable_and_masks_clear(self) -> None:
+        for style, effect in (("vinyl", "record_rings"), ("pulse", "eq_shutters"),
+                              ("karaoke", "eq_shutters"), ("karaoke_album", "record_rings")):
+            item = SourceItem(Source(
+                SourceType.NOW_PLAYING, "NP", width=960, height=540,
+                fill_color="#192234", outline_color="#FFFFFF",
+                text="NOW PLAYING\n" + "Long title " * 10 + "\nArtist",
+                now_playing_style=style, now_playing_exit_animation=effect,
+            ))
+
+            def render(seconds: float, progress: float = 0.0) -> QImage:
+                item.now_playing_frame = (seconds, progress)
+                image = QImage(960, 540, QImage.Format.Format_ARGB32_Premultiplied)
+                image.fill(0)
+                with QPainter(image) as painter:
+                    item.paint(painter, None)
+                return image
+
+            with self.subTest(style=style):
+                full = render(1.8)
+                blank = full.copy()
+                blank.fill(0)
+                if style.startswith("karaoke"):
+                    self.assertEqual(blank, render(0.0))
+                    opening = render(.5)
+                    self.assertNotEqual(blank, opening)
+                    self.assertNotEqual(full, opening)
+                    self.assertNotEqual(opening, render(1.0))
+                    item.karaoke_info = (1, 2)
+                    self.assertNotEqual(full, render(1.8))
+                    item.karaoke_info = (1, 0)
+                self.assertNotEqual(full, render(1.4))
+                self.assertEqual(full, render(1.8))
+                partial = render(1.8, .5)
+                self.assertNotEqual(full, partial)
+                self.assertNotEqual(blank, partial)
+                self.assertEqual(blank, render(2.0, 1.0))
+
     def test_now_playing_label_text_and_alignment(self) -> None:
         def render(**options: object) -> QImage:
             item = SourceItem(Source(

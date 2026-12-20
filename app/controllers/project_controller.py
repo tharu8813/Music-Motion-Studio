@@ -105,7 +105,10 @@ class ProjectController:
         else:
             window.canvas.refit_artboard()
         window.store.replace(document.sources, document.groups)
+        window.automix_analyses.clear()
+        window.automix_structures.clear()
         window.playlist_service.replace(document.playlist)
+        window._sync_playlist_analyses()
         window._synchronize_content_library()
 
     def thumbnail_image(self) -> QImage:
@@ -208,7 +211,10 @@ class ProjectController:
             window._project_language_metadata = window.translator.language.value
             window.project_content_service.replace([])
             window.store.replace([])
+            window.automix_analyses.clear()
+            window.automix_structures.clear()
             window.playlist_service.replace([])
+            window._sync_playlist_analyses()
             window.canvas.scene_model.set_artboard_size(canvas_width, canvas_height)
             window.grid_action.setChecked(True)
             window.canvas.scene_model.snap_enabled = True
@@ -602,6 +608,7 @@ class ProjectController:
             if self.media_relinked:
                 window._autosave_debounce_timer.start()
             window._update_project_status()
+            self._check_missing_track_analyses()
             message = "프로젝트를 불러왔습니다." if window.translator.is_korean else "Project loaded."
             window.statusBar().showMessage(message, 4000)
             return True
@@ -635,6 +642,33 @@ class ProjectController:
             window._update_project_status()
             self.show_load_crash(path, stage, error, rollback_error)
             return False
+
+    def _check_missing_track_analyses(self) -> None:
+        """Warn and analyze all tracks when a loaded project lacks saved track analysis."""
+        window = self.window
+        playable = [track for track in window.playlist_service.tracks if track.file_path]
+        if not playable:
+            return
+        missing = [track for track in playable if track.id not in window.automix_analyses]
+        if not missing:
+            return
+        korean = window.translator.is_korean
+        QMessageBox.warning(
+            window,
+            "곡 분석 정보 없음" if korean else "Missing track analysis data",
+            (
+                f"이 프로젝트에는 저장된 곡 분석 정보(BPM, 박자 등)가 없는 곡이 {len(missing)}곡 있습니다.\n\n"
+                "이전 버전에서 저장된 프로젝트이거나 아직 분석이 저장되지 않은 곡입니다.\n"
+                "지금 모든 곡을 자동으로 분석합니다."
+                if korean else
+                f"This project has {len(missing)} track(s) without saved analysis data (BPM, beats, etc.).\n\n"
+                "This project may have been saved in an older version or before analysis was stored.\n"
+                "All tracks will now be analyzed automatically."
+            ),
+            QMessageBox.StandardButton.Ok,
+            QMessageBox.StandardButton.Ok,
+        )
+        window.background_automix.analyze_all_tracks(show_immediately=True)
 
     _LOAD_DIALOG_DELAY_MS = 400
 

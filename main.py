@@ -205,9 +205,11 @@ def main() -> int:
             splash.show()
             application.setQuitOnLastWindowClosed(True)
     from app.utils.temp_cleanup import sweep_stale_temp_dirs
+    from app.services.project_service import ProjectService
 
     if not safe_mode:
         threading.Thread(target=sweep_stale_temp_dirs, daemon=True).start()
+        threading.Thread(target=ProjectService.cleanup_cache, daemon=True).start()
     splash.set_status("분석 환경을 준비하는 중…", "Preparing audio analysis…", 30)
     from app.automix.cache import cache_directories, prune_caches
 

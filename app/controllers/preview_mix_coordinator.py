@@ -10,6 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
+from app.utils.temp_cleanup import PreviewTemporaryDirectory
+
 if TYPE_CHECKING:
     from app.ui.main_window import MainWindow
 
@@ -56,7 +58,7 @@ class PreviewMixCoordinator:
         from app.renderer.ffmpeg_renderer import FFmpegRenderer
 
         window = self.window
-        temp_dir = TemporaryDirectory(prefix="playlist-preview-audio-", ignore_cleanup_errors=True)
+        temp_dir = PreviewTemporaryDirectory(prefix="playlist-preview-audio-", ignore_cleanup_errors=True)
         cache_key = preview_mix_key(
             executable, tracks, transition_mode, crossfade_seconds,
             automix_settings, audio_effects,

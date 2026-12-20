@@ -30,13 +30,18 @@ def _token_description(translator: Translator, name: str) -> str:
         "artist": translator.literal("Current track artist", "현재 곡의 아티스트"),
         "album": translator.literal("Current track album", "현재 곡의 앨범"),
         "track": translator.literal("Current track number", "현재 곡 번호"),
+        "track_padded": translator.literal("Current track number (01 format)", "현재 곡 번호 (01 형식)"),
         "track_total": translator.literal("Total number of tracks", "플레이리스트의 전체 곡 수"),
         "filename": translator.literal("Current audio filename", "현재 오디오 파일 이름"),
+        "pitch": translator.literal("Current track key/pitch shift (+2, 0, -1)", "현재 곡의 키(음정) 변경 값 (+2, 0, -1)"),
         "current_time": translator.literal(
             "Current track time (legacy alias)", "현재 곡의 재생 시간 (이전 이름)",
         ),
         "total_time": translator.literal(
             "Current track duration (legacy alias)", "현재 곡의 전체 길이 (이전 이름)",
+        ),
+        "remaining_time": translator.literal(
+            "Remaining time in the current track", "현재 곡의 남은 재생 시간",
         ),
         "track_current_time": translator.literal(
             "Elapsed time in the current track", "현재 곡의 재생 시간",
@@ -50,8 +55,32 @@ def _token_description(translator: Translator, name: str) -> str:
         "video_total_time": translator.literal(
             "Duration of the complete video", "전체 영상의 길이",
         ),
+        "remaining_tracks": translator.literal(
+            "Number of upcoming tracks left", "남은 예약 곡 수",
+        ),
+        "remaining_tracks_padded": translator.literal(
+            "Number of upcoming tracks left (000 format)", "남은 예약 곡 수 (000 형식)",
+        ),
+        "remaining_minutes": translator.literal(
+            "Remaining playlist time in minutes", "남은 전체 재생 시간 (분 환산)",
+        ),
+        "remaining_minutes_padded": translator.literal(
+            "Remaining playlist time in minutes (000 format)", "남은 전체 재생 시간 (000분 형식)",
+        ),
+        "next_title": translator.literal("Next track title — (0)=next, (1)=2nd next; :10... truncates", "다음 곡 제목 — (0)=다음, (1)=다다음, :10...=글자 제한"),
+        "next_artist": translator.literal("Next track artist — (0)=next, (1)=2nd next; :10... truncates", "다음 곡 아티스트 — (0)=다음, (1)=다다음, :10...=글자 제한"),
+        "next_album": translator.literal("Next track album — (0)=next, (1)=2nd next; :10... truncates", "다음 곡 앨범 — (0)=다음, (1)=다다음, :10...=글자 제한"),
+        "next_track": translator.literal("Next track number — (0)=next, (1)=2nd next; :02 pads", "다음 곡 번호 — (0)=다음, (1)=다다음, :02=0채움"),
+        "next_track_padded": translator.literal("Next track number (02 format) — (0)=next, (1)=2nd next", "다음 곡 번호 (02 형식) — (0)=다음, (1)=다다음"),
     }
-    return descriptions[name]
+    desc = descriptions[name]
+    if name in {"title", "artist", "album", "filename"}:
+        return f"{desc} · " + translator.literal("Tip: :10... truncates", "팁: :10...=글자 제한")
+    if name in {"track", "track_total", "remaining_tracks", "remaining_minutes"}:
+        return f"{desc} · " + translator.literal("Tip: :02 / :002 pads", "팁: :02 / :002=0채움")
+    if name == "pitch":
+        return f"{desc} · " + translator.literal("Tip: :round / :.1f formats", "팁: :round / :.1f=반올림")
+    return desc
 
 
 class _TokenEditor(Protocol):
@@ -170,7 +199,7 @@ class TokenCompletionPopup(QFrame):
 class _TokenCompletionMixin:
     """Shared pairing, filtering, navigation, and insertion behavior."""
 
-    _TOKEN_QUERY = re.compile(r"^[a-z_]*$", re.IGNORECASE)
+    _TOKEN_QUERY = re.compile(r"^[a-z0-9_]*$", re.IGNORECASE)
 
     def _init_token_completion(self, translator: Translator) -> None:
         self.translator = translator

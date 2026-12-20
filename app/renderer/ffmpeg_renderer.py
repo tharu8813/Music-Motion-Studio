@@ -311,6 +311,26 @@ def uses_gapless_playlist(tracks: list[PlaylistTrack]) -> bool:
     return len(tracks) > 1 and all(track.start_time_seconds is None for track in tracks)
 
 
+class _TrackMeter:
+    """Collect numeric 100 ms blocks while FFmpeg still drains the full stream."""
+
+    def __init__(self):
+        from app.automix.parallel_mix import _M_LINE
+        self.pattern = _M_LINE
+        self.blocks = []
+
+    def feed(self, line):
+        if match := self.pattern.search(line):
+            self.blocks.append(float(match[2]))
+
+    def result(self, tail):
+        from app.automix.parallel_mix import _TRUE_PEAK
+        peaks = _TRUE_PEAK.findall("".join(tail))
+        if not peaks:
+            return None
+        return self.blocks, float(peaks[-1])
+
+
 class FFmpegRenderer:
     """Normalizes tracks, concatenates them with FFmpeg, then renders an MP4."""
 
@@ -501,7 +521,7 @@ class FFmpegRenderer:
                     f"Validating visual frames {completed}/{total}",
                 ),
             )
-        missing = [track.file_path for track in active_tracks if not Path(track.file_path).is_file()]
+        missing = [track.playback_path for track in active_tracks if not Path(track.playback_path).is_file()]
         if missing:
             raise RenderError(f"Audio file is missing: {missing[0]}")
         selected_settings = settings or RenderSettings()
@@ -1318,8 +1338,8 @@ class FFmpegRenderer:
                 f"Audio duration could not be determined: {invalid_track.title}"
             )
         missing = next(
-            (Path(track.file_path) for track in active_tracks
-             if not Path(track.file_path).is_file()),
+            (Path(track.playback_path) for track in active_tracks
+             if not Path(track.playback_path).is_file()),
             None,
         )
         if missing is not None:
@@ -1360,7 +1380,7 @@ class FFmpegRenderer:
         storage_path_callback=None, transition_mode="none", crossfade_seconds=3.0,
         automix_settings=None, audio_effects: AudioEffectSettings | None = None,
     ) -> RenderResult:
-        """Export the same playlist mix through a lossless intermediate, without visuals."""
+        """Export the playlist mix, reusing the encoded AAC stream for M4A."""
         cancel_event = cancel_event or threading.Event()
         if cancel_event.is_set():
             raise RenderCancelledError("Rendering was cancelled.")
@@ -1378,7 +1398,7 @@ class FFmpegRenderer:
                 transition_mode=transition_mode, crossfade_seconds=crossfade_seconds,
                 progress_callback=progress_callback, cancel_event=cancel_event,
                 plan_callback=plans.append, automix_settings=automix_settings,
-                audio_codec="flac", audio_effects=audio_effects,
+                audio_codec="aac" if format_name == "m4a" else "flac", audio_effects=audio_effects,
             )
             plan = plans[0]
             duration = plan.duration_seconds
@@ -1392,8 +1412,13 @@ class FFmpegRenderer:
             if metadata_path:
                 arguments += ["-map_metadata", "1", "-map_chapters",
                               "1" if format_name in {"mp3", "m4a"} else "-1"]
-            arguments += audio_encoding_arguments(format_name, settings.audio_bitrate)
-            arguments += ["-ar", "48000", "-ac", "2", "-t", f"{duration:.6f}"]
+            if format_name == "m4a":
+                # The video pipeline already produces a 48 kHz stereo AAC mix
+                # at this bitrate. Add metadata without another lossy encode.
+                arguments += ["-c:a", "copy", "-movflags", "+faststart"]
+            else:
+                arguments += audio_encoding_arguments(format_name, settings.audio_bitrate)
+                arguments += ["-ar", "48000", "-ac", "2", "-t", f"{duration:.6f}"]
             try:
                 descriptor, staging_name = mkstemp(
                     prefix=f".{target.stem}-", suffix=f".rendering{target.suffix}", dir=target.parent,
@@ -1647,6 +1672,71 @@ class FFmpegRenderer:
         audio_path = output_directory / ("playlist_audio.flac" if flac else "playlist_audio.m4a")
         codec_args = (["-c:a", "flac", "-compression_level", "0"] if flac else
                       ["-c:a", "aac", "-b:a", settings.audio_bitrate, "-movflags", "+faststart"])
+        from app.preview.gapless_audio_cache import GAPLESS_PREVIEW_CACHE, preview_mix_key
+
+        def mix_key():
+            if not sample_accurate or audio_codec not in ("aac", "flac") or not getattr(self, "executable", None):
+                return None
+            base = preview_mix_key(self.executable, active_tracks, transition_mode, crossfade_seconds,
+                                   automix_settings, audio_effects)
+            if base is None:
+                return None
+            # Strict exports must never consume a preview that used fallback transitions.
+            if flac and not require_automix:
+                return base
+            return ("export", audio_codec, settings.audio_bitrate, require_automix, base)
+
+        if cancel_event.is_set():
+            raise RenderCancelledError("Rendering was cancelled.")
+        key = mix_key()
+        # A previous result in the same staging folder may share its inode with the cache.
+        if audio_path.exists():
+            if any(audio_path.resolve() == Path(track.playback_path).resolve() for track in active_tracks):
+                raise RenderError("Audio staging would overwrite an input track.")
+            audio_path.unlink()
+        cached_plan = GAPLESS_PREVIEW_CACHE.restore(key, audio_path)
+        if cached_plan is not None:
+            self._report(progress_callback, "Combining audio", 0.64, "Reusing prepared audio")
+            if plan_callback is not None:
+                plan_callback(cached_plan)
+            return audio_path
+
+        def finish():
+            if cancel_event.is_set():
+                raise RenderCancelledError("Rendering was cancelled.")
+            if key is not None and key == mix_key():
+                GAPLESS_PREVIEW_CACHE.remember(key, audio_path, resolved_plan)
+            if plan_callback is not None:
+                plan_callback(resolved_plan)
+            return audio_path
+
+        # Preview already applied all EQ, transitions, loudness and project effects.
+        # Encode that lossless mix only once; never re-apply the filter graph.
+        if key is not None and not flac and not require_automix and transition_mode != "automix":
+            preview_path = output_directory / "cached_mix.flac"
+            preview_plan = GAPLESS_PREVIEW_CACHE.restore(key[-1], preview_path)
+            if preview_plan is not None:
+                def encode_progress(line):
+                    seconds = self._parse_progress_seconds(line)
+                    if seconds is not None:
+                        fraction = min(1., max(0., seconds / max(.001, preview_plan.duration_seconds)))
+                        self._report(progress_callback, "Combining audio", .05 + .59 * fraction,
+                                     f"Encoding prepared audio · {fraction:.0%}")
+
+                try:
+                    self._run(["-i", str(preview_path), "-map", "0:a:0", *codec_args,
+                               "-ar", "48000", "-ac", "2", "-progress", "pipe:1", "-nostats",
+                               "-y", str(audio_path)], progress_parser=encode_progress, cancel_event=cancel_event)
+                except RenderCancelledError:
+                    raise
+                except RenderError as error:
+                    LOGGER.warning("Prepared mix unavailable, rebuilding audio: %s", error)
+                else:
+                    resolved_plan = preview_plan
+                    return finish()
+                finally:
+                    preview_path.unlink(missing_ok=True)
+
         if transition_mode == "automix":
             parts = self._render_automix_audio_segments(
                 active_tracks, output_directory, total_duration, progress_callback, cancel_event, accept_plan,
@@ -1656,9 +1746,8 @@ class FFmpegRenderer:
                 # Mixed in parts on every core: measure, normalize and encode them the same way.
                 self._finish_automix_parts(parts, audio_path, codec_args, progress_callback, cancel_event,
                                           audio_effects=audio_effects)
-                if plan_callback is not None:
-                    plan_callback(resolved_plan)
-                return audio_path
+                return finish()
+            key = None  # Never retain a transient AutoMix fallback as a successful mix.
             if require_automix:
                 raise RenderError("AutoMix audio preparation failed. No substitute transition was rendered.")
         if transition_mode in {"automix", "crossfade"}:
@@ -1671,21 +1760,21 @@ class FFmpegRenderer:
                     blended_segments, audio_path, codec_args, progress_callback, cancel_event,
                     audio_effects=audio_effects,
                 )
-                if plan_callback is not None:
-                    plan_callback(resolved_plan)
-                return audio_path
+                return finish()
+            if blended_segments is None:
+                key = None
         gapless = sample_accurate and transition_mode == "none" and uses_gapless_playlist(active_tracks)
+        meters = {} if gapless and total_duration >= 20.0 else None
         virtual_pcm = None
         pcm_manifest = output_directory / "playlist.pcm-list"
         if gapless:
             segments = self._normalize_audio(
                 active_tracks, output_directory, settings, progress_callback, cancel_event,
-                sample_accurate=True,
+                sample_accurate=True, meters=meters,
             )
-            # The lossless preview can read the raw byte stream in order
-            # without appending nearly a gigabyte for a long album. Keep the
-            # physical join as the compatibility fallback (and AAC export path).
-            if flac:
+            # Both encoders can stream the exact PCM bytes without a physical join.
+            # Keep small AAC jobs on the direct path to avoid an extra FFmpeg probe.
+            if flac or (len(segments) > 1 and total_duration >= 20.0):
                 virtual_pcm = self._virtual_gapless_pcm_input(segments, pcm_manifest, cancel_event)
             if virtual_pcm is None:
                 joined, durations = self._join_gapless_pcm(segments, cancel_event)
@@ -1773,7 +1862,7 @@ class FFmpegRenderer:
 
         loudness_filter = self._measure_loudness_filter(
             combining_input_args, cancel_event, measuring_progress,
-            parallel_segments=gapless_parallel_segments,
+            parallel_segments=gapless_parallel_segments, meters=meters,
             parallel_progress=parallel_measure_progress if gapless_parallel_segments else None,
         )
         extra_cleanup: list[Path] = []
@@ -1831,6 +1920,7 @@ class FFmpegRenderer:
                         loudness_filter = None
                         combining_label = "Combining audio"
             if loudness_filter is None:
+                key = None  # A failed measurement or normalization must be retried on the next export.
                 self._run(
                     combining_input_args + self._playlist_audio_filters(audio_effects, total_duration)
                     + combining_output_args,
@@ -1852,9 +1942,7 @@ class FFmpegRenderer:
         # them until the whole temp folder goes at the end of the export.
         for segment in (*segments, concat_path, pcm_manifest):
             segment.unlink(missing_ok=True)
-        if plan_callback is not None:
-            plan_callback(resolved_plan)
-        return audio_path
+        return finish()
 
     @staticmethod
     def _playlist_audio_filters(effects: AudioEffectSettings | None, duration: float,
@@ -1867,7 +1955,7 @@ class FFmpegRenderer:
     def _measure_loudness_filter(
         self, combining_input_args: list[str], cancel_event: threading.Event,
         progress_parser: Callable[[str], None] | None = None,
-        *, parallel_segments: list[Path] | None = None,
+        *, parallel_segments: list[Path] | None = None, meters=None,
         parallel_progress: Callable[[int, int], None] | None = None,
     ) -> str | None:
         """Measure this exact combined audio and build the filter that normalizes it.
@@ -1889,7 +1977,7 @@ class FFmpegRenderer:
         """
         if parallel_segments and len(parallel_segments) >= 2:
             parallel_stats = self._measure_parallel_f32_loudness(
-                parallel_segments, cancel_event, parallel_progress,
+                parallel_segments, cancel_event, parallel_progress, meters=meters,
             )
             if parallel_stats is not None:
                 integrated, true_peak = parallel_stats
@@ -1997,10 +2085,10 @@ class FFmpegRenderer:
 
     def _measure_parallel_f32_loudness(
         self, segments: list[Path], cancel_event: threading.Event,
-        progress_callback: Callable[[int, int], None] | None = None,
+        progress_callback: Callable[[int, int], None] | None = None, *, meters=None,
     ) -> tuple[float, float] | None:
         """Measure raw 48 kHz stereo float32 segments across cores via BS.1770 gating."""
-        from app.automix.parallel_mix import _M_LINE, _TRUE_PEAK, integrated_loudness
+        from app.automix.parallel_mix import integrated_loudness
         from app.automix.renderer import render_workers
         from app.utils.subprocess_utils import lower_thread_if_background
 
@@ -2009,6 +2097,7 @@ class FFmpegRenderer:
         lock = threading.Lock()
 
         def measure_one(segment: Path) -> tuple[list[float], float]:
+            meter = _TrackMeter()
             stderr_lines: list[str] = []
             self._run(
                 [
@@ -2016,25 +2105,27 @@ class FFmpegRenderer:
                     "-loglevel", "info", "-af", "ebur128=peak=true:framelog=info",
                     "-f", "null", "-",
                 ],
-                cancel_event=cancel_event, capture_stderr=stderr_lines,
+                cancel_event=cancel_event, capture_stderr=stderr_lines, stderr_parser=meter.feed,
             )
-            text = "".join(stderr_lines)
-            blocks = [float(m) for _t, m in _M_LINE.findall(text)]
-            peaks = _TRUE_PEAK.findall(text)
+            result = meter.result(stderr_lines)
+            if result is None:
+                raise RenderError("No true peak returned for audio segment.")
             with lock:
                 done[0] += 1
                 count = done[0]
             if progress_callback is not None:
                 progress_callback(count, len(segments))
-            return blocks, (float(peaks[-1]) if peaks else -math.inf)
+            return result
 
         try:
             with ThreadPoolExecutor(
                 max_workers=workers, thread_name_prefix="gapless-loudness",
                 initializer=lower_thread_if_background,
             ) as executor:
-                futures = [executor.submit(copy_context().run, measure_one, segment) for segment in segments]
-                results = [future.result() for future in futures]
+                unique = dict.fromkeys(segments)
+                pending = {path: executor.submit(copy_context().run, measure_one, path)
+                           for path in unique if not meters or path not in meters}
+                results = [pending[path].result() if path in pending else meters[path] for path in segments]
         except RenderCancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - fall back to single-pass ebur128
@@ -2223,7 +2314,7 @@ class FFmpegRenderer:
             parts = render_parts(
                 AutoMixAudioPipeline(self.executable),
                 plan.audio,
-                {track.id: track.file_path for track in active_tracks},
+                {track.id: track.playback_path for track in active_tracks},
                 temporary,
                 workers=render_workers(),
                 cancel_event=cancel_event,
@@ -2296,7 +2387,7 @@ class FFmpegRenderer:
                     parts = render_parts(
                         AutoMixAudioPipeline(self.executable),
                         plan,
-                        {track.id: track.file_path for track in active_tracks},
+                        {track.id: track.playback_path for track in active_tracks},
                         temporary,
                         workers=workers,
                         cancel_event=cancel_event,
@@ -2310,7 +2401,7 @@ class FFmpegRenderer:
                     return parts
             prepared = AutoMixAudioPipeline(self.executable).render(
                 plan,
-                {track.id: track.file_path for track in active_tracks},
+                {track.id: track.playback_path for track in active_tracks},
                 temporary,
                 cancel_event=cancel_event,
                 progress=lambda _stage, fraction, message: self._report(
@@ -2334,7 +2425,7 @@ class FFmpegRenderer:
         Raw AAC and containers without an exact zero-based stream duration have
         no reliable end-padding information; never guess from silence.
         """
-        if Path(track.file_path).suffix.lower() not in {".m4a", ".mp4", ".m4b", ".mov", ".m4v", ".3gp"}:
+        if Path(track.playback_path).suffix.lower() not in {".m4a", ".mp4", ".m4b", ".mov", ".m4v", ".3gp"}:
             return None
         probe = self.executable.with_name("ffprobe.exe" if self.executable.suffix.lower() == ".exe" else "ffprobe")
         if not probe.is_file():
@@ -2346,7 +2437,7 @@ class FFmpegRenderer:
             result = run_probe([
                 str(probe), "-v", "error", "-select_streams", "a:0",
                 "-show_entries", "stream=codec_name,start_pts,duration_ts,time_base,sample_rate:format=format_name",
-                "-of", "json", track.file_path,
+                "-of", "json", track.playback_path,
             ], cancel_event=cancel_event, timeout=15)
             if result.returncode != 0:
                 return None
@@ -2360,7 +2451,7 @@ class FFmpegRenderer:
         except CancelledError as error:
             raise RenderCancelledError("Rendering was cancelled.") from error
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
-            LOGGER.debug("AAC presentation sample count unavailable for %s", track.file_path, exc_info=True)
+            LOGGER.debug("AAC presentation sample count unavailable for %s", track.playback_path, exc_info=True)
             return None
 
     @staticmethod
@@ -2408,9 +2499,14 @@ class FFmpegRenderer:
     def _join_gapless_pcm(segments: list[Path], cancel_event: threading.Event) -> tuple[Path, list[float]]:
         """Append interleaved stereo float PCM without timestamp rounding or silence."""
         durations = FFmpegRenderer._gapless_pcm_durations(segments, cancel_event)
-        # Reuse the first file so the full playlist is never duplicated on disk.
-        with segments[0].open("ab") as destination:
-            for segment in segments[1:]:
+        # Never append to a segment referenced later in the playlist.
+        from collections import Counter
+        remaining = Counter(segments)
+        reuse_first = remaining[segments[0]] == 1 and segments[0].stat().st_nlink == 1
+        joined = segments[0] if reuse_first else segments[0].with_suffix(".joined.f32")
+        sequence = segments[1:] if reuse_first else segments
+        with joined.open("ab" if reuse_first else "wb") as destination:
+            for segment in sequence:
                 with segment.open("rb") as source:
                     while True:
                         if cancel_event.is_set():
@@ -2419,32 +2515,59 @@ class FFmpegRenderer:
                         if not block:
                             break
                         destination.write(block)
-                segment.unlink()
+                remaining[segment] -= 1
+                if not remaining[segment]:
+                    segment.unlink()
         if cancel_event.is_set():
             raise RenderCancelledError("Rendering was cancelled.")
-        return segments[0], durations
+        return joined, durations
 
     def _normalize_audio(self, tracks: list[PlaylistTrack], directory: Path,
                          settings: RenderSettings,
                          progress_callback: Callable[[str, float, str], None] | None,
-                         cancel_event: threading.Event, *, sample_accurate: bool = False) -> list[Path]:
+                         cancel_event: threading.Event, *, sample_accurate: bool = False, meters=None) -> list[Path]:
         """Decode natural sample length, or preserve legacy explicit timeline lengths."""
         segments: list[Path | None] = [None] * len(tracks)
         completed = 0
         progress_lock = threading.Lock()
+        # Repeated playlist entries share the decoded PCM only when the entire
+        # source and per-track filter match. Explicit-duration clips stay separate.
+        groups = {}
+        for index, track in enumerate(tracks):
+            key = (track.playback_path, track.audio_filter) if sample_accurate else index
+            groups.setdefault(key, []).append(index)
+        members = {group[0]: group for group in groups.values()}
         track_seconds = [0.0] * len(tracks)
+        elapsed_total = 0.0
         total_seconds = max(0.001, sum(track.duration_seconds for track in tracks))
         self._report(
             progress_callback, "Preparing audio", 0.05,
             f"Normalizing audio 0/{len(tracks)} complete · 0% total",
         )
 
+        from app.preview.gapless_audio_cache import TRACK_PCM_CACHE, track_pcm_key
+        cache_tracks = sample_accurate and meters is not None and total_seconds >= 600
+
         def normalize(index: int, track: PlaylistTrack) -> tuple[int, Path]:
+            cache_key = None
             output = directory / f"track_{index:04d}.{'f32' if sample_accurate else 'nut'}"
             duration = f"{track.duration_seconds:.6f}"
             pad = f"apad=whole_dur={duration}"
             if sample_accurate:
                 samples = self._aac_presentation_samples(track, cancel_event)
+                if cancel_event.is_set():
+                    raise RenderCancelledError("Rendering was cancelled.")
+                # Staged PCM can be hard-linked into the session cache. A retry
+                # must create a new file instead of truncating a retained inode.
+                if output.exists() and output.stat().st_nlink > 1:
+                    output.unlink()
+                if cache_tracks:
+                    cache_key = track_pcm_key(self.executable, track, samples)
+                    cached = TRACK_PCM_CACHE.restore(cache_key, output)
+                    if cached is not None:
+                        with progress_lock:
+                            meters[output] = cached
+                        return index, output
                 filters = [f"atrim=end_sample={samples}"] if samples is not None else []
                 if track.audio_filter:
                     filters.append(track.audio_filter)
@@ -2453,15 +2576,15 @@ class FFmpegRenderer:
                 timing_args = ["-af", f"{track.audio_filter},{pad}" if track.audio_filter else pad, "-t", duration]
 
             def normalization_progress(line: str) -> None:
+                nonlocal elapsed_total
                 seconds = self._parse_progress_seconds(line)
                 if seconds is None:
                     return
                 with progress_lock:
-                    track_seconds[index] = max(
-                        track_seconds[index],
-                        min(track.duration_seconds, max(0.0, seconds)),
-                    )
-                    fraction = min(1.0, sum(track_seconds) / total_seconds)
+                    current = max(track_seconds[index], min(track.duration_seconds, max(0.0, seconds)))
+                    elapsed_total += current - track_seconds[index]
+                    track_seconds[index] = current
+                    fraction = min(1.0, elapsed_total / total_seconds)
                     self._report(
                         progress_callback, "Preparing audio",
                         0.05 + 0.48 * fraction,
@@ -2473,23 +2596,52 @@ class FFmpegRenderer:
                         ),
                     )
 
-            self._run([
+            args = [
                 # Independent tracks are normalized concurrently, so each small
                 # audio decode gets one FFmpeg worker instead of oversubscribing
                 # every CPU core. PCM output and ordering remain unchanged.
-                "-threads", "1", "-i", track.file_path, "-vn", "-map", "0:a:0",
+                "-threads", "1", "-i", track.playback_path, "-vn", "-map", "0:a:0",
                 *timing_args,
                 # Float: a track's volume/EQ boost may pass full scale, which
                 # loudness normalization brings back down only if nothing clipped.
                 "-c:a", "pcm_f32le", "-ar", "48000", "-ac", "2", "-f", "f32le" if sample_accurate else "nut",
                 "-progress", "pipe:1", "-nostats", "-y", str(output),
-            ], progress_parser=normalization_progress, cancel_event=cancel_event)
+            ]
+            if meters is not None and sample_accurate:
+                # Meter a side branch of the exact 48 kHz stereo float output. Never
+                # route audio through ebur128 (its internal format is double).
+                meter = _TrackMeter()
+                tail = []
+                graph = ",".join([*filters, "aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo",
+                                  "asplit[main][meter];[meter]ebur128=peak=true:framelog=info,anullsink;[main]anull"])
+                pos = args.index("-c:a")
+                command = args[:pos - len(timing_args)] + ["-loglevel", "info", "-filter_threads", "1", "-af", graph] + args[pos:]
+                try:
+                    self._run(command, progress_parser=normalization_progress, cancel_event=cancel_event,
+                              capture_stderr=tail, stderr_parser=meter.feed)
+                except RenderCancelledError:
+                    raise
+                except RenderError as error:
+                    LOGGER.warning("Inline loudness unavailable, using separate passes: %s", error)
+                else:
+                    result = meter.result(tail)
+                    if result is not None:
+                        with progress_lock:
+                            meters[output] = result
+                        if (cache_key is not None and not cancel_event.is_set()
+                                and cache_key == track_pcm_key(self.executable, track, samples)):
+                            TRACK_PCM_CACHE.remember(cache_key, output, result)
+                    return index, output
+            self._run(args, progress_parser=normalization_progress, cancel_event=cancel_event)
             return index, output
 
-        worker_count = self._audio_worker_count(settings, len(tracks))
+        worker_count = self._audio_worker_count(settings, len(members))
+        if meters is not None and settings.work_mode != WORK_MODE_STABLE:
+            from app.automix.renderer import render_workers
+            worker_count = min(len(members), render_workers())
         self._report(
             progress_callback, "Preparing audio", 0.05,
-            f"Normalizing {len(tracks)} independent track(s) with "
+            f"Normalizing {len(members)} independent track(s) with "
             f"{worker_count} parallel worker(s)",
         )
         with ThreadPoolExecutor(
@@ -2499,16 +2651,17 @@ class FFmpegRenderer:
             # concurrently. Preserve native staging child diagnostics across
             # the pool boundary without sharing state between exports.
             futures = [
-                executor.submit(copy_context().run, normalize, index, track)
-                for index, track in enumerate(tracks)
+                executor.submit(copy_context().run, normalize, index, tracks[index])
+                for index in members
             ]
             for future in as_completed(futures):
                 index, output = future.result()
-                segments[index] = output
                 with progress_lock:
-                    track_seconds[index] = tracks[index].duration_seconds
-                    completed += 1
-                    timeline_fraction = min(1.0, sum(track_seconds) / total_seconds)
+                    for position in members[index]:
+                        segments[position] = output
+                        elapsed_total += tracks[position].duration_seconds - track_seconds[position]
+                    completed += len(members[index])
+                    timeline_fraction = min(1.0, elapsed_total / total_seconds)
                     self._report(
                         progress_callback, "Preparing audio",
                         0.05 + 0.48 * timeline_fraction,
@@ -2627,7 +2780,8 @@ class FFmpegRenderer:
     @timed("ffmpeg.process_wall_seconds")
     def _run(self, arguments: list[str], progress_parser: Callable[[str], None] | None = None,
              cancel_event: threading.Event | None = None,
-             capture_stderr: list[str] | None = None) -> None:
+             capture_stderr: list[str] | None = None,
+             stderr_parser: Callable[[str], None] | None = None) -> None:
         """Run FFmpeg, forward machine progress, and terminate safely on cancellation."""
         try:
             if cancel_event is not None and cancel_event.is_set():
@@ -2636,7 +2790,10 @@ class FFmpegRenderer:
                 self.executable, arguments, cancel_event=cancel_event,
             )
             command = [str(self.executable), "-hide_banner", "-loglevel", "error", *arguments]
-            run_ffmpeg(command, progress_parser, cancel_event, capture_stderr)
+            if stderr_parser is None:
+                run_ffmpeg(command, progress_parser, cancel_event, capture_stderr)
+            else:
+                run_ffmpeg(command, progress_parser, cancel_event, capture_stderr, stderr_parser)
         except (FFmpegProcessCancelled, CancelledError) as error:
             raise RenderCancelledError(str(error)) from error
         except FFmpegProcessError as error:

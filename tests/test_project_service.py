@@ -286,6 +286,70 @@ class ProjectServiceTests(unittest.TestCase):
                 ProjectService.save(target, invalid)
             self.assertEqual(target.read_bytes(), previous)
 
+    def test_cache_budget_evicts_oldest_verified_package_across_both_roots(self):
+        with TemporaryDirectory() as raw, patch(
+            "app.services.project_service.gettempdir", return_value=raw,
+        ), ExitStack() as cleanup:
+            cleanup.callback(ProjectService.release_cache_locks)
+            root = Path(raw)
+            audio = root / "song.wav"
+            audio.write_bytes(b"x" * 1024)
+            folders = []
+            for name in ("first", "second"):
+                project = ProjectService.save(root / f"{name}.pvsproj", ProjectDocument(
+                    playlist=[PlaylistTrack(str(audio), "Song")],
+                ))
+                cached = Path(ProjectService.load(project).playlist[0].file_path)
+                folders.append(cached.parent.parent)
+            ProjectService.cleanup_cache(max_bytes=0)
+            self.assertTrue(all(folder.exists() for folder in folders))
+            for folder in folders:
+                ProjectService._cache_locks.pop(folder).unlock()
+            older, newer = folders
+            legacy = root / "PlaylistVideoStudio" / "project-cache" / older.name
+            legacy.parent.mkdir(parents=True)
+            older.rename(legacy)
+            old = time.time() - 86400
+            os.utime(legacy, (old, old))
+            budget = sum(p.stat().st_size for p in newer.rglob("*") if p.is_file())
+            ProjectService.cleanup_cache(max_bytes=budget)
+            self.assertFalse(legacy.exists())
+            self.assertTrue(newer.exists())
+            self.assertTrue(project.exists())
+
+    def test_cache_budget_preserves_recovery_missing_sources_and_changed_bytes(self):
+        with TemporaryDirectory() as raw, patch(
+            "app.services.project_service.gettempdir", return_value=raw,
+        ), patch("app.services.project_cache.QStandardPaths.writableLocation", return_value=raw):
+            root = Path(raw)
+            audio = root / "song.wav"
+            audio.write_bytes(b"audio")
+            package = ProjectService.save(root / "work.pvsproj", ProjectDocument(
+                playlist=[PlaylistTrack(str(audio), "Song")],
+            ))
+            cached = Path(ProjectService.load(package).playlist[0].file_path)
+            folder = cached.parent.parent
+            ProjectService._cache_locks.pop(folder).unlock()
+            recovery = root / "recoveries" / "work.recovery.json"
+            recovery.parent.mkdir()
+            recovery.write_text(json.dumps({"file_path": str(cached)}))
+            ProjectService.cleanup_cache(max_bytes=0)
+            self.assertTrue(cached.exists())
+            recovery.unlink()
+            moved = package.rename(root / "moved.pvsproj")
+            with self.assertLogs("app.services.project_cache", level="WARNING"):
+                ProjectService.cleanup_cache(max_bytes=0)
+            self.assertTrue(cached.exists())
+            moved.rename(package)
+            cached.write_bytes(b"edits")
+            ProjectService.cleanup_cache(max_bytes=0)
+            self.assertEqual(cached.read_bytes(), b"edits")
+            cached.write_bytes(b"audio")
+            ProjectService.cleanup_cache(max_bytes=0)
+            self.assertFalse(folder.exists())
+            self.assertEqual(Path(ProjectService.load(package).playlist[0].file_path).read_bytes(), b"audio")
+            ProjectService._cache_locks.pop(folder).unlock()
+
     def test_cleanup_keeps_media_leased_by_a_running_editor(self):
         with TemporaryDirectory() as raw, patch("app.services.project_service.gettempdir", return_value=raw), ExitStack() as cleanup:
             cleanup.callback(ProjectService.release_cache_locks)

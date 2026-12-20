@@ -220,6 +220,53 @@ def paint_generic_fallback(item: "SourceItem", painter: QPainter, rect: QRectF) 
         "right": Qt.AlignmentFlag.AlignRight,
     }.get(item.source.text_alignment, Qt.AlignmentFlag.AlignHCenter)
     text_rect = rect.adjusted(12, 6, -12, -6)
+    cycle_transition = (
+        getattr(item, "_text_cycle_transition", None)
+        if item.source.source_type is SourceType.TEXT else None
+    )
+    if cycle_transition is not None:
+        prev_text, curr_text, progress, style = cycle_transition
+        metrics = painter.fontMetrics()
+        painter.save()
+        painter.setClipRect(text_rect, Qt.ClipOperation.IntersectClip)
+        base_opacity = painter.opacity()
+        travel = text_rect.height() * 0.78
+        if style == "slide_up":
+            prev_dy = -travel * progress
+            curr_dy = travel * (1.0 - progress)
+        elif style == "slide_down":
+            prev_dy = travel * progress
+            curr_dy = -travel * (1.0 - progress)
+        else:
+            prev_dy = 0.0
+            curr_dy = 0.0
+
+        def _paint_cycle_slide(slide_text: str, dy: float, alpha_scale: float) -> None:
+            if alpha_scale <= 0.001 or not slide_text:
+                return
+            display = " ".join(slide_text.splitlines())
+            if item.source.text_overflow == "ellipsis":
+                display = metrics.elidedText(
+                    display, Qt.TextElideMode.ElideRight, max(1, int(text_rect.width())),
+                )
+            painter.save()
+            painter.setOpacity(base_opacity * alpha_scale)
+            slide_rect = QRectF(
+                text_rect.left(), text_rect.top() + dy,
+                text_rect.width(), text_rect.height(),
+            )
+            item._draw_text(
+                painter, slide_rect,
+                alignment | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
+                display,
+            )
+            painter.restore()
+
+        _paint_cycle_slide(prev_text, prev_dy, 1.0 - progress)
+        _paint_cycle_slide(curr_text, curr_dy, progress)
+        painter.restore()
+        return
+
     text = item._render_text() or item.source.name
     flags = alignment | Qt.AlignmentFlag.AlignVCenter
     overflow_types = {SourceType.TEXT, SourceType.TRACK_LIST}

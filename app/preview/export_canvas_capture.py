@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.animation.now_playing import KARAOKE_STYLES, MOTION_STYLES
 from app.utils.performance import timed
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -20,12 +21,12 @@ from app.models.source import Source, SourceType
 from app.preview.album_art import AMBIENT_FLOW_HZ
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.frame_state import (
-    album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_animations, resolve_lyrics_cue_state, resolve_lyrics_intro_state, resolve_now_playing_exit_state,
+    album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_animations, resolve_lyrics_cue_state, resolve_lyrics_intro_state, resolve_now_playing_duration, resolve_now_playing_exit_state,
     resolve_lyrics_timed_words, resolve_lyrics_overlapping_word_ranges,
     resolve_lyrics_word_reveal,
     lyrics_display_groups, resolve_lyrics_prefetch_progress,
 )
-from app.preview.text_template import expand_track_template
+from app.preview.text_template import expand_track_template, resolve_cycled_text
 from app.utils.title_format import format_display_title
 from app.services.lyrics_intro_service import instrumental_spans
 from app.renderer.export_timeline import ExportFrameSample
@@ -241,21 +242,52 @@ class ExportCanvasCapturer:
                 if source.source_type is SourceType.TIME
                 else source.text
             )
-            content_state = (
-                "text",
-                expand_track_template(
+            time_fmt = source.time_format if source.source_type is SourceType.TIME else "HH:mm"
+            if source.source_type is SourceType.TEXT and source.text_cycle_enabled:
+                cycle_state = resolve_cycled_text(
                     template,
-                    sample.track,
-                    sample.track_number,
-                    len(self.tracks),
-                    global_seconds - sample.elapsed_seconds,
-                    sample.elapsed_seconds,
-                    self.playlist_duration,
-                    time_format=source.time_format if source.source_type is SourceType.TIME else "HH:mm",
-                    title_feat_mode=source.title_feat_mode,
-                    title_feat_max_artists=source.title_feat_max_artists,
-                ),
-            )
+                    screen_elapsed,
+                    source.text_cycle_interval,
+                    source.text_cycle_transition,
+                    source.text_cycle_transition_duration,
+                    lambda text_chunk, _tf=time_fmt: expand_track_template(
+                        text_chunk,
+                        sample.track,
+                        sample.track_number,
+                        len(self.tracks),
+                        global_seconds - sample.elapsed_seconds,
+                        sample.elapsed_seconds,
+                        self.playlist_duration,
+                        time_format=_tf,
+                        title_feat_mode=source.title_feat_mode,
+                        title_feat_max_artists=source.title_feat_max_artists,
+                        playlist_tracks=self.tracks,
+                    ),
+                )
+                content_state = (
+                    "text_cycle",
+                    cycle_state.text,
+                    cycle_state.previous_text if cycle_state.transitioning else None,
+                    round(cycle_state.transition_progress, 4) if cycle_state.transitioning else 1.0,
+                    cycle_state.transition_style if cycle_state.transitioning else "none",
+                )
+            else:
+                content_state = (
+                    "text",
+                    expand_track_template(
+                        template,
+                        sample.track,
+                        sample.track_number,
+                        len(self.tracks),
+                        global_seconds - sample.elapsed_seconds,
+                        sample.elapsed_seconds,
+                        self.playlist_duration,
+                        time_format=time_fmt,
+                        title_feat_mode=source.title_feat_mode,
+                        title_feat_max_artists=source.title_feat_max_artists,
+                        playlist_tracks=self.tracks,
+                    ),
+                )
         elif source.source_type is SourceType.LYRICS:
             cue_state = resolve_lyrics_cue_state(
                 sample.track, sample.elapsed_seconds,
@@ -294,6 +326,7 @@ class ExportCanvasCapturer:
                 transition, cue_state.release_progress, prefetch,
                 cue_state.blur_restore_cue_indices, cue_state.blur_restore_progress,
                 intro_state,
+                sample.elapsed_seconds if source.subtitle_design == "karaoke" else None,
                 word_reveal,
                 resolve_lyrics_overlapping_word_ranges(
                     sample.track, source, sample.elapsed_seconds, cue_state, intro_state, word_reveal=word_reveal,
@@ -304,15 +337,32 @@ class ExportCanvasCapturer:
         elif source.source_type is SourceType.TRACK_LIST:
             content_state = ("track_list", sample.track_number)
         elif source.source_type is SourceType.NOW_PLAYING:
+            lyric_offset = next(
+                (
+                    item.subtitle_timing_offset
+                    for item in self.sources
+                    if item.source_type is SourceType.LYRICS
+                ),
+                0.0,
+            )
+            effective_duration = resolve_now_playing_duration(
+                source.now_playing_duration,
+                source.now_playing_duration_mode,
+                sample.track,
+                lyric_timing_offset=lyric_offset,
+            )
             exit_state = resolve_now_playing_exit_state(
-                screen_elapsed, source.now_playing_duration, source.now_playing_exit_duration,
+                screen_elapsed, effective_duration, source.now_playing_exit_duration,
             )
             if not exit_state.visible:
                 content_state = ("now_playing", "hidden")
             else:
+                uses_cover = source.now_playing_style == "karaoke_album" or source.now_playing_show_cover
                 content_state = (
                     "now_playing",
                     sample.track.file_path,
+                    source.text,
+                    source.now_playing_label,
                     format_display_title(
                         sample.track.title,
                         mode=source.title_feat_mode,
@@ -320,6 +370,9 @@ class ExportCanvasCapturer:
                     ),
                     sample.track.artist,
                     sample.track.album,
+                    (sample.track_number, sample.track.pitch_semitones) if source.now_playing_style in KARAOKE_STYLES else None,
+                    sample.track.cover_path if uses_cover else None,
+                    screen_elapsed if source.now_playing_style in MOTION_STYLES else None,
                     exit_state.exit_progress,
                 )
         elif source.source_type is SourceType.PROGRESS_BAR:

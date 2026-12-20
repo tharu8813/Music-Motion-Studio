@@ -63,6 +63,8 @@ class LyricsSectionTests(unittest.TestCase):
     def test_bindings_kinds_and_previous_line_dependency(self) -> None:
         kinds = {key: kind for key, (_path, _widget, kind) in self.section.bindings().items()}
         self.assertEqual(kinds.pop("subtitle_animation"), "combo")
+        self.assertEqual(kinds.pop("subtitle_design"), "combo")
+        self.assertEqual(kinds.pop("subtitle_font_design"), "combo")
         self.assertEqual(kinds.pop("subtitle_overlap_mode"), "combo")
         self.assertEqual(kinds.pop("subtitle_accent_enabled"), "check")
         self.assertEqual(kinds.pop("subtitle_karaoke_enabled"), "check")
@@ -75,6 +77,7 @@ class LyricsSectionTests(unittest.TestCase):
         self.assertEqual(kinds.pop("subtitle_wrap_to_source"), "combo")
         self.assertEqual(kinds.pop("subtitle_fade_in_animation"), "combo")
         self.assertEqual(kinds.pop("subtitle_fade_out_animation"), "combo")
+        self.assertEqual(kinds.pop("subtitle_break_countdown_style"), "combo")
         self.assertEqual(kinds.pop("subtitle_translation_enabled"), "check")
         self.assertEqual(kinds.pop("subtitle_fallback"), "line")
         self.assertEqual(set(kinds.values()), {"spin"})
@@ -82,6 +85,11 @@ class LyricsSectionTests(unittest.TestCase):
 
         hidden = self.section.hidden_when_off(Source(SourceType.LYRICS, "L", subtitle_context_lines=0))
         self.assertEqual(hidden, {
+            "subtitle_break_hold": False,
+            "subtitle_break_gap": False, "subtitle_break_preview": False,
+            "subtitle_break_count": False, "subtitle_break_countdown_style": False,
+            "subtitle_break_countdown_font_size_offset": False,
+            "subtitle_font_design": False,
             "subtitle_wrap_to_source": False, "subtitle_wrap_width": False,
             "subtitle_previous_opacity": False,
             "subtitle_accent_color": False,

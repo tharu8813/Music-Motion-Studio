@@ -5,10 +5,14 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from math import isfinite
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from app.utils.time_format import format_clock
+
+if TYPE_CHECKING:
+    from app.automix.models import TrackAnalysis
+    from app.automix.structure.models import TrackStructureAnalysis
 
 LEGACY_EQ_BANDS_HZ = (60, 250, 1000, 4000, 12000)
 EQ_BANDS_HZ = (60, 125, 250, 500, 1000, 2000, 4000, 12000)
@@ -77,8 +81,59 @@ class PlaylistTrack:
     volume_db: float = 0.0
     eq_db: list[float] = field(default_factory=list)
     """Five legacy values or eight full EQ gains; empty is flat."""
+    mr_model: str = "original"
+    pitch_semitones: int = 0
+    processed_audio_path: str = ""
     bass_db: float = 0.0
     """Separate low-shelf gain for bass at 100 Hz."""
+    analysis: dict[str, Any] | None = None
+    """Persisted TrackAnalysis fields (BPM, beats, key, vocals, curves, etc.)."""
+    structure_analysis: dict[str, Any] | None = None
+    """Persisted TrackStructureAnalysis fields (intro/outro, sections, energy curve)."""
+
+    @property
+    def playback_path(self) -> str:
+        return self.processed_audio_path or self.file_path
+
+    @property
+    def analyzed_bpm(self) -> float | None:
+        """Return the persisted analyzed BPM when valid, else None."""
+        if not isinstance(self.analysis, dict):
+            return None
+        bpm = self.analysis.get("bpm")
+        if isinstance(bpm, (int, float)) and not isinstance(bpm, bool) and isfinite(float(bpm)) and float(bpm) > 0.0:
+            return float(bpm)
+        return None
+
+    def track_analysis(self) -> "TrackAnalysis | None":
+        """Rebuild a validated TrackAnalysis from persisted fields, or None."""
+        if not isinstance(self.analysis, dict) or not self.file_path:
+            return None
+        from app.automix.models import TrackAnalysis
+
+        try:
+            return TrackAnalysis.from_cache_fields(self.id, self.file_path, self.analysis)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def track_structure(self) -> "TrackStructureAnalysis | None":
+        """Rebuild a validated TrackStructureAnalysis from persisted fields, or None."""
+        if not isinstance(self.structure_analysis, dict) or not self.file_path:
+            return None
+        from app.automix.structure.models import TrackStructureAnalysis
+
+        try:
+            return TrackStructureAnalysis.from_cache_fields(self.id, self.file_path, self.structure_analysis)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def set_analysis(self, analysis: "TrackAnalysis | None") -> None:
+        """Persist a TrackAnalysis on this track (or clear it when None)."""
+        self.analysis = analysis.to_cache_fields() if analysis is not None else None
+
+    def set_structure_analysis(self, structure: "TrackStructureAnalysis | None") -> None:
+        """Persist a TrackStructureAnalysis on this track (or clear it when None)."""
+        self.structure_analysis = structure.to_cache_fields() if structure is not None else None
 
     @property
     def audio_filter(self) -> str:
@@ -96,8 +151,33 @@ class PlaylistTrack:
         return format_clock(round(self.duration_seconds), hours=False)
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert the model to JSON-compatible data."""
-        return asdict(self)
+        """Convert the model to JSON-compatible data without recursive deepcopy overhead."""
+        payload: dict[str, Any] = {
+            "file_path": self.file_path,
+            "title": self.title,
+            "artist": self.artist,
+            "album": self.album,
+            "duration_seconds": self.duration_seconds,
+            "start_time_seconds": self.start_time_seconds,
+            "enabled": self.enabled,
+            "lyrics_path": self.lyrics_path,
+            "lyrics": list(self.lyrics),
+            "lyrics_timing_offset_seconds": self.lyrics_timing_offset_seconds,
+            "id": self.id,
+            "cover_path": self.cover_path,
+            "video_paths": list(self.video_paths),
+            "volume_db": self.volume_db,
+            "eq_db": list(self.eq_db),
+            "mr_model": self.mr_model,
+            "pitch_semitones": self.pitch_semitones,
+            "processed_audio_path": self.processed_audio_path,
+            "bass_db": self.bass_db,
+        }
+        if self.analysis is not None:
+            payload["analysis"] = self.analysis
+        if self.structure_analysis is not None:
+            payload["structure_analysis"] = self.structure_analysis
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PlaylistTrack":
@@ -109,6 +189,10 @@ class PlaylistTrack:
             raise ValueError("Every playlist track must have a non-empty string ID.")
         if not isinstance(track.file_path, str) or not isinstance(track.title, str):
             raise ValueError("Playlist file paths and titles must be strings.")
+        if (track.mr_model not in ("original", "umx", "hq3")
+                or type(track.pitch_semitones) is not int or not -12 <= track.pitch_semitones <= 12
+                or not isinstance(track.processed_audio_path, str)):
+            raise ValueError("Invalid instrumental or key settings.")
         if not isinstance(track.cover_path, str):
             raise ValueError("Playlist cover paths must be strings.")
         if not isinstance(track.video_paths, list) or not all(
@@ -142,6 +226,16 @@ class PlaylistTrack:
         if (not isinstance(track.bass_db, (int, float)) or isinstance(track.bass_db, bool)
                 or not isfinite(float(track.bass_db)) or abs(track.bass_db) > BASS_LIMIT_DB):
             raise ValueError(f"Track '{track.title}' has invalid bass boost.")
+        if track.analysis is not None:
+            if not isinstance(track.analysis, dict):
+                raise ValueError(f"Track '{track.title}' has invalid analysis data.")
+            if track.file_path and track.track_analysis() is None:
+                track.analysis = None
+        if track.structure_analysis is not None:
+            if not isinstance(track.structure_analysis, dict):
+                raise ValueError(f"Track '{track.title}' has invalid structure analysis data.")
+            if track.file_path and track.track_structure() is None:
+                track.structure_analysis = None
         for cue in track.lyrics:
             if not isinstance(cue, dict) or not isinstance(cue.get("text", ""), str):
                 raise ValueError(f"Track '{track.title}' contains an invalid lyric cue.")
