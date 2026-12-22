@@ -1661,22 +1661,17 @@ class MainWindowPreviewTests(MainWindowTestCase):
         self.assertIs(received["settings"], AUTOMIX_SETTINGS)
         self.assertIs(fallback_start.call_args.kwargs["automix_settings"], AUTOMIX_SETTINGS)
 
-    def test_automix_analysis_is_skipped_when_project_setting_is_off(self) -> None:
+    def test_track_analysis_starts_in_every_transition_mode(self) -> None:
+        # BPM, beats and structure also drive tempo sync and karaoke lyrics.
         self.window.playlist_service.replace([
             PlaylistTrack("a.mp3", "A", duration_seconds=30.0),
         ])
-        with patch.object(self.window.automix_analysis_controller, "start") as start:
-            self.window._maybe_start_automix_analysis()
-        start.assert_not_called()
-
-    def test_automix_analysis_is_skipped_when_transition_mode_is_crossfade(self) -> None:
-        self.window.project_settings = replace(self.window.project_settings, transition_mode="crossfade")
-        self.window.playlist_service.replace([
-            PlaylistTrack("a.mp3", "A", duration_seconds=30.0),
-        ])
-        with patch.object(self.window.automix_analysis_controller, "start") as start:
-            self.window._maybe_start_automix_analysis()
-        start.assert_not_called()
+        for mode in ("none", "crossfade"):
+            with self.subTest(mode=mode):
+                self.window.project_settings = replace(self.window.project_settings, transition_mode=mode)
+                with patch.object(self.window.automix_analysis_controller, "start") as start:
+                    self.window._maybe_start_automix_analysis()
+                start.assert_called_once()
 
     def test_automix_analysis_can_start_without_ffmpeg(self) -> None:
         from app.renderer.ffmpeg_renderer import FFmpegNotFoundError

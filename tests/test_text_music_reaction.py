@@ -33,6 +33,33 @@ from app.utils.i18n import Translator
 
 
 class TextMusicReactionTests(unittest.TestCase):
+    def test_native_sampler_groups_only_equal_profiles_offsets_and_clocks(self):
+        from app.renderer.native_dynamic_layers import CanvasReactionSampler
+
+        a, b = PlaylistTrack("", "A"), PlaylistTrack("", "B")
+        sources = [
+            Source(kind, str(i), music_reactive_enabled=True, music_reactive_strength=strength,
+                   music_reactive_offset=offset, music_reactive_band=band)
+            for i, (kind, strength, offset, band) in enumerate((
+                (SourceType.BACKGROUND, 0.01, 0, "bass"),
+                (SourceType.LYRICS, 0.3, 0, "bass"),
+                (SourceType.TEXT, 0.1, 0.1, "bass"),
+                (SourceType.IMAGE, 0.2, 0, "mid"),
+            ))
+        ]
+        envelopes = {a.id: [0.1, 0.2, 0.3], b.id: [0.4, 0.5, 0.6],
+                     (a.id, sources[-1].music_reaction_profile): [0.7, 0.8, 0.9]}
+        sampler = CanvasReactionSampler(10, sources, envelopes)
+        with patch.object(PythonVisualizerRenderer, "music_reaction_level",
+                          wraps=PythonVisualizerRenderer.music_reaction_level) as read:
+            held = sampler.at(a, 0.1)
+            self.assertIs(sampler.at(a, 0.1), held)
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(sampler.at(b, 0.1)[0], 0.5)
+            self.assertEqual(sampler.at(b, 0.2)[1][sources[2].id], 0.5)
+            self.assertEqual(read.call_count, 9)
+        self.assertEqual([held[1][s.id] for s in sources], [0.2, 0.2, 0.1, 0.8])
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])

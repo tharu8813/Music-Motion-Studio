@@ -429,6 +429,8 @@ TYPE_SPECIFIC_FIELD_KEYS: tuple[str, ...] = (
     "subtitle_auto_shrink", "subtitle_auto_wrap", "subtitle_wrap_to_source", "subtitle_wrap_width",
     "text", "font_size", "font_weight", "font_family",
     "text_stroke_color", "text_stroke_width", "text_alignment", "text_overflow", "time_format",
+    "text_cycle_enabled", "text_cycle_interval", "text_cycle_transition",
+    "text_cycle_transition_duration",
     "title_feat_mode", "title_feat_max_artists",
     *(key for key, _section in TypographySection.ROWS),
     *MotionSection.REACTIVE_KEYS,

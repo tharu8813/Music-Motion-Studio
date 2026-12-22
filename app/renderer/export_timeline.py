@@ -16,6 +16,7 @@ from app.animation.track_edges import bound_edge_durations, maximum_edge_duratio
 from app.models.playlist import PlaylistTrack
 from app.models.source import Source, SourceType
 from app.preview.album_art import AMBIENT_FLOW_HZ
+from app.preview.text_template import text_cycle_timing, text_template_tokens
 from app.preview.frame_state import (
     MixJunction,
     mix_phase_durations,
@@ -215,6 +216,7 @@ class ExportTimelinePlanner:
             stable = max(0.0, track.duration_seconds - intro - outro)
             sample_points = ExportTimelinePlanner._stable_sample_points(
                 track, start, intro, stable, sources, animation_fps, number,
+                playlist_seconds=windows[-1].timeline_end,
             )
             for point, next_point in pairwise(sample_points):
                 elapsed = min(next_point - 0.0005, point + 0.0005)
@@ -260,6 +262,13 @@ class ExportTimelinePlanner:
         lyric_pts = ExportTimelinePlanner._can_retime_lyric_band(sources)
         emitted_seconds = 0.0
         emitted_count = 0
+        # Whole-video clocks do not follow the per-track source-time schedule.
+        text_tokens = ExportTimelinePlanner._text_tokens(sources)
+        global_text_ticks = set(ExportTimelinePlanner._remaining_minute_ticks(
+            text_tokens, plan.duration_seconds,
+        ))
+        if "video_current_time" in text_tokens:
+            global_text_ticks.update(map(float, range(1, ceil(plan.duration_seconds))))
 
         def advance_output_clock(sample):
             nonlocal emitted_seconds, emitted_count
@@ -323,13 +332,19 @@ class ExportTimelinePlanner:
                 dense.append((start, start + mix_intro))
                 dense.extend(
                     ExportTimelinePlanner._screen_clock_ranges(
-                        sources, start, track=segment.track,
+                        sources, start, track=track,
                     )
                 )
             if segment.mixed_out:
                 dense.append((end - mix_outro, end))
+            # Cycling text follows the screen clock, which restarts at the handover.
+            dense.extend(ExportTimelinePlanner._text_cycle_ranges(
+                sources, start if segment.mixed_in else window_start, end,
+            ))
             dense = sorted((max(start, a), min(end, b)) for a, b in dense)
-            cuts = sorted({point for pair in dense for point in pair})
+            cuts = sorted({
+                *(point for pair in dense for point in pair), *global_text_ticks,
+            })
 
             translated_sources = [replace(
                 source,
@@ -464,6 +479,40 @@ class ExportTimelinePlanner:
         return True
 
     @staticmethod
+    def _text_tokens(sources: Sequence[Source]) -> frozenset[str]:
+        """Every template token used by the Text and Time elements."""
+        return frozenset().union(*(
+            text_template_tokens(source.text) for source in sources
+            if source.source_type in {SourceType.TEXT, SourceType.TIME}
+        ))
+
+    @staticmethod
+    def _remaining_minute_ticks(tokens: frozenset[str], playlist_seconds: float) -> Iterator[float]:
+        """Video times at which the rounded-up remaining minutes change."""
+        if tokens.isdisjoint({"remaining_minutes", "remaining_minutes_padded"}):
+            return
+        for minute in range(ceil(playlist_seconds / 60.0) + 1):
+            if (point := playlist_seconds - 60.0 * minute) > 0.0:
+                yield point
+
+    @staticmethod
+    def _text_cycle_ranges(
+        sources: Sequence[Source], origin: float, end: float,
+    ) -> Iterator[tuple[float, float]]:
+        """Slide changes of cycling Text: (start, end of its transition)."""
+        for source in sources:
+            if source.source_type is not SourceType.TEXT or not source.text_cycle_enabled:
+                continue
+            interval, transition = text_cycle_timing(
+                source.text_cycle_interval, source.text_cycle_transition,
+                source.text_cycle_transition_duration,
+            )
+            step = 1
+            while (point := origin + step * interval) < end:
+                yield point, point + transition
+                step += 1
+
+    @staticmethod
     def _screen_clock_ranges(
         sources: Sequence[Source],
         handover: float,
@@ -557,6 +606,8 @@ class ExportTimelinePlanner:
         sources: Sequence[Source],
         animation_fps: int,
         track_number: int = 1,
+        *,
+        playlist_seconds: float | None = None,
     ) -> Iterator[float]:
         sample_points = {intro, intro + stable}
         ranges: list[Iterator[float]] = []
@@ -646,20 +697,32 @@ class ExportTimelinePlanner:
                 fade_steps = max(1, round((fade_end - intro) * animation_fps))
                 ranges.append(ExportTimelinePlanner._sample_range(intro, fade_end - intro, fade_steps))
 
+        text_tokens = ExportTimelinePlanner._text_tokens(sources)
         has_time_text = any(
-            source.source_type is SourceType.TIME
-            or (
-                source.source_type is SourceType.TEXT
-                and any(
-                    token in source.text.lower()
-                    for token in (
-                        "%current_time%", "%track_current_time%",
-                        "%video_current_time%",
-                    )
-                )
-            )
-            for source in sources
+            source.source_type is SourceType.TIME for source in sources
+        ) or not text_tokens.isdisjoint(
+            {"current_time", "track_current_time", "video_current_time"}
         )
+        stable_end = intro + stable
+        if "remaining_time" in text_tokens:
+            # Counts down from a possibly fractional duration, so its ticks do
+            # not fall on whole elapsed seconds.
+            sample_points.update(
+                point for second in range(ceil(track.duration_seconds) + 1)
+                if intro < (point := track.duration_seconds - second) < stable_end
+            )
+        if playlist_seconds is not None:
+            sample_points.update(
+                local for point in ExportTimelinePlanner._remaining_minute_ticks(
+                    text_tokens, playlist_seconds)
+                if intro < (local := point - start) < stable_end
+            )
+        for a, b in ExportTimelinePlanner._text_cycle_ranges(sources, 0.0, stable_end):
+            a, b = max(intro, a), min(stable_end, b)
+            if a < b:
+                ranges.append(ExportTimelinePlanner._lyric_frame_range(a, b, start, animation_fps))
+            elif intro < a < stable_end:
+                sample_points.add(a)
         if has_time_text:
             first_local_second = max(1, int(intro) + 1)
             last_local_second = int(intro + stable)

@@ -135,13 +135,13 @@ def choose_startup_mode(application: QApplication, *, smoke_test: bool = False,
     dialog.setIcon(QMessageBox.Icon.Warning)
     dialog.setWindowTitle("이전 실행이 비정상 종료됨 / Previous shutdown")
     dialog.setText(
-        "이전 실행이 정상적으로 종료되지 않았습니다.\\n"
-        "안전 모드로 시작할까요?\\n\\n"
+        "이전 실행이 정상적으로 종료되지 않았습니다.\n"
+        "안전 모드로 시작할까요?\n\n"
         "The previous session did not close normally. Start in Safe Mode?"
     )
     dialog.setInformativeText(
         "안전 모드에서는 CPU 미리보기를 사용하고 자동 업데이트 확인과 "
-        "백그라운드 분석을 일시 중지합니다. 프로젝트와 저장된 설정은 변경하지 않습니다.\\n\\n"
+        "백그라운드 분석을 일시 중지합니다. 프로젝트와 저장된 설정은 변경하지 않습니다.\n\n"
         "Safe Mode uses CPU preview and suspends automatic updates and background analysis."
     )
     safe_button = dialog.addButton(

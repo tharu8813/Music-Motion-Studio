@@ -352,6 +352,37 @@ class DigestHandoffTests(unittest.TestCase):
 
 
 class SharedSlotLifetimeTests(unittest.TestCase):
+    def test_skip_only_resident_immutable_planes_at_same_offset(self):
+        slots = [parallel._WorkerSlot() for _ in range(3)]
+        for slot in slots:
+            self.addCleanup(slot.close)
+        token = object()
+        pixels = b"abcd"
+
+        def write(slot, planes, capacity=32):
+            memory = slot.ensure(capacity)
+            layout, writes, offset = {}, [], 0
+            for data, identity in planes:
+                writes.append(slot.publish(offset, data, identity, layout))
+                offset += len(data)
+            slot.commit_layout(layout)
+            self.assertEqual(bytes(memory.buf[:offset]), b"".join(p[0] for p in planes))
+            return writes
+
+        for slot in slots:
+            self.assertEqual(write(slot, [(pixels, token)]), [True])
+        for slot in slots:
+            self.assertEqual(write(slot, [(pixels, token)]), [False])
+        slot = slots[0]
+        mutable = bytearray(b"xx")
+        self.assertEqual(write(slot, [(mutable, None), (pixels, token)]), [True, True])
+        mutable[:] = b"yy"
+        self.assertEqual(write(slot, [(mutable, None), (pixels, token)]), [True, False])
+        self.assertEqual(write(slot, [(pixels, token)]), [True])
+        self.assertEqual(write(slot, [(pixels, token)], slot.memory.size + 1), [True])
+        self.assertEqual(write(slot, [(b"efgh", object())]), [True])
+        self.assertEqual(write(slot, [(pixels, token)]), [True])
+
     def source(self):
         source = parallel.ParallelProjectFrameSource.__new__(parallel.ParallelProjectFrameSource)
         source._unreleased = deque()

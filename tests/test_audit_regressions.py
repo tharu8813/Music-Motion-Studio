@@ -411,7 +411,10 @@ class AuditWorkspaceTests(MainWindowTestCase):
                 for entry in dialog.media:
                     entry.replacement_path = str(replacement)
                 return QDialog.DialogCode.Accepted
-            with patch("app.controllers.project_controller.MissingMediaDialog.exec", new=relink):
+            # The project has no saved analysis, which opens a modal notice.
+            with patch("app.controllers.project_controller.MissingMediaDialog.exec", new=relink), \
+                 patch("app.controllers.project_controller.QMessageBox.warning"), \
+                 patch.object(self.window.background_automix, "analyze_all_tracks"):
                 self.assertTrue(self.window._load_project_path(project))
             self.assertTrue(self.window.project_session.dirty)
             self.assertTrue(self.window._autosave_debounce_timer.isActive())

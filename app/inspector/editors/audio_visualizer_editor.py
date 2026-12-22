@@ -96,6 +96,13 @@ class VisualizerSection(FieldSection):
         "curve": ("작은 소리와 큰 소리 중 어느 영역의 움직임을 더 강조할지 조정합니다.", "Balances emphasis between quiet detail and loud peaks."),
     }
 
+    STYLE_LABELS_KO = {
+        "bars": "막대", "wave": "웨이브", "dots": "점", "line": "선",
+        "mirror": "미러", "mirror_fill": "채운 미러", "solid_fill": "채움",
+        "spectrum": "스펙트럼", "led": "LED 막대", "center": "센터 막대",
+        "capsule": "캡슐", "arc": "원호", "radial": "원형",
+    }
+
     def __init__(self, spin: Callable[[float, float, float], QDoubleSpinBox]) -> None:
         style = VisualPresetComboBox("visualizer")
         for label, value in (
@@ -107,6 +114,7 @@ class VisualizerSection(FieldSection):
             ("Arc", "arc"), ("Radial", "radial"),
         ):
             style.addItem(label, value)
+        self._style_labels_en = {style.itemData(i): style.itemText(i) for i in range(style.count())}
         bars = QSpinBox()
         bars.setRange(VISUALIZER_MIN_BARS, VISUALIZER_BASE_MAX_BARS)
         noise_gate = spin(0.0, 0.1, 0.001)
@@ -127,6 +135,12 @@ class VisualizerSection(FieldSection):
             "visualizer_smoothing": spin(0.0, 1.0, 0.05),
             "visualizer_curve": spin(0.25, 3.0, 0.05),
         }
+
+    def retranslate(self, korean: bool) -> None:
+        style = self.widgets["visualizer_style"]
+        labels = self.STYLE_LABELS_KO if korean else self._style_labels_en
+        for index in range(style.count()):
+            style.setItemText(index, labels[style.itemData(index)])
 
     def sync_bar_range(self, sources: Sequence[Source]) -> int:
         """Adjust the bar-count ceiling to match the selected visualizer size."""

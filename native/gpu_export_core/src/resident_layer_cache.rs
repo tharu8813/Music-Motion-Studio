@@ -21,12 +21,14 @@ struct Entry<T> { digest: [u8; 32], premultiplied: bool, dimensions: (u32, u32),
 pub struct ResidentLayerCache<T> {
     entries: HashMap<String, Entry<T>>,
     dimensions: (u32, u32),
+    // None until the base repeats. Some(None) means a non-uniform base.
+    base_color: Option<Option<[u8; 3]>>,
     pub counters: CacheCounters,
 }
 
 impl<T> ResidentLayerCache<T> {
     pub fn new(width: u32, height: u32) -> Self {
-        Self { entries: HashMap::new(), dimensions: (width, height), counters: CacheCounters::default() }
+        Self { entries: HashMap::new(), dimensions: (width, height), base_color: None, counters: CacheCounters::default() }
     }
 
     /// Update on the same immediate context used for composition. Command
@@ -77,6 +79,19 @@ impl<T> ResidentLayerCache<T> {
                 return Err("Resident layer duplicate key or invalid pixel length".into());
             }
         }
+        // Avoid scanning changing full-frame inputs. Inspect an unchanged
+        // base only on its first reuse, using the already validated pixels.
+        let base = &frame.layers[0];
+        if base.stream_key != "base" || base.premultiplied || base.atlas.is_some()
+            || base.pixels.len() < 4 || !base.uses_resident_texture(frame.width, frame.height)
+            || !self.entries.get("base").is_some_and(|e| e.digest == base.validated_sha256
+                && !e.premultiplied && e.dimensions == self.dimensions) {
+            self.base_color = None;
+        } else if self.base_color.is_none() {
+            let bgra = &base.pixels[..4];
+            self.base_color = Some((bgra[3] == 255 && base.pixels.chunks_exact(4).all(|p| p == bgra))
+                .then_some([bgra[2], bgra[1], bgra[0]]));
+        }
         let before = self.entries.len();
         self.entries.retain(|key, _| keys.contains(key.as_str()));
         self.counters.releases += (before - self.entries.len()) as u64;
@@ -123,7 +138,12 @@ impl<T> ResidentLayerCache<T> {
             .ok_or_else(|| format!("Resident stream not uploaded: {key}"))
     }
 
+    pub fn solid_base_rgb(&self) -> Option<[u8; 3]> {
+        self.base_color.flatten()
+    }
+
     pub fn clear(&mut self) {
+        self.base_color = None;
         self.counters.releases += self.entries.len() as u64;
         self.entries.clear();
     }
@@ -144,6 +164,27 @@ mod tests {
             }
         }).collect(), unverified: Vec::new(), digest_mode: crate::qt_canvas_packet::DigestMode::Sha256 }
     }
+    #[test]
+    fn solid_base_requires_exact_opaque_repeat_and_invalidates_on_change() {
+        let mut cache = ResidentLayerCache::new(2, 2);
+        let mut packet = frame(&["base"], 255);
+        for (pixels, expected) in [
+            ([10, 20, 30, 255].repeat(4), Some([30, 20, 10])),
+            ([10, 20, 30, 254].repeat(4), None),
+            ([0, 1, 2, 255, 0, 1, 3, 255].repeat(2), None),
+            ([0, 0, 0, 255].repeat(4), Some([0, 0, 0])),
+        ] {
+            packet.layers[0].validated_sha256 = Sha256::digest(&pixels).into();
+            packet.layers[0].pixels = pixels;
+            cache.update(&packet, || Ok(()), |_, _| Ok(())).unwrap();
+            assert_eq!(cache.solid_base_rgb(), None);
+            cache.update(&packet, || Ok(()), |_, _| Ok(())).unwrap();
+            assert_eq!(cache.solid_base_rgb(), expected);
+        }
+        cache.clear();
+        assert_eq!(cache.solid_base_rgb(), None);
+    }
+
     #[test]
     fn repeats_skip_upload_and_opacity_and_z_order_are_not_pixel_identity() {
         let mut cache = ResidentLayerCache::new(2, 2);

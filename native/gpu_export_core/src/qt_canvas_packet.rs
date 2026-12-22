@@ -459,6 +459,8 @@ fn text_quads(value: &Value, g: LayerGeometry, width: u32, height: u32) -> Resul
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayerGeometry {
+    /// Qt raster stepping in 16.16 texels: dx, dy, first x, first y.
+    pub qt_nearest: Option<[u32; 4]>,
     pub width: u32,
     pub height: u32,
     pub inverse: [f32; 6],
@@ -466,7 +468,7 @@ pub struct LayerGeometry {
 }
 impl LayerGeometry {
     pub fn identity(width: u32, height: u32) -> Self {
-        Self { width, height, inverse: [1., 0., 0., 1., 0., 0.], clip: [0, 0, width, height] }
+        Self { qt_nearest: None, width, height, inverse: [1., 0., 0., 1., 0., 0.], clip: [0, 0, width, height] }
     }
     pub fn is_identity(&self, width: u32, height: u32) -> bool {
         *self == Self::identity(width, height)
@@ -501,6 +503,36 @@ fn geometry(entry: &Value, schema: u64, width: u32, height: u32, base: bool) -> 
         }
         let [l,t,r,b] = g.clip;
         if l > r || t > b || r > width || b > height { return Err("clip must be output half-open bounds".into()); }
+    }
+    if let Some(sampling) = entry.get("qt_nearest") {
+        if width == 0 || height == 0 || sampling.as_bool() != Some(true) || schema < 2 || base || entry.get("kind").is_some()
+            || g.clip != [0, 0, width, height] {
+            return Err("Qt nearest sampling requires a full output bitmap overlay".into());
+        }
+        // Quantize before narrowing to f32. The raster painter truncates both
+        // the first pixel centre and the increment, independently, to 16.16.
+        let a = entry["inverse_transform"].as_array().ok_or("Missing Qt inverse transform")?;
+        let value = |i: usize| a[i].as_f64().unwrap();
+        if value(1) != 0.0 || value(2) != 0.0 {
+            return Err("Qt nearest sampling requires axis-aligned scaling".into());
+        }
+        let mut fixed = [0; 4];
+        for (axis, output, input) in [(0, width, g.width), (1, height, g.height)] {
+            let scale = value(axis * 3);
+            let start = value(axis + 4) + scale * 0.5;
+            if scale <= 0.0 || start < 0.0 {
+                return Err("Invalid Qt sampling origin or scale".into());
+            }
+            let step = (scale * 65536.0) as u32;
+            let origin = (start * 65536.0) as u32;
+            if step == 0 || u64::from(origin) + u64::from(output - 1) * u64::from(step)
+                >= u64::from(input) * 65536 {
+                return Err("Qt sampling exceeds source texture".into());
+            }
+            fixed[axis] = step;
+            fixed[axis + 2] = origin;
+        }
+        g.qt_nearest = Some(fixed);
     }
     if (schema == 1 || base) && !g.is_identity(width, height) {
         return Err("v1 layers and v2 base require full-frame identity geometry".into());
@@ -1228,6 +1260,24 @@ mod tests {
         assert!(positive_dimension(&serde_json::json!({"width": 319}), "width", 3840).is_err());
         assert!(positive_dimension(&serde_json::json!({"width": 10000}), "width", 3840).is_err());
     }
+    #[test]
+    fn nearest_sampling_preserves_qt_steps_and_checks_bounds() {
+        let mut entry = serde_json::json!({
+            "width": 2303, "height": 1295, "qt_nearest": true,
+            "inverse_transform": [1.19, 0, 0, 1.19, 9.1, 4.9]
+        });
+        let parse = |v: &Value| geometry(v, 2, 1920, 1080, false);
+        assert_eq!(parse(&entry).unwrap().qt_nearest, Some([77987, 77987, 635371, 360120]));
+        assert!(geometry(&entry, 2, 1920, 1080, true).is_err());
+        entry["inverse_transform"][4] = serde_json::json!(99);
+        assert!(parse(&entry).is_err());
+        entry["inverse_transform"][4] = serde_json::json!(0);
+        entry["inverse_transform"][1] = serde_json::json!(0.2);
+        assert!(parse(&entry).is_err());
+        entry["inverse_transform"] = serde_json::json!([1, 0]);
+        assert!(parse(&entry).is_err());
+    }
+
     #[test]
     fn validates_complete_packet_and_rejects_tampered_pixels() {
         use std::time::{SystemTime, UNIX_EPOCH};

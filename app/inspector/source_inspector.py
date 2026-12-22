@@ -61,6 +61,7 @@ from app.inspector.editors.lyrics_editor import LyricsSection
 from app.inspector.editors.now_playing_editor import NowPlayingSection
 from app.inspector.editors.album_cover_editor import AlbumDiscSection
 from app.inspector.editors.particle_overlay_editor import ParticleSection
+from app.inspector.source_type_labels import source_type_label
 from app.inspector.editors.track_list_editor import TrackListSection
 from app.models.source import (
     FLASH_FIELDS, MUSIC_REACTIVE_SOURCE_TYPES, SCREEN_EFFECT_DEFAULTS,
@@ -1115,30 +1116,7 @@ class SourceInspector(QScrollArea):
         }
 
     def _source_type_display_name(self, source_type: SourceType | None) -> str:
-        korean = self.translator.is_korean
-        names = {
-            SourceType.IMAGE: ("이미지", "Image"),
-            SourceType.VIDEO: ("비디오", "Video"),
-            SourceType.TEXT: ("텍스트", "Text"),
-            SourceType.SHAPE: ("도형", "Shape"),
-            SourceType.PROGRESS_BAR: ("진행 바", "Progress bar"),
-            SourceType.TIME: ("시간", "Time"),
-            SourceType.ALBUM_COVER: ("앨범 커버", "Album cover"),
-            SourceType.LOGO: ("로고", "Logo"),
-            SourceType.WATERMARK: ("워터마크", "Watermark"),
-            SourceType.BACKGROUND: ("배경", "Background"),
-            SourceType.AUDIO_VISUALIZER: ("오디오 비주얼라이저", "Audio visualizer"),
-            SourceType.LYRICS: ("자막/가사", "Lyrics / subtitles"),
-            SourceType.TRACK_LIST: ("트랙 목록", "Track list"),
-            SourceType.NOW_PLAYING: ("현재 재생", "Now playing"),
-            SourceType.AUDIO_WAVEFORM: ("오디오 파형", "Audio waveform"),
-            SourceType.AUDIO_LEVEL_METER: ("오디오 레벨 미터", "Audio level meter"),
-            SourceType.SCREEN_EFFECT: ("화면 효과", "Screen effect"),
-            SourceType.PARTICLE_OVERLAY: ("파티클/노이즈", "Particles / noise"),
-        }
-        if source_type is None:
-            return "요소 전용" if korean else "Source"
-        return names[source_type][0 if korean else 1]
+        return source_type_label(source_type, self.translator)
 
     def _refresh_property_tabs(self, sources: list[Source]) -> None:
         """Show useful categories and name the special tab after its source."""
@@ -1369,7 +1347,7 @@ class SourceInspector(QScrollArea):
             "visualizer_curve", "visualizer_inner_radius", "visualizer_center_cover",
         ):
             self._set_field_visible(key, source_type is SourceType.AUDIO_VISUALIZER)
-        self._set_field_visible("text_alignment", source_type in {SourceType.TEXT, SourceType.TIME, SourceType.LYRICS, SourceType.TRACK_LIST, SourceType.NOW_PLAYING})
+        self._set_field_visible("text_alignment", source_type in {SourceType.TEXT, SourceType.TIME, SourceType.LYRICS, SourceType.TRACK_LIST})
         self._set_field_visible(
             "text_overflow", source_type in {SourceType.TEXT, SourceType.TRACK_LIST}
         )
@@ -1439,6 +1417,17 @@ class SourceInspector(QScrollArea):
             self._set_field_visible(key, source_type is SourceType.TRACK_LIST)
         for key in self.now_playing.widgets:
             self._set_field_visible(key, source_type is SourceType.NOW_PLAYING)
+        if source is not None and source_type is SourceType.NOW_PLAYING:
+            is_karaoke = source.now_playing_style in KARAOKE_STYLES
+            before_lyrics = source.now_playing_duration_mode == "before_lyrics"
+            self._set_field_visible("now_playing_show_cover", not is_karaoke)
+            for key in ("now_playing_show_track_number", "now_playing_show_pitch"):
+                self._set_field_visible(key, is_karaoke)
+            for key in (
+                "now_playing_min_duration", "now_playing_max_duration",
+                "now_playing_lyric_lead",
+            ):
+                self._set_field_visible(key, before_lyrics)
         for key in self.lyrics.widgets:
             self._set_field_visible(key, source_type is SourceType.LYRICS)
         self._set_field_visible(
@@ -1465,7 +1454,7 @@ class SourceInspector(QScrollArea):
         self._set_field_visible(
             "blur", source_type in self.IMAGE_BACKED_TYPES and not ambient_background,
         )
-        for key in ("brightness", "contrast"):
+        for key in ("brightness", "contrast", "saturation", "hue_shift"):
             self._set_field_visible(key, source_type in self.IMAGE_BACKED_TYPES)
         for key in MotionSection.REACTIVE_KEYS:
             self._set_field_visible(key, source_type in MUSIC_REACTIVE_SOURCE_TYPES)
@@ -2482,6 +2471,7 @@ class SourceInspector(QScrollArea):
             (f"{line_style_count} configured…" if line_style_count else "Configure…")
         )
         self.typography.retranslate(korean)
+        self.visualizer.retranslate(korean)
         for index, label in enumerate(
             ("스타일 기본값", "없음", "원", "막대") if korean
             else ("Style default", "None", "Circle", "Bar")
@@ -2492,6 +2482,14 @@ class SourceInspector(QScrollArea):
         ):
             self.progress_mode_combo.setItemText(index, label)
         for combo, labels_ko, labels_en in (
+            (self.text_alignment_combo, ("왼쪽", "가운데", "오른쪽"), ("Left", "Center", "Right")),
+            (self.image_fit_combo, ("가득 채우기", "전체 표시", "늘이기"), ("Cover", "Contain", "Stretch")),
+            (
+                self.background_mode_combo,
+                ("단색 / 그라데이션", "이미지", "현재 앨범 커버"),
+                ("Color / gradient", "Image", "Current album cover"),
+            ),
+            (self.waveform_style_combo, ("선", "채움", "미러"), ("Line", "Filled", "Mirror")),
             (
                 self.progress_style_combo,
                 ("둥근형", "스포티파이", "애플뮤직", "유튜브", "그라데이션",
@@ -2625,11 +2623,7 @@ class SourceInspector(QScrollArea):
             source = sources[0]
             self._clear_mixed_visuals()
             self.title.setText(source.name)
-            try:  # the same localized type name the element palette shows
-                kind = self.translator.text(source.source_type.value)
-            except KeyError:
-                kind = source.source_type.value.replace("_", " ").title()
-            self.subtitle.setText(kind)
+            self.subtitle.setText(self._source_type_display_name(source.source_type))
             self.animation_preview_button.setVisible(True)
             self._fill(source)
             return

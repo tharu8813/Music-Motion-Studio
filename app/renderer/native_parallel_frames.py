@@ -168,6 +168,21 @@ class _WorkerSlot:
 
     def __init__(self):
         self.memory: shared_memory.SharedMemory | None = None
+        # Tokens retain no pixel buffers. Only the last complete layout of this
+        # slot is valid, even when other slots have already published a frame.
+        self._resident: dict[int, object] = {}
+
+    def publish(self, offset, pixels, token, layout):
+        """Write sequential, non-overlapping planes after the slot is released."""
+        if token is not None:
+            layout[offset] = token
+            if self._resident.get(offset) is token:
+                return False
+        self.memory.buf[offset:offset + len(pixels)] = pixels
+        return True
+
+    def commit_layout(self, layout):
+        self._resident = layout
 
     def ensure(self, size: int) -> shared_memory.SharedMemory:
         if self.memory is None or self.memory.size < size:
@@ -178,6 +193,7 @@ class _WorkerSlot:
         return self.memory
 
     def close(self) -> None:
+        self._resident.clear()
         if self.memory is not None:
             try:
                 self.memory.close()
@@ -209,6 +225,7 @@ def _worker_main(jobs, results, releases, stop) -> None:
                     return
         from PySide6.QtGui import QFont
         from PySide6.QtWidgets import QApplication
+        from app.preview.album_art import enable_ambient_lookahead
         from app.renderer.native_project_frames import produce_complete_project_frames
         from app.utils.font_loader import load_application_font
 
@@ -239,6 +256,7 @@ def _worker_main(jobs, results, releases, stop) -> None:
         def cancelled() -> bool:
             return local_cancel.is_set()
 
+        enable_ambient_lookahead(config["worker_count"] / max(1, config["fps"]))
         counters: dict = {}
         iterator = produce_complete_project_frames(
             config["project"], fps=config["fps"], scale=config["scale"],
@@ -255,11 +273,12 @@ def _worker_main(jobs, results, releases, stop) -> None:
         free = deque(range(_SLOTS_PER_WORKER))
         # Pixels object -> digest for this worker's previous frame. Cached
         # layers repeat the *same* immutable bytes object; never hash twice.
-        previous: dict[int, tuple[bytes, str]] = {}
+        previous: dict[int, tuple[bytes, str, object]] = {}
         opt = config["optimizations"]
         use_fast_digest = bool(
             opt is not None and opt.fast_shared_digest and opt.shared_packet_transport
         )
+        skipped_copy_bytes = 0
         produced = 0
         render_seconds = hash_seconds = copy_seconds = wait_seconds = 0.0
         frame_index = config["worker_index"]
@@ -280,34 +299,42 @@ def _worker_main(jobs, results, releases, stop) -> None:
             shared_size = sum(len(layer.pixels) for layer in frame.layers
                               if len(layer.pixels) >= _SHARED_PLANE_MIN_BYTES)
             memory = slots[slot].ensure(shared_size) if shared_size else None
+            layout = {}
             offset = 0
             layers = []
             digests = []
-            current: dict[int, tuple[bytes, str]] = {}
+            current: dict[int, tuple[bytes, str, object]] = {}
             for position, layer in enumerate(frame.layers):
                 pixels = layer.pixels
                 known = previous.get(position)
                 started = monotonic()
+                token = None
                 if known is not None and known[0] is pixels:
-                    digest = known[1]
+                    digest, token = known[1], known[2]
                 elif use_fast_digest:
                     digest = fast_plane_digest(pixels)
                 else:
                     digest = hashlib.sha256(pixels).hexdigest()
                 hash_seconds += monotonic() - started
                 if type(pixels) is bytes:
-                    current[position] = (pixels, digest)
+                    # Strong identity in previous proves the bytes are unchanged.
+                    # Never infer slot contents from a digest or a recycled id().
+                    if token is None:
+                        token = object()
+                    current[position] = (pixels, digest, token)
                 digests.append(digest)
                 kind, values = _layer_metadata(layer)
                 size = len(pixels)
                 if size >= _SHARED_PLANE_MIN_BYTES:
                     started = monotonic()
-                    memory.buf[offset:offset + size] = pixels
+                    if not slots[slot].publish(offset, pixels, token, layout):
+                        skipped_copy_bytes += size
                     copy_seconds += monotonic() - started
                     layers.append((kind, values, (offset, size), None))
                     offset += size
                 else:
                     layers.append((kind, values, None, bytes(pixels)))
+            slots[slot].commit_layout(layout)
             previous = current
             results.put((
                 "frame", frame_index, slot, memory.name if memory is not None else None,
@@ -323,6 +350,7 @@ def _worker_main(jobs, results, releases, stop) -> None:
             parallel_worker_render_seconds=render_seconds,
             parallel_worker_sha256_seconds=hash_seconds,
             parallel_worker_copy_seconds=copy_seconds,
+            parallel_worker_skipped_copy_bytes=skipped_copy_bytes,
             parallel_worker_slot_wait_seconds=wait_seconds,
         )
         # Keep slots alive until the parent has copied the last planes out.

@@ -10,10 +10,11 @@ from app.canvas.live_canvas import CanvasScene
 from app.canvas.source_item import SourceItem
 from app.canvas.renderers import lyrics_renderer
 from app.models.playlist import PlaylistTrack
-from app.models.source import Source, SourceType
+from app.models.source import Source, SourceType, SUBTITLE_OVERLAP_MODES
 from app.preview.canvas_snapshot import CanvasSnapshot
 from app.preview.export_canvas_capture import ExportCanvasCapturer
 from app.preview.frame_state import (
+    ExportCueIndex,
     lyric_instrumental_windows, lyrics_display_groups, resolve_lyrics_cue_state,
     resolve_lyrics_word_reveal, resolve_lyrics_intro_state,
 )
@@ -32,6 +33,27 @@ def timed(text, start, end):
 
 
 class LyricsOverlapTests(unittest.TestCase):
+    def test_export_index_matches_live_states_across_seeks_boundaries_and_tracks(self):
+        index = ExportCueIndex()
+        first = PlaylistTrack("", "One", duration_seconds=20, lyrics=[
+            timed("Long", 1, 9), timed("Short", 2, 3), timed("Together", 2, 4),
+            timed("Next", 6, 7), timed("End", 10, 12),
+        ])
+        second = PlaylistTrack("", "Two", duration_seconds=20, lyrics=[timed("Other", 0, 2)])
+        for track in (first, second, first):
+            for mode in SUBTITLE_OVERLAP_MODES:
+                for t in (0, 0.9995, 1.9995, 2.99949, 2.9995, 4, 8, 9, 12, 6.5, 1):
+                    args = (track, t, 0, 0, "none", 0.3)
+                    options = dict(whole_lines=True, overlap_mode=mode)
+                    self.assertEqual(
+                        resolve_lyrics_cue_state(*args, **options, export_cue_index=index),
+                        resolve_lyrics_cue_state(*args, **options),
+                        (track.title, mode, t),
+                    )
+        cues = [{"start": 1}, {"start": 2, "end": 3}]
+        for t in (2, 4, 8.9995):
+            self.assertEqual(index.active(cues, t, 1), LyricsService.active_cue_indices(cues, t))
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])

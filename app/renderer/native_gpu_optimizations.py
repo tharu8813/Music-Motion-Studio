@@ -62,6 +62,7 @@ class NativeGpuOptimizations:
     gpu_bars: bool = False
     # Use 128-bit 4-quarter IEEE CRC32 instead of SHA-256 on shared-memory IPC.
     fast_shared_digest: bool = False
+    gpu_reactive_image: bool = False
 
     @classmethod
     def for_profile(cls, profile: str) -> "NativeGpuOptimizations":
@@ -95,6 +96,7 @@ class NativeGpuOptimizations:
                 canvas_workers=-1 if automatic else 0,
                 early_packet_ack=automatic,
                 gpu_ambient_background=automatic,
+                gpu_reactive_image=automatic,
                 gpu_unpremultiply=automatic,
                 gpu_bars=automatic,
                 fast_shared_digest=automatic,

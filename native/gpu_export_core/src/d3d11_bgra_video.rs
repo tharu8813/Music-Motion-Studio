@@ -123,12 +123,6 @@ pub struct NativeBgraNv12VideoProcessor {
 }
 
 impl NativeBgraNv12VideoProcessor {
-    /// Whether one video processor blit can blend these many alpha layers.
-    pub fn can_blend_streams(&self, count: usize) -> bool {
-        if count <= 1 { return true; }
-        self.canvas_layer_limit().map(|limit| count <= limit as usize).unwrap_or(false)
-    }
-
     pub fn canvas_layer_limit(&self) -> Result<u32, String> {
         let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
         unsafe { self.enumerator.GetVideoProcessorCaps(&mut caps) }

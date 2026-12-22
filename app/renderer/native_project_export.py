@@ -351,6 +351,7 @@ def _export_prepared_project_document(
                       else optimizations.gpu_bars),
             gpu_unpremultiply=query_unpremultiply and capabilities.get("gpu_unpremultiply", False),
             fast_shared_digest=query_fast_digest and capabilities.get("fast_shared_digest", False),
+            gpu_reactive_image=optimizations.gpu_reactive_image and capabilities.get("qt_nearest", False),
         )
         if video_sources and len(stack.order) > optimizations.canvas_layer_limit:
             raise NativeGpuPreflightError("This GPU has too few Canvas layers for the project's video and effect order.")

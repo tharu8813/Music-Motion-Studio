@@ -41,6 +41,7 @@ from app.preview.album_art import (
     extract_track_personal_color,
 )
 from app.preview.frame_state import (
+    ExportCueIndex,
     MixJunction, album_disc_angle, album_disc_label, resolve_source_edge_animation, resolve_lyrics_cue_animations, resolve_lyrics_cue_state, resolve_lyrics_intro_state,
     resolve_lyrics_word_reveal, resolve_lyrics_overlapping_word_ranges, resolve_lyrics_timed_words,
     lyrics_display_groups, resolve_lyrics_prefetch_progress,
@@ -48,9 +49,10 @@ from app.preview.frame_state import (
     resolve_now_playing_exit_state,
 )
 from app.preview.text_template import (
-    TEXT_TEMPLATE_TOKEN_NAMES,
+    RESOLVED_TEXT_TOKEN_NAMES,
     expand_track_template,
     resolve_cycled_text,
+    text_template_tokens,
 )
 from app.services.lyrics_service import LyricsService
 from app.services.lyrics_translation_service import display_cue
@@ -62,7 +64,7 @@ from app.utils.title_format import format_display_title
 # token the renderer substitutes except ``track_total``, which is constant for
 # the whole playlist.  Unknown ``%tokens%`` are preserved verbatim, so they are
 # constant too and do not appear here.
-_VOLATILE_TEXT_TOKENS: frozenset[str] = frozenset(TEXT_TEMPLATE_TOKEN_NAMES) - {
+_VOLATILE_TEXT_TOKENS: frozenset[str] = RESOLVED_TEXT_TOKEN_NAMES - {
     "track_total",
 }
 
@@ -779,9 +781,7 @@ class CanvasSnapshot:
             # is playlist-constant.  ``track_total`` and unknown tokens qualify;
             # title/artist/album/track/filename follow the current track and the
             # time tokens follow the clock.
-            return not any(
-                f"%{token}%" in source.text for token in _VOLATILE_TEXT_TOKENS
-            )
+            return text_template_tokens(source.text).isdisjoint(_VOLATILE_TEXT_TOKENS)
         if source.source_type is SourceType.ALBUM_COVER:
             return bool(source.content_path) and not source.spins_disc
         if source.source_type is SourceType.BACKGROUND:
@@ -1028,6 +1028,7 @@ class CanvasSnapshot:
                       lyric_instrumental_spans: tuple | None = None,
                       lyric_instrumental_spans_by_source: dict[str, tuple] | None = None,
                       personal_color_cache: dict[tuple[str, str], QColor] | None = None,
+                      export_cue_index: ExportCueIndex | None = None,
                       render_prepared_band=None) -> QImage:
         """Capture one track state with metadata, cover art, and an optional Z band.
 
@@ -1314,6 +1315,7 @@ class CanvasSnapshot:
                     source.subtitle_animation, source.subtitle_animation_duration,
                     whole_lines=source.subtitle_karaoke_enabled,
                     overlap_mode=source.subtitle_overlap_mode,
+                    export_cue_index=export_cue_index,
                 )
                 if source.subtitle_design == "karaoke":
                     graphics_item._karaoke_rows = _karaoke_rows(

@@ -311,18 +311,26 @@ def _blurred_image(image: QImage, radius: int) -> QImage:
 def _box_blur(values: np.ndarray, radius: int, axis: int) -> np.ndarray:
     """Apply one O(n) edge-padded box-blur pass along an image axis.
 
-    The summed axis is moved to the front so ``np.cumsum`` runs on contiguous
-    memory; along a large-stride axis it is otherwise several times slower.
+    The summed axis is moved to the front and accumulated one contiguous line
+    at a time: the same float32 additions in the same order as ``np.cumsum``
+    over an edge-padded copy, but vectorized and without that copy.
     """
     if radius <= 0:
         return values
-    moved = np.ascontiguousarray(np.moveaxis(values, axis, 0))
-    padded = np.pad(moved, [(radius, radius), (0, 0), (0, 0)], mode="edge")
-    cumulative = np.empty((padded.shape[0] + 1, *padded.shape[1:]), dtype=np.float32)
-    cumulative[0] = 0
-    np.cumsum(padded, axis=0, dtype=np.float32, out=cumulative[1:])
+    moved = np.ascontiguousarray(np.moveaxis(values, axis, 0), dtype=np.float32)
     length = moved.shape[0]
+    lines = moved.reshape(length, -1)
     kernel = radius * 2 + 1
-    blurred = cumulative[kernel:kernel + length] - cumulative[:length]
+    cumulative = np.empty((length + kernel, lines.shape[1]), dtype=np.float32)
+    cumulative[0] = 0
+    last = length - 1
+    add = np.add
+    for index in range(length + 2 * radius):
+        add(cumulative[index], lines[min(max(index - radius, 0), last)],
+            out=cumulative[index + 1])
+    # The window start is never read again, so its lines hold the result.
+    blurred = cumulative[:length]
+    for index in range(length):
+        np.subtract(cumulative[index + kernel], blurred[index], out=blurred[index])
     blurred /= kernel
-    return np.moveaxis(blurred, 0, axis)
+    return np.moveaxis(blurred.reshape(moved.shape), 0, axis)

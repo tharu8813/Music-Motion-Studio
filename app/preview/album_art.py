@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from base64 import b64decode
 from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from math import cos, pi, sin
 import os
 from pathlib import Path
 from stat import S_ISREG
+import sys
 
 from mutagen import File as MutagenFile
 from mutagen import MutagenError
@@ -234,6 +236,56 @@ def _ambient_grid(width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
     return np.meshgrid(xs, ys)
 
 
+@lru_cache(maxsize=32)
+def _ambient_vignette(width: int, height: int) -> np.ndarray:
+    """Cached legibility shade; it depends only on the field dimensions."""
+    u, v = _ambient_grid(width, height)
+    return 1.0 - 0.16 * np.clip((u * 0.55) ** 2 + (v * 0.70) ** 2, 0.0, 1.2)
+
+
+def _ambient_flow_channels(width: int, height: int, base: np.ndarray,
+                           accents: list[np.ndarray], t: float,
+                           softness: float) -> list[np.ndarray]:
+    """Return the ``flow`` style as one float32 plane per colour channel.
+
+    Terms that vary along a single axis are evaluated once per column or row,
+    and the colour mix runs per plane in shared buffers. Every pixel still
+    goes through the same float32 operations in the same order as the plain
+    ``(h, w, 3)`` expression, so the field is bit-identical to it.
+    """
+    grid_u, grid_v = _ambient_grid(width, height)
+    u, v = grid_u[:1], grid_v[:, :1]
+    wx = u + 0.58 * np.sin(v * 2.1 + t * 0.38) + 0.28 * np.cos(u * 2.6 - t * 0.28)
+    wy = v + 0.58 * np.cos(u * 1.9 - t * 0.34) + 0.28 * np.sin(v * 2.4 + t * 0.26)
+    contrast_pow = 3.4 - 2.5 * softness
+    weights = []
+    for wave, angle in (
+        (np.sin, wx * 2.1 + wy * 1.4 + t * 0.22),
+        (np.cos, wx * 1.6 - wy * 2.2 - t * 0.19 + 1.4),
+        (np.sin, (wx - wy) * 1.9 + t * 0.25 + 2.8),
+    ):
+        wave(angle, out=angle)
+        angle *= 0.5
+        angle += 0.5
+        weights.append(np.power(angle, contrast_pow, out=angle))
+    w1, w2, w3 = weights
+    w_sum = 0.32 + w1
+    w_sum += w2
+    w_sum += w3
+    shade = base * 0.32
+    term = np.empty_like(w_sum)
+    channels = []
+    for channel in range(3):
+        plane = accents[0][channel] * w1
+        plane += shade[channel]
+        for accent, weight in ((accents[1], w2), (accents[2], w3)):
+            np.multiply(weight, accent[channel], out=term)
+            plane += term
+        plane /= w_sum
+        channels.append(plane)
+    return channels
+
+
 def _palette_rgb_float(palette: _Palette) -> tuple[np.ndarray, list[np.ndarray]]:
     """Return (deep_base_rgb, [refined_accent_rgb...]) in 0..1 float32."""
     base_q = QColor(*palette[0][0])
@@ -269,6 +321,7 @@ def _render_ambient_field(palette: _Palette, width: int, height: int,
         return QImage()
     u, v = _ambient_grid(width, height)
     base, accents = _palette_rgb_float(palette)
+    channels = None
     c1, c2, c3 = accents[0], accents[1], accents[2]
     t = float(phase) * _AMBIENT_FLOW_SPEED
     softness = max(0.0, min(1.0, float(blur_radius) / 80.0))
@@ -401,29 +454,19 @@ def _render_ambient_field(palette: _Palette, width: int, height: int,
 
     else:
         # "flow": Silky multi-octave domain-warped Apple Music-style color folds.
-        wx = u + 0.58 * np.sin(v * 2.1 + t * 0.38) + 0.28 * np.cos(u * 2.6 - t * 0.28)
-        wy = v + 0.58 * np.cos(u * 1.9 - t * 0.34) + 0.28 * np.sin(v * 2.4 + t * 0.26)
-        w1 = 0.5 + 0.5 * np.sin(wx * 2.1 + wy * 1.4 + t * 0.22)
-        w2 = 0.5 + 0.5 * np.cos(wx * 1.6 - wy * 2.2 - t * 0.19 + 1.4)
-        w3 = 0.5 + 0.5 * np.sin((wx - wy) * 1.9 + t * 0.25 + 2.8)
-        contrast_pow = 3.4 - 2.5 * softness
-        w1 = w1 ** contrast_pow
-        w2 = w2 ** contrast_pow
-        w3 = w3 ** contrast_pow
-        w_sum = 0.32 + w1 + w2 + w3
-        rgb = (
-            base * 0.32
-            + c1 * w1[:, :, None]
-            + c2 * w2[:, :, None]
-            + c3 * w3[:, :, None]
-        ) / w_sum[:, :, None]
+        channels = _ambient_flow_channels(width, height, base, accents, t, softness)
 
     # Subtle cinematic vignette & shade so foreground lyrics stay legible.
-    vignette = 1.0 - 0.16 * np.clip((u * 0.55) ** 2 + (v * 0.70) ** 2, 0.0, 1.2)
-    rgb = np.clip(rgb * vignette[:, :, None] * 0.86, 0.0, 1.0)
-
+    vignette = _ambient_vignette(width, height)
     rgba = np.empty((height, width, 4), dtype=np.uint8)
-    rgba[:, :, :3] = (rgb * 255.0 + 0.5).astype(np.uint8)
+    for channel in range(3):
+        plane = channels[channel] if channels is not None else rgb[:, :, channel]
+        plane = plane * vignette
+        plane *= 0.86
+        np.clip(plane, 0.0, 1.0, out=plane)
+        plane *= 255.0
+        plane += 0.5
+        rgba[:, :, channel] = plane.astype(np.uint8)
     rgba[:, :, 3] = 255
     image = QImage(rgba.data, width, height, width * 4, QImage.Format.Format_RGBA8888).copy()
     if blur_radius > 0.0:
@@ -465,15 +508,76 @@ def _ambient_field_request(audio_path: str | Path, width: int, height: int,
     field_scale = min(1.0, _AMBIENT_FIELD_LONG_EDGE / max(width, height))
     small_w = max(2, round(width * field_scale))
     small_h = max(2, round(height * field_scale))
-    phase_step = round(
-        max(0.0, float(phase)) * max(0.0, min(3.0, float(motion)))
-        * AMBIENT_FLOW_HZ
-    )
+    phase_step = _ambient_phase_step(phase, motion)
     style_key = style if style in AMBIENT_STYLE_LABELS else "flow"
     bass_step = round(max(0.0, min(3.5, float(bass_pulse))) * 32)
     return (
         palette, small_w, small_h, round(max(0.0, blur_radius) * 10),
         phase_step, style_key, bass_step, width, height,
+    )
+
+
+class _AmbientLookahead:
+    """Compute the next sampled colour field on a helper thread.
+
+    Parallel export workers render every Nth frame, so almost each of their
+    frames needs a new flow step. The field is a pure function of its cache
+    arguments and NumPy/Qt release the GIL while computing it, so preparing it
+    beside the current frame changes when it is computed, never its pixels.
+    """
+
+    def __init__(self) -> None:
+        self.seconds = 0.0
+        self._executor: ThreadPoolExecutor | None = None
+        self._pending: tuple[tuple, Future] | None = None
+
+    def get(self, function, arguments: tuple, upcoming: tuple | None) -> QImage:
+        """Return ``function(*arguments)`` and start on ``upcoming``."""
+        pending = self._pending
+        if pending is not None and pending[0] == (function, arguments):
+            # Filled the shared cache; on an error the call below reports it.
+            pending[1].exception()
+        result = function(*arguments)
+        if upcoming is not None and upcoming != arguments and (
+                pending is None or pending[1].done()):
+            if self._executor is None:
+                # The helper re-enters Python between short NumPy calls; the
+                # default 5 ms switch interval would stall it behind the painter.
+                sys.setswitchinterval(0.0005)
+                self._executor = ThreadPoolExecutor(1, thread_name_prefix="mms-ambient")
+            self._pending = ((function, upcoming), self._executor.submit(function, *upcoming))
+        return result
+
+
+_ambient_lookahead = _AmbientLookahead()
+
+
+def enable_ambient_lookahead(frame_seconds: float) -> None:
+    """Prepare fields ``frame_seconds`` ahead (a worker's time between two frames)."""
+    _ambient_lookahead.seconds = max(0.0, float(frame_seconds))
+
+
+def _ambient_result(function, request: tuple, tail: tuple,
+                    phase: float, motion: float, bass_pulse: float) -> QImage:
+    ahead = _ambient_lookahead.seconds
+    if ahead <= 0.0:
+        return function(*request, *tail)
+    upcoming = None
+    # A bass-driven style depends on the next frame's audio: nothing to predict.
+    if bass_pulse <= 0.0:
+        # A step can span two of this worker's frames: look for the next new one.
+        for frames in range(1, 5):
+            step = _ambient_phase_step(phase + ahead * frames, motion)
+            if step != request[4]:
+                upcoming = (*request[:4], step, *request[5:], *tail)
+                break
+    return _ambient_lookahead.get(function, (*request, *tail), upcoming)
+
+
+def _ambient_phase_step(phase: float, motion: float) -> int:
+    return round(
+        max(0.0, float(phase)) * max(0.0, min(3.0, float(motion)))
+        * AMBIENT_FLOW_HZ
     )
 
 
@@ -501,8 +605,10 @@ def create_cached_ambient_background(audio_path: str | Path, width: int, height:
     )
     if request is None:
         return QPixmap()
-    scaled = _cached_ambient_scaled(
-        *request, float(brightness), float(contrast), float(saturation), float(hue_shift),
+    scaled = _ambient_result(
+        _cached_ambient_scaled, request,
+        (float(brightness), float(contrast), float(saturation), float(hue_shift)),
+        phase, motion, bass_pulse,
     )
     return QPixmap.fromImage(scaled) if not scaled.isNull() else QPixmap()
 
@@ -531,7 +637,9 @@ def create_cached_ambient_field(audio_path: str | Path, width: int, height: int,
     if request is None:
         return None
     tone = (float(brightness), float(contrast), float(saturation), float(hue_shift))
-    field = _cached_ambient_filtered_field(*request[:7], *tone)
+    field = _ambient_result(
+        _cached_ambient_filtered_field, request[:7], tone, phase, motion, bass_pulse,
+    )
     return (field, (*request[:7], *tone)) if not field.isNull() else None
 
 
@@ -581,10 +689,12 @@ def _cached_ambient_scaled(
             field, brightness=brightness, contrast=contrast,
             saturation=max(0.0, 1.0 + saturation / 100.0), hue_shift=hue_shift,
         )
+    # The field is opaque, so QPixmap.fromImage() would convert it to RGB32.
+    # Doing that here lets the pixmap share this image instead of copying it.
     return field.scaled(
         width, height, Qt.AspectRatioMode.IgnoreAspectRatio,
         Qt.TransformationMode.SmoothTransformation,
-    )
+    ).convertToFormat(QImage.Format.Format_RGB32)
 
 
 def _dominant_colors(cover: QPixmap) -> list[QColor]:

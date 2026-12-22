@@ -61,6 +61,7 @@ class NativeCanvasBgraLayer:
     premultiplied: bool = False
     # Keeps a Qt QImage copy-on-write handle alive when pixels is a zero-copy constBits view.
     pixel_owner: object | None = field(default=None, repr=False, compare=False)
+    qt_nearest: bool = field(default=False, kw_only=True)
     packet_kind: ClassVar[str | None] = None
 
     def __post_init__(self) -> None:
@@ -70,6 +71,8 @@ class NativeCanvasBgraLayer:
             raise ValueError("Native Canvas layer BGRA bytes do not match dimensions")
         if not 0.0 <= self.opacity <= 1.0:
             raise ValueError("Native Canvas layer opacity must be in [0, 1]")
+        if self.qt_nearest and (self.packet_kind is not None or self.inverse_transform is None):
+            raise ValueError("Qt sampling requires a transformed bitmap")
         if type(self.premultiplied) is not bool:
             raise ValueError("Native Canvas layer premultiplied flag must be a boolean")
         if self.inverse_transform is not None:
@@ -555,6 +558,8 @@ def save_native_canvas_frame(
                                 gradient_angle=layer.gradient_angle,
                                 outline_width=layer.outline_width,
                                 outline_rgba=layer.outline_rgba)
+                if getattr(layer, "qt_nearest", False):
+                    info["qt_nearest"] = True
                 if layer.inverse_transform is not None:
                     info["inverse_transform"] = layer.inverse_transform
                 if layer.clip is not None:
@@ -735,6 +740,7 @@ def capture_native_canvas_track_frame(
             **({
                 "band_source_items": raster_cache.band_source_items[index],
                 "_frozen_lyric_settings_cache": raster_cache.frozen_lyric_settings_cache,
+                "export_cue_index": raster_cache.export_cue_index,
                 "personal_color_cache": raster_cache.personal_colors,
             } if raster_cache is not None else {}),
         )

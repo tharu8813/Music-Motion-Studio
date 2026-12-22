@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QPushButton, QTabBar, QVBoxLayout,
 )
 
+from app.ui.dialog_chrome import add_window_title_header
 from app.services.online_fonts import (
     CATALOG,
     OnlineFont,
@@ -137,6 +138,7 @@ class OnlineFontDialog(QDialog):
 
         self.header = QLabel()
         layout.addWidget(self.header)
+        add_window_title_header(self, layout, self.header)
 
         self.tabs = QTabBar()
         for label in (("전체", "한국어", "영어", "일본어", "중국어") if korean else
@@ -166,8 +168,10 @@ class OnlineFontDialog(QDialog):
         layout.addWidget(self.listing, 1)
 
         self.hint = QLabel()
+        self.hint.setObjectName("mutedLabel")
         layout.addWidget(self.hint)
         self.status = QLabel()
+        self.status.setObjectName("mutedLabel")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 

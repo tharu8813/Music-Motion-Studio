@@ -189,10 +189,21 @@ mod windows_export {
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum CompositorMode {
-        /// One video processor blit when the driver can blend every layer,
-        /// otherwise the shader compositor.
+        /// Direct video processor conversion for a single layer without
+        /// effects, otherwise the shader compositor.
         Auto,
         Shader,
+    }
+
+    impl CompositorMode {
+        /// Whether the video processor may read the layers without the shader.
+        ///
+        /// It averages the chroma of each 2x2 block before applying alpha, so
+        /// the colour stored in transparent pixels leaks into a blended layer's
+        /// edge as a tinted line. It must only convert finished opaque frames.
+        pub(super) fn skips_shader(self, layers: usize, has_effects: bool) -> bool {
+            self == Self::Auto && layers == 1 && !has_effects
+        }
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1267,16 +1278,16 @@ mod windows_export {
                 layers.push(NativeCanvasBgraLayer { texture, opacity: source.composition_opacity() });
             }
             if let Some(ref processor) = processor {
-                let slot = if options.encoding.compositor == CompositorMode::Auto
-                    && options.screen_effects.is_empty()
-                    && processor.can_blend_streams(layers.len())
+                let slot = if options.encoding.compositor
+                    .skips_shader(layers.len(), !options.screen_effects.is_empty())
                 {
+                    flattener.release_inputs();
                     processor_composited_frames += 1;
                     pool.queue_gpu_canvas_layers(processor, &layers, pts)?
                 } else {
                     let ordered: Vec<(&ID3D11Texture2D, f32)> = layers.iter()
                         .map(|layer| (layer.texture, layer.opacity)).collect();
-                    let flat = flattener.flatten_with_effects(&ordered, &options.screen_effects, pts as f64 / fps as f64)?;
+                    let flat = flattener.flatten_with_base_and_effects(&ordered, resident.solid_base_rgb(), &options.screen_effects, pts as f64 / fps as f64)?;
                     pool.queue_gpu_canvas_layers(
                         processor, &[NativeCanvasBgraLayer { texture: flat, opacity: 1.0 }], pts,
                     )?
@@ -1288,7 +1299,7 @@ mod windows_export {
                 // and pipe directly to FFmpeg without ID3D11VideoProcessor.
                 let ordered: Vec<(&ID3D11Texture2D, f32)> = layers.iter()
                     .map(|layer| (layer.texture, layer.opacity)).collect();
-                let flat = flattener.flatten_with_effects(&ordered, &options.screen_effects, pts as f64 / fps as f64)?;
+                let flat = flattener.flatten_with_base_and_effects(&ordered, resident.solid_base_rgb(), &options.screen_effects, pts as f64 / fps as f64)?;
                 timings.gpu_submit += submit_started.elapsed().as_secs_f64();
                 let VideoEncoder::Ffmpeg(pipe) = &mut encoder else {
                     return Err("WARP software compositing requires the FFmpeg pipe encoder".into());
@@ -1356,6 +1367,7 @@ mod windows_export {
             }
         };
         clock.finish()?;
+        flattener.release_inputs();
         resident.clear();
         affine.clear();
         let expected_pool_completions = if processor.is_some() { options.frames } else { 0 };
@@ -1396,6 +1408,8 @@ mod windows_export {
                 "screen_effects_count": options.screen_effects.len(),
                 "shader_frames": flattener.frames,
                 "shader_layer_draws": flattener.layer_draws,
+                "shader_solid_base_clears": flattener.solid_base_clears,
+                "shader_view_reuses": flattener.view_reuses,
             },
             "resolution": [width, height],
             "fps": fps,
@@ -1665,6 +1679,14 @@ mod windows_export {
         };
 
         #[test]
+        fn blended_layers_always_use_the_shader_compositor() {
+            assert!(CompositorMode::Auto.skips_shader(1, false));
+            assert!(!CompositorMode::Auto.skips_shader(2, false));
+            assert!(!CompositorMode::Auto.skips_shader(1, true));
+            assert!(!CompositorMode::Shader.skips_shader(1, false));
+        }
+
+        #[test]
         fn probe_requires_encoding_settings_but_no_timeline_or_output() {
             let mut args = vec![
                 "--probe", "1", "--width", "1920", "--height", "1080", "--fps", "60",
@@ -1757,6 +1779,7 @@ mod windows_export {
                     // packet format's eight layers are always available.
                     "canvas_layer_limit": 8,
                     "gpu_unpremultiply": true,
+                    "qt_nearest": true,
                     "fast_shared_digest": true,
                     "video_processor_layer_limit": match &resources.processor {
                         Some(p) => p.canvas_layer_limit()?,
