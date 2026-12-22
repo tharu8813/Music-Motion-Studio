@@ -36,6 +36,7 @@ from app.timeline.render_plan import (
     CompiledRenderPlan, reactive_layer_windows,
 )
 from app.renderer import loudness
+from app.renderer.parallel_wav import FLOAT, WAV_CODEC_ARGS, WavPart, write_wav_parts
 from app.renderer.ffmpeg import filter_graph
 from app.renderer.python_visualizer import PythonVisualizerError, PythonVisualizerRenderer
 from app.utils.subprocess_utils import hidden_process_kwargs
@@ -1398,7 +1399,7 @@ class FFmpegRenderer:
                 transition_mode=transition_mode, crossfade_seconds=crossfade_seconds,
                 progress_callback=progress_callback, cancel_event=cancel_event,
                 plan_callback=plans.append, automix_settings=automix_settings,
-                audio_codec="aac" if format_name == "m4a" else "flac", audio_effects=audio_effects,
+                audio_codec="aac" if format_name == "m4a" else "wav", audio_effects=audio_effects,
             )
             plan = plans[0]
             duration = plan.duration_seconds
@@ -1655,9 +1656,10 @@ class FFmpegRenderer:
         """Prepare audio and report the exact plan actually rendered, including fallback.
 
         ``automix_settings``: ``None`` is ``app.automix.settings.AUTOMIX_SETTINGS``.
-        ``audio_codec``: "aac" (the export's MP4 audio) or "flac" -- Preview's
-        copy of the very same normalized audio, lossless and ~7x faster to
-        write than AAC (which took 27 s of every 40 min of audio).
+        ``audio_codec``: "aac" (the export's MP4 audio), or lossless "wav" --
+        the very same normalized audio for Preview and audio-only exports,
+        which its parts write in parallel (app.renderer.parallel_wav) -- or
+        "flac", the same 24-bit samples in a smaller file.
         """
         cancel_event = cancel_event or threading.Event()
         resolved_plan = compile_playlist(active_tracks)
@@ -1668,21 +1670,23 @@ class FFmpegRenderer:
 
         total_duration = resolved_plan.duration_seconds
         blended_segments = None
-        flac = audio_codec == "flac"
-        audio_path = output_directory / ("playlist_audio.flac" if flac else "playlist_audio.m4a")
-        codec_args = (["-c:a", "flac", "-compression_level", "0"] if flac else
+        wav = audio_codec == "wav"
+        lossless = wav or audio_codec == "flac"
+        audio_path = output_directory / f"playlist_audio.{audio_codec if lossless else 'm4a'}"
+        codec_args = (list(WAV_CODEC_ARGS) if wav else
+                      ["-c:a", "flac", "-compression_level", "0"] if lossless else
                       ["-c:a", "aac", "-b:a", settings.audio_bitrate, "-movflags", "+faststart"])
         from app.preview.gapless_audio_cache import GAPLESS_PREVIEW_CACHE, preview_mix_key
 
         def mix_key():
-            if not sample_accurate or audio_codec not in ("aac", "flac") or not getattr(self, "executable", None):
+            if not sample_accurate or audio_codec not in ("aac", "flac", "wav") or not getattr(self, "executable", None):
                 return None
             base = preview_mix_key(self.executable, active_tracks, transition_mode, crossfade_seconds,
                                    automix_settings, audio_effects)
             if base is None:
                 return None
             # Strict exports must never consume a preview that used fallback transitions.
-            if flac and not require_automix:
+            if wav and not require_automix:
                 return base
             return ("export", audio_codec, settings.audio_bitrate, require_automix, base)
 
@@ -1712,8 +1716,8 @@ class FFmpegRenderer:
 
         # Preview already applied all EQ, transitions, loudness and project effects.
         # Encode that lossless mix only once; never re-apply the filter graph.
-        if key is not None and not flac and not require_automix and transition_mode != "automix":
-            preview_path = output_directory / "cached_mix.flac"
+        if key is not None and not lossless and not require_automix and transition_mode != "automix":
+            preview_path = output_directory / "cached_mix.wav"
             preview_plan = GAPLESS_PREVIEW_CACHE.restore(key[-1], preview_path)
             if preview_plan is not None:
                 def encode_progress(line):
@@ -1774,7 +1778,7 @@ class FFmpegRenderer:
             )
             # Both encoders can stream the exact PCM bytes without a physical join.
             # Keep small AAC jobs on the direct path to avoid an extra FFmpeg probe.
-            if flac or (len(segments) > 1 and total_duration >= 20.0):
+            if lossless or (len(segments) > 1 and total_duration >= 20.0):
                 virtual_pcm = self._virtual_gapless_pcm_input(segments, pcm_manifest, cancel_event)
             if virtual_pcm is None:
                 joined, durations = self._join_gapless_pcm(segments, cancel_event)
@@ -1869,7 +1873,12 @@ class FFmpegRenderer:
         try:
             if loudness_filter is not None:
                 combining_label = "Normalizing loudness and saving audio"
-                if (gapless_parallel_segments is not None and "alimiter" in loudness_filter):
+                if (wav and gapless_parallel_segments is not None
+                        and not self._playlist_audio_filters(audio_effects, total_duration)
+                        and self._write_normalized_wav(gapless_parallel_segments, loudness_filter, audio_path,
+                                                       cancel_event, progress_callback)):
+                    pass  # Every track is already in its place in the finished file.
+                elif (gapless_parallel_segments is not None and "alimiter" in loudness_filter):
                     norm_result = self._normalize_parallel_f32_segments(
                         gapless_parallel_segments, loudness_filter, output_directory,
                         cancel_event, progress_callback,
@@ -2138,6 +2147,46 @@ class FFmpegRenderer:
         integrated = integrated_loudness(blocks)
         true_peak = max(peak for _seg_blocks, peak in results)
         return integrated, true_peak
+
+    def _write_normalized_wav(
+        self, segments: list[Path], loudness_filter: str, output: Path, cancel_event: threading.Event,
+        progress_callback: Callable[[str, float, str], None] | None = None,
+    ) -> bool:
+        """Normalize every segment into its place in ``output``; False: use the single pass."""
+        from app.automix.renderer import render_workers
+
+        raw = ("-f", "f32le", "-ar", "48000", "-ac", "2")
+        parts = []
+        previous, previous_count = None, 0
+        for segment in segments:
+            count = segment.stat().st_size // 8
+            tail = f"{FLOAT},apad=whole_len={count},atrim=end_sample={count}[n]"
+            # The limiter must have settled on the music before the seam.
+            run_up = min(previous_count, 48000) if "alimiter" in loudness_filter else 0
+            if run_up:
+                parts.append(WavPart(
+                    (*raw, "-skip_initial_bytes", str((previous_count - run_up) * 8), "-i", str(previous),
+                     *raw, "-i", str(segment)),
+                    f"[0:a][1:a]concat=n=2:v=0:a=1,{loudness_filter},"
+                    f"atrim=start_sample={run_up},asetpts=PTS-STARTPTS,{tail}", count,
+                ))
+            else:
+                parts.append(WavPart((*raw, "-i", str(segment)), f"[0:a]{loudness_filter},{tail}", count))
+            previous, previous_count = segment, count
+
+        def report(done: int, count: int) -> None:
+            self._report(progress_callback, "Combining audio", 0.56 + 0.08 * done / count,
+                         f"Normalizing loudness {done}/{count} · {round(done / count * 100)}%")
+
+        try:
+            write_wav_parts(self.executable, parts, output, workers=render_workers(),
+                            cancel_event=cancel_event, progress=report)
+        except FFmpegProcessCancelled as error:
+            raise RenderCancelledError("Rendering was cancelled.") from error
+        except FFmpegProcessError as error:
+            LOGGER.warning("Parallel mix file failed, falling back to a single pass: %s", error)
+            return False
+        return True
 
     def _normalize_parallel_f32_segments(
         self, segments: list[Path], loudness_filter: str, output_directory: Path,

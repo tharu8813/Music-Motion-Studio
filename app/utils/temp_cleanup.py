@@ -205,7 +205,7 @@ def _disposable_staging_files(member: NativeStagingObservation, job_id: str, cut
         elif re.fullmatch(r"\.mms-child-[a-f0-9]{32}\.json", path.name):
             pass
         elif info.st_size or not re.fullmatch(
-            r"(?:complete\.(?:h264|hevc|av1|ivf|json)|playlist_audio\.(?:m4a|flac))(?:\.part)?",
+            r"(?:complete\.(?:h264|hevc|av1|ivf|json)|playlist_audio\.(?:m4a|flac|wav))(?:\.part)?",
             path.name,
         ):
             return None

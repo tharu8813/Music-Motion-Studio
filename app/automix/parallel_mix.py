@@ -26,6 +26,7 @@ from app.utils.performance import timed
 
 import logging
 import math
+import os
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -48,8 +49,10 @@ from app.automix.renderer import (
     transition_dsp_style,
 )
 from app.ffmpeg.audio_effects import audio_effect_graph
+from app.ffmpeg.process import FFmpegProcessCancelled, FFmpegProcessError
 from app.models.audio_effects import AudioEffectSettings
 from app.renderer import loudness
+from app.renderer.parallel_wav import FLOAT, WavPart, write_wav_parts
 from app.timeline.render_plan import AudioRenderPlan, TransitionDsp
 from app.utils.subprocess_utils import lower_thread_if_background
 
@@ -299,6 +302,9 @@ def finish_parts(
     cancel_event = cancel_event or threading.Event()
     executable = pipeline.ffmpeg_executable
     work = parts[0].path.parent
+    # plan_seams may cut a part or two more than ``workers``; waiting for a free
+    # worker then adds a whole round. The UI and playback keep their two cores.
+    workers = max(workers, min(len(parts), (os.cpu_count() or 4) - 2))
 
     def say(fraction: float, message: str) -> None:
         if progress is not None:
@@ -333,6 +339,29 @@ def finish_parts(
     else:
         LOGGER.info("Mix measured %.1f LUFS (near-silent or unmeasurable); skipping loudness normalization",
                     integrated)
+
+    if (chain and output.suffix == ".wav"
+            and not audio_effect_graph(audio_effects, "out", "master", sum(p.count for p in parts) / SAMPLE_RATE)):
+        # A plain WAV has a known place for every part: no pass over the whole mix.
+        def saved(done: int, count: int) -> None:
+            say(0.3 + 0.7 * done / count, f"Normalizing loudness {done}/{count}")
+
+        try:
+            write_wav_parts(executable, [
+                WavPart((*RAW, "-i", str(part.path)),
+                        f"[0:a]atrim=start_sample={part.first - part.run_up}:end_sample={part.first + part.count},"
+                        f"asetpts=PTS-STARTPTS,{chain},atrim=start_sample={part.run_up},asetpts=PTS-STARTPTS,"
+                        f"{FLOAT},apad=whole_len={part.count},atrim=end_sample={part.count}[n]", part.count)
+                for part in parts
+            ], output, workers=workers, cancel_event=cancel_event, progress=saved)
+        except FFmpegProcessCancelled as error:
+            raise AutoMixRenderCancelled("AutoMix rendering was cancelled.") from error
+        except FFmpegProcessError as error:
+            LOGGER.warning("Parallel mix file failed, falling back to a single pass: %s", error)
+        else:
+            for path in (*(part.path for part in parts), *work.glob("*.txt")):
+                path.unlink(missing_ok=True)
+            return chain
 
     normalized: list[Path] = []
     needs_parallel_normalize = bool(chain and "alimiter" in chain)

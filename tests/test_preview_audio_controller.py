@@ -62,7 +62,7 @@ class PreviewAudioWorkerTests(unittest.TestCase):
             resolved_plan = compile_playlist(tracks)
 
             def render(_tracks, output_directory, _settings, **kwargs):
-                output = output_directory / "playlist_audio.flac"
+                output = output_directory / "playlist_audio.wav"
                 output.write_bytes(b"continuous audio")
                 kwargs["plan_callback"](resolved_plan)
                 return output
@@ -73,7 +73,7 @@ class PreviewAudioWorkerTests(unittest.TestCase):
                     with TemporaryDirectory(dir=root) as output:
                         worker = _PreviewAudioWorker(
                             renderer, tracks, Path(output), "none", 3.0,
-                            audio_codec="flac", background=True,
+                            audio_codec="wav", background=True,
                         )
                         ready = []
                         worker.ready.connect(lambda path, plan: ready.append((path, plan)))
@@ -103,7 +103,7 @@ class PreviewAudioWorkerTests(unittest.TestCase):
             resolved_plan = compile_playlist(tracks)
 
             def render(_tracks, output_directory, _settings, **kwargs):
-                output = output_directory / "playlist_audio.flac"
+                output = output_directory / "playlist_audio.wav"
                 output.write_bytes(b"crossfade audio")
                 kwargs["plan_callback"](resolved_plan)
                 return output
@@ -114,7 +114,7 @@ class PreviewAudioWorkerTests(unittest.TestCase):
                     with TemporaryDirectory(dir=root) as output:
                         worker = _PreviewAudioWorker(
                             renderer, tracks, Path(output), "crossfade", 3.0,
-                            audio_codec="flac", background=True,
+                            audio_codec="wav", background=True,
                         )
                         ready = []
                         worker.ready.connect(lambda path, plan: ready.append((path, plan)))
@@ -142,7 +142,7 @@ class PreviewAudioWorkerTests(unittest.TestCase):
             reversed_tracks = list(reversed(tracks))
 
             def render(active, output_directory, _settings, **kwargs):
-                output = output_directory / "playlist_audio.flac"
+                output = output_directory / "playlist_audio.wav"
                 output.write_bytes("|".join(track.title for track in active).encode())
                 kwargs["plan_callback"](compile_playlist(active))
                 return output
@@ -160,7 +160,7 @@ class PreviewAudioWorkerTests(unittest.TestCase):
                                 with TemporaryDirectory(dir=root) as output:
                                     worker = _PreviewAudioWorker(
                                         renderer, active, Path(output), "none", 3.0,
-                                        audio_codec="flac", background=True,
+                                        audio_codec="wav", background=True,
                                     )
                                     ready = []
                                     worker.ready.connect(lambda path, plan: ready.append((path, plan)))
@@ -221,7 +221,7 @@ class PreviewAudioControllerTests(unittest.TestCase):
             self.assertEqual(len(ready), 1)
             self.assertEqual(ready[0][0], str(target))
             self.assertEqual(ready[0][1].duration_seconds, 60.0)
-            self.assertEqual(prepare.call_args.kwargs["audio_codec"], "flac")
+            self.assertEqual(prepare.call_args.kwargs["audio_codec"], "wav")
             self.assertEqual(prepare.call_args.kwargs["transition_mode"], "none")
             controller.shutdown()
 

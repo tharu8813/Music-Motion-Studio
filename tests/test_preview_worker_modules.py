@@ -255,7 +255,7 @@ class PreviewWorkerModuleTests(TestCase):
         raw_levels = np.full((60, 16), 0.2, dtype=np.float32)
         MIXED_ANALYSIS_CACHE.clear()
         with TemporaryDirectory() as directory:
-            mix_path = Path(directory) / "playlist_audio.flac"
+            mix_path = Path(directory) / "playlist_audio.wav"
             mix_path.write_bytes(b"fake-lossless-mix")
             with patch.object(
                 renderer, "_audio_levels", return_value=(raw_levels.copy(), None, None),

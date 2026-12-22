@@ -171,7 +171,7 @@ class KaraokeAudioTests(unittest.TestCase):
             renderer = FFmpegRenderer()
             settings = RenderSettings()
             plans = []
-            renderer.prepare_playlist_audio([track], root, settings, audio_codec="flac", plan_callback=plans.append)
+            renderer.prepare_playlist_audio([track], root, settings, audio_codec="wav", plan_callback=plans.append)
             with patch.object(renderer, "_normalize_audio", wraps=renderer._normalize_audio) as decode:
                 first = renderer.prepare_playlist_audio([track], root, settings, plan_callback=plans.append)
                 before = first.read_bytes()
