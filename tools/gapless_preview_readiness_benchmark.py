@@ -135,6 +135,7 @@ def run(executable: str, seconds: int, rounds: int, timeout: float, fixture_kind
                                 ("virtual_input", "_virtual_gapless_pcm_input"),
                                 ("physical_join", "_join_gapless_pcm"),
                                 ("loudness", "_measure_loudness_filter"),
+                                ("audio_write", "_write_normalized_wav"),
                             ):
                                 stack.enter_context(patch.object(
                                     renderer, method_name, timed_stage(name, getattr(renderer, method_name))))
@@ -150,6 +151,8 @@ def run(executable: str, seconds: int, rounds: int, timeout: float, fixture_kind
 
                 with (
                     patch("app.controllers.preview_audio_controller.GAPLESS_PREVIEW_CACHE", cache),
+                    # The preview opens straight from this cache when the mix is unchanged.
+                    patch("app.preview.gapless_audio_cache.GAPLESS_PREVIEW_CACHE", cache),
                     patch.object(cache, "restore", side_effect=record_restore),
                     patch.object(FFmpegRenderer, "prepare_playlist_audio", record_prepare),
                 ):
@@ -171,7 +174,10 @@ def run(executable: str, seconds: int, rounds: int, timeout: float, fixture_kind
                         raise RuntimeError(f"Unexpected cache result for {mode}: {hits}")
                     digest = ff("-i", soundtrack, "-c:a", "pcm_f32le", "-f", "hash",
                                 "-hash", "sha256", "-").decode().strip()
-                    if mode == "cold" and not {"decode", "loudness", "flac_encode", "prepare_total"} <= stages.keys():
+                    if mode == "cold" and not (
+                        {"decode", "loudness", "prepare_total"} <= stages.keys()
+                        and ({"audio_write", "flac_encode"} & stages.keys())
+                    ):
                         raise RuntimeError(f"Missing stage measurements: {stages}")
                     if mode == "warm" and stages:
                         raise RuntimeError(f"Cache hit unexpectedly rendered audio: {stages}")

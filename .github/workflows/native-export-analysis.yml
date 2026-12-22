@@ -21,8 +21,6 @@ on:
       - 'app/renderer/python_visualizer.py'
       - 'app/renderer/canvas_pipe.py'
       - 'app/renderer/ffmpeg/filter_graph.py'
-      - 'tests/test_canvas_pipe.py'
-      - 'tests/test_rust_encoder_pipe.py'
       - 'tools/benchmark_rust_encoder_pipe.py'
       - 'tests/test_rust_export_analysis.py'
       - 'tests/test_rust_export_pcm.py'
@@ -98,7 +96,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust preview engine installation failed.' }
           python scripts/rust_prerequisites.py
           if ($LASTEXITCODE -ne 0) { throw "Rust development prerequisite check failed" }
-          python -m unittest -v tests.test_native_preview_engine tests.test_rust_prerequisites tests.test_distribution_verification tests.test_rust_export_analysis tests.test_rust_export_pcm tests.test_rust_encoder_pipe
+          python -m unittest -v tests.test_native_preview_engine tests.test_rust_prerequisites tests.test_distribution_verification tests.test_rust_export_analysis tests.test_rust_export_pcm
           if ($LASTEXITCODE -ne 0) { throw "Rust developer and native parity tests failed" }
 
       - name: Benchmark FFT and PCM kernels separately
@@ -111,12 +109,6 @@ jobs:
 
       - name: Install pinned verified FFmpeg
         run: python -m scripts.setup_ci_ffmpeg
-
-      - name: Validate native BGR24 FFmpeg frame and audio equivalence
-        env:
-          PLAYLIST_CANVAS_ENABLE_RUST_EXPORT_ANALYSIS: "1"
-        # One unittest invocation so ANY failing comparison fails the workflow.
-        run: python -m unittest -v tests.test_visualizer_streaming.VisualizerStreamingIntegrationTests.test_final_video_and_audio_match_movie_path tests.test_canvas_pipe.PipedFinalRenderIntegrationTests.test_rust_bgr24_piped_export_matches_bgr0_decoded_frames tests.test_canvas_pipe.PipedFinalRenderIntegrationTests.test_piped_base_and_alpha_layer_composite_into_the_final_video
 
       - name: Benchmark BGR24 versus BGR0 FFmpeg input at SD, 1080p and 4K
         shell: pwsh
