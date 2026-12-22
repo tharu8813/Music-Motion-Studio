@@ -29,7 +29,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/export_analysis
+          workspaces: |
+            native/export_analysis
+            native/preview_engine
           shared-key: windows-py314-deployment
           cache-on-failure: false
       - name: Build mandatory Rust export native module
@@ -43,6 +45,14 @@ jobs:
           if ($wheels.Count -ne 1) { throw 'Expected exactly one newly built Rust export wheel.' }
           python -m pip install $wheels[0].FullName
           if ($LASTEXITCODE -ne 0) { throw 'Rust export installation failed.' }
+          # The live preview engine is a separate extension with the same rules.
+          $previewDir = Join-Path $env:RUNNER_TEMP ("mms-preview-wheel-" + [guid]::NewGuid().ToString("N"))
+          maturin build --release --manifest-path native/preview_engine/Cargo.toml --interpreter python --out $previewDir
+          if ($LASTEXITCODE -ne 0) { throw 'Rust preview engine build failed.' }
+          $previewWheels = @(Get-ChildItem -Path $previewDir -Filter 'music_motion_preview_engine-*.whl' -File)
+          if ($previewWheels.Count -ne 1) { throw 'Expected exactly one preview engine wheel.' }
+          python -m pip install $previewWheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Rust preview engine installation failed.' }
           python scripts/rust_prerequisites.py
       - name: Install verified FFmpeg
         run: python -m scripts.setup_ci_ffmpeg

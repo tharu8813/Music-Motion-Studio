@@ -38,7 +38,7 @@ class PreviewQualityPresetTests(unittest.TestCase):
         self.addCleanup(preview._stop_preview)
         return preview
 
-    def test_three_modes_and_default_balanced_match_old_power_policy(self):
+    def test_three_modes_and_default_balanced_policy(self):
         self.assertEqual(DEFAULT_PREVIEW_QUALITY, "balanced")
         self.assertEqual(list(PREVIEW_QUALITY_PRESETS), ["eco", "balanced", "quality"])
         self.assertEqual(
@@ -49,7 +49,7 @@ class PreviewQualityPresetTests(unittest.TestCase):
         self.assertEqual(
             (balanced.canvas_scale, balanced.proxy_size, balanced.fps_cap,
              balanced.downscale_samples, balanced.recovery_samples, balanced.minimum_factor),
-            (0.55, (854, 480), 30, 2, 6, 0.35),
+            (0.75, (1280, 720), 60, 2, 6, 0.35),
         )
         eco = PREVIEW_QUALITY_PRESETS["eco"]
         self.assertLess(eco.canvas_scale, balanced.canvas_scale)
@@ -58,7 +58,7 @@ class PreviewQualityPresetTests(unittest.TestCase):
         self.assertIn(load_preview_quality(), PREVIEW_QUALITY_PRESETS)
         preview = self.preview()
         self.assertEqual(preview.preview_quality, "balanced")
-        self.assertAlmostEqual(preview._active_render_scale, 0.55)
+        self.assertAlmostEqual(preview._active_render_scale, 0.75)
 
     def test_legacy_settings_migrate_once_without_unexpected_load_increase(self):
         for stored, expected in (
@@ -100,8 +100,8 @@ class PreviewQualityPresetTests(unittest.TestCase):
             self.assertEqual(preview.presentation_fps, 24)
             self.assertEqual(preview._decoder_backpressure.fps_limit, 24)
             preview.set_preview_quality("balanced")
-            self.assertAlmostEqual(preview._active_render_scale, 0.55)
-            self.assertEqual(preview.presentation_fps, 30)
+            self.assertAlmostEqual(preview._active_render_scale, 0.75)
+            self.assertEqual(preview.presentation_fps, 60)
             preview.set_preview_quality("quality")
             self.assertAlmostEqual(preview._active_render_scale, 1.0)
             self.assertTrue(preview._decoder_backpressure.keep_resolution)
@@ -145,12 +145,12 @@ class PreviewQualityPresetTests(unittest.TestCase):
         preview = self.preview()
         with patch.object(preview, "_preview_proxy_ffmpeg", Path("ffmpeg")):
             cache = preview._new_video_proxy_cache()
-            self.assertEqual((cache.spec.max_width, cache.spec.max_height), (854, 480))
+            self.assertEqual((cache.spec.max_width, cache.spec.max_height), (1280, 720))
             with patch("app.dialogs.export_preview_dialog.save_preview_quality", side_effect=lambda value: value):
                 preview.set_preview_quality("eco")
                 self.assertEqual(self._proxy_size(preview), (640, 360))
                 preview.set_preview_quality("balanced")
-                self.assertEqual(self._proxy_size(preview), (854, 480))
+                self.assertEqual(self._proxy_size(preview), (1280, 720))
                 preview.set_preview_quality("quality")
                 self.assertIsNone(preview._preview_proxy_cache)
 

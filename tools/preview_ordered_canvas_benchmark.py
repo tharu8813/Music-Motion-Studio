@@ -57,7 +57,7 @@ def run() -> dict:
         ],
     )
     # The full-scene reference below is rendered at native (1.0) scale.
-    # The app now defaults to 0.55 balanced, so force the same pixel budget
+    # The app now defaults to the reduced balanced scale, so force the same pixel budget
     # for the ordered compositor instead of reporting a false speedup.
     with patch("app.dialogs.export_preview_dialog.load_preview_quality", return_value="quality"):
         preview = ExportPreviewDialog(

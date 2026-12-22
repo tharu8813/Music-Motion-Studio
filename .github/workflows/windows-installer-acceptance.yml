@@ -56,6 +56,14 @@ jobs:
           if (-not $wheel) { throw 'Rust wheel missing.' }
           python -m pip install $wheel.FullName
           if ($LASTEXITCODE -ne 0) { throw 'Rust wheel installation failed.' }
+          # The live preview engine is a separate extension with the same rules.
+          $previewDir = Join-Path $env:RUNNER_TEMP ("mms-preview-wheel-" + [guid]::NewGuid().ToString("N"))
+          maturin build --release --manifest-path native/preview_engine/Cargo.toml --interpreter python --out $previewDir
+          if ($LASTEXITCODE -ne 0) { throw 'Rust preview engine build failed.' }
+          $previewWheels = @(Get-ChildItem -Path $previewDir -Filter 'music_motion_preview_engine-*.whl' -File)
+          if ($previewWheels.Count -ne 1) { throw 'Expected exactly one preview engine wheel.' }
+          python -m pip install $previewWheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Rust preview engine installation failed.' }
           python scripts/rust_prerequisites.py
           if ($LASTEXITCODE -ne 0) { throw 'Rust prerequisites failed.' }
           cargo build --release --manifest-path native/gpu_export_core/Cargo.toml --bin MusicMotionRenderEngine

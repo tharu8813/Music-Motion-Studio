@@ -59,7 +59,7 @@ AUTOMIX_MODEL_FILES = (
 )
 # Mandatory on the build host and bundled with the finished executable.
 # Packaged end users do not need rustc, Cargo or MSVC installed.
-REQUIRED_EXPORT_NATIVE = ["music_motion_native"]
+REQUIRED_EXPORT_NATIVE = ["music_motion_native", "music_motion_preview_engine"]
 _missing = [name for name in (*AUTOMIX_PACKAGES, *TRANSLATION_PACKAGES, "onnxruntime", "lz4") if importlib.util.find_spec(name) is None]
 _missing += [name for name in AUTOMIX_MODEL_FILES if not (AUTOMIX_MODEL_DIRECTORY / name).is_file()]
 if _missing:

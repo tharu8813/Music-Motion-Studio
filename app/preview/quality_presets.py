@@ -28,9 +28,9 @@ class PreviewQualityPreset:
 
 
 # The user-facing menu has exactly three modes. Keys are intentionally distinct
-# from old "power": that value meant what "balanced" means now, so reusing the
-# old key for the new, lighter power-saving mode would silently alter a saved
-# user's preference at the next launch.
+# from old "power": that value migrates to "balanced", so reusing the old key
+# for the lighter power-saving mode would silently alter a saved preference.
+# Balanced relies on adaptive scaling to stay usable on slower computers.
 PREVIEW_QUALITY_PRESETS = {
     "eco": PreviewQualityPreset(
         "절전", "Power saving",
@@ -40,9 +40,9 @@ PREVIEW_QUALITY_PRESETS = {
     ),
     "balanced": PreviewQualityPreset(
         "균형", "Balanced",
-        "기존 절전 모드와 동일하게 480p 영상 프록시, 55% 캔버스 배율 및 최대 30 FPS를 사용합니다.",
-        "Keep the former Power saving behavior: 480p proxies, 55% canvas scale and up to 30 FPS.",
-        0.55, (854, 480), 30, 2, 6, 0.35,
+        "720p 영상 프록시와 75% 캔버스 배율, 최대 60 FPS를 사용하고 부하가 높으면 해상도를 자동으로 낮춥니다.",
+        "Use 720p video proxies, 75% canvas scale and up to 60 FPS, lowering resolution under load.",
+        0.75, (1280, 720), 60, 2, 6, 0.35,
     ),
     "quality": PreviewQualityPreset(
         "최상", "Maximum quality",

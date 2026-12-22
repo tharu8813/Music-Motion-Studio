@@ -215,8 +215,10 @@ class SourceItem(QGraphicsObject):
         self._lyric_ghost_total_bytes = 0
         self._lyric_coverage_cache: dict[tuple, tuple[np.ndarray, int, int]] = {}
         self._lyric_reveal_cache: dict[tuple[object, ...], tuple[tuple[float, ...], QPainterPath]] = {}
+        self._karaoke_tile_cache: dict[tuple, object] = {}
         self._lyric_resource_key: tuple[object, ...] | None = None
         self._text_outline_path_key: tuple[object, ...] | None = None
+        self._text_shape_cache: dict[tuple, QPainterPath] = {}
         self._text_outline_path = QPainterPath()
         self._text_stroke_cache: tuple[float, QPainterPath] | None = None
         self._text_shadow_cache: dict[tuple[object, ...], tuple[QPixmap, float]] = {}
@@ -1949,6 +1951,26 @@ class SourceItem(QGraphicsObject):
         )
         if cache_key == self._text_outline_path_key:
             return QPainterPath(self._text_outline_path)
+        # Rows that only move (scrolling lyrics) keep their glyph geometry.
+        # Shaping and outlining them again dominated animated lyric frames.
+        shape_key = (cache_key[:2], *cache_key[4:])
+        shape = self._text_shape_cache.pop(shape_key, None)
+        if shape is None:
+            shape = self._build_text_shape(painter, rect, flags, text, spacing)
+            if len(self._text_shape_cache) >= 64:
+                self._text_shape_cache.pop(next(iter(self._text_shape_cache)))
+        self._text_shape_cache[shape_key] = shape
+        path = shape.translated(rect.left(), rect.top())
+        self._text_outline_path_key = cache_key
+        self._text_outline_path = QPainterPath(path)
+        self._text_stroke_cache = None
+        return path
+
+    @staticmethod
+    def _build_text_shape(
+        painter: QPainter, rect: QRectF, flags: int, text: str, spacing: float,
+    ) -> QPainterPath:
+        """Lay out ``text`` with the top-left of ``rect`` as the origin."""
         single_line = bool(flags & Qt.TextFlag.TextSingleLine)
         wrap = bool(flags & Qt.TextFlag.TextWordWrap) and not single_line
         paragraphs = [text.replace("\n", " ")] if single_line else text.split("\n")
@@ -1994,10 +2016,7 @@ class SourceItem(QGraphicsObject):
 
         path = QPainterPath()
         for glyph_run in runs:
-            _append_glyph_run_path(path, glyph_run, rect.left(), rect.top() + vertical_offset)
-        self._text_outline_path_key = cache_key
-        self._text_outline_path = QPainterPath(path)
-        self._text_stroke_cache = None
+            _append_glyph_run_path(path, glyph_run, 0.0, vertical_offset)
         return path
 
     def set_font_preview(self, family: str) -> None:

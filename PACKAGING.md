@@ -49,7 +49,7 @@ PyTorch 기반 분석기(PyTorch판 **Beat This!**, **Demucs** 보컬 분리)는
 
 ## 2. Windows 배포본 빌드
 
-Rust 확장 `music_motion_native`는 개발·빌드에 필수이며 PyInstaller가 배포본에 포함합니다. 빌드 전에 `python scripts/rust_prerequisites.py`가 통과해야 합니다. **빌드된 EXE를 사용하는 사람에게는 Rust 설치가 필요하지 않습니다.**
+Rust 확장 `music_motion_native`(내보내기 분석)와 `music_motion_preview_engine`(실시간 미리보기)은 개발·빌드에 필수이며 PyInstaller가 배포본에 포함합니다. 빌드 전에 `python scripts/rust_prerequisites.py`가 통과해야 합니다. **빌드된 EXE를 사용하는 사람에게는 Rust 설치가 필요하지 않습니다.**
 
 ```powershell
 pyinstaller --noconfirm --clean playlist_canvas.spec

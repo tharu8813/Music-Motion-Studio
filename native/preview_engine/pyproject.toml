@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "music-motion-preview-engine"
+version = "0.1.0"
+requires-python = ">=3.11"
+description = "Rust Direct3D 11 live-preview engine for Music Motion Studio"
+
+[tool.maturin]
+bindings = "pyo3"

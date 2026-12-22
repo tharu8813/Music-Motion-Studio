@@ -4,7 +4,7 @@ From the repository root:
     .\\.venv\\Scripts\\python.exe scripts/setup_rust_native.py
 
 Requires the Rust MSVC toolchain and C++ Build Tools on Windows.
-This script installs maturin and the native wheel only into the interpreter
+This script installs maturin and the native wheels only into the interpreter
 used to run it. It never modifies system-wide Rust or other Python installs.
 """
 
@@ -17,7 +17,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 from rust_prerequisites import (
-    NATIVE_MANIFEST, RustPrerequisiteError, require_native_extension,
+    NATIVE_MANIFEST, NATIVE_MODULE, PREVIEW_MANIFEST, PREVIEW_MODULE,
+    RustPrerequisiteError, require_native_extension, require_preview_engine,
     require_rust_toolchain,
 )
 
@@ -39,13 +40,24 @@ def main() -> int:
             "maturin was installed but its command was not found. "
             "Check this Python environment's Scripts directory."
         )
+    _install(maturin, NATIVE_MANIFEST, NATIVE_MODULE)
+    require_native_extension()
+    if sys.platform == "win32":
+        _install(maturin, PREVIEW_MANIFEST, PREVIEW_MODULE)
+        require_preview_engine()
+    print("Rust extensions are ready for source debugging and packaging.")
+    return 0
+
+
+def _install(maturin: str, manifest: Path, module: str) -> None:
+    """Build one PyO3 crate and install its wheel into this interpreter."""
     with TemporaryDirectory(prefix="music-motion-native-") as directory:
         _run([
             maturin, "build", "--release", "--manifest-path",
-            str(NATIVE_MANIFEST), "--interpreter", sys.executable,
+            str(manifest), "--interpreter", sys.executable,
             "--out", directory,
         ])
-        wheels = list(Path(directory).glob("music_motion_native-*.whl"))
+        wheels = list(Path(directory).glob(f"{module}-*.whl"))
         if len(wheels) != 1:
             raise RustPrerequisiteError(
                 f"Expected exactly one native wheel in {directory}; found {len(wheels)}"
@@ -54,9 +66,6 @@ def main() -> int:
             sys.executable, "-m", "pip", "install",
             "--upgrade", "--force-reinstall", "--no-deps", str(wheels[0]),
         ])
-    require_native_extension()
-    print("Rust export extension is ready for source debugging and packaging.")
-    return 0
 
 
 if __name__ == "__main__":
