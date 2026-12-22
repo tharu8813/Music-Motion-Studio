@@ -9,6 +9,7 @@ fallback for systems without a usable D3D11 device or engine module.
 
 from __future__ import annotations
 
+from ctypes.wintypes import MSG
 import logging
 import sys
 from time import monotonic
@@ -38,6 +39,8 @@ _DIRECT_FORMATS = {
 }
 _MAX_TEXTURE_KEYS = 512
 _OVERLAY_INTERVAL = 1 / 30
+_WM_NCHITTEST = 0x0084
+_HTTRANSPARENT = -1
 _OVERLAY_EVENTS = frozenset({
     QEvent.Type.Paint, QEvent.Type.Move, QEvent.Type.Show, QEvent.Type.Hide,
     QEvent.Type.Resize, QEvent.Type.ChildPolished,
@@ -64,6 +67,17 @@ class _EngineWindow(QWidget):
             Qt.WidgetAttribute.WA_NoSystemBackground,
         ):
             self.setAttribute(attribute, True)
+
+    def nativeEvent(self, event_type, message):  # type: ignore[override]
+        """Let the mouse through to the editor window behind this one.
+
+        Windows picks the target of real mouse input itself, and a disabled
+        child window still received it, so nothing drawn above the video could
+        be dragged or clicked. Qt then hit-tests its own widgets as usual.
+        """
+        if MSG.from_address(int(message)).message == _WM_NCHITTEST:
+            return True, _HTTRANSPARENT
+        return super().nativeEvent(event_type, message)
 
     def paintEngine(self):  # type: ignore[override]
         return None  # Qt must not paint over the swap chain.
@@ -119,8 +133,6 @@ class NativePreviewSurface(QWidget):
         self._overlay_timer = QTimer(self)
         self._overlay_timer.setSingleShot(True)
         self._overlay_timer.timeout.connect(self._render_overlays)
-        self._user32 = ctypes.WinDLL("user32")
-        self._user32.EnableWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._kernel32.CreateEventW.restype = ctypes.c_void_p
         self._kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
@@ -139,18 +151,9 @@ class NativePreviewSurface(QWidget):
 
     def _ensure_engine(self) -> None:
         if self._engine is None and self._event and not self._failure_reported:
-            self._pass_input_to_qt()
             self._engine = PreviewEngine(
                 int(self._view.winId()), *self._pixel_size(), int(self._event), self._budget,
             )
-
-    def _pass_input_to_qt(self) -> None:
-        """Let the editor window hit-test input among Qt widgets as usual.
-
-        A disabled child window hands its mouse messages to its parent. This
-        affects only the Win32 handle; the QWidget itself stays enabled.
-        """
-        self._user32.EnableWindow(int(self._view.winId()), 0)
 
     def _engine_signalled(self) -> None:
         # No parameter for the HANDLE argument: PySide cannot convert it.
@@ -445,8 +448,6 @@ class NativePreviewSurface(QWidget):
     def window_recreated(self, window: int) -> None:
         """Moving to the fullscreen window can recreate the native handle."""
         if getattr(self, "_engine", None) is not None:
-            if window:
-                self._user32.EnableWindow(window, 0)
             self._engine.set_window(window)
 
     def showEvent(self, event) -> None:  # type: ignore[override]

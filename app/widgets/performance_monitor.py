@@ -592,8 +592,12 @@ class PerformanceMonitor(QFrame):
 
     def constrain(self):
         parent = self.parentWidget()
-        self.resize(min(self._preferred_size.width(), parent.width()),
-                    min(self._preferred_size.height(), parent.height()))
+        height = self._preferred_size.height()
+        if height > parent.height():
+            # Filling a short preview left no room to move up or down. The
+            # rows scroll, so a smaller panel still shows everything.
+            height = min(parent.height(), max(180, round(parent.height() * 0.75)))
+        self.resize(min(self._preferred_size.width(), parent.width()), height)
         # Layout can briefly make the preview narrow during startup. Clamp the
         # visible position without discarding the user's saved coordinates.
         self.move(max(0, min(self._preferred_position.x(), parent.width()-self.width())),

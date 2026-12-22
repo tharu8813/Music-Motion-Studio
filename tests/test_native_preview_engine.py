@@ -233,6 +233,13 @@ spin(lambda: pixel(*inside) != (200, 100, 40), 3)
 assert not overlay.internalWinId() and not surface.internalWinId()
 assert pixel(*outside) == (200, 100, 40), pixel(*outside)
 assert all(abs(a - b) <= 3 for a, b in zip(pixel(*inside), (100, 50, 20))), pixel(*inside)
+# Windows itself chooses the window for real mouse input. QTest skips that step.
+import ctypes
+from ctypes import wintypes
+user32 = ctypes.WinDLL("user32")
+user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.SendMessageW.restype = ctypes.c_ssize_t
+assert user32.SendMessageW(int(surface._view.winId()), 0x0084, 0, 0) == -1, "mouse is not passed through"
 overlay.hide()
 spin(lambda: pixel(*inside) == (200, 100, 40), 3)
 assert pixel(*inside) == (200, 100, 40)

@@ -29,7 +29,8 @@ Rust D3D11 → OpenGL(`GpuTexturePreviewSurface`) → CPU. 모듈이 없거나, 
 - **네이티브 창은 `_EngineWindow` 하나뿐이어야 합니다.** Qt는 네이티브 위젯의 형제까지 네이티브로 바꾸고,
   그러면 반투명 위젯에 잔상이 남고 마우스 입력이 끊깁니다. 전체 화면 컨트롤, 성능 모니터, 오류 배너는
   `set_overlay_widgets()`로 엔진이 합성하고 입력은 Qt가 그대로 받습니다.
-- 엔진의 Win32 창은 비활성(`EnableWindow(0)`) 상태라 마우스 입력이 편집기 창으로 전달됩니다.
+- 엔진의 Win32 창은 `WM_NCHITTEST`에 `HTTRANSPARENT`로 답해 마우스를 편집기 창으로 통과시킵니다.
+  창을 비활성으로 만드는 것만으로는 부족하며, `QTest`나 `PostMessage`는 Windows의 창 판정을 거치지 않아 이 문제를 찾지 못합니다.
 
 ## 측정
 
