@@ -2798,7 +2798,9 @@ class FunctionalRegressionTests(unittest.TestCase):
         self.assertIsNotNone(dialog._shortcuts_dialog)
         assert dialog._shortcuts_dialog is not None
         self.assertGreaterEqual(dialog._shortcuts_dialog.table.rowCount(), 6)
-        self.assertIn("F1", dialog._shortcuts_dialog.table.item(4, 0).text())
+        shortcuts = dialog._shortcuts_dialog.table
+        keys = {shortcuts.item(row, 0).text() for row in range(shortcuts.rowCount())}
+        self.assertLessEqual({"Space", "F1", "Shift+F1"}, keys)
         self.assertEqual(dialog.shortcuts_shortcut.key().toString(), "Shift+F1")
         with patch("app.dialogs.help_dialog.HelpDialog") as help_dialog:
             dialog.help_shortcut.activated.emit()

@@ -63,7 +63,7 @@ class PreviewMixCoordinator:
             executable, tracks, transition_mode, crossfade_seconds,
             automix_settings, audio_effects,
         )
-        cached_target = Path(temp_dir.name) / "playlist_audio.flac"
+        cached_target = Path(temp_dir.name) / "playlist_audio.wav"
         cached_plan = GAPLESS_PREVIEW_CACHE.restore(cache_key, cached_target)
         if cached_plan is not None:
             return (cached_target, cached_plan), None, temp_dir

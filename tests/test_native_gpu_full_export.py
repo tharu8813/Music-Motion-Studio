@@ -876,9 +876,10 @@ class NativeGpuFullProjectTests(unittest.TestCase):
                 self.assertEqual(len(kwargs["tracks"]), 1)
                 self.assertEqual(kwargs["tracks"][0].duration_seconds, 1.0)
                 self.assertIn("short GPU smoke clip", kwargs["metadata"].title)
+                # The stand-in executable reports no nearest-sampling support.
                 self.assertEqual(
                     kwargs["optimizations"],
-                    NativeGpuOptimizations.for_profile("automatic"),
+                    replace(NativeGpuOptimizations.for_profile("automatic"), gpu_reactive_image=False),
                 )
                 return RenderResult(target, 1.0)
 

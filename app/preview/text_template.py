@@ -46,7 +46,35 @@ TEXT_TEMPLATE_TOKEN_NAMES = (
     "next_track_padded",
 )
 
-_KNOWN_TOKENS: frozenset[str] = frozenset(TEXT_TEMPLATE_TOKEN_NAMES)
+# ``%next2_title%`` is the original spelling of ``%next_title(1)%``. The bundled
+# element templates and saved projects use it, so it must keep resolving; the
+# completion list only offers the newer form.
+_NEXT2_ALIASES: dict[str, str] = {
+    name.replace("next_", "next2_", 1): name
+    for name in TEXT_TEMPLATE_TOKEN_NAMES if name.startswith("next_")
+}
+RESOLVED_TEXT_TOKEN_NAMES: frozenset[str] = frozenset((*TEXT_TEMPLATE_TOKEN_NAMES, *_NEXT2_ALIASES))
+
+
+def text_template_tokens(template: str) -> frozenset[str]:
+    """Names of the tokens the renderer will substitute in ``template``.
+
+    Uses the renderer's own grammar, so ``%title:10...%`` and
+    ``%next_title(1)%`` are found as well as the bare spelling. Schedulers and
+    caches must use this rather than a substring test.
+    """
+    return frozenset(
+        name for match in _TOKEN_PATTERN.finditer(template)
+        if (name := match.group(1).lower()) in RESOLVED_TEXT_TOKEN_NAMES
+    )
+
+
+def text_cycle_timing(interval: float, transition: str, duration: float) -> tuple[float, float]:
+    """Seconds per slide, and seconds of transition at the start of a slide."""
+    interval = max(0.5, float(interval))
+    if transition == "none":
+        return interval, 0.0
+    return interval, min(max(0.05, float(duration)), interval * 0.45)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,10 +253,12 @@ def expand_track_template(template: str, track: PlaylistTrack, track_number: int
         name = match.group(1).lower()
         arg = match.group(2)
         fmt = match.group(3)
-        if name not in _KNOWN_TOKENS:
+        if name not in RESOLVED_TEXT_TOKEN_NAMES:
             return match.group(0)
 
         offset_arg = _parse_non_negative_int(arg)
+        if name in _NEXT2_ALIASES:
+            name, offset_arg = _NEXT2_ALIASES[name], 1
         if offset_arg is not None and name.startswith("next_"):
             target_track, target_number = _upcoming_track(playlist_tracks, track_number, offset_arg + 1)
             if name == "next_title":
@@ -273,7 +303,7 @@ def resolve_cycled_text(
         known_in_line = [
             match.group(0)
             for match in _TOKEN_PATTERN.finditer(raw_line)
-            if match.group(1).lower() in _KNOWN_TOKENS
+            if match.group(1).lower() in RESOLVED_TEXT_TOKEN_NAMES
         ]
         if known_in_line:
             if all(expander(token) == "" for token in known_in_line):
@@ -286,14 +316,13 @@ def resolve_cycled_text(
     if len(slides) == 1:
         return TextCycleState(text=slides[0])
 
-    safe_interval = max(0.5, float(interval))
+    safe_interval, safe_duration = text_cycle_timing(interval, transition, transition_duration)
     clock = max(0.0, float(elapsed_seconds))
     step = int(clock // safe_interval)
     index = step % len(slides)
     local_time = clock - step * safe_interval
-    safe_duration = min(max(0.05, float(transition_duration)), safe_interval * 0.45)
 
-    if transition != "none" and step > 0 and local_time < safe_duration:
+    if step > 0 and local_time < safe_duration:
         previous_slide = slides[(index - 1) % len(slides)]
         progress = _ease_in_out_cubic(local_time / safe_duration)
         return TextCycleState(
@@ -341,13 +370,17 @@ def expand_placeholder_labels(template: str, korean: bool = False) -> str:
     substituted only in preview and export, against the actual playlist track.
     """
     labels = _PLACEHOLDER_LABELS["ko" if korean else "en"]
-    return _TOKEN_PATTERN.sub(
-        lambda match: (
-            f"({labels[match.group(1).lower()]})"
-            if match.group(1).lower() in labels else match.group(0)
-        ),
-        template,
-    )
+
+    def label(match: re.Match[str]) -> str:
+        name = match.group(1).lower()
+        if name in _NEXT2_ALIASES:
+            text = labels[_NEXT2_ALIASES[name]]
+            if name == "next2_track_padded":
+                text = "03"
+            return f"({text.replace('다음', '다다음', 1) if korean else text.replace('Next', '2nd next', 1)})"
+        return f"({labels[name]})" if name in labels else match.group(0)
+
+    return _TOKEN_PATTERN.sub(label, template)
 
 
 def format_timestamp(seconds: float, *, time_format: str = "HH:mm") -> str:

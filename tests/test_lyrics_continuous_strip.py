@@ -118,9 +118,17 @@ class LyricsContinuousStripTests(unittest.TestCase):
         self.assertNotEqual(first, self.observe(scene, item, track, 1.15)[1])
         self.assertEqual(first, self.observe(scene, item, track, .9)[1])
 
-    def test_karaoke_realtime_untimed_line_does_not_estimate_words(self):
+    def test_karaoke_realtime_untimed_line_sweeps_evenly_over_the_line(self):
+        from app.preview.canvas_snapshot import _karaoke_rows
+        from app.preview.frame_state import resolve_lyrics_cue_state
+
         scene, item, track = self.scene(subtitle_design="karaoke", subtitle_karaoke_enabled=True)
-        self.assertEqual(self.observe(scene, item, track, .2)[1], self.observe(scene, item, track, 1.6)[1])
+        text = track.lyrics[0]["text"]
+        for elapsed in (.2, 1., 1.6):
+            state = resolve_lyrics_cue_state(track, elapsed, 0, 0, "none", 0, whole_lines=True)
+            reveal = _karaoke_rows(track, item.source, elapsed, state)[0][4]
+            self.assertAlmostEqual(reveal, len(text) * elapsed / 2)
+        self.assertNotEqual(self.observe(scene, item, track, .2)[1], self.observe(scene, item, track, 1.6)[1])
 
     def test_karaoke_break_and_opening(self):
         scene, item, track = self.scene(subtitle_design="karaoke", subtitle_font_design="classic")

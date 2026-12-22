@@ -21,6 +21,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_MODULE = "music_motion_native"
 NATIVE_DISTRIBUTION = "music-motion-native"
 NATIVE_MANIFEST = PROJECT_ROOT / "native" / "export_analysis" / "Cargo.toml"
+PREVIEW_MODULE = "music_motion_preview_engine"
+PREVIEW_DISTRIBUTION = "music-motion-preview-engine"
+PREVIEW_MANIFEST = PROJECT_ROOT / "native" / "preview_engine" / "Cargo.toml"
 GPU_EXPORT_MANIFEST = PROJECT_ROOT / "native" / "gpu_export_core" / "Cargo.toml"
 GPU_EXPORT_TARGET = GPU_EXPORT_MANIFEST.parent / "target"
 GPU_EXPORT_BIN = "MusicMotionRenderEngine"
@@ -73,25 +76,38 @@ def require_rust_toolchain() -> dict[str, str]:
     return installed
 
 
-def required_native_version() -> str:
+def required_native_version(manifest: Path | None = None) -> str:
     """The extension version must match this checkout, not an older wheel."""
+    manifest = manifest or NATIVE_MANIFEST
     try:
-        return str(tomllib.loads(NATIVE_MANIFEST.read_text(encoding="utf-8"))["package"]["version"])
+        return str(tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"])
     except (OSError, KeyError, ValueError) as error:
         raise RustPrerequisiteError(
-            f"Could not read Rust package metadata from {NATIVE_MANIFEST}: {error}"
+            f"Could not read Rust package metadata from {manifest}: {error}"
         ) from error
 
 
 def require_native_extension() -> None:
     """Reject a stale or missing Python extension in the development venv."""
-    expected = required_native_version()
+    _require_extension(NATIVE_MODULE, NATIVE_DISTRIBUTION, NATIVE_MANIFEST, REQUIRED_NATIVE_FUNCTIONS)
+
+
+def require_preview_engine() -> None:
+    """The Rust preview engine must match this checkout as well (Windows only)."""
+    if sys.platform == "win32":
+        _require_extension(PREVIEW_MODULE, PREVIEW_DISTRIBUTION, PREVIEW_MANIFEST, ("PreviewEngine",))
+
+
+def _require_extension(
+    module_name: str, distribution: str, manifest: Path, required: tuple[str, ...],
+) -> None:
+    expected = required_native_version(manifest)
     command = "python scripts/setup_rust_native.py"
     try:
-        actual = metadata.version(NATIVE_DISTRIBUTION)
+        actual = metadata.version(distribution)
     except metadata.PackageNotFoundError as error:
         raise RustPrerequisiteError(
-            f"Rust extension {NATIVE_DISTRIBUTION} {expected} is not installed "
+            f"Rust extension {distribution} {expected} is not installed "
             f"in this Python environment. Run: {command}"
         ) from error
     if actual != expected:
@@ -100,12 +116,12 @@ def require_native_extension() -> None:
             f"checkout version {expected}. Run: {command}"
         )
     try:
-        module = importlib.import_module(NATIVE_MODULE)
+        module = importlib.import_module(module_name)
     except (ImportError, OSError) as error:
         raise RustPrerequisiteError(
             f"Rust extension cannot be imported: {error}. Run: {command}"
         ) from error
-    missing = [name for name in REQUIRED_NATIVE_FUNCTIONS if not callable(getattr(module, name, None))]
+    missing = [name for name in required if not callable(getattr(module, name, None))]
     if missing:
         raise RustPrerequisiteError(
             f"Rust extension is missing APIs {', '.join(missing)}. Run: {command}"
@@ -211,6 +227,7 @@ def require_developer_environment(*, require_native: bool = True) -> None:
     require_rust_toolchain()
     if require_native:
         require_native_extension()
+        require_preview_engine()
 
 
 if __name__ == "__main__":
@@ -218,4 +235,4 @@ if __name__ == "__main__":
         require_developer_environment()
     except RustPrerequisiteError as error:
         raise SystemExit(f"[Rust prerequisite] {error}") from error
-    print("Rust toolchain and project native extension are ready.")
+    print("Rust toolchain and project native extensions are ready.")

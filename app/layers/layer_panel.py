@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.inspector.source_type_labels import source_type_label
 from app.ui.design_system import COLORS
 
 from PySide6.QtCore import QItemSelectionModel, QPoint, Qt, QTimer, Signal
@@ -265,7 +266,7 @@ class LayerPanel(QFrame):
         item.setFlags(flags)
         item.setCheckState(1, Qt.CheckState.Checked if source.visible else Qt.CheckState.Unchecked)
         item.setCheckState(2, Qt.CheckState.Checked if source.locked else Qt.CheckState.Unchecked)
-        type_name = source.source_type.value.replace("_", " ").title()
+        type_name = source_type_label(source.source_type, self.translator)
         item.setToolTip(0, f"{type_name} · z {source.z_index}")
         item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, type_name)
         return item

@@ -215,6 +215,8 @@ def _probe_native_gpu(executable: Path, settings: RenderSettings, *, cancel_even
                     capabilities["gpu_bars"] = 7 in report.get("canvas_packet_schemas", ())
                 if query_unpremultiply:
                     capabilities["gpu_unpremultiply"] = bool(report.get("gpu_unpremultiply", False))
+                if report.get("qt_nearest") is True:
+                    capabilities["qt_nearest"] = True
                 if query_fast_digest:
                     capabilities["fast_shared_digest"] = bool(report.get("fast_shared_digest", False))
             return adapter

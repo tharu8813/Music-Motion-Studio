@@ -239,6 +239,32 @@ def _recent_ended_overlap(
     return best_index, best_end
 
 
+class ExportCueIndex:
+    """Index only the current frozen export track. Live edits use the normal lookup."""
+
+    def __init__(self):
+        self._cues = None
+        self._ends = []
+        self._prefix_max = []
+
+    def active(self, cues, elapsed, last):
+        if self._cues is not cues:
+            ends, maxima = [], []
+            maximum = float("-inf")
+            for cue in cues:
+                # Keep the same boundary arithmetic as LyricsService.
+                end = float(cue["end"]) if "end" in cue else float(cue.get("start", 0.0)) + 8.0
+                ends.append(end - 0.0005)
+                maximum = max(maximum, ends[-1])
+                maxima.append(maximum)
+            self._ends, self._prefix_max, self._cues = ends, maxima, cues
+        # A long line can outlive several later ones. Only skip a prefix
+        # when every interval in it has expired.
+        stop = last + 1
+        first = bisect_right(self._prefix_max, elapsed, 0, stop)
+        return tuple(i for i in range(first, stop) if elapsed < self._ends[i])
+
+
 def resolve_lyrics_cue_state(
     track: PlaylistTrack,
     elapsed_seconds: float,
@@ -248,6 +274,7 @@ def resolve_lyrics_cue_state(
     subtitle_animation_duration: float,
     *, whole_lines: bool = False,
     overlap_mode: str = "stack",
+    export_cue_index: ExportCueIndex | None = None,
 ) -> LyricsCueState:
     """Resolve shared preview/export clocks, including overlapping lyric cues."""
     mode = overlap_mode if overlap_mode in SUBTITLE_OVERLAP_MODES else "stack"
@@ -271,9 +298,12 @@ def resolve_lyrics_cue_state(
     realtime_ttml = whole_lines and lyric_cue is not None and lyric_cue.get("format") == "ttml"
     raw_active: tuple[int, ...] = ()
     if lyric_cue is not None and not before_first:
-        raw_active = LyricsService.active_cue_indices(
-            track.lyrics, lyric_elapsed, latest_started=latest_started,
-        )
+        if export_cue_index is not None:
+            raw_active = export_cue_index.active(track.lyrics, lyric_elapsed, latest_started)
+        else:
+            raw_active = LyricsService.active_cue_indices(
+                track.lyrics, lyric_elapsed, latest_started=latest_started,
+            )
 
     if mode == "wait" and track.lyrics:
         schedule = _wait_mode_schedule(track.lyrics)

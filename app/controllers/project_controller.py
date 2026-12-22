@@ -646,6 +646,9 @@ class ProjectController:
     def _check_missing_track_analyses(self) -> None:
         """Warn and analyze all tracks when a loaded project lacks saved track analysis."""
         window = self.window
+        if window.safe_mode:
+            # Safe Mode promises no automatic background analysis.
+            return
         playable = [track for track in window.playlist_service.tracks if track.file_path]
         if not playable:
             return

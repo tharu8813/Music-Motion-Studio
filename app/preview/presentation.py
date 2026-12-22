@@ -229,6 +229,7 @@ class PreviewPresentationController(QObject):
         window.activateWindow()
         host.setFocus(Qt.FocusReason.OtherFocusReason)
         self._position_controls()
+        self._sync_surface_overlays()
         self.show_controls()
         self.pointer_timer.start()
         QTimer.singleShot(0, preview, preview.refresh_preview)
@@ -264,6 +265,7 @@ class PreviewPresentationController(QObject):
         self._home = []
         self.controls.deleteLater()
         self.controls = None
+        self._sync_surface_overlays()
         window.deleteLater()
         monitor = self.preview.performance_monitor
         monitor.move(self._monitor_position)
@@ -384,6 +386,17 @@ class PreviewPresentationController(QObject):
             if widget is not None and not widget.isHidden():
                 widget.raise_()
 
+    def _sync_surface_overlays(self) -> None:
+        """Let a native surface blend the translucent widgets that cover it."""
+        surface = self.preview.gpu_surface
+        if hasattr(surface, "set_overlay_widgets"):
+            surface.set_overlay_widgets([
+                widget for widget in (
+                    self.preview.performance_monitor, self.controls, self.preview.error_banner,
+                )
+                if widget is not None and widget.parentWidget() is self.preview.preview_stack_host
+            ])
+
     def hide_controls(self) -> None:
         if not self.is_fullscreen or not self._window_active:
             return
@@ -407,6 +420,7 @@ class PreviewPresentationController(QObject):
         # Reparenting a QOpenGLWidget can recreate its context. Re-submit even
         # a paused frame so its composed overlays return with the new context.
         surface.backend_ready.connect(self._surface_ready)
+        QTimer.singleShot(0, self, self._sync_surface_overlays)
 
     def _surface_ready(self, _info) -> None:
         if not self.preview._closing:

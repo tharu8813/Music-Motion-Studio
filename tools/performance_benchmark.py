@@ -317,7 +317,7 @@ def preview_benchmark(args) -> dict:
         if not args.display_refresh:
             preview._presentation_fps_override = args.fps
         preview._sync_presentation_cadence()
-        preview.resize(960, 700)
+        preview.resize(args.window_width, args.window_height)
         preview.show()
         application.processEvents()
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="benchmark-analysis")
@@ -331,6 +331,11 @@ def preview_benchmark(args) -> dict:
         last_scene_serial = -1
         measuring = False
 
+        def scene_serial(surface):
+            # The Rust engine counts presented scenes itself.
+            serial = getattr(surface, "_frame_serial", None)
+            return surface.upload_stats.presented_scene_frames if serial is None else serial
+
         def presented():
             nonlocal presentation_count, scene_count, last_scene_serial
             if measuring:
@@ -338,7 +343,7 @@ def preview_benchmark(args) -> dict:
                 now = perf_counter()
                 presentation_times.append(now)
                 surface = preview.gpu_surface
-                serial = surface._frame_serial if surface else presentation_count
+                serial = scene_serial(surface) if surface else presentation_count
                 if serial != last_scene_serial:
                     scene_count += 1
                     scene_times.append(now)
@@ -417,7 +422,7 @@ def preview_benchmark(args) -> dict:
             if args.backend != "cpu" and (surface is None or not surface.ready):
                 raise RuntimeError("Requested GPU backend unavailable; use --platform windows on a desktop")
             gpu_start = asdict(surface.upload_stats) if surface else None
-            last_scene_serial = surface._frame_serial if surface else -1
+            last_scene_serial = scene_serial(surface) if surface else -1
             decoder_starts = [asdict(video_item.video_decoder_stats()) for video_item in video_items]
             decoder_start = decoder_starts[0] if decoder_starts else {}
             ordered_start = (preview._ordered_cache_hits, preview._ordered_cache_renders)
@@ -786,6 +791,8 @@ def main() -> int:
     parser.add_argument("--fps", type=int, choices=(30, 60), default=30)
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
+    parser.add_argument("--window-width", type=int, default=960)
+    parser.add_argument("--window-height", type=int, default=700)
     parser.add_argument("--video-count", type=int, choices=(0, 1, 2, 3, 4), default=1)
     parser.add_argument("--quality", choices=("eco", "balanced", "quality"), default="balanced")
     parser.add_argument("--static-lyrics", action="store_true", help="Use a still bilingual cue with a cover")

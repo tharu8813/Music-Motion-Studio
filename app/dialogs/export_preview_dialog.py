@@ -22,7 +22,7 @@ from app.utils.temp_cleanup import PreviewTemporaryDirectory
 import numpy as np
 
 from PySide6.QtCore import (
-    QAbstractAnimation, QEasingCurve, QElapsedTimer, QLineF, QPointF, QRect, QRectF, QSize, QThread, QTimer, QUrl,
+    QAbstractAnimation, QEasingCurve, QElapsedTimer, QEvent, QLineF, QPointF, QRect, QRectF, QSize, QThread, QTimer, QUrl,
     Qt, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
@@ -70,6 +70,7 @@ from app.preview.gpu_texture_surface import (
     GPU_TEXTURE_SURFACE_AVAILABLE, GpuBackendInfo, GpuColorFilter, GpuPreviewLayer,
     GpuTexturePreviewSurface,
 )
+from app.preview.native_preview_surface import NativePreviewSurface, native_preview_available
 from app.preview.gpu_health import GpuPreviewHealth
 from app.preview.text_template import format_timestamp
 from app.preview.presentation import PreviewPresentationController
@@ -128,6 +129,22 @@ _LIVE_MIX_TRACK_INDEX = -3
 """Sentinel for `_active_track_index` when playing the pre-rendered AutoMix/crossfade mix."""
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _scene_seconds(preview) -> float:
+    """Playlist time to draw.
+
+    The timeline widget counts whole hundredths of a second. Drawing playback
+    at that step capped it at 100 scenes per second and made motion advance by
+    10 or 20 ms in turn at 60, so follow the exact playhead while it runs.
+    """
+    value = preview.timeline.value()
+    if getattr(preview, "_playing", False) and not getattr(preview, "_scrubbing", False):
+        playhead = getattr(preview, "_playhead_seconds", None)
+        # They differ while a seek is being applied; the timeline then leads.
+        if playhead is not None and abs(playhead * TIMELINE_SCALE - value) <= 0.501:
+            return min(playhead, preview.timeline.maximum() / TIMELINE_SCALE)
+    return value / TIMELINE_SCALE
 
 
 class ExportPreviewDialog(QDialog):
@@ -366,6 +383,15 @@ class ExportPreviewDialog(QDialog):
         self._refresh_timer.timeout.connect(self._run_scheduled_refresh)
         self._next_playback_refresh_at = 0.0
         self._last_playback_render_cost = 0.0
+        self._next_playback_tick_at = 0.0
+        self._playback_tick_paced = False
+        self._native_preview_failed = False
+        self._viewport_scale_limit = 1.0
+        self._viewport_scale_key: tuple | None = None
+        self._viewport_scale_timer = QTimer(self)
+        self._viewport_scale_timer.setSingleShot(True)
+        self._viewport_scale_timer.setInterval(120)
+        self._viewport_scale_timer.timeout.connect(self._update_viewport_scale)
         self._gpu_refresh_deferred = False
         self._video_duration_cache: dict[str, float] = {}
         self._video_probe_queue: list[str] = []
@@ -441,6 +467,7 @@ class ExportPreviewDialog(QDialog):
         self.preview_stack.setContentsMargins(0, 0, 0, 0)
         self.preview_stack.addWidget(self.preview_label)
         self.gpu_surface = None
+        self.preview_stack_host.installEventFilter(self)
         self.hint_label = QLabel()
         self.hint_label.setObjectName("mutedLabel")
         self.hint_label.setWordWrap(True)
@@ -1086,7 +1113,40 @@ class ExportPreviewDialog(QDialog):
     @property
     def _active_render_scale(self) -> float:
         """Return adaptive preview scale without changing export quality."""
-        return self._adaptive_quality.scale
+        return min(self._adaptive_quality.scale, self._viewport_scale_limit)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.preview_stack_host and event.type() in {
+            QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.DevicePixelRatioChange,
+        }:
+            # Rebuild layers once when a resize settles, not for every step.
+            self._viewport_scale_timer.start()
+        return super().eventFilter(watched, event)
+
+    def _update_viewport_scale(self) -> None:
+        """Never rasterize more pixels than the preview area can display.
+
+        Layers then reach the screen 1:1, which is sharper than shrinking a
+        larger raster and leaves more time for the frame rate.
+        """
+        host = self.preview_stack_host
+        artboard = self.scene.artboard_rect
+        if self._closing or not host.isVisible() or min(host.width(), host.height()) < 64:
+            return
+        ratio = host.devicePixelRatioF()
+        key = (host.width(), host.height(), ratio, artboard.width(), artboard.height())
+        if key == self._viewport_scale_key:
+            return
+        self._viewport_scale_key = key
+        previous = self._active_render_scale
+        self._viewport_scale_limit = max(0.1, min(
+            1.0, round(host.width() * ratio) / max(1.0, artboard.width()),
+            round(host.height() * ratio) / max(1.0, artboard.height()),
+        ))
+        if self._active_render_scale != previous:
+            self._invalidate_preview_render_cache()
+            self._update_frame_rate_label()
+            self._schedule_refresh()
 
     @staticmethod
     def _selection_has_audio(
@@ -1258,13 +1318,13 @@ class ExportPreviewDialog(QDialog):
         self._gpu_refresh_deferred = False
         if PROFILE_ENABLED:
             self._profile_refresh_started = perf_counter()
-        selected, junction = self._visual_track_at(self.timeline.value() / TIMELINE_SCALE)
+        selected, junction = self._visual_track_at(_scene_seconds(self))
         if selected is None:
             return
         track_index, track, elapsed, start = selected
         self._frame_junction = junction
         self._highlight_track(track_index)
-        playlist_seconds = self.timeline.value() / TIMELINE_SCALE
+        playlist_seconds = _scene_seconds(self)
         phase, phase_progress, phase_duration = self._frame_animation_state(
             track, elapsed, junction,
         )
@@ -1350,8 +1410,8 @@ class ExportPreviewDialog(QDialog):
                     None, 1.0, 0.0, audio_dynamic_ids,
                     self._playlist_duration(), self.tracks, self._active_render_scale,
                 hide_source_ids=static_hidden_ids,
-                    timeline_seconds=self.timeline.value() / TIMELINE_SCALE,
-                    keyframe_active=self._keyframes_active_at(self.timeline.value() / TIMELINE_SCALE),
+                    timeline_seconds=_scene_seconds(self),
+                    keyframe_active=self._keyframes_active_at(_scene_seconds(self)),
                     compiled_plan=getattr(self, "_compiled_plan", None),
                 )
                 self._base_track_id = track.id
@@ -1568,7 +1628,7 @@ class ExportPreviewDialog(QDialog):
         track_active: bool = True, force_seek: bool = False,
     ) -> None:
         """Seek Canvas video items with the same deterministic rules as export."""
-        timeline_seconds = self.timeline.value() / TIMELINE_SCALE
+        timeline_seconds = _scene_seconds(self)
         # Decoder pixels have their own feedback loop. Canvas GPU pressure must
         # not silently alter decoder resolution, or the two controls oscillate.
         display_scale = getattr(self, "preview_render_scale", PREVIEW_BASE_SCALE)
@@ -2152,7 +2212,12 @@ class ExportPreviewDialog(QDialog):
             phase is not None or raster_dynamic_ids - dynamic_video_ids - step_ids
             or raster_dynamic_ids & self._cached_time_driven_video_ids
         ):
-            cadence_key = round(timeline_seconds * self.presentation_fps)
+            # A tick that comes slightly early must not round to the frame
+            # before it and be skipped: at most one refresh runs per tick.
+            cadence_key = (
+                timeline_seconds if self._surface_paces_playback()
+                else round(timeline_seconds * self.presentation_fps)
+            )
         elif active_overlay_signature:
             cadence_key = round(timeline_seconds * self.preview_fps)
         else:
@@ -2558,14 +2623,14 @@ class ExportPreviewDialog(QDialog):
         canvas_height = max(1, round(artboard.height() * scale))
         target_x = canvas_width / max(1.0, artboard.width())
         target_y = canvas_height / max(1.0, artboard.height())
-        static_scale = self._adaptive_quality.base_scale
+        static_scale = min(self._adaptive_quality.base_scale, self._viewport_scale_limit)
         key = (track.id, track_index, start, static_scale, plan_key,
                id(getattr(self, "_compiled_plan", None)))
         if key != self._gpu_ordered_static_key:
             self._clear_ordered_static_cache()
             self._gpu_ordered_static_key = key
 
-        timeline_seconds = self.timeline.value() / TIMELINE_SCALE
+        timeline_seconds = _scene_seconds(self)
         common = dict(
             elapsed_seconds=elapsed,
             hide_visualizers=set(hidden),
@@ -2689,7 +2754,7 @@ class ExportPreviewDialog(QDialog):
         if PROFILE_ENABLED and hasattr(self, "_profile_refresh_started"):
             self._profile_scene_submitted = (
                 self._profile_refresh_started,
-                self.timeline.value() / TIMELINE_SCALE,
+                _scene_seconds(self),
             )
 
     def _submit_gpu_composition(
@@ -2752,7 +2817,7 @@ class ExportPreviewDialog(QDialog):
         """Return the current audio-reactive layers for either compositor."""
         if self.visualizer_renderer is None:
             return [], ()
-        timeline_seconds = self.timeline.value() / TIMELINE_SCALE
+        timeline_seconds = _scene_seconds(self)
         active_entries = self._active_overlay_entries(timeline_seconds)
         if not active_entries:
             return [], ()
@@ -2870,7 +2935,7 @@ class ExportPreviewDialog(QDialog):
         if len(overlays) != len(images):
             return []
         scale = self._active_render_scale
-        timeline_seconds = self.timeline.value() / TIMELINE_SCALE
+        timeline_seconds = _scene_seconds(self)
         result: list[GpuPreviewLayer] = []
         for index, (overlay, image) in enumerate(zip(overlays, images, strict=True)):
             left, top = overlay.x, overlay.y
@@ -2947,8 +3012,8 @@ class ExportPreviewDialog(QDialog):
             playlist_duration_seconds=duration,
             playlist_tracks=self.tracks,
             output_scale=self._active_render_scale,
-            timeline_seconds=self.timeline.value() / TIMELINE_SCALE,
-            keyframe_active=self._keyframes_active_at(self.timeline.value() / TIMELINE_SCALE),
+            timeline_seconds=_scene_seconds(self),
+            keyframe_active=self._keyframes_active_at(_scene_seconds(self)),
             compiled_plan=getattr(self, "_compiled_plan", None),
             animation_phase_duration=phase_duration,
             junction=getattr(self, "_frame_junction", None),
@@ -3005,7 +3070,7 @@ class ExportPreviewDialog(QDialog):
         if self.visualizer_renderer is None or self._image.isNull():
             return
         try:
-            timeline_seconds = self.timeline.value() / TIMELINE_SCALE
+            timeline_seconds = _scene_seconds(self)
             active_entries = self._active_overlay_entries(timeline_seconds)
             if not active_entries:
                 return
@@ -3072,7 +3137,7 @@ class ExportPreviewDialog(QDialog):
         active_overlays: list[VisualizerOverlay], layers: tuple[QImage, ...],
     ) -> bool:
         """Interleave preview overlays and Canvas bands exactly like export."""
-        selected, junction = self._visual_track_at(self.timeline.value() / TIMELINE_SCALE)
+        selected, junction = self._visual_track_at(_scene_seconds(self))
         if selected is None:
             return False
         track_index, _selected_track, _selected_elapsed, start = selected
@@ -3091,8 +3156,8 @@ class ExportPreviewDialog(QDialog):
             playlist_duration_seconds=self._playlist_duration(),
             playlist_tracks=self.tracks,
             output_scale=self._active_render_scale,
-            timeline_seconds=self.timeline.value() / TIMELINE_SCALE,
-            keyframe_active=self._keyframes_active_at(self.timeline.value() / TIMELINE_SCALE),
+            timeline_seconds=_scene_seconds(self),
+            keyframe_active=self._keyframes_active_at(_scene_seconds(self)),
             compiled_plan=getattr(self, "_compiled_plan", None),
             animation_phase_duration=phase_duration,
             junction=junction,
@@ -3196,7 +3261,27 @@ class ExportPreviewDialog(QDialog):
         cost = finished - started
         self._last_playback_render_cost = cost
         budget = 1 / self.presentation_fps
+        if self._surface_paces_playback():
+            # Upload, composition and vsync are off this thread already, and
+            # the event loop still serves input between two refreshes. Windows
+            # wakes a 1-2 ms timer up to 10 ms late, so do not wait on one.
+            self._next_playback_refresh_at = finished
+            if cost > 0.8 * budget and self._display_drives_playback():
+                # This scene cannot keep up with the display. Prepare the next
+                # one while the engine is still presenting instead of waiting.
+                QTimer.singleShot(0, self, self._advance_playback)
+            return
         self._next_playback_refresh_at = finished + min(budget, max(0.0, cost - budget / 2))
+
+    def _surface_paces_playback(self) -> bool:
+        return self.gpu_preview_enabled and getattr(self.gpu_surface, "paces_playback", False)
+
+    def _display_drives_playback(self) -> bool:
+        """True when every refresh of the display may show a new scene."""
+        return (
+            self._surface_paces_playback() and self._playing and not self._scrubbing
+            and self.presentation_fps >= screen_preview_fps(self.preview_stack_host.screen())
+        )
 
     def _preview_worker_failed(self, message: str) -> None:
         """Retain a nonfatal worker error for diagnostics without closing playback."""
@@ -3361,7 +3446,10 @@ class ExportPreviewDialog(QDialog):
             return
         self._overlay_cache.store(track_id, overlay_signature, frames)
         self._trim_overlay_frame_cache(track_id)
-        self._schedule_refresh()
+        if not self._playing or self._scrubbing:
+            # During playback the next tick picks these up. Refreshing here
+            # drew the same instant twice and exceeded the preset's FPS cap.
+            self._schedule_refresh()
 
     def _overlay_worker_finished(self) -> None:
         """Join native thread teardown before reusing the retained worker."""
@@ -3373,7 +3461,8 @@ class ExportPreviewDialog(QDialog):
                 if worker is self._overlay_worker:
                     self._overlay_worker = None
                 worker.deleteLater()
-        self._schedule_refresh()
+        if not self._playing or self._scrubbing:
+            self._schedule_refresh()
 
     def _overlay_layers_for_frame(
         self, track_id: str, frame_index: int,
@@ -3387,7 +3476,7 @@ class ExportPreviewDialog(QDialog):
         # The drawn track, not the audible one: across a mix overlap they differ,
         # and trimming around the other track's time discarded every frame just
         # stored, freezing visualizers/meters until the handover.
-        timeline_seconds = self.timeline.value() / TIMELINE_SCALE
+        timeline_seconds = _scene_seconds(self)
         if ExportPreviewDialog._final_overlay_mix_path(self) is not None:
             current_frame = round(timeline_seconds * self.preview_fps)
         else:
@@ -3679,7 +3768,7 @@ class ExportPreviewDialog(QDialog):
         """Switch to the persistent texture backend with automatic CPU fallback."""
         was_enabled = self.gpu_preview_enabled
         if enabled and self.gpu_surface is None and GpuTexturePreviewSurface is not None:
-            surface = GpuTexturePreviewSurface()
+            surface = self._create_gpu_surface()
             surface.backend_ready.connect(self._gpu_backend_ready)
             surface.backend_failed.connect(self._gpu_backend_failed)
             surface.frame_presented.connect(self._gpu_frame_presented)
@@ -3705,6 +3794,16 @@ class ExportPreviewDialog(QDialog):
         if not self._image.isNull():
             self.refresh_preview()
 
+    def _create_gpu_surface(self) -> QWidget:
+        """Prefer the Rust engine; OpenGL covers systems that cannot run it."""
+        if native_preview_available() and not self._native_preview_failed:
+            try:
+                return NativePreviewSurface()
+            except Exception:
+                LOGGER.warning("Native preview engine is unavailable", exc_info=True)
+                self._native_preview_failed = True
+        return GpuTexturePreviewSurface()
+
     def _gpu_backend_ready(self, info: object) -> None:
         if self._closing or not isinstance(info, GpuBackendInfo) or not self.gpu_preview_enabled:
             return
@@ -3714,11 +3813,11 @@ class ExportPreviewDialog(QDialog):
             f"GPU layers · {info.label}"
         )
         self.preview_mode_label.setToolTip(
-            ("정적 캔버스와 동적 요소를 영구 OpenGL 텍스처로 유지하고 "
+            ("정적 캔버스와 동적 요소를 GPU 텍스처로 유지하고 "
              "레이어 순서대로 GPU에서 합성합니다. Canvas 렌더 해상도와 영상 "
              "디코더 해상도·FPS가 각 부하에 따라 독립적으로 조절됩니다.\n" + info.label)
             if korean else
-            ("Keeps static Canvas and dynamic elements in persistent OpenGL "
+            ("Keeps static Canvas and dynamic elements in persistent GPU "
              "textures and composites them in layer order on the GPU. Canvas "
              "resolution and video decoder resolution/FPS adapt independently.\n" + info.label)
         )
@@ -3728,6 +3827,18 @@ class ExportPreviewDialog(QDialog):
         if self._closing or not self.gpu_preview_enabled:
             return
         failed_surface = self.gpu_surface
+        if isinstance(failed_surface, NativePreviewSurface) and not self._native_preview_failed:
+            LOGGER.warning("Native preview engine failed; using OpenGL: %s", message)
+            self._native_preview_failed = True
+            self._force_video_seek = True
+            # The failure may be reported from inside set_layers(). Leave that
+            # call before replacing the widget it belongs to.
+            self.gpu_preview_enabled = False
+            self._gpu_watchdog.stop()
+            self._gpu_health.cancel_wait()
+            self._gpu_refresh_deferred = False
+            QTimer.singleShot(0, self, self._replace_native_surface)
+            return
         LOGGER.warning("GPU texture preview failed; using CPU fallback: %s", message)
         self.gpu_preview_enabled = False
         self._gpu_watchdog.stop()
@@ -3762,6 +3873,13 @@ class ExportPreviewDialog(QDialog):
             warning=True,
         )
 
+    def _replace_native_surface(self) -> None:
+        if self._closing or self.gpu_preview_enabled:
+            return
+        self._dispose_gpu_surface()
+        self._set_gpu_preview(True)
+        self.refresh_preview()
+
     def _retire_failed_gpu_surface(self, surface) -> None:
         """Dispose only the failed surface, outside its OpenGL callback."""
         if self._closing or self.gpu_preview_enabled or self.gpu_surface is not surface:
@@ -3791,6 +3909,15 @@ class ExportPreviewDialog(QDialog):
         if self._gpu_refresh_deferred and not self._closing:
             self._gpu_refresh_deferred = False
             self._schedule_refresh()
+        if (
+            not self._refresh_queued and self._display_drives_playback()
+            and self.gpu_surface.last_swap_had_new_scene
+        ):
+            # Follow the display instead of a rounded millisecond timer, whose
+            # beat against the refresh rate showed up as uneven motion. The
+            # timer restarts and only takes over while nothing is presented.
+            self.play_timer.start()
+            self._advance_playback()
 
     def _profile_scene_presentation(self) -> None:
         submitted = getattr(self, "_profile_scene_submitted", None)
@@ -3980,12 +4107,37 @@ class ExportPreviewDialog(QDialog):
             self._reset_decoder_backpressure()
             self._reset_frame_statistics()
 
+    def _pace_next_tick(self) -> None:
+        """Keep a capped frame rate on an even grid of deadlines.
+
+        A repeating 17 ms timer never reaches 60 FPS and passes every late
+        wake-up on to the frames after it.
+        """
+        if not self._surface_paces_playback() or self._display_drives_playback():
+            if self._playback_tick_paced:
+                self._playback_tick_paced = False
+                self.play_timer.setInterval(preview_interval_ms(self.presentation_fps))
+            return
+        period = 1 / self.presentation_fps
+        now = perf_counter()
+        deadline = self._next_playback_tick_at + period
+        if not now < deadline <= now + 2 * period:
+            deadline = now + period  # Started, sought or fell behind.
+        self._next_playback_tick_at = deadline
+        self._playback_tick_paced = True
+        self.play_timer.setInterval(max(1, round((deadline - now) * 1000)))
+
     def _advance_playback(self) -> None:
         if not self._playing or self._scrubbing:
             return
         self._flush_frame_statistics()
         self._sync_presentation_cadence()
+        self._pace_next_tick()
+        precise_milliseconds = self.play_clock.nsecsElapsed() / 1_000_000
         elapsed_milliseconds = max(1, self.play_clock.restart())
+        if abs(precise_milliseconds - elapsed_milliseconds) <= 1.0:
+            # restart() drops the fraction: up to 13% per frame at 144 Hz.
+            elapsed_milliseconds = precise_milliseconds
         if PROFILE_ENABLED:
             PROFILE.observe(
                 "preview.gui_play_timer_lateness_seconds",
@@ -4028,7 +4180,8 @@ class ExportPreviewDialog(QDialog):
             self.timeline.setValue(next_value)
         finally:
             self._advancing_playhead = False
-        if next_value == old_value and self._screen_effects:
+        if next_value == old_value:
+            # Two frames can fall on one timeline step; both are still drawn.
             self._schedule_refresh()
         new_index = self._track_at(next_value / TIMELINE_SCALE)
         if self._active_track_index == _LIVE_MIX_TRACK_INDEX and self._live_mix is not None:
@@ -4250,12 +4403,14 @@ class ExportPreviewDialog(QDialog):
         self.performance_scale_label.setToolTip(
             ("캔버스 원본 크기 기준의 미리보기 전용 배율입니다. "
              "렌더 %는 선택한 품질의 기본 배율에 적용되는 자동 조절 비율입니다. "
-             "최상 모드는 100% 해상도를 유지하고, 절전·균형 모드는 부하에 따라 조절합니다. "
+             "최상 모드는 화면에 보이는 해상도를 항상 유지하고, 절전·균형 모드는 부하에 따라 조절합니다. "
+             "미리보기 창보다 큰 이미지는 그리지 않으므로 창을 키우면 배율도 올라갑니다. "
              "최종 내보내기 해상도에는 영향을 주지 않습니다.")
             if korean else
             ("Preview-only scale relative to the original canvas dimensions. "
              "Render % is the adaptive factor applied to the preset's base scale. "
-             "Maximum quality stays at 100%; Power saving and Balanced may adapt to load. "
+             "Maximum quality always keeps the displayed resolution; Power saving and Balanced may adapt to load. "
+             "Nothing larger than the preview area is drawn, so enlarging it raises the scale. "
              "Final export resolution is unaffected.")
         )
         stats = (

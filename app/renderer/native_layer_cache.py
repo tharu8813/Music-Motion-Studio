@@ -9,13 +9,14 @@ import numpy as np
 from time import monotonic
 import os
 
-from app.animation.curves import source_loop_pose
-from app.animation.custom_motion import source_motion
+from app.animation.curves import music_reactive_extent, music_reactive_pose, source_loop_pose
+from app.animation.custom_motion import has_custom_motion, source_motion
 from app.animation.keyframes import evaluate as evaluate_keyframes, active_track_keyframe_seconds
 from app.canvas.source_item import SourceItem
 from app.models.source import SourceType
 from app.preview.album_art import create_cached_ambient_field
 from app.preview.canvas_snapshot import CanvasSnapshot
+from app.preview.frame_state import ExportCueIndex
 from app.preview.frame_state import resolve_edge_animation
 from app.preview.native_canvas_layer_packets import (
     MAX_NATIVE_CANVAS_LAYERS, NativeCanvasBgraLayer, straight_bgra_bytes,
@@ -106,45 +107,66 @@ def split_gpu_cover_bands(scene, stack):
     return replace(stack, bands=bands, order=order), (0, *owners)
 
 
-def _gpu_ambient_background(item, artboard):
-    """An album-art ambient backdrop whose only per-frame change is its field
-    and bass zoom: the GPU can upscale and zoom the small field directly."""
+def _gpu_background(item, artboard, *, reactive_image):
+    """Only isolated full-board backgrounds with a known GPU transform."""
     source = item.source
+    if source.source_type is not SourceType.BACKGROUND:
+        return False
+    if source.background_mode == "image":
+        if not (
+            reactive_image and source.content_path and source.uses_music_reaction
+            and not item._pixmap.isNull() and not item._pixmap.hasAlphaChannel()
+            and max(item._pixmap.width(), item._pixmap.height()) <= 3840
+            and item._pixmap.width() * item._pixmap.height() <= 3840 * 2160
+            and source.music_reactive_effect == "bass_scale"
+            and not source.background_bass_reactive and not has_custom_motion(source)
+            and not source.background_track_transition
+        ):
+            return False
+    elif not (source.background_mode == "album_art" and source.background_ambient
+              and not source.uses_music_reaction):
+        return False
     return (
-        source.source_type is SourceType.BACKGROUND
-        and source.background_mode == "album_art" and source.background_ambient
-        and source.opacity == 1.0 and source.scale == 1.0 and source.rotation == 0
+        source.opacity == 1.0 and source.scale == 1.0 and source.rotation == 0
         and source.border_radius == 0 and source.frame_width == 0 and source.outline_width == 0
         and source.blur == 0 and not source.shadow.enabled
         and not (source.flip_horizontal or source.flip_vertical)
         and source.image_fit_mode in {"cover", "stretch"} and source.mask_shape == "none"
         and source.animation_in == source.animation_out == source.loop_motion == "none"
         and source.timeline_start == source.timeline_duration == 0
-        and not (source.keyframes.animated or source.uses_personal_color or source.uses_music_reaction)
+        and not (source.keyframes.animated or source.uses_personal_color)
         and isclose(item.x(), artboard.left()) and isclose(item.y(), artboard.top())
         and isclose(source.width, artboard.width()) and isclose(source.height, artboard.height())
     )
 
 
-def split_gpu_background_bands(scene, stack):
-    """Move a lone ambient backdrop out of the base onto a GPU-zoomed layer."""
+def split_gpu_background_bands(scene, stack, layer_limit=MAX_NATIVE_CANVAS_LAYERS, *, reactive_image=False):
+    """Keep an empty base, the zoom texture and any higher content in Z order."""
     lower, upper = stack.bands[0]
-    base = [
+    base = sorted((
         item for item in scene.items()
         if isinstance(item, SourceItem) and item.isVisible() and item.source.visible
         and (lower is None or item.source.z_index >= lower)
         and (upper is None or item.source.z_index <= upper)
-    ]
+    ), key=lambda item: item.source.z_index)
     owners = tuple(range(len(stack.bands)))
-    if (len(base) != 1 or not _gpu_ambient_background(base[0], scene.artboard_rect)
-            or len(stack.order) >= MAX_NATIVE_CANVAS_LAYERS):
+    extra = 2 if len(base) > 1 else 1
+    if (not base or not _gpu_background(base[0], scene.artboard_rect, reactive_image=reactive_image)
+            or len(stack.order) + extra > min(layer_limit, MAX_NATIVE_CANVAS_LAYERS)):
         return stack, owners, False
     z = base[0].source.z_index
-    bands = ((lower, nextafter(float(z), -inf)), (z, upper), *stack.bands[1:])
-    order = (("canvas", 0),) + tuple(
-        (kind, index + 1 if kind == "canvas" else index) for kind, index in stack.order
+    bands = [(lower, nextafter(float(z), -inf))]
+    if extra == 2:
+        if base[0].source.background_mode != "image" or base[1].source.z_index == z:
+            return stack, owners, False
+        cut = base[1].source.z_index
+        bands.extend(((z, nextafter(float(cut), -inf)), (cut, upper)))
+    else:
+        bands.append((z, upper))
+    order = tuple(("canvas", i) for i in range(extra)) + tuple(
+        (kind, index + extra if kind == "canvas" else index) for kind, index in stack.order
     )
-    return replace(stack, bands=bands, order=order), (0, *owners), True
+    return replace(stack, bands=(*bands, *stack.bands[1:]), order=order), (0,) * extra + owners, True
 
 
 class NativeRasterCache:
@@ -197,7 +219,7 @@ class NativeRasterCache:
             {f"layer:{index - 1}": items[0]
              for index, items in enumerate(self.band_source_items)
              if index == 1 and len(items) == 1 and not self.band_source_items[0]
-             and _gpu_ambient_background(items[0], scene.artboard_rect)}
+             and _gpu_background(items[0], scene.artboard_rect, reactive_image=optimizations.gpu_reactive_image)}
             if optimizations is not None and optimizations.gpu_ambient_background else {}
         )
         self.background_textures: dict[str, tuple[tuple, NativeCanvasBgraLayer]] = {}
@@ -208,6 +230,8 @@ class NativeRasterCache:
             enabled=optimizations is not None and optimizations.gpu_paint_recorder,
             exclude={*self.text.bands, *self.translation_items, *self.background_items},
         )
+        self.reactive_image_frames = 0
+        self.reactive_image_textures = 0
         self.background_frames = 0
         self.background_texture_uploads = 0
         self.background_fallback_frames = 0
@@ -216,6 +240,7 @@ class NativeRasterCache:
         self.cover_texture_bytes = 0
         # CanvasSnapshot already has this worker-only cache contract.  The
         # detached native project is immutable throughout the export.
+        self.export_cue_index = ExportCueIndex()
         self.frozen_lyric_settings_cache = {}
         # Asset lookup is shared by all bands of this detached export.
         self.personal_colors = {}
@@ -588,8 +613,43 @@ class NativeRasterCache:
             key, width, height, straight_bgra_bytes(image), clip=(left, top, right, bottom),
         )
 
+    def _reactive_image_layer(self, scene, key, item, levels, width, height):
+        source = item.source
+        cached = self.background_textures.get(key)
+        if cached is None:
+            # SourceItem already applied the project's colour adjustments. Keep
+            # that pixel grid intact; the GPU handles fit and zoom in one lookup.
+            image = item._pixmap.toImage()
+            texture = NativeCanvasBgraLayer(
+                key, image.width(), image.height(), straight_bgra_bytes(image),
+                clip=(0, 0, width, height),
+            )
+            self.background_textures[key] = ((), texture)
+            self.reactive_image_textures += 1
+            self.rasterizations += 1
+            self.retained_bytes += len(texture.pixels)
+            self.peak_retained_bytes = max(self.peak_retained_bytes, self.retained_bytes)
+        else:
+            texture = cached[1]
+        pose = music_reactive_pose(
+            source.music_reactive_effect, levels.get(source.id, 0.0),
+            source.music_reactive_strength, music_reactive_extent(source),
+        )
+        # Invert the centred target rect from paint_image_content, including
+        # the cover crop in logical canvas units before output-size rounding.
+        tw, th = texture.width, texture.height
+        sx, sy = tw / source.width, th / source.height
+        if source.image_fit_mode == "cover":
+            sx = sy = min(sx, sy)
+        dx = sx * source.width / width / pose.scale
+        dy = sy * source.height / height / pose.scale
+        self.reactive_image_frames += 1
+        return replace(texture, qt_nearest=True, inverse_transform=(
+            dx, 0.0, 0.0, dy, (tw - width * dx) / 2, (th - height * dy) / 2,
+        ))
+
     def ambient_background_layer(self, scene, key, band_state, width, height):
-        """The small ambient field plus the exact Qt item mapping as a GPU affine.
+        """Return a GPU zoom layer for a reactive image or an ambient field.
 
         Returns None (normal Qt capture) while a track cross-fade is blending
         two backdrops or when the artwork has no palette.
@@ -599,6 +659,8 @@ class NativeRasterCache:
             return None
         sample, bass = band_state[0], band_state[1]
         source = item.source
+        if source.background_mode == "image":
+            return self._reactive_image_layer(scene, key, item, band_state[2], width, height)
         screen_elapsed = (
             sample.junction.visual_elapsed
             if sample.junction is not None and sample.junction.visual_elapsed is not None
@@ -774,10 +836,12 @@ class NativeRasterCache:
         self.layers.clear()
         self.translation_textures.clear()
         self.translation_texture_bytes = 0
+        self.background_textures.clear()
         self.cover_textures.clear()
         self.cover_texture_bytes = 0
         self.text.clear()
         self.recorder.clear()
         self.frozen_lyric_settings_cache.clear()
+        self.export_cue_index = ExportCueIndex()
         self.personal_colors.clear()
         self.retained_bytes = 0

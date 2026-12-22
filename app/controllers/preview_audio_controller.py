@@ -107,13 +107,13 @@ class _PreviewAudioWorker(QThread):
             # or AutoMix) when the audio inputs and mix settings are unchanged.
             # The renderer can also reuse the lossless result for AAC export.
             key = None
-            if self._background and self._audio_codec == "flac":
+            if self._background and self._audio_codec == "wav":
                 key = preview_mix_key(
                     self._renderer.executable, self._tracks,
                     self._transition_mode, self._crossfade_seconds,
                     self._automix_settings, self._audio_effects,
                 )
-            target = self._output_directory / "playlist_audio.flac"
+            target = self._output_directory / "playlist_audio.wav"
             cached_plan = GAPLESS_PREVIEW_CACHE.restore(key, target)
             if cached_plan is not None:
                 self.plan = cached_plan
@@ -190,7 +190,7 @@ class PreviewAudioController(QObject):
         # loudness, lossless, and without the encode (27 s per 40 min of audio).
         worker = _PreviewAudioWorker(
             self._renderer, tracks, output_directory, transition_mode, crossfade_seconds, self,
-            automix_settings=automix_settings, audio_codec="flac", background=True,
+            automix_settings=automix_settings, audio_codec="wav", background=True,
             audio_effects=audio_effects,
         )
         worker.ready.connect(

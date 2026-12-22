@@ -6,8 +6,11 @@ from math import cos, pi, sin
 import re
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPointF, QRectF, QSizeF, QTextBoundaryFinder, Qt
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QTextLayout, QTextOption
+import numpy as np
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSizeF, QTextBoundaryFinder, Qt
+from PySide6.QtGui import (
+    QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QTextLayout, QTextOption, QTransform,
+)
 
 from app.animation.lyrics import (
     cascade_slot_count, context_style_at_distance, cue_effect_pose,
@@ -23,6 +26,8 @@ _ALIGNMENTS = {"left": Qt.AlignmentFlag.AlignLeft, "right": Qt.AlignmentFlag.Ali
 _VISIBLE = 0.004
 _MIN_FIT = 0.55
 _TRANSLATION_GAP_RATIO = 0.6
+_KARAOKE_TILE_MIN_GLYPH = 16.0
+_KARAOKE_TILE_LIMIT = 24
 
 
 @lru_cache(maxsize=512)
@@ -339,6 +344,64 @@ def _paint_karaoke_countdown(
     painter.restore()
 
 
+def _paint_solid_glyphs(item, painter, key, glyph_pixels, paint):
+    """Paint one opaque single-colour glyph pass, reusing its raster while it holds still.
+
+    ``paint`` draws exactly one path in one solid colour. Qt blends such a pass
+    and its unscaled premultiplied raster with the same integer arithmetic, so
+    the reused raster gives identical pixels. Everything else -- soft clips,
+    group opacity, resampling, tiny text whose dense outline makes Qt's
+    rasterizer split its spans -- keeps the direct path.
+    """
+    device, transform = painter.device(), painter.worldTransform()
+    if (glyph_pixels < _KARAOKE_TILE_MIN_GLYPH or not isinstance(device, QImage)
+            or device.format() not in (QImage.Format.Format_ARGB32_Premultiplied, QImage.Format.Format_RGB32)
+            or device.devicePixelRatio() != 1.0 or painter.opacity() != 1.0
+            or painter.viewTransformEnabled()
+            or painter.compositionMode() != QPainter.CompositionMode.CompositionMode_SourceOver
+            or transform.type().value > QTransform.TransformationType.TxScale.value):
+        paint(painter)
+        return
+    width, height, hints = device.width(), device.height(), painter.renderHints()
+    key = (key, width, height, int(hints.value), transform.m11(), transform.m22(),
+           transform.dx(), transform.dy())
+    cache = item._karaoke_tile_cache
+    if key not in cache:
+        # A moving line never repeats its key: build a tile only on reuse.
+        while len(cache) >= _KARAOKE_TILE_LIMIT:
+            del cache[next(iter(cache))]
+        cache[key] = None
+        paint(painter)
+        return
+    tile = cache.pop(key)
+    if tile is None:
+        raster = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+        raster.fill(0)
+        tile_painter = QPainter(raster)
+        try:
+            tile_painter.setRenderHints(hints)
+            tile_painter.setTransform(transform)
+            paint(tile_painter)
+        finally:
+            tile_painter.end()
+        pixels = np.frombuffer(raster.constBits(), "<u4").reshape(height, width)
+        rows = np.flatnonzero(np.bitwise_or.reduce(pixels, axis=1))
+        if rows.size:
+            top, bottom = int(rows[0]), int(rows[-1]) + 1
+            columns = np.flatnonzero(np.bitwise_or.reduce(pixels[top:bottom], axis=0))
+            left, right = int(columns[0]), int(columns[-1]) + 1
+            tile = QPoint(left, top), raster.copy(left, top, right - left, bottom - top)
+        else:
+            tile = QPoint(), QImage()
+    cache[key] = tile
+    origin, image = tile
+    if not image.isNull():
+        painter.save()
+        painter.resetTransform()
+        painter.drawImage(origin, image)
+        painter.restore()
+
+
 def _paint_karaoke(item, painter, rect):
     source = item.source
     rows = item._karaoke_rows
@@ -414,8 +477,10 @@ def _paint_karaoke(item, painter, rect):
         row = QRectF(0, 0, width, height)
         flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine
         if preset:
-            _, (positions, path) = _word_geometry(item, painter, row, flags, text)
+            geometry, (positions, path) = _word_geometry(item, painter, row, flags, text)
+            glyph_pixels = size * abs(painter.worldTransform().m22())
             for sung, fill, border in ((False, "#FFFFFF", "#06359D"), (True, "#0064EC", "#FFFFFF")):
+                soft_clip = sung and highlights is not None
                 if sung:
                     if highlights is not None:
                         if not highlights:
@@ -434,8 +499,14 @@ def _paint_karaoke(item, painter, rect):
                                             Qt.ClipOperation.IntersectClip)
                 pen = QPen(QColor(border), max(1.5, size * .18))
                 pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-                painter.strokePath(path, pen)
-                painter.fillPath(path, QColor(fill))
+                for name, paint in (
+                    (("stroke", border, pen.widthF()), lambda target: target.strokePath(path, pen)),
+                    (("fill", fill), lambda target: target.fillPath(path, QColor(fill))),
+                ):
+                    if soft_clip:
+                        paint(painter)
+                    else:
+                        _paint_solid_glyphs(item, painter, (geometry, name), glyph_pixels, paint)
         else:
             painter.setPen(QColor(style["color"]))
             painter.setOpacity(painter.opacity() * style["opacity"])

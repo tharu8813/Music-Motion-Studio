@@ -7,6 +7,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
     QLabel, QLineEdit, QVBoxLayout)
 
+from app.ui.form_layout import style_form
+
 
 def parse_time(text: str) -> float:
     """Seconds, MM:SS or HH:MM:SS, without quantizing the project float."""
@@ -42,7 +44,14 @@ class PrecisionTimeDialog(QDialog):
         self.setMinimumWidth(350)
         self.setWindowModality(Qt.WindowModality.WindowModal)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+        # Popups are skipped by the shared dialog chrome, so style them here.
+        heading = QLabel(self.windowTitle())
+        heading.setObjectName("sectionTitle")
+        layout.addWidget(heading)
         title = QLabel(name)
+        title.setObjectName("mutedLabel")
         title.setWordWrap(True)
         layout.addWidget(title)
         form = QFormLayout()
@@ -57,6 +66,7 @@ class PrecisionTimeDialog(QDialog):
             field.editingFinished.connect(lambda k=key: self.update_draft(k))
             self.fields[key] = field
             form.addRow(label, field)
+        style_form(form)
         layout.addLayout(form)
         self.full = QCheckBox("곡 끝까지 표시" if korean else "Show to playlist end")
         self.full.setVisible(not track)
@@ -65,13 +75,17 @@ class PrecisionTimeDialog(QDialog):
         layout.addWidget(self.full)
         hint = QLabel(("시작 변경: 길이 유지 · 종료/길이 변경: 시작 유지\n입력: 12.50 / 01:23.450 / 01:02:03.500" if korean else
                        "Start keeps duration; end/duration keeps start.\nInput: 12.50 / 01:23.450 / 01:02:03.500"))
+        hint.setObjectName("mutedLabel")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.error = QLabel()
+        self.error.setProperty("severity", "error")
+        self.error.hide()
         self.error.setWordWrap(True)
         layout.addWidget(self.error)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Apply | QDialogButtonBox.StandardButton.Cancel)
         self.apply_button = self.buttons.button(QDialogButtonBox.StandardButton.Apply)
+        self.apply_button.setObjectName("primaryButton")
         self.apply_button.setText("적용" if korean else "Apply")
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소" if korean else "Cancel")
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setAutoDefault(False)
@@ -118,10 +132,12 @@ class PrecisionTimeDialog(QDialog):
         except (ValueError, OverflowError):
             self.error.setText((f"0 이상의 시간을 입력하세요. 시작은 {time_text(self.minimum)}초 이상, 종료는 시작보다 커야 합니다.\n형식: 12.50 / 01:23.450 / 01:02:03.500" if self.korean else
                 f"Enter a nonnegative time. Start must be at least {time_text(self.minimum)} s; end must follow start.\nFormat: 12.50 / 01:23.450 / 01:02:03.500"))
+            self.error.show()
             return False
         self.start, self.duration = start, duration
         self._dirty.discard(key)
         self.error.clear()
+        self.error.hide()
         self.fill()
         return True
 

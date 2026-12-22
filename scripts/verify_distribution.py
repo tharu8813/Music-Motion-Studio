@@ -141,12 +141,13 @@ def main() -> int:
         if not found:
             missing.append(f"_internal/{package}/{pattern}")
         native_files.update(path.relative_to(internal) for path in found)
-    # The Rust extension is installed on the build host and bundled in the
-    # package. It is not compiled or installed on the end user's computer.
-    found_rust = [path for path in internal.rglob("music_motion_native*.pyd") if path.is_file()]
-    if not found_rust:
-        missing.append("_internal/**/music_motion_native*.pyd")
-    native_files.update(path.relative_to(internal) for path in found_rust)
+    # The Rust extensions are installed on the build host and bundled in the
+    # package. They are not compiled or installed on the end user's computer.
+    for module in ("music_motion_native", "music_motion_preview_engine"):
+        found_rust = [path for path in internal.rglob(f"{module}*.pyd") if path.is_file()]
+        if not found_rust:
+            missing.append(f"_internal/**/{module}*.pyd")
+        native_files.update(path.relative_to(internal) for path in found_rust)
     required_payload = set(REQUIRED_FILES)
     required_payload.update(path.relative_to(root) for path in (root / "app/resources/help").glob("*/*.png"))
     required_payload.update(native_files)

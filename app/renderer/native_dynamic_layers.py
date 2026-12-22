@@ -234,27 +234,48 @@ def analyze_reactive_canvas_tracks(
     return envelopes
 
 
+class CanvasReactionSampler:
+    """Group frozen sources once per export, retaining only the last exact clock."""
+
+    def __init__(self, fps, sources, envelopes):
+        self.fps = fps
+        self.envelopes = envelopes
+        self.groups = {}
+        for source in sources:
+            if source.visible and source.uses_music_reaction:
+                key = source.music_reaction_profile, source.music_reactive_offset
+                self.groups.setdefault(key, []).append(source.id)
+        self._clock = None
+        self._result = (0.0, {})
+
+    def at(self, track, elapsed_seconds: float) -> tuple[float, dict[str, float]]:
+        # Consumers read the mapping. A new clock must never mutate held band states.
+        clock = (track.id, elapsed_seconds)
+        if not self.envelopes or clock == self._clock:
+            return self._result
+        bass = self.envelopes.get(track.id)
+        if bass is None:
+            raise ValueError(f"Missing analyzed bass envelope for {track.title}")
+        frame = max(0, round(elapsed_seconds * self.fps))
+        bass_level = float(bass[min(frame, len(bass) - 1)])
+        levels = {}
+        for (profile, offset), ids in self.groups.items():
+            level = PythonVisualizerRenderer.music_reaction_level(
+                self.envelopes.get((track.id, profile), bass), self.fps, elapsed_seconds, offset,
+            )
+            for source_id in ids:
+                levels[source_id] = level
+        self._clock = clock
+        self._result = (bass_level, levels)
+        return self._result
+
+
 def canvas_reaction_at(
     track, elapsed_seconds: float, fps: int,
     sources, envelopes: dict[object, object],
 ) -> tuple[float, dict[str, float]]:
-    """Resolve Canvas music signals by the same frame rounding as export."""
-    if not envelopes:
-        return 0.0, {}
-    bass = envelopes.get(track.id)
-    if bass is None:
-        raise ValueError(f"Missing analyzed bass envelope for {track.title}")
-    frame = max(0, round(elapsed_seconds * fps))
-    bass_level = float(bass[min(frame, len(bass) - 1)])
-    music_levels = {
-        source.id: PythonVisualizerRenderer.music_reaction_level(
-            envelopes.get((track.id, source.music_reaction_profile), bass),
-            fps, elapsed_seconds, source.music_reactive_offset,
-        )
-        for source in sources
-        if source.visible and source.uses_music_reaction
-    }
-    return bass_level, music_levels
+    """One-shot equivalent for callers without an export-local sampler."""
+    return CanvasReactionSampler(fps, sources, envelopes).at(track, elapsed_seconds)
 
 
 @contextmanager

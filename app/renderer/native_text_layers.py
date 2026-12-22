@@ -266,12 +266,15 @@ class _TextQuads:
 
     @staticmethod
     def _trim(image, sx, sy, x, y):
-        alpha = np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.width(), 4)[..., 3]
-        rows = np.flatnonzero(alpha.any(axis=1))
+        # OR whole BGRA words: alpha is the top byte, so this finds the same
+        # rows and columns as scanning the alpha plane, in fewer passes.
+        pixels = np.frombuffer(image.constBits(), "<u4").reshape(image.height(), image.width())
+        rows = np.flatnonzero(np.bitwise_or.reduce(pixels, axis=1) >> 24)
         if not rows.size:
             # Only a successful raster with no visible alpha is cacheable.
             return _EMPTY_TILE
-        cols = np.flatnonzero(alpha.any(axis=0))
+        cols = np.flatnonzero(
+            np.bitwise_or.reduce(pixels[rows[0]:rows[-1] + 1], axis=0) >> 24)
         # Keep one transparent texel on either side for fractional sampling.
         left, top = max(0, int(cols[0]) - 1), max(0, int(rows[0]) - 1)
         right = min(image.width(), int(cols[-1]) + 2)

@@ -120,7 +120,7 @@ class GaplessPreviewCache(Generic[_Payload]):
             entry = self._entries.get(key)
             if entry is None:
                 return None
-            source = Path(entry.directory.name) / "audio.flac"
+            source = Path(entry.directory.name) / "audio.bin"
             try:
                 if source.stat().st_size != entry.size:
                     self._remove(key)
@@ -146,13 +146,13 @@ class GaplessPreviewCache(Generic[_Payload]):
                 size = source.stat().st_size
                 budget = self._max_bytes
                 if self._adaptive:
-                    # Long FLAC mixes can exceed 2 GiB. Link the existing file only
+                    # Long lossless mixes can exceed 2 GiB. Link the existing file only
                     # when the volume has room, and bound retention even on big disks.
                     budget = min(self._max_bytes, shutil.disk_usage(source.parent).free // 10)
                 if not 0 < size <= budget:
                     return
                 directory = PreviewTemporaryDirectory(prefix="playlist-gapless-cache-", ignore_cleanup_errors=True)
-                os.link(source, Path(directory.name) / "audio.flac")
+                os.link(source, Path(directory.name) / "audio.bin")
             except OSError:
                 if directory is not None:
                     directory.cleanup()

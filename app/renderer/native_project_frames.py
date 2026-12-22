@@ -25,7 +25,7 @@ from app.preview.native_canvas_layer_packets import (
 from app.renderer.ffmpeg_renderer import RenderError, RenderCancelledError
 from app.renderer.native_dynamic_layers import (
     DYNAMIC_TYPES, analyze_reactive_canvas_tracks, build_dynamic_stack,
-    canvas_reaction_at, interleave_dynamic_layers, real_audio_dynamic_frames,
+    CanvasReactionSampler, interleave_dynamic_layers, real_audio_dynamic_frames,
     prepare_project_frame_audio, PreparedProjectFrameAudio,
 )
 from app.renderer.native_project_support import (
@@ -250,7 +250,9 @@ def produce_complete_project_frames(
         schedule_owners = range(len(schedule_bands))
         background_split = False
         if optimizations is not None and optimizations.gpu_ambient_background and len(stack.order) < layer_limit:
-            stack, schedule_owners, background_split = split_gpu_background_bands(scene, stack)
+            stack, schedule_owners, background_split = split_gpu_background_bands(
+                scene, stack, layer_limit, reactive_image=optimizations.gpu_reactive_image,
+            )
         if (not background_split and optimizations is not None
                 and optimizations.gpu_album_cover_motion and len(stack.order) < layer_limit):
             stack, schedule_owners = split_gpu_cover_bands(scene, stack)
@@ -293,16 +295,14 @@ def produce_complete_project_frames(
             total_frames = math.ceil(plan.duration_seconds * fps - 1e-9)
             if frame_start >= total_frames:
                 raise TimelineValidationError("Native frame start exceeds the playlist")
+            reactions = CanvasReactionSampler(CANVAS_REACTION_FPS, reactive, envelopes)
             band_states = [None] * len(band_schedules)
             for frame_index in range(frame_start, total_frames, frame_step):
                 _check_cancel(cancel)
                 state = resolve_project_frame(
                     project, frame_index / fps, plan=plan, frame_lookup=frame_lookup,
                 )
-                bass, music = canvas_reaction_at(
-                    state["track"], state["track_elapsed_seconds"], CANVAS_REACTION_FPS,
-                    reactive, envelopes,
-                )
+                bass, music = reactions.at(state["track"], state["track_elapsed_seconds"])
                 for index, schedule in enumerate(band_schedules):
                     while band_samples[index].cfr_target_frame_count <= frame_index:
                         next_sample = next(schedule, None)
@@ -312,9 +312,7 @@ def produce_complete_project_frames(
                     sample = band_samples[index]
                     if band_states[index] is not None and band_states[index][0] is sample:
                         continue
-                    band_bass, band_music = canvas_reaction_at(
-                        sample.track, sample.elapsed_seconds, CANVAS_REACTION_FPS, reactive, envelopes,
-                    )
+                    band_bass, band_music = reactions.at(sample.track, sample.elapsed_seconds)
                     # A held CFR sample keeps the same evaluated state object.
                     band_states[index] = (sample, band_bass, band_music,
                                           instrumental_by_track[sample.track.id])
@@ -419,6 +417,8 @@ def produce_complete_project_frames(
                     gpu_album_cover_frames=raster_cache.cover_motion_frames,
                     gpu_album_cover_texture_captures=raster_cache.cover_texture_captures,
                     gpu_album_cover_texture_bytes=raster_cache.cover_texture_bytes,
+                    gpu_reactive_image_frames=raster_cache.reactive_image_frames,
+                    gpu_reactive_image_textures=raster_cache.reactive_image_textures,
                     gpu_ambient_background_frames=raster_cache.background_frames,
                     gpu_ambient_background_uploads=raster_cache.background_texture_uploads,
                     gpu_ambient_background_fallback_frames=raster_cache.background_fallback_frames,

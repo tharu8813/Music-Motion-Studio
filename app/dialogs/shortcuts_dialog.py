@@ -13,22 +13,28 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
+from app.ui.dialog_chrome import add_window_title_header
 from app.utils.i18n import Translator
+
+ShortcutGroups = list[tuple[str, list[tuple[str, str]]]]
 
 
 class ShortcutsDialog(QDialog):
     """Present editor shortcuts in a compact, grouped reference table."""
 
-    def __init__(self, translator: Translator, parent: object | None = None) -> None:
-        super().__init__(parent)
+    def __init__(
+        self, translator: Translator, parent: QWidget | None = None,
+        flags: Qt.WindowType = Qt.WindowType.Dialog,
+    ) -> None:
+        super().__init__(parent, flags)
         self.translator = translator
         self.setMinimumSize(650, 560)
         self.intro = QLabel()
         self.intro.setObjectName("mutedLabel")
         self.intro.setWordWrap(True)
-        self.intro.hide()
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("shortcutSearch")
         self.search_edit.setClearButtonEnabled(True)
@@ -56,6 +62,8 @@ class ShortcutsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(12)
+        layout.addWidget(self.intro)
+        add_window_title_header(self, layout, self.intro)
         layout.addWidget(self.search_edit)
         layout.addWidget(self.table, 1)
         layout.addWidget(self.empty_results)
@@ -63,22 +71,14 @@ class ShortcutsDialog(QDialog):
         translator.language_changed.connect(self.retranslate)
         self.retranslate()
 
-    def retranslate(self) -> None:
-        """Populate the reference table in the selected application language."""
-        korean = self.translator.is_korean
-        self.setWindowTitle("단축키 안내" if korean else "Keyboard shortcuts")
-        self.buttons.button(QDialogButtonBox.StandardButton.Close).setText(
-            "닫기" if korean else "Close"
-        )
-        self.search_edit.setPlaceholderText("단축키 또는 동작 검색" if korean else "Find a shortcut or action")
-        self.search_edit.setAccessibleName("단축키 검색" if korean else "Find shortcuts")
-        self.empty_results.setText("일치하는 단축키가 없습니다." if korean else "No matching shortcuts.")
-        self.intro.setText(
+    def _content(self, korean: bool) -> tuple[str, str, ShortcutGroups]:
+        """Window title, usage note and grouped shortcuts for this window."""
+        title = "단축키 안내" if korean else "Keyboard shortcuts"
+        intro = (
             "패널 단축키는 메인 창 전체에서 동작합니다. 캔버스 편집 단축키는 캔버스에 포커스가 있을 때 적용되며, 텍스트 입력 중에는 일반 입력을 우선합니다."
             if korean else
             "Panel shortcuts work throughout the main window. Canvas editing shortcuts apply while the Canvas has focus, and text inputs keep their normal behavior."
         )
-        self.table.setHorizontalHeaderLabels(["키" if korean else "Key", "동작" if korean else "Action"])
         groups = [
             ("파일" if korean else "File", [
                 ("Ctrl+N", "새 프로젝트 또는 최근 프로젝트 시작" if korean else "Start a new or recent project"),
@@ -135,6 +135,21 @@ class ShortcutsDialog(QDialog):
                 ("F1 / Shift+F1", "사용 도움말 / 편집 창의 전체 단축키" if korean else "Usage help / full editor shortcuts"),
             ]),
         ]
+        return title, intro, groups
+
+    def retranslate(self) -> None:
+        """Populate the reference table in the selected application language."""
+        korean = self.translator.is_korean
+        title, intro, groups = self._content(korean)
+        self.setWindowTitle(title)
+        self.intro.setText(intro)
+        self.buttons.button(QDialogButtonBox.StandardButton.Close).setText(
+            "닫기" if korean else "Close"
+        )
+        self.search_edit.setPlaceholderText("단축키 또는 동작 검색" if korean else "Find a shortcut or action")
+        self.search_edit.setAccessibleName("단축키 검색" if korean else "Find shortcuts")
+        self.empty_results.setText("일치하는 단축키가 없습니다." if korean else "No matching shortcuts.")
+        self.table.setHorizontalHeaderLabels(["키" if korean else "Key", "동작" if korean else "Action"])
         self.table.setRowCount(0)
         self._sections.clear()
         row = 0

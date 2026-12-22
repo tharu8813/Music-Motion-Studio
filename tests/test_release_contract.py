@@ -159,7 +159,8 @@ class ReleaseContractTests(unittest.TestCase):
         self.assertIsNotNone(declared)
         modules = [*re.findall(r'"([\w.]+)"', declared.group(1)), "onnxruntime", "numpy"]
         self.assertIn("sonara", modules)  # the parse found the real list
-        distributions = {"sklearn": "scikit-learn"}  # import name -> pip name
+        # import name -> pip name; Windows builds use the DirectML runtime.
+        distributions = {"sklearn": "scikit-learn", "onnxruntime": "onnxruntime-directml"}
         pinned = {
             line.split("==")[0].strip().lower().replace("_", "-")
             for line in (ROOT / "requirements-lock.txt").read_text(encoding="utf-8").splitlines()

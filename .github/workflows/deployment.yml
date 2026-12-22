@@ -59,6 +59,7 @@ jobs:
         with:
           workspaces: |
             native/export_analysis
+            native/preview_engine
             native/gpu_export_core
           shared-key: windows-py314-deployment
           cache-on-failure: false
@@ -79,6 +80,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust export installation failed.' }
           python -c "import music_motion_native; print('Native export analysis available')"
           if ($LASTEXITCODE -ne 0) { throw 'Rust extension import failed.' }
+          # The live preview engine is a separate extension with the same rules.
+          $previewDir = Join-Path $env:RUNNER_TEMP ("mms-preview-wheel-" + [guid]::NewGuid().ToString("N"))
+          maturin build --release --manifest-path native/preview_engine/Cargo.toml --interpreter python --out $previewDir
+          if ($LASTEXITCODE -ne 0) { throw 'Rust preview engine build failed.' }
+          $previewWheels = @(Get-ChildItem -Path $previewDir -Filter 'music_motion_preview_engine-*.whl' -File)
+          if ($previewWheels.Count -ne 1) { throw 'Expected exactly one preview engine wheel.' }
+          python -m pip install $previewWheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Rust preview engine installation failed.' }
           python scripts/rust_prerequisites.py
           if ($LASTEXITCODE -ne 0) { throw 'Rust development preflight failed.' }
 
@@ -483,6 +492,7 @@ jobs:
         with:
           workspaces: |
             native/export_analysis
+            native/preview_engine
           shared-key: windows-py314-analysis
           cache-on-failure: false
           cache-targets: true
@@ -500,6 +510,14 @@ jobs:
           if ($wheels.Count -ne 1) { throw 'Expected exactly one newly built native wheel.' }
           python -m pip install $wheels[0].FullName
           if ($LASTEXITCODE -ne 0) { throw 'Rust export installation failed.' }
+          # The live preview engine is a separate extension with the same rules.
+          $previewDir = Join-Path $env:RUNNER_TEMP ("mms-preview-wheel-" + [guid]::NewGuid().ToString("N"))
+          maturin build --release --manifest-path native/preview_engine/Cargo.toml --interpreter python --out $previewDir
+          if ($LASTEXITCODE -ne 0) { throw 'Rust preview engine build failed.' }
+          $previewWheels = @(Get-ChildItem -Path $previewDir -Filter 'music_motion_preview_engine-*.whl' -File)
+          if ($previewWheels.Count -ne 1) { throw 'Expected exactly one preview engine wheel.' }
+          python -m pip install $previewWheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Rust preview engine installation failed.' }
           python scripts/rust_prerequisites.py
           if ($LASTEXITCODE -ne 0) { throw 'Rust development preflight failed.' }
 

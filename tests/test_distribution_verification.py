@@ -33,7 +33,8 @@ class DistributionVerificationTests(unittest.TestCase):
             required.update((Path("numpy/_core/_multiarray_umath.test.pyd"),
                              Path("onnxruntime/capi/onnxruntime_pybind11_state.test.pyd"),
                              Path("ctranslate2/_ext.test.pyd"), Path("sentencepiece/_sentencepiece.test.pyd"),
-                             Path("music_motion_native.test.pyd")))
+                             Path("music_motion_native.test.pyd"),
+                             Path("music_motion_preview_engine.test.pyd")))
             (distribution / "Music Motion Studio.exe").touch()
             for path in required:
                 target = distribution / "_internal" / path
@@ -53,6 +54,7 @@ class DistributionVerificationTests(unittest.TestCase):
                                 "assets/icons/spin_up.svg",
                                 "ctranslate2/_ext.test.pyd", "sentencepiece/_sentencepiece.test.pyd",
                                 "music_motion_native.test.pyd",
+                                "music_motion_preview_engine.test.pyd",
                                 "native/MusicMotionRenderEngine.exe",
                                 "assets/icons/spin_up_disabled.svg"):
                     target = distribution / "_internal" / missing

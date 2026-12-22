@@ -907,7 +907,7 @@ _PREVIEW = (
 <h2>미리보기 품질</h2>
 <p>재생 화면을 우클릭한 뒤 <b>미리보기 품질</b>에서 선택합니다.</p>
 <ul><li><b>절전</b>: 최대 24 FPS, 360p 영상 프록시, 40% 캔버스 배율</li>
-<li><b>균형</b>(기본값): 최대 30 FPS, 480p 영상 프록시, 55% 캔버스 배율</li>
+<li><b>균형</b>(기본값): 최대 60 FPS, 720p 영상 프록시, 75% 캔버스 배율</li>
 <li><b>최상</b>: 원본 영상과 100% 캔버스 해상도, 높은 자원 사용 가능</li></ul>
 <h2>GPU 레이어와 CPU 모드</h2>
 <ul>
@@ -923,7 +923,7 @@ _PREVIEW = (
 <h2>Preview quality</h2>
 <p>Right-click the picture and open <b>Preview quality</b> to select a preset.</p>
 <ul><li><b>Power saving</b>: up to 24 FPS, 360p video proxies, 40% canvas scale</li>
-<li><b>Balanced</b> (default): up to 30 FPS, 480p video proxies and 55% canvas scale</li>
+<li><b>Balanced</b> (default): up to 60 FPS, 720p video proxies and 75% canvas scale</li>
 <li><b>Maximum quality</b>: original video, 100% canvas resolution, potentially higher load</li></ul>
 <h2>GPU layers and CPU mode</h2>
 <ul>

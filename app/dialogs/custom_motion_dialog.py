@@ -239,7 +239,8 @@ class CustomMotionDialog(AdaptiveDialog):
             spin.setKeyboardTracking(False)
             spin.setSuffix(" %" if percent else "°" if name == "rotation" else " px")
             spin.setAccessibleName(names[name][0 if self.korean else 1])
-            spin.setFixedWidth(102)
+            # Room for the unit beside a signed four-digit value.
+            spin.setFixedWidth(128)
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setObjectName("inspectorValueSlider")
             slider.setAccessibleName(names[name][0 if self.korean else 1] + (" 슬라이더" if self.korean else " slider"))

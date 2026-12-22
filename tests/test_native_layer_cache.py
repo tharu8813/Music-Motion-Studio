@@ -632,6 +632,26 @@ class RasterCacheTests(unittest.TestCase):
         cache.clear()
         self.assertEqual(cache.frozen_lyric_settings_cache, {})
 
+    def test_indexed_overlapping_lyrics_match_uncached_frames(self):
+        self.add(Source(SourceType.LYRICS, "Lyrics", width=128, height=128, font_size=16,
+                        subtitle_overlap_mode="stack", subtitle_animation="none",
+                        subtitle_fade_in=0.2, subtitle_fade_out=0.1))
+        self.track.lyrics = [
+            {"start": 0.1, "end": 1.5, "text": "First"},
+            {"start": 0.4, "end": 0.8, "text": "Second"},
+            {"start": 1.6, "end": 1.9, "text": "Last"},
+        ]
+        bands = ((None, None),)
+        cache = NativeRasterCache(self.scene, bands, 2)
+        self.addCleanup(cache.clear)
+        frames = set()
+        for t in (0, 0.15, 0.5, 0.7995, 1.1, 1.55, 1.7, 0.6):
+            expected = self.capture(bands, t).layers[0].pixels
+            actual = self.capture(bands, t, cache)
+            self.assertEqual(bytes(actual.layers[0].pixels), expected)
+            frames.add(bytes(expected))
+        self.assertGreater(len(frames), 2)
+
     def test_band_source_items_precomputed_in_z_order_without_leaking_sources(self):
         bottom = Source(SourceType.SHAPE, "Bottom", width=128, height=128, z_index=0)
         top = Source(SourceType.TEXT, "Top", width=80, height=60, z_index=3)

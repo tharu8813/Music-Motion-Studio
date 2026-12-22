@@ -576,6 +576,72 @@ class ExportTimelinePlannerTests(unittest.TestCase):
         self.assertEqual(owners, [first.id]*330 + [second.id]*90)
         self.assertEqual([track.duration_seconds for track in tracks], [5.53, 1.53])
 
+    def _changing_text_samples(self, text, *, crossfade=False, duration=70.5, **options):
+        from app.timeline.crossfade import compile_crossfade
+
+        tracks = [PlaylistTrack(f"{i}.wav", str(i), duration_seconds=duration) for i in range(2)]
+        plan = None
+        if crossfade:
+            plan = compile_crossfade(tracks, 2.0)
+        source = Source(SourceType.TEXT, "Text", text=text, **options)
+        samples = ExportTimelinePlanner.build(tracks, [source], 30, plan)
+        total = sum(sample.duration_seconds for sample in samples)
+        self.assertAlmostEqual(total, plan.duration_seconds if plan else 2 * duration, places=6)
+        return samples, total
+
+    def _assert_sampled_at(self, samples, point):
+        nearest = min(abs(sample.timeline_seconds - point) for sample in samples)
+        self.assertLess(nearest, 1 / 30, f"nothing drawn at {point}")
+
+    def test_clock_tokens_are_redrawn_when_their_text_changes(self):
+        for crossfade in (False, True):
+            for text in (
+                "%remaining_time%", "%track_current_time:5%", "%current_time:5%",
+                "%video_current_time:5%",
+            ):
+                with self.subTest(text=text, crossfade=crossfade):
+                    samples, _total = self._changing_text_samples(text, crossfade=crossfade)
+                    self.assertLessEqual(max(s.duration_seconds for s in samples), 1.0 + 1e-6)
+
+    def test_remaining_time_ticks_follow_a_fractional_duration(self):
+        samples, _total = self._changing_text_samples("%remaining_time%", duration=5.4)
+        for point in (0.4, 1.4, 2.4, 3.4, 4.4, 5.8, 6.8):
+            self._assert_sampled_at(samples, point)
+
+    def test_remaining_minutes_change_on_the_whole_video_clock(self):
+        for crossfade in (False, True):
+            with self.subTest(crossfade=crossfade):
+                samples, total = self._changing_text_samples(
+                    "%remaining_minutes_padded%", crossfade=crossfade)
+                self._assert_sampled_at(samples, total - 60)
+                self._assert_sampled_at(samples, total - 120)
+
+    def test_cycling_text_is_drawn_for_every_slide_and_transition(self):
+        for crossfade in (False, True):
+            for transition in ("none", "fade"):
+                with self.subTest(crossfade=crossfade, transition=transition):
+                    samples, _total = self._changing_text_samples(
+                        "A\nB\nC", crossfade=crossfade, text_cycle_enabled=True,
+                        text_cycle_interval=4.0, text_cycle_transition=transition,
+                        text_cycle_transition_duration=0.5)
+                    for point in (4.0, 8.0, 64.0):
+                        self._assert_sampled_at(samples, point)
+                        if transition != "none":
+                            self._assert_sampled_at(samples, point + 0.25)
+
+    def test_formatted_track_tokens_are_not_capture_invariant(self):
+        from app.preview.canvas_snapshot import CanvasSnapshot
+
+        for text, constant in (
+            ("Hello", True), ("100% cotton", True), ("%unknown%", True),
+            ("%title%", False), ("%title:10...%", False),
+            ("%next_title(1)%", False), ("%next2_title%", False),
+        ):
+            with self.subTest(text=text):
+                source = Source(SourceType.TEXT, "Text", text=text)
+                self.assertEqual(
+                    CanvasSnapshot.source_is_capture_invariant(source, 60.0), constant)
+
 
 if __name__ == "__main__":
     unittest.main()

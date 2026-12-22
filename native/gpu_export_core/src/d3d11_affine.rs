@@ -160,6 +160,12 @@ float4 video_shadow(float2 local) {
 float4 pixel(float4 position : SV_Position) : SV_Target {
     float2 outp = position.xy;
     if (any(outp < clipBounds.xy) || any(outp >= clipBounds.zw)) return 0;
+    // One source lookup with the same pixel-centred 16.16 stepping as Qt.
+    if (row1.w == 1.0) {
+        uint4 fixedMap = asuint(color);
+        uint2 texel = (fixedMap.zw + uint2(outp) * fixedMap.xy) >> 16;
+        return source.Load(int3(texel, 0));
+    }
     float2 p = float2(dot(row0.xyz, float3(outp,1)), dot(row1.xyz,float3(outp,1))) - 0.5;
     float2 local = p + 0.5;
     float4 shadow = video_shadow(local);
@@ -715,6 +721,7 @@ impl AffineLayerRenderer {
             0.0
         };
         self.draw(source, view, &LayerGeometry {
+            qt_nearest: None,
             width: request.content_width,
             height: request.content_height,
             inverse: video_inverse_transform(request),
@@ -860,7 +867,7 @@ impl AffineLayerRenderer {
         let mut srv=None;
         unsafe { self.device.CreateShaderResourceView(source,None,Some(&mut srv)) }.map_err(|e|format!("Affine input view: {e}"))?;
         let m=g.inverse; let c=g.clip;
-        let data:[f32;60]=[m[0],m[2],m[4],if squeezed {1.0} else {0.0},m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3],frame[0],frame[1],frame[2],frame[3],
+        let mut data:[f32;60]=[m[0],m[2],m[4],if squeezed {1.0} else {0.0},m[1],m[3],m[5],0.,c[0] as f32,c[1] as f32,c[2] as f32,c[3] as f32,g.width as f32,g.height as f32,radius,mask_shape,color[0],color[1],color[2],color[3],grade[0],grade[1],grade[2],grade[3],frame[0],frame[1],frame[2],frame[3],
             frame_color[0],frame_color[1],frame_color[2],frame_color[3],
             frame_fill[0],frame_fill[1],frame_fill[2],frame_fill[3],
             shadow_geometry[0],shadow_geometry[1],shadow_geometry[2],0.0,
@@ -869,6 +876,10 @@ impl AffineLayerRenderer {
             grad_end[0],grad_end[1],grad_end[2],grad_end[3],
             outline_color[0],outline_color[1],outline_color[2],outline_color[3],
             extra_params[0],extra_params[1],extra_params[2],extra_params[3]];
+        if let Some(mapping) = g.qt_nearest {
+            data[7] = 1.0;
+            data[16..20].copy_from_slice(&mapping.map(f32::from_bits));
+        }
         unsafe {
             self.context.UpdateSubresource(&self.constants,0,None,data.as_ptr().cast(),0,0);
             self.context.IASetInputLayout(None); self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1109,7 +1120,7 @@ mod unpremultiply_tests {
                 },
                 CanvasPacketLayer {
                     stream_key: "layer:0".into(), opacity: 0.5, pixels: rect_bytes.clone(),
-                    geometry: LayerGeometry { width: 6, height: 1, inverse: [1., 0., 0., 1., 0., 0.], clip: [0, 0, 16, 16] },
+                    geometry: LayerGeometry { qt_nearest: None, width: 6, height: 1, inverse: [1., 0., 0., 1., 0., 0.], clip: [0, 0, 16, 16] },
                     particle_sprites: false, radial_segments: false, rounded_rects: true,
                     text_quads: Vec::new(), atlas: None, video: None, premultiplied: false,
                     validated_sha256: Sha256::digest(&rect_bytes).into(),

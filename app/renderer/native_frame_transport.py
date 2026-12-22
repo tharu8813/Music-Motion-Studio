@@ -374,6 +374,8 @@ def frame_chunks(frame, index, *, reuse_state=None, timings=None,
                             frame_draw_opacity=layer.frame_draw_opacity, frame_fill_rgba=layer.frame_fill_rgba,
                             blur_radius=layer.blur_radius,
                             shadow_geometry=layer.shadow_geometry, shadow_rgba=layer.shadow_rgba, scale_x=layer.scale_x)
+            if getattr(layer, "qt_nearest", False):
+                info["qt_nearest"] = True
             if layer.inverse_transform is not None:
                 info["inverse_transform"] = layer.inverse_transform
             if layer.clip is not None:

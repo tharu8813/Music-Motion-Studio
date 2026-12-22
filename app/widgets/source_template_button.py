@@ -106,7 +106,7 @@ class SourceTemplateButton(QPushButton):
             layout.setContentsMargins(9, 6 if variant else 8, 10, 6 if variant else 8)
         self.style().unpolish(self)
         self.style().polish(self)
-        QTimer.singleShot(0, self._fit_card_height)
+        QTimer.singleShot(0, self, self._fit_card_height)
 
     def _fit_card_height(self) -> None:
         """Keep wrapped descriptions from being compressed by a narrow panel."""
@@ -117,7 +117,7 @@ class SourceTemplateButton(QPushButton):
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().resizeEvent(event)
-        QTimer.singleShot(0, self._fit_card_height)
+        QTimer.singleShot(0, self, self._fit_card_height)
 
     def create_mime_data(self) -> QMimeData:
         """Expose payload creation independently for drop handling and tests."""

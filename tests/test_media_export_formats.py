@@ -287,9 +287,9 @@ class AudioExportSafetyTests(unittest.TestCase):
 
                 def prepare(active_tracks, temporary, settings, **kwargs):
                     kwargs["plan_callback"](compile_playlist(active_tracks))
-                    prepared = temporary / "prepared.flac"
+                    prepared = temporary / "prepared.wav"
                     prepared.touch()
-                    self.assertEqual(kwargs["audio_codec"], "flac")
+                    self.assertEqual(kwargs["audio_codec"], "wav")
                     return prepared
 
                 with patch.object(renderer, "ensure_encoder_available"), \
