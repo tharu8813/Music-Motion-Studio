@@ -92,7 +92,8 @@ class ProjectController:
         """Restore project content while preserving app-wide UI preferences."""
         window = self.window
         window.project_settings = document.settings
-        window.project_content_service.replace(document.content_library)
+        if document.content_library != window.project_content_service.items:
+            window.project_content_service.replace(document.content_library)
         window._project_theme_metadata = document.theme
         window._project_language_metadata = document.language
         window.canvas.scene_model.set_artboard_size(
@@ -105,10 +106,15 @@ class ProjectController:
         else:
             window.canvas.refit_artboard()
         window.store.replace(document.sources, document.groups)
-        window.automix_analyses.clear()
-        window.automix_structures.clear()
-        window.playlist_service.replace(document.playlist)
-        window._sync_playlist_analyses()
+        # Undo keeps the live models of unchanged tracks: the same models in the
+        # same order mean there is no playlist change to announce.
+        tracks = window.playlist_service.tracks
+        if (not tracks or len(tracks) != len(document.playlist)
+                or any(new is not old for new, old in zip(document.playlist, tracks))):
+            window.automix_analyses.clear()
+            window.automix_structures.clear()
+            window.playlist_service.replace(document.playlist)
+            window._sync_playlist_analyses()
         window._synchronize_content_library()
 
     def thumbnail_image(self) -> QImage:
@@ -608,6 +614,7 @@ class ProjectController:
             if self.media_relinked:
                 window._autosave_debounce_timer.start()
             window._update_project_status()
+            ProjectService.cleanup_cache_in_background()
             self._check_missing_track_analyses()
             message = "프로젝트를 불러왔습니다." if window.translator.is_korean else "Project loaded."
             window.statusBar().showMessage(message, 4000)

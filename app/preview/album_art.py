@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from base64 import b64decode
 from collections import Counter
+from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from math import cos, pi, sin
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 from stat import S_ISREG
 import sys
+from threading import Event
 
 from mutagen import File as MutagenFile
 from mutagen import MutagenError
@@ -76,6 +78,27 @@ def prewarm_cover_thumbnail(
     """The cached thumbnail as a QImage; safe off the GUI thread (no QPixmap)."""
     source = _cover_source(audio_path, cover_path)
     return QImage() if source is None else _cached_thumbnail(*source, max(1, int(edge)))
+
+
+def prewarm_cover_thumbnails(
+    covers: Iterable[tuple[str, str]], cancel_event: Event | None = None,
+) -> None:
+    """Decode the thumbnails of many ``(audio, cover)`` pairs on a few threads.
+
+    Songs of one album usually share an image file; each file is read once.
+    """
+    sources = dict.fromkeys(
+        source for audio, cover in covers if (source := _cover_source(audio, cover)) is not None
+    )
+
+    def load(source: tuple[str, bool, int, int]) -> None:
+        if cancel_event is None or not cancel_event.is_set():
+            _cached_thumbnail(*source, THUMBNAIL_EDGE)
+
+    if sources:
+        workers = min(4, len(sources), os.cpu_count() or 1)
+        with ThreadPoolExecutor(workers, thread_name_prefix="cover-thumbnail") as pool:
+            list(pool.map(load, sources))
 
 
 def _cover_source(

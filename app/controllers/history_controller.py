@@ -55,9 +55,11 @@ class HistoryController:
         self.flush_pending()
         selected_source_ids = window.store.selected_ids
         active_source_id = window.store.selected.id if window.store.selected else None
-        snapshot = window.history.undo()
+        live = window._project_document()
+        data = live.to_dict()
+        snapshot = window.history.undo(data)
         if snapshot is not None:
-            self.restore_snapshot(snapshot, selected_source_ids, active_source_id)
+            self.restore_snapshot(snapshot, selected_source_ids, active_source_id, live=(live, data))
 
     def redo(self) -> None:
         window = self.window
@@ -66,9 +68,11 @@ class HistoryController:
         self.flush_pending()
         selected_source_ids = window.store.selected_ids
         active_source_id = window.store.selected.id if window.store.selected else None
-        snapshot = window.history.redo()
+        live = window._project_document()
+        data = live.to_dict()
+        snapshot = window.history.redo(data)
         if snapshot is not None:
-            self.restore_snapshot(snapshot, selected_source_ids, active_source_id)
+            self.restore_snapshot(snapshot, selected_source_ids, active_source_id, live=(live, data))
 
     def flush_pending(self) -> None:
         """Commit a just-made edit before Undo can navigate past it."""
@@ -77,9 +81,29 @@ class HistoryController:
             window._history_timer.stop()
             self.commit()
 
+    @staticmethod
+    def _document(snapshot: dict, live: tuple[ProjectDocument, dict] | None) -> ProjectDocument:
+        """Build the document, keeping the live track models that did not change.
+
+        Unchanged entries are the very objects of ``live``'s data (see
+        ``HistoryService.undo``). Validating every lyric cue again is what made
+        Undo slow in projects with many songs.
+        """
+        if live is None:
+            return ProjectDocument.from_dict(snapshot)
+        document, data = live
+        kept = {id(entry): track for entry, track in zip(data["playlist"], document.playlist)}
+        playlist = snapshot["playlist"]
+        restored = ProjectDocument.from_dict(
+            {**snapshot, "playlist": [entry for entry in playlist if id(entry) not in kept]})
+        changed = iter(restored.playlist)
+        restored.playlist = [kept.get(id(entry)) or next(changed) for entry in playlist]
+        return restored
+
     def restore_snapshot(
         self, snapshot: dict, selected_source_ids: object = (),
-        active_source_id: str | None = None,
+        active_source_id: str | None = None, *,
+        live: tuple[ProjectDocument, dict] | None = None,
     ) -> None:
         """Restore history and preserve the shared Canvas/Layer selection."""
         window = self.window
@@ -89,7 +113,7 @@ class HistoryController:
         with self.session.suspend_changes():
             window.setUpdatesEnabled(False)
             try:
-                window._apply_project(ProjectDocument.from_dict(snapshot), restore_canvas_zoom=False)
+                window._apply_project(self._document(snapshot, live), restore_canvas_zoom=False)
                 valid_ids = [
                     source_id for source_id in selected_source_ids
                     if window.store.get(source_id) is not None

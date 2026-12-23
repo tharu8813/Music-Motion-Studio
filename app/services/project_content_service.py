@@ -42,6 +42,7 @@ class ProjectContentService(QObject):
         super().__init__(parent)
         self._items: list[ProjectContent] = []
         self._listed: set[str] = set()  # raw paths known to be in the library
+        self._keys: dict[str, str] = {}  # resolved keys of existing absolute paths
 
     @property
     def items(self) -> list[ProjectContent]:
@@ -50,6 +51,7 @@ class ProjectContentService(QObject):
     def replace(self, items: Iterable[ProjectContent]) -> None:
         self._items = list(items)
         self._listed.clear()
+        self._keys.clear()
         self._deduplicate()
         self.changed.emit()
 
@@ -84,6 +86,7 @@ class ProjectContentService(QObject):
         if len(remaining) != len(self._items):
             self._items = remaining
             self._listed.clear()
+            self._keys.clear()
             self.changed.emit()
 
     def synchronize(self, document: ProjectDocument) -> None:
@@ -137,9 +140,20 @@ class ProjectContentService(QObject):
                 seen.add(key)
         self._items = unique
 
-    @staticmethod
-    def _key(path: str) -> str:
+    def _key(self, path: str) -> str:
+        """Return the dedup key; resolving asks the disk, so existing files are remembered."""
+        known = self._keys.get(path)
+        if known is not None:
+            return known
+        expanded = Path(path).expanduser()
         try:
-            return str(Path(path).expanduser().resolve()).casefold()
+            key = str(expanded.resolve(strict=True)).casefold()
+            if expanded.is_absolute():
+                self._keys[path] = key
+            return key
+        except OSError:
+            pass  # missing now: a later file or link at this path must be seen
+        try:
+            return str(expanded.resolve()).casefold()
         except OSError:
             return str(path).casefold()
