@@ -22,7 +22,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QLockFile
 from PySide6.QtGui import QImage
 
 from app.models.project import ProjectDocument
-from app.services.project_cache import CACHE_BUDGET, prune_project_cache, remember_source
+from app.services.project_cache import CACHE_BUDGET, CLEANER, prune_project_cache, remember_source
 from app.services.project_persistence_service import PROJECT_SUFFIX, is_project_path
 
 
@@ -505,7 +505,6 @@ class ProjectService:
                 thumbnail_cache.write_bytes(archive.read(thumbnail_info))
 
         remember_source(cache_root, target)
-        cls.cleanup_cache(keep={cache_root.name})
 
         def resolved(raw_path: str) -> str:
             return cls._resolve_package_asset(raw_path, extracted_assets)
@@ -620,6 +619,11 @@ class ProjectService:
                       max_bytes: int = CACHE_BUDGET) -> None:
         """Apply a shared soft limit, retaining leased and unrecoverable media."""
         prune_project_cache(Path(gettempdir()), cls, keep or set(), max_age_days, max_bytes)
+
+    @classmethod
+    def cleanup_cache_in_background(cls) -> None:
+        """Clean up beside the editor; folders leased by open projects are skipped."""
+        CLEANER.start(Path(gettempdir()), cls)
 
     @staticmethod
     def _thumbnail_bytes(image: QImage | None) -> bytes:

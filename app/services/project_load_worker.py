@@ -9,7 +9,7 @@ from time import monotonic
 from PySide6.QtCore import QThread, Signal
 
 from app.models.project import ProjectDocument
-from app.preview.album_art import prewarm_cover_thumbnail
+from app.preview.album_art import prewarm_cover_thumbnails
 from app.services.project_service import ProjectService
 
 
@@ -51,7 +51,7 @@ class ProjectLoadWorker(QThread):
         # Decode the playlist's cover thumbnails here, not while the GUI builds its rows.
         if self.document.playlist and not self.cancel_event.is_set():
             self.preparing_covers.emit()
-        for track in self.document.playlist:
-            if self.cancel_event.is_set():
-                break
-            prewarm_cover_thumbnail(track.file_path, track.cover_path)
+        prewarm_cover_thumbnails(
+            ((track.file_path, track.cover_path) for track in self.document.playlist),
+            self.cancel_event,
+        )
